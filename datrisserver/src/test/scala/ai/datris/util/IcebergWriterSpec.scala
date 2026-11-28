@@ -385,6 +385,24 @@ class IcebergWriterSpec extends AnyFunSuite with BeforeAndAfterAll {
         assert(snapshots(location).size == 1)
     }
 
+    // Story: dest-types-apply-with-object-store (Step 1 characterisation). After
+    // "apply destination types" on a pipeline that also writes Iceberg, the
+    // table's columns are string and the next run's rows are typed: the writer
+    // refuses that run.
+    test("a column that is string in the table and int in the new rows is refused as a type change") {
+        val location = newLocation("evolve-type-string-int/t")
+        val asText = StructType(Seq(StructField("id", LongType, nullable = false), StructField("qty", StringType, nullable = true)))
+        val asInt = StructType(Seq(StructField("id", LongType, nullable = false), StructField("qty", IntegerType, nullable = true)))
+        write(spark.createDataFrame(Seq(Row(1L, "1")).asJava, asText), location, "append", destSchema = asText)
+
+        val e = intercept[DatrisException] {
+            write(spark.createDataFrame(Seq(Row(2L, 2)).asJava, asInt), location, "append", destSchema = asInt)
+        }
+        assert(e.getMessage.contains("type change not supported"), e.getMessage)
+        assert(e.getMessage.contains("qty"), e.getMessage)
+        assert(snapshots(location).size == 1, "a refused run must not commit")
+    }
+
     // ---- Acceptance bullet 6: non-Iceberg prefix guard -------------------
 
     test("non-Iceberg prefix guard refuses with the 'prefix contains non-Iceberg files' message") {

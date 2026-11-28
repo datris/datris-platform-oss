@@ -1373,4 +1373,17 @@ class PipelineValidatorUtilSpec extends AnyFunSuite {
         val p = ColumnTypeText.changedProblem(out, null)
         assert(p.exists(t => t.contains("Invalid field type passed") && t.contains("'a'")), p.toString)
     }
+
+    // Story: dest-types-apply-with-object-store (Step 1 characterisation): no
+    // save rule forbids a database table and an object store on one pipeline.
+    test("a pipeline with a postgres table and a parquet object store passes validation") {
+        val cfg = parse(
+            """{"name":"p",
+              |"source":{"fileAttributes":{"csvAttributes":{}},"schemaProperties":{"fields":[{"name":"id","type":"string"},{"name":"name","type":"string"}]}},
+              |"destination":{
+              |  "database":{"dbName":"db","schema":"public","table":"t","usePostgres":true},
+              |  "objectStore":{"prefixKey":"p","fileFormat":"parquet"}}}""".stripMargin
+        )
+        PipelineValidatorUtil.validate(cfg, () => null)
+    }
 }
