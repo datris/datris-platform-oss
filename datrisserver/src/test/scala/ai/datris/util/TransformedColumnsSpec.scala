@@ -343,15 +343,36 @@ class TransformedColumnsSpec extends AnyFunSuite with BeforeAndAfterAll {
         val keepFields = keep.config.destination.schemaProperties.fields.asScala.toList
         SparkObjectStoreLoader.refuseNullFilledRequired(keep.config, keepFields, List("city", "temp_c", "score"), 1L) // not refused
 
-        val lost = TransformedColumns.reconcile(ctx(config(os), List("temp_c", "score"), List("1,2"), new LevelStatusUtil), Nil, (_, _) => ())
-        val lostFields = lost.config.destination.schemaProperties.fields.asScala.toList
-        val e = intercept[DatrisException](SparkObjectStoreLoader.refuseNullFilledRequired(lost.config, lostFields, List("temp_c", "score"), 1L))
+        // Rows that drop the merge key: reconcile now refuses before storing
+        // (plans/stories/missing-required-column-refusal-all-or-nothing.md, Decision 4).
+        val lostErr = intercept[DatrisException](
+            TransformedColumns.reconcile(ctx(config(os), List("temp_c", "score"), List("1,2"), new LevelStatusUtil), Nil, (_, _) => fail("nothing is stored"))
+        )
+        assert(
+            lostErr.getMessage.contains(
+                "the transformation's output lacks key field(s) city, which the object store cannot load as null. Change the instruction so the column keeps its name"
+            ),
+            lostErr.getMessage
+        )
+        // The guard on its own, against the schema reconcile would have stored.
+        val lostConfig = TransformedColumns.withDestFields(config(os), List(SchemaField("score", "string")))
+        val lostFields = lostConfig.destination.schemaProperties.fields.asScala.toList
+        val e = intercept[DatrisException](SparkObjectStoreLoader.refuseNullFilledRequired(lostConfig, lostFields, List("temp_c", "score"), 1L))
         assert(e.getMessage.contains("missing required key field(s): city"), e.getMessage)
 
         val parquet = config(ObjectStore(prefixKey = "weather", fileFormat = "parquet", partitionBy = jl("city")))
-        val p = TransformedColumns.reconcile(ctx(parquet, List("temp_c", "score"), List("1,2"), new LevelStatusUtil), Nil, (_, _) => ())
+        val pErr = intercept[DatrisException](
+            TransformedColumns.reconcile(ctx(parquet, List("temp_c", "score"), List("1,2"), new LevelStatusUtil), Nil, (_, _) => fail("nothing is stored"))
+        )
+        assert(
+            pErr.getMessage.contains(
+                "the transformation's output lacks partition column(s) city, which the object store cannot load as null. Change the instruction so the column keeps its name"
+            ),
+            pErr.getMessage
+        )
+        val pConfig = TransformedColumns.withDestFields(parquet, List(SchemaField("score", "string")))
         val pe = intercept[DatrisException](
-            SparkObjectStoreLoader.refuseNullFilledRequired(p.config, p.config.destination.schemaProperties.fields.asScala.toList, List("temp_c", "score"), 1L)
+            SparkObjectStoreLoader.refuseNullFilledRequired(pConfig, pConfig.destination.schemaProperties.fields.asScala.toList, List("temp_c", "score"), 1L)
         )
         assert(pe.getMessage.contains("missing required partition column(s): city"), pe.getMessage)
     }
