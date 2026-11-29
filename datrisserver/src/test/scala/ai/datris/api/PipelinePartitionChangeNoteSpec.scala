@@ -25,7 +25,11 @@ class PipelinePartitionChangeNoteSpec extends AnyFunSuite {
         PipelineConfig(
             name = "orders",
             destination = Destination(objectStore =
-                ObjectStore(prefixKey = prefix, fileFormat = fileFormat, partitionBy = if (partitionBy == null) null else new java.util.ArrayList[String](partitionBy.asJava))
+                ObjectStore(
+                    prefixKey = prefix,
+                    fileFormat = fileFormat,
+                    partitionBy = if (partitionBy == null) null else new java.util.ArrayList[String](partitionBy.asJava)
+                )
             )
         )
 
@@ -61,16 +65,47 @@ class PipelinePartitionChangeNoteSpec extends AnyFunSuite {
         assert(note(os(null, Seq("region")), os(null, Seq("year"))).exists(_.contains("New files will be partitioned by")))
     }
 
-    test("an unchanged partitionBy, a reordered-case-only list and a create yield no line") {
+    test("on parquet and orc a reordered list changes the directory nesting and gets the layout line, both lists in their own order") {
+        for (format <- Seq("parquet", "orc", null)) {
+            val line = note(os(format, Seq("region", "year")), os(format, Seq("year", "region")))
+            assert(line.isDefined, s"$format: a reorder must produce the layout line")
+            val l = line.get
+            assert(l.matches("(?s).*New files will be partitioned by\\W*year\\W+region\\W*;.*"), s"$format: the new list in its order: " + l)
+            assert(l.matches(s"(?s).*files already at .*$prefix.* keep\\W*region\\W+year\\b.*"), s"$format: the old list in its order: " + l)
+            assert(l.contains("readers may not read both layouts together"), s"$format: " + l)
+        }
+    }
+
+    test("on iceberg a reordered list yields no line") {
+        assert(note(os("iceberg", Seq("region", "year")), os("iceberg", Seq("year", "region"))).isEmpty)
+        assert(note(os("iceberg", Seq("region", "year")), os("iceberg", Seq("Year", "REGION"))).isEmpty, "reordered and case")
+    }
+
+    test("an unchanged partitionBy, a case-only difference in the same order and a create yield no line") {
         for (format <- Seq("iceberg", "parquet", "orc", null)) {
-            assert(note(os(format, Seq("region")), os(format, Seq("region"))).isEmpty, s"$format: unchanged")
-            assert(note(os(format, Seq("region", "year")), os(format, Seq("Year", "REGION"))).isEmpty, s"$format: reordered and case only")
-            assert(note(null, os(format, Seq("region"))).isEmpty, s"$format: a create (nothing stored)")
+            assert(note(os(format, Seq("region", "year")), os(format, Seq("region", "year"))).isEmpty, s"$format: unchanged")
+            assert(note(os(format, Seq("region", "year")), os(format, Seq("REGION", "Year"))).isEmpty, s"$format: case only, same order")
+            assert(note(null, os(format, Seq("region", "year"))).isEmpty, s"$format: a create (nothing stored)")
             assert(note(os(format, null), os(format, null)).isEmpty, s"$format: unpartitioned both sides")
         }
         // Not an object-store pipeline on either side: nothing to say.
         val noObjectStore = PipelineConfig(name = "orders", destination = Destination())
         assert(note(noObjectStore, noObjectStore).isEmpty)
+    }
+
+    test("a save that changes something else but not partitionBy yields no partition line") {
+        for (format <- Seq("iceberg", "parquet", "orc", null)) {
+            val stored = os(format, Seq("region", "year"))
+            val movedPrefix = stored.copy(destination =
+                stored.destination.copy(objectStore = stored.destination.objectStore.copy(prefixKey = "orders_lake_v2"))
+            )
+            assert(note(stored, movedPrefix).isEmpty, s"$format: prefix changed")
+            val otherFields = stored.copy(
+                catalog = "sales",
+                destination = stored.destination.copy(objectStore = stored.destination.objectStore.copy(writeMode = "overwrite"))
+            )
+            assert(note(stored, otherFields).isEmpty, s"$format: catalog and writeMode changed")
+        }
     }
 
     test("no line contains error or exception") {
