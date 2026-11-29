@@ -546,4 +546,51 @@ class TransformedColumnsSpec extends AnyFunSuite with BeforeAndAfterAll {
         assert(destOf(db("weather")) == destOf(out.config))
         assert(destOf(db("weather")) == source.toList :+ ("score" -> "string"))
     }
+
+    // ---- plans/stories/run-time-schema-writes-serialised.md ----
+    //  persistStored goes through PipelineConfigIO.updateStored (per-pipeline
+    //  lock, fresh read, write only when different), so two overlapping runs
+    //  that each add a column both land in the stored destination schema.
+
+    test("two reconciles that overlap store both added columns") {
+        val name = "weather-overlap"
+        val db = new java.util.concurrent.ConcurrentHashMap[String, PipelineConfig]()
+        db.put(name, config().copy(name = name))
+        // Each read waits (up to 750 ms) for the other run's read: two runs
+        // that are not serialised both read the same stored config.
+        val bothRead = new java.util.concurrent.CountDownLatch(2)
+        val read: String => PipelineConfig = n => {
+            bothRead.countDown()
+            bothRead.await(750, java.util.concurrent.TimeUnit.MILLISECONDS)
+            db.get(n)
+        }
+        val write: PipelineConfig => Unit = c => db.put(c.name, c)
+        val persist: (String, List[SchemaField]) => Unit = (n, f) => TransformedColumns.persistStored(n, f, read, write)
+
+        val start = new java.util.concurrent.CountDownLatch(1)
+        val errors = new java.util.concurrent.CopyOnWriteArrayList[Throwable]()
+        def run(added: String): Thread = {
+            val t = new Thread(() =>
+                try {
+                    TenantContext.set(env)
+                    start.await()
+                    val hdr = List("city", "temp_c", added)
+                    val in = ctx(config().copy(name = name), hdr, List("Shanghai,4.7,x"), new LevelStatusUtil)
+                    TransformedColumns.storeAfterLoad(TransformedColumns.reconcile(in, List("city", "temp_c"), persist))
+                } catch { case e: Throwable => errors.add(e) }
+                finally TenantContext.clear()
+            )
+            t.start()
+            t
+        }
+        val threads = List(run("temp_f"), run("label"))
+        start.countDown()
+        threads.foreach(_.join(20000))
+        assert(threads.forall(!_.isAlive), "a run did not finish")
+        assert(errors.isEmpty, errors.toString)
+        val stored = destOf(db.get(name))
+        assert(stored.take(2) == source.toList, stored)
+        assert(stored.drop(2).toSet == Set("temp_f" -> "string", "label" -> "string"), "both added columns are stored: " + stored)
+        assert(stored.size == 4, stored)
+    }
 }

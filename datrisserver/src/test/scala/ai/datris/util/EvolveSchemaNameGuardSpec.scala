@@ -320,4 +320,71 @@ class EvolveSchemaNameGuardSpec extends AnyFunSuite with BeforeAndAfterAll {
             intercept[DatrisException](DataUtil.evolveSchema(List("id", "name"), objectStoreConfig(os, "id", "name", "city"), new LevelStatusUtil, _ => ()))
         }
     }
+
+    // ---- plans/stories/run-time-schema-writes-serialised.md, Decision 3 ----
+    //  evolveSchema's default persist no longer writes the run's whole copy: it
+    //  applies the run's change to the config stored now, through
+    //  PipelineConfigIO.updateStored. The seam, with the real store as default:
+    //  {{{
+    //  private[datris] def persistEvolved(
+    //      evolved: PipelineConfig,
+    //      read: String => PipelineConfig = n => PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, n),
+    //      write: PipelineConfig => Unit = c => PipelineConfigIO.write(c)
+    //  ): Unit
+    //  }}}
+    //  evolveSchema's `persist` default becomes `c => DataUtil.persistEvolved(c)`
+    //  and StreamNotifier.schemaPersist(true) returns the same.
+
+    private def names(fs: java.util.List[SchemaField]): List[String] = fs.asScala.map(_.name).toList
+
+    private class Store(initial: PipelineConfig) {
+        var doc: PipelineConfig = initial
+        val writes: ListBuffer[PipelineConfig] = ListBuffer[PipelineConfig]()
+        val read: String => PipelineConfig = n => if (doc != null && doc.name == n) doc else null
+        val write: PipelineConfig => Unit = c => { writes += c; doc = c }
+    }
+
+    test("a run that adds a column keeps a destination field another writer stored after the run began") {
+        // The run started from [id, amount]; meanwhile a transformation run
+        // stored temp_f in the destination schema.
+        val runCopy = postgresConfig("id", "amount")
+        val store = new Store(TransformedColumns.withDestFields(postgresConfig("id", "amount"), List(SchemaField("temp_f", "string"))))
+        val (evolved, schemaColumns, _, _) =
+            DataUtil.evolveSchema(List("id", "amount", "note"), runCopy, new LevelStatusUtil, c => DataUtil.persistEvolved(c, store.read, store.write))
+
+        assert(store.writes.size == 1, store.writes.toString)
+        assert(names(store.doc.destination.schemaProperties.fields) == List("id", "amount", "temp_f", "note"), "the other writer's column is kept")
+        assert(names(store.doc.source.schemaProperties.fields) == List("id", "amount", "note"))
+        assert(store.doc.destination.schemaProperties.fields.asScala.last == SchemaField("note", "string"))
+
+        // the run's own config is built from its copy, as before
+        assert(schemaColumns == List("id", "amount", "note"))
+        assert(names(evolved.destination.schemaProperties.fields) == List("id", "amount", "note"))
+        assert(evolved.source.schemaProperties.schemaVersion == 2)
+    }
+
+    test("the stored schema version rises by one from the stored value, not from the run's copy") {
+        def versioned(v: Int, cols: String*): PipelineConfig = {
+            val c = postgresConfig(cols: _*)
+            c.copy(
+                source = c.source.copy(schemaProperties = c.source.schemaProperties.copy(schemaVersion = v)),
+                destination = c.destination.copy(schemaProperties = c.destination.schemaProperties.copy(schemaVersion = v))
+            )
+        }
+        // The run's copy is at version 3; another run since stored `region` at version 5.
+        val runCopy = versioned(3, "id", "amount")
+        val store = new Store(versioned(5, "id", "amount", "region"))
+        val (evolved, _, _, _) =
+            DataUtil.evolveSchema(List("id", "amount", "note"), runCopy, new LevelStatusUtil, c => DataUtil.persistEvolved(c, store.read, store.write))
+
+        assert(store.writes.size == 1)
+        assert(store.doc.source.schemaProperties.schemaVersion == 6, "stored source version: " + store.doc.source.schemaProperties.schemaVersion)
+        assert(store.doc.destination.schemaProperties.schemaVersion == 6, "stored destination version: " + store.doc.destination.schemaProperties.schemaVersion)
+        assert(names(store.doc.source.schemaProperties.fields) == List("id", "amount", "region", "note"))
+        assert(names(store.doc.destination.schemaProperties.fields) == List("id", "amount", "region", "note"))
+
+        // the run's returned config still steps from its own copy
+        assert(evolved.source.schemaProperties.schemaVersion == 4)
+        assert(names(evolved.source.schemaProperties.fields) == List("id", "amount", "note"))
+    }
 }
