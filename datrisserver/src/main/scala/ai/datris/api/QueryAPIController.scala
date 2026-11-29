@@ -150,7 +150,7 @@ class QueryAPIController {
                 ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String](QueryAPIController.jsonError(e.getMessage))
             case e: DatrisException =>
                 logger.warn("query/objectstore: " + e.getMessage)
-                ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String]("{\"error\": " + new Gson().toJson(e.getMessage) + "}")
+                ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String](QueryAPIController.jsonError(e.getMessage))
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))
@@ -193,7 +193,7 @@ class QueryAPIController {
                 ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String](QueryAPIController.jsonError(e.getMessage))
             case e: DatrisException =>
                 logger.warn("query/snowflake: " + e.getMessage)
-                ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String]("{\"error\": " + new Gson().toJson(e.getMessage) + "}")
+                ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String](QueryAPIController.jsonError(e.getMessage))
             case e: Exception if QueryAPIController.isSqlFailure(e) =>
                 // Warehouse driver failures (SQLException) carry the whole
                 // server stack in the message: answer with a short message.
@@ -242,7 +242,7 @@ class QueryAPIController {
                 ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String](QueryAPIController.jsonError(e.getMessage))
             case e: DatrisException =>
                 logger.warn("query/sqlserver: " + e.getMessage)
-                ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String]("{\"error\": " + new Gson().toJson(e.getMessage) + "}")
+                ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String](QueryAPIController.jsonError(e.getMessage))
             case e: Exception if QueryAPIController.isSqlFailure(e) =>
                 logger.error("query/sqlserver: " + Throwables.getStackTraceAsString(e))
                 val (status, body) = QueryAPIController.sqlServerQueryError(e)
@@ -289,7 +289,7 @@ class QueryAPIController {
                 ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String](QueryAPIController.jsonError(e.getMessage))
             case e: DatrisException =>
                 logger.warn("query/databricks: " + e.getMessage)
-                ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String]("{\"error\": " + new Gson().toJson(e.getMessage) + "}")
+                ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String](QueryAPIController.jsonError(e.getMessage))
             case e: Exception if QueryAPIController.isSqlFailure(e) =>
                 // Warehouse driver failures (SQLException) carry the whole
                 // server stack in the message: answer with a short message.
@@ -641,7 +641,39 @@ object QueryAPIController {
             }
     }
 
-    private[api] def jsonError(message: String): String = "{\"error\": " + new Gson().toJson(message) + "}"
+    /** Longest error message any body built by [[jsonError]] or [[errorBody]] carries. */
+    private[api] val MaxErrorMessageLength: Int = 2000
+
+    /** A line that is a stack frame (`at pkg.Class.method(` after a newline
+      * and spaces or tabs, or at the very start), or Spark's "Driver
+      * stacktrace:" marker. A line of prose that starts with "at " (no
+      * `pkg.Class.method(` shape) is not a frame. */
+    private val FrameCutRe = """(?:(?:^|\r?\n)[ \t]*at [A-Za-z_$][\w$]*(?:[./][\w$<>-]+)+\(|Driver stacktrace:)""".r
+
+    /** `message` cut at the first stack frame or "Driver stacktrace:"
+      * (trailing whitespace before the cut removed), then capped at
+      * [[MaxErrorMessageLength]] characters ending "...". A message with no
+      * frame and within the cap is returned unchanged; null stays null; a
+      * message that is nothing but a stack trace becomes `ifEmpty`. */
+    private[api] def trimErrorMessage(message: String, ifEmpty: => String): String =
+        if (message == null) null
+        else {
+            val cut = FrameCutRe.findFirstMatchIn(message) match {
+                case Some(m) => message.substring(0, m.start).replaceAll("\\s+$", "")
+                case None => message
+            }
+            if (cut.trim.isEmpty && cut != message) ifEmpty
+            else DatabricksErrorText.cap(cut, MaxErrorMessageLength)
+        }
+
+    /** `{"error": "<message>"}` on one line, `message` trimmed by
+      * [[trimErrorMessage]] (a message that is only a stack trace becomes
+      * "Request failed"). */
+    private[api] def jsonError(message: String): String = rawJsonError(trimErrorMessage(message, "Request failed"))
+
+    /** `{"error": "<message>"}` exactly as given: the warehouse helpers,
+      * whose message [[DatabricksErrorText]] has already cut and capped. */
+    private def rawJsonError(message: String): String = "{\"error\": " + new Gson().toJson(message) + "}"
 
     /** Status and `{"error": ...}` body for a SQLException failure of
       *  `POST /query/databricks`: the Databricks error class and first
@@ -649,7 +681,7 @@ object QueryAPIController {
       *  else 502), never the driver's Thrift dump or stack frames. */
     private[api] def databricksQueryError(e: Throwable): (Int, String) = {
         val (status, message) = DatabricksErrorText.translateWarehouseError(e)
-        (status, jsonError(message))
+        (status, rawJsonError(message))
     }
 
     /** True when `e` or anything in its cause chain is a JDBC
@@ -673,7 +705,7 @@ object QueryAPIController {
         // Compilation/access/missing-object errors are the caller's to fix (400);
         // anything else (transport, suspended warehouse) is upstream (502).
         val status = if (SnowflakeQueryErrorRe.findFirstIn(text).isDefined) 400 else 502
-        (status, jsonError(message))
+        (status, rawJsonError(message))
     }
 
     private val SqlServerQueryErrorRe =
@@ -690,19 +722,21 @@ object QueryAPIController {
         val message = if (joined.nonEmpty) DatabricksErrorText.cap(joined)
         else if (e == null) "SQL Server query failed" else e.getClass.getSimpleName
         val status = if (SqlServerQueryErrorRe.findFirstIn(text).isDefined) 400 else 502
-        (status, jsonError(message))
+        (status, rawJsonError(message))
     }
 
-    /** The body every catch-all 500 in this controller and PipelineAPIController
-      *  returns: `{"error": "<message>"}` on one line. The full stack trace is
-      *  logged by the caller; it never goes in the response, which the MCP
-      *  server hands to agents verbatim. Null-safe: an exception with no
-      *  message yields its simple class name so the value is always a JSON
-      *  string. Gson does the escaping (quotes, backslashes, newlines). */
-    private[api] def errorBody(e: Throwable): String = {
-        val message = Option(e.getMessage).getOrElse(e.getClass.getSimpleName)
-        "{\"error\": " + new Gson().toJson(message) + "}"
-    }
+    /** The body every catch-all 500 in this controller and the other
+      *  controllers returns: `{"error": "<message>"}` on one line. The caller
+      *  logs the full stack trace; the response carries the message only, cut
+      *  at the first stack frame or "Driver stacktrace:" (a Spark job
+      *  failure's message holds both) and capped at
+      *  [[MaxErrorMessageLength]] characters ([[trimErrorMessage]]), since the
+      *  MCP server hands it to agents verbatim. Null-safe: an exception with
+      *  no message, or whose message is only a stack trace, yields its simple
+      *  class name so the value is always a JSON string. Gson does the
+      *  escaping (quotes, backslashes, newlines). */
+    private[api] def errorBody(e: Throwable): String =
+        rawJsonError(Option(trimErrorMessage(e.getMessage, e.getClass.getSimpleName)).getOrElse(e.getClass.getSimpleName))
 
     /** The JSON body `POST /api/v1/query/objectstore` returns for a successful
       *  read: pipeline, path, format, columns, results, count, snapshotId,
