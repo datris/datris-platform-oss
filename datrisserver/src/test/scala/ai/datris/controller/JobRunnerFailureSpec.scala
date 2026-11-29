@@ -321,6 +321,28 @@ class JobRunnerFailureSpec extends AnyFunSuite {
         } finally server.stop(0)
     }
 
+    // Review round 1 (missing-required-column story), finding 5: a pre-flight
+    // refusal still records the object store as a failed output in run
+    // lineage, with the text a loader failure carries, as v1.63.0 did.
+    test("a pre-flight refusal records the object-store output as ERROR in run lineage") {
+        val config = new com.google.gson.Gson().fromJson(
+            """{"name":"preflight_pipe","destination":{
+              |"schemaProperties":{"dbName":"db","fields":[{"name":"id","type":"string"}]},
+              |"objectStore":{"prefixKey":"preflight_pipe","fileFormat":"parquet","partitionBy":["city"]}}}""".stripMargin,
+            classOf[PipelineConfig]
+        )
+        val refusal = new DatrisException("The rows to load are missing required partition column(s): city")
+        val outputs = JobRunner.lineageOutputs(config, List(JobRunner.refusedObjectStore(refusal)), 5)
+        assert(outputs.size == 1, outputs.toString)
+        val o = outputs.get(0)
+        assert(o.kind == "objectstore" && o.status == "ERROR" && o.recordCount == 0, o.toString)
+        assert(o.datasetId != null, "the object-store dataset is named, so the edge counts the failure: " + o)
+        assert(
+            o.error == "SparkObjectStoreLoader failed: ai.datris.model.DatrisException: The rows to load are missing required partition column(s): city",
+            o.error
+        )
+    }
+
     // Review round 2: a scratch rehearsal job suppresses every side effect a
     // real run has beyond its scratch result.
     test("sideEffectsFor: a rehearsal suppresses fix suggestions, incidents, run lineage and stored CodeGen scripts") {

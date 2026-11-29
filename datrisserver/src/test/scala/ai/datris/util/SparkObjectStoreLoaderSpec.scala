@@ -815,4 +815,100 @@ class SparkObjectStoreLoaderSpec extends AnyFunSuite with BeforeAndAfterAll {
             )
         }
     }
+
+    // ---- JobRunner's pre-flight: refuseBeforeLoaders / guardRowCount ----
+    //  plans/stories/missing-required-column-refusal-all-or-nothing.md, Decision 3.
+    //  The guard on exactly what process() passes it; nothing is checked where
+    //  the loader would fail some other way first.
+
+    private def preflightCtx(cfg: PipelineConfig, header: List[String], staged: ai.datris.model.StagedPayload): ai.datris.model.JobContext =
+        ai.datris.model.JobContext(null, null, ai.datris.model.Data(0L, header, null, staged, null), cfg, null, null, null, new CapturingStatus)
+
+    private def delimited(rows: Long): ai.datris.model.StagedPayload =
+        ai.datris.model.StagedPayload("/not/read.csv", ai.datris.model.StagedFormat.Delimited(","), rows, 0L)
+
+    private def preflight(ctx: ai.datris.model.JobContext): Either[String, Unit] =
+        try Right(SparkObjectStoreLoader.refuseBeforeLoaders(ctx))
+        catch { case e: ai.datris.model.DatrisException => Left(e.getMessage) }
+
+    private val partitioned = ObjectStore(prefixKey = "os_guard", fileFormat = "parquet", partitionBy = jl("city"))
+
+    test("guardRowCount: staged delimited rows give their count, nothing staged gives 0, any other format gives None") {
+        def data(st: ai.datris.model.StagedPayload) = ai.datris.model.Data(0L, List("id"), null, st, null)
+        assert(SparkObjectStoreLoader.guardRowCount(data(delimited(7L))) == Some(7L))
+        assert(SparkObjectStoreLoader.guardRowCount(data(null)) == Some(0L))
+        assert(SparkObjectStoreLoader.guardRowCount(data(ai.datris.model.StagedPayload.empty)) == Some(0L))
+        for (
+            fmt <- Seq(
+                ai.datris.model.StagedFormat.NdJson,
+                ai.datris.model.StagedFormat.Xml,
+                ai.datris.model.StagedFormat.Text,
+                ai.datris.model.StagedFormat.Binary
+            )
+        )
+            assert(SparkObjectStoreLoader.guardRowCount(data(ai.datris.model.StagedPayload("/not/read", fmt, 3L, 1L))).isEmpty, fmt.toString)
+    }
+
+    test("refuseBeforeLoaders: a payload that is not delimited is left to the loader's own refusal") {
+        val ctx = preflightCtx(
+            guardConfig(cityFields, partitioned),
+            List("id", "name"),
+            ai.datris.model.StagedPayload("/not/read", ai.datris.model.StagedFormat.NdJson, 2L, 1L)
+        )
+        assert(preflight(ctx) == Right(()))
+    }
+
+    test("refuseBeforeLoaders: nothing staged checks only columns the destination schema lacks") {
+        for (st <- Seq(null, ai.datris.model.StagedPayload.empty)) {
+            // city is in the destination: with no rows nothing is null-filled
+            assert(preflight(preflightCtx(guardConfig(cityFields, partitioned), List("id", "name"), st)) == Right(()), String.valueOf(st))
+            // city is in no schema: the rows cannot carry it, whatever their count
+            val r = preflight(preflightCtx(guardConfig(idName, partitioned), List("id", "name"), st))
+            assert(r.left.toOption.exists(_.contains("do not carry required partition column(s): city")), r.toString)
+        }
+    }
+
+    test("refuseBeforeLoaders: no object store, no data, no destination fields or a null field entry check nothing") {
+        val noStore = guardConfig(cityFields, null)
+        assert(preflight(preflightCtx(noStore, List("id", "name"), delimited(1L))) == Right(()))
+        val cfg = guardConfig(cityFields, partitioned)
+        assert(preflight(ai.datris.model.JobContext(null, null, null, cfg, null, null, null, new CapturingStatus)) == Right(()))
+        val noFields = cfg.copy(destination = cfg.destination.copy(schemaProperties = SchemaProperties("db", null)))
+        assert(preflight(preflightCtx(noFields, List("id", "name"), delimited(1L))) == Right(()))
+        val noSp = cfg.copy(destination = cfg.destination.copy(schemaProperties = null))
+        assert(preflight(preflightCtx(noSp, List("id", "name"), delimited(1L))) == Right(()))
+        val withNull = new java.util.ArrayList[SchemaField](java.util.Arrays.asList(SchemaField("id", "int"), null, SchemaField("city", "string")))
+        val nullEntry = cfg.copy(destination = cfg.destination.copy(schemaProperties = SchemaProperties("db", withNull)))
+        assert(preflight(preflightCtx(nullEntry, List("id", "name"), delimited(1L))) == Right(()))
+    }
+
+    test("refuseBeforeLoaders: an Iceberg merge key a transformation dropped without creating a column is refused") {
+        val os = ObjectStore(prefixKey = "os_guard", fileFormat = "iceberg", writeMode = "merge", keyFields = jl("id"))
+        val r = preflight(preflightCtx(guardConfig(cityFields, os), List("name", "city"), delimited(1L)))
+        assert(r.left.toOption.exists(_.contains("missing required key field(s): id")), r.toString)
+    }
+
+    test("refuseBeforeLoaders refuses exactly when refuseNullFilledRequired on the loader's inputs does, with the same message") {
+        val stores = Seq(
+            partitioned,
+            ObjectStore(prefixKey = "os_guard", fileFormat = "orc", partitionBy = jl("city")),
+            ObjectStore(prefixKey = "os_guard", fileFormat = "parquet", partitionBy = jl("city"), writeMode = "ignore"),
+            ObjectStore(prefixKey = "os_guard", fileFormat = "iceberg", partitionBy = jl("city")),
+            ObjectStore(prefixKey = "os_guard", fileFormat = "iceberg", partitionBy = jl("city"), deleteBeforeWrite = true),
+            ObjectStore(prefixKey = "os_guard", fileFormat = "iceberg", writeMode = "merge", keyFields = jl("id")),
+            ObjectStore(prefixKey = "os_guard", fileFormat = "parquet")
+        )
+        val headers = Seq(List("id", "name", "city"), List("city", "name", "id"), List("id", "name"), List("name", "city"), List("x", "y", "z"), List("id"))
+        var refused = 0
+        for (os <- stores; fields <- Seq(cityFields, idName); header <- headers; rows <- Seq(0L, 3L)) {
+            val cfg = guardConfig(fields, os)
+            val direct =
+                try Right(SparkObjectStoreLoader.refuseNullFilledRequired(cfg, fields, header, rows))
+                catch { case e: ai.datris.model.DatrisException => Left(e.getMessage) }
+            val viaCtx = preflight(preflightCtx(cfg, header, delimited(rows)))
+            assert(viaCtx == direct, os + " " + fields.map(_.name) + " " + header + " rows=" + rows)
+            if (direct.isLeft) refused += 1
+        }
+        assert(refused > 0, "the matrix exercises refusals")
+    }
 }

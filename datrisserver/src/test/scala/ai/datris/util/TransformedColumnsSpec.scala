@@ -456,6 +456,48 @@ class TransformedColumnsSpec extends AnyFunSuite with BeforeAndAfterAll {
         }
     }
 
+    // Review round 1, finding 1: the provenance stamp runs after reconcile and
+    // appends its columns to the rows and the destination schema, so a stamp
+    // column a key or partition column names is not lost by the transformation.
+    private def stamped(os: ObjectStore): PipelineConfig = {
+        val c = config(os)
+        c.copy(
+            destination = c.destination.copy(schemaProperties = schema((source :+ (ProvenanceStamper.RunId -> "string")): _*)),
+            provenance = ProvenanceConfig(stamp = true)
+        )
+    }
+
+    test("a key or partition column the provenance stamp adds after the transformation is not refused") {
+        val run = ProvenanceStamper.RunId
+        val stores = Seq(
+            ObjectStore(prefixKey = "weather", fileFormat = "parquet", partitionBy = jl(run)),
+            ObjectStore(prefixKey = "weather", fileFormat = "orc", partitionBy = jl(run)),
+            ObjectStore(prefixKey = "weather", fileFormat = "iceberg", partitionBy = jl(run), deleteBeforeWrite = true),
+            ObjectStore(prefixKey = "weather", fileFormat = "iceberg", writeMode = "merge", keyFields = jl(run))
+        )
+        stores.foreach { os =>
+            val cfg = stamped(os)
+            val stored = ListBuffer[(String, List[SchemaField])]()
+            val in = ctx(cfg, List("city", "temp_c", "score"), List("Shanghai,4.7,9"), new LevelStatusUtil)
+            val out =
+                try TransformedColumns.reconcile(in, List("city", "temp_c"), (n, f) => stored += ((n, f)))
+                catch { case e: DatrisException => fail(os + ": the stamp adds " + run + ", nothing is lost: " + e.getMessage) }
+            assert(stored.toList.map(s => s._1 -> s._2.map(_.name)) == List("weather" -> List("score")), os.toString)
+            assert(destOf(out.config).map(_._1) == List("city", "temp_c", run, "score"), os.toString)
+            // and the loader's own check on the stamped context agrees
+            SparkObjectStoreLoader.refuseBeforeLoaders(ProvenanceStamper.stamp(out, strict = false))
+        }
+    }
+
+    test("with provenance stamping on, a renamed partition column is still refused before anything is stored") {
+        val cfg = stamped(ObjectStore(prefixKey = "weather", fileFormat = "parquet", partitionBy = jl("city")))
+        val stored = ListBuffer[(String, List[SchemaField])]()
+        val in = ctx(cfg, List("town", "temp_c"), List("Shanghai,4.7"), new LevelStatusUtil)
+        val e = intercept[DatrisException](TransformedColumns.reconcile(in, List("city", "temp_c"), (n, f) => stored += ((n, f))))
+        assert(e.getMessage.contains("the transformation's output lacks partition column(s) city"), e.getMessage)
+        assert(stored.isEmpty, stored.toString)
+    }
+
     test("a pipeline without an object store is never refused by this check") {
         // A Postgres key renamed, and a destination with no database or object store at all.
         val keyed = {
