@@ -18,7 +18,7 @@ import scala.util.Try
 case class DestTypesProposal(
     pipeline: String,
     eligible: Boolean,
-    reason: String, // null when eligible; else destination-not-supported | already-typed | no-landed-rows
+    reason: String, // null when eligible; else destination-not-supported | shared-with-object-store | already-typed | no-landed-rows
     message: String,
     fields: java.util.List[InferredDestField],
     sampleRowCount: Int
@@ -42,14 +42,20 @@ case class DestTypesApplied(
   *
   * Scope is postgres, snowflake, databricks, and sqlserver; objectstore is deferred
   * (its migration is a non-atomic background rewrite that would need stored
-  * status). Mongo is schemaless and vector destinations have no field schema —
-  * neither applies. */
+  * status). Because one `destination.schemaProperties` is shared by every
+  * destination and the object-store loader builds its file schema from it, a
+  * pipeline that writes a database table AND an object store is refused
+  * (`shared-with-object-store`, see [[sharedSchemaProblem]]): retyping only
+  * the table would leave the files under a second type (Iceberg then refuses
+  * every later run). Mongo is schemaless and vector destinations have no
+  * field schema — neither applies. */
 object DestSchemaApply {
     private val logger: Logger = LoggerFactory.getLogger(getClass)
 
     private val sampleLimit = 1000
 
     private val ReasonNotSupported = "destination-not-supported"
+    private val ReasonSharedWithObjectStore = "shared-with-object-store"
     private val ReasonAlreadyTyped = "already-typed"
     private val ReasonNoLandedRows = "no-landed-rows"
 
@@ -62,6 +68,19 @@ object DestSchemaApply {
         else if (config.destination.database != null && config.destination.database.useSqlServer) Some("sqlserver")
         else None
     }
+
+    private[util] val SharedWithObjectStoreMessage =
+        "This pipeline also writes an object store, whose files cannot be retyped in place. " +
+            "Destination types can be applied only when the database table is the pipeline's one typed destination."
+
+    /** Some(reason) when this pipeline's in-scope database table shares its
+      * destination field types with an object store (whose loader builds the
+      * file schema from the same list), so retyping the table alone would
+      * leave the destinations disagreeing. Scratch, vector stores, Kafka,
+      * ActiveMQ and REST destinations do not read the field types. Pure. */
+    private[util] def sharedSchemaProblem(config: PipelineConfig): Option[String] =
+        if (inScopeDest(config).isDefined && config.destination.objectStore != null) Some(SharedWithObjectStoreMessage)
+        else None
 
     /** Effective dest fields (PipelineConfigIO.read already applies the
       * source-schema fallback, so null-ness is not the test). */
@@ -88,8 +107,12 @@ object DestSchemaApply {
     // Propose: sample landed rows, infer with evidence. Stateless.
     // ------------------------------------------------------------------
 
-    def propose(pipelineName: String): DestTypesProposal = {
-        val config = PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, pipelineName)
+    def propose(
+        pipelineName: String,
+        read: String => PipelineConfig = name => PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, name),
+        sample: (PipelineConfig, String) => Option[Seq[Map[String, Any]]] = (c, kind) => sampleLanded(c, kind)
+    ): DestTypesProposal = {
+        val config = read(pipelineName)
         if (config == null)
             throw new DatrisException("Pipeline not found: " + pipelineName)
 
@@ -100,10 +123,11 @@ object DestSchemaApply {
                 "This pipeline's destination does not support on-demand typing (postgres, snowflake, databricks, sqlserver only)"
             )
         )
+        sharedSchemaProblem(config).foreach(message => return ineligible(pipelineName, ReasonSharedWithObjectStore, message))
         if (!DestTypeInference.allString(typeableFields(destKind, config)))
             return ineligible(pipelineName, ReasonAlreadyTyped, "Destination fields already carry types")
 
-        val rows: Seq[Map[String, Any]] = sampleLanded(config, destKind).getOrElse(
+        val rows: Seq[Map[String, Any]] = sample(config, destKind).getOrElse(
             return ineligible(pipelineName, ReasonNoLandedRows, "No landed data to infer from — run the pipeline once first")
         )
 
@@ -189,8 +213,15 @@ object DestSchemaApply {
     // Apply: migrate the landed table (if any), then write typed config.
     // ------------------------------------------------------------------
 
-    def apply(pipelineName: String, fields: java.util.List[SchemaField], actor: String): DestTypesApplied = {
-        val config = PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, pipelineName)
+    def apply(
+        pipelineName: String,
+        fields: java.util.List[SchemaField],
+        actor: String,
+        read: String => PipelineConfig = name => PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, name),
+        migrate: (PipelineConfig, String, java.util.List[SchemaField]) => Boolean = (c, kind, f) => migrateLanded(c, kind, f),
+        persist: (PipelineConfig, String, String) => PipelineConfig = (c, note, who) => PipelineConfigIO.writeVersioned(c, note, who)
+    ): DestTypesApplied = {
+        val config = read(pipelineName)
         if (config == null)
             throw new DatrisException("Pipeline not found: " + pipelineName)
 
@@ -199,6 +230,8 @@ object DestSchemaApply {
                 "Pipeline '" + pipelineName + "' destination does not support on-demand typing (postgres, snowflake, databricks, sqlserver only)"
             )
         )
+        // Before any destination connection and before any config write.
+        sharedSchemaProblem(config).foreach(message => throw new DatrisException("Pipeline '" + pipelineName + "': " + message))
         if (!DestTypeInference.allString(typeableFields(destKind, config)))
             throw new DatrisException("Destination fields for pipeline '" + pipelineName + "' already carry types — edit the pipeline to change them")
 
@@ -206,17 +239,35 @@ object DestSchemaApply {
         if (!DestTypeInference.hasTypedField(resolved.asScala.filterNot(isDocumentColumn(destKind, _)).asJava))
             throw new DatrisException("All fields are string — nothing to apply")
 
-        val migrated = destKind match {
+        val migrated = migrate(config, destKind, resolved)
+
+        // Destination-first ordering succeeded — now the config write.
+        val existingProps = config.destination.schemaProperties
+        val newProps =
+            if (existingProps != null) existingProps.copy(fields = resolved)
+            else SchemaProperties(dbName = null, fields = resolved)
+        val updated = config.copy(destination = config.destination.copy(schemaProperties = newProps))
+        val versioned = persist(updated, "dest schema typed", actor)
+        logger.info("Dest types applied for pipeline '" + pipelineName + "' by " + actor +
+            (if (migrated) " (landed table migrated)" else " (config only — no landed table)"))
+        DestTypesApplied(pipelineName, resolved, migrated, versioned.version)
+    }
+
+    /** Retype the landed table (when there is one) of `destKind` to `fields`;
+      * true when a table existed and was migrated. The default `migrate` of
+      * [[apply]]. */
+    private def migrateLanded(config: PipelineConfig, destKind: String, fields: java.util.List[SchemaField]): Boolean =
+        destKind match {
             case "postgres" =>
                 val exists = postgresTableExists(config)
-                if (exists) migratePostgres(config, resolved)
+                if (exists) migratePostgres(config, fields)
                 exists
             case "snowflake" =>
                 SnowflakeConnectionUtil.withConnection(config.destination.database) { conn =>
                     val statement = conn.createStatement()
                     try {
                         val exists = snowflakeTableExists(statement, config)
-                        if (exists) migrateSnowflake(statement, config, resolved)
+                        if (exists) migrateSnowflake(statement, config, fields)
                         exists
                     } finally Try(statement.close())
                 }
@@ -225,7 +276,7 @@ object DestSchemaApply {
                     val statement = conn.createStatement()
                     try {
                         val exists = databricksTableExists(statement, config)
-                        if (exists) migrateDatabricks(statement, config, resolved)
+                        if (exists) migrateDatabricks(statement, config, fields)
                         exists
                     } finally Try(statement.close())
                 }
@@ -234,23 +285,11 @@ object DestSchemaApply {
                     val statement = conn.createStatement()
                     try {
                         val exists = sqlServerTableExists(statement, config)
-                        if (exists) migrateSqlServer(statement, config, resolved)
+                        if (exists) migrateSqlServer(statement, config, fields)
                         exists
                     } finally Try(statement.close())
                 }
         }
-
-        // Destination-first ordering succeeded — now the config write.
-        val existingProps = config.destination.schemaProperties
-        val newProps =
-            if (existingProps != null) existingProps.copy(fields = resolved)
-            else SchemaProperties(dbName = null, fields = resolved)
-        val updated = config.copy(destination = config.destination.copy(schemaProperties = newProps))
-        val versioned = PipelineConfigIO.writeVersioned(updated, "dest schema typed", actor)
-        logger.info("Dest types applied for pipeline '" + pipelineName + "' by " + actor +
-            (if (migrated) " (landed table migrated)" else " (config only — no landed table)"))
-        DestTypesApplied(pipelineName, resolved, migrated, versioned.version)
-    }
 
     /** SQL Server document columns are never retyped: whatever the caller sent
       * for `_json` / `_xml` is replaced by the column as configured, so the

@@ -49,4 +49,28 @@ describe('isAllTextDestination', () => {
     // Nothing but a document column: nothing to type, no badge.
     expect(isAllTextDestination(cfg({ useSqlServer: true }, [{ name: '_json', type: 'string' }]))).toBeFalse();
   });
+
+  // Story: Destination types: applying types to a pipeline that also writes
+  // an object store is refused with a reason. The server answers
+  // shared-with-object-store for such a pipeline, so the badge must not
+  // invite an action that is always refused.
+  it('a database beside an object store shows no text badge', () => {
+    for (const db of [{ usePostgres: true }, { useSnowflake: true }, { useDatabricks: true }, { useSqlServer: true }]) {
+      for (const fileFormat of ['parquet', 'orc', 'iceberg', undefined]) {
+        const c = cfg(db, allText);
+        c.destination.objectStore = { prefixKey: 'p', fileFormat };
+        expect(isAllTextDestination(c)).withContext(JSON.stringify(db) + ' + ' + fileFormat).toBeFalse();
+      }
+      const alone = cfg(db, allText);
+      expect(isAllTextDestination(alone)).withContext(JSON.stringify(db) + ' alone').toBeTrue();
+    }
+  });
+
+  it('a database beside a vector store, kafka, activemq or rest destination keeps the badge', () => {
+    for (const other of [{ pgvector: {} }, { qdrant: {} }, { kafka: {} }, { activeMQ: {} }, { restEndpoint: {} }]) {
+      const c = cfg({ usePostgres: true }, allText);
+      Object.assign(c.destination, other);
+      expect(isAllTextDestination(c)).withContext(Object.keys(other)[0]).toBeTrue();
+    }
+  });
 });

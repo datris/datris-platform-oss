@@ -3196,7 +3196,10 @@ paths:
         types deterministically, and returns them with per-column evidence:
         a few distinct sample values, and — for columns kept as string by a
         dirty value — the offending value and the type it blocked. Nothing is
-        stored or changed.
+        stored or changed. Not available when the pipeline also writes an
+        object store: the object store's files share the destination field
+        types and cannot be retyped in place, so the answer is eligible false
+        with reason shared-with-object-store.
       parameters:
         - name: pipeline
           in: query
@@ -3217,7 +3220,7 @@ paths:
                     type: boolean
                   reason:
                     type: string
-                    enum: [destination-not-supported, already-typed, no-landed-rows]
+                    enum: [destination-not-supported, shared-with-object-store, already-typed, no-landed-rows]
                     description: Present when eligible is false.
                   message:
                     type: string
@@ -3264,7 +3267,9 @@ paths:
         value that will not cast fails the whole apply with the column named
         and nothing changed. On success the pipeline definition is updated as
         a new version. The migration locks or replaces the table — do not
-        apply while a run is in flight.
+        apply while a run is in flight. A pipeline that also writes an object
+        store is refused with 400 before any table is touched or any version
+        written.
       requestBody:
         required: true
         content:
@@ -3307,7 +3312,7 @@ paths:
                     items:
                       type: object
         '400':
-          description: Unsupported destination, already typed, invalid fields, or a landed value would not cast
+          description: Unsupported destination, also writes an object store, already typed, invalid fields, or a landed value would not cast
         '500':
           description: Error
 
