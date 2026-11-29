@@ -481,6 +481,81 @@ class EvolveSchemaNameGuardSpec extends AnyFunSuite with BeforeAndAfterAll {
         assert(names(store.doc.source.schemaProperties.fields) == List("id", "amount", "note"))
     }
 
+    // ---- plans/stories/missing-required-column-refusal-all-or-nothing.md, Decision 1 ----
+    //  Both missing-column checks run before `persist` and before the
+    //  "Schema evolution" status line; the database key check runs first, so
+    //  v1.60.0's "key field(s)" text wins when a column is both a database key
+    //  and an object-store partition column.
+
+    private def pgKeyed(keys: String*)(names: String*): PipelineConfig = {
+        val base = postgresConfig(names: _*)
+        base.copy(destination = base.destination.copy(database = base.destination.database.copy(keyFields = keyList(keys: _*))))
+    }
+
+    test("a file that adds a column and lacks a database key fails with the key field message and persists nothing") {
+        val su = new LevelStatusUtil
+        val persisted = ListBuffer[PipelineConfig]()
+        val cfg = pgKeyed("id")("id", "name", "city")
+        val e = intercept[DatrisException](DataUtil.evolveSchema(List("name", "city", "extra"), cfg, su, c => persisted += c))
+        assert(
+            e.getMessage == "CSV is missing required key field(s): id. CSV columns: name, city, extra. Expected columns: id, name, city, extra",
+            e.getMessage
+        )
+        assert(persisted.isEmpty, "a refused file must not store its new column: " + persisted)
+        assert(!su.events.exists(_._2.startsWith("Schema evolution")), "no Schema evolution line for a refused file: " + su.events)
+        assert(cfg.source.schemaProperties.fields.asScala.map(_.name).toList == List("id", "name", "city"))
+        assert(cfg.source.schemaProperties.schemaVersion == 1)
+
+        // through the default store path as well: the stored config is not written
+        val store = new Store(pgKeyed("id")("id", "name", "city"))
+        intercept[DatrisException](
+            DataUtil.evolveSchema(
+                List("name", "city", "extra"),
+                pgKeyed("id")("id", "name", "city"),
+                new LevelStatusUtil,
+                c => DataUtil.persistEvolved(c, store.read, store.write)
+            )
+        )
+        assert(store.writes.isEmpty, store.writes.toString)
+        assert(names(store.doc.source.schemaProperties.fields) == List("id", "name", "city"))
+    }
+
+    test("a missing column that is a database key and a partition column is reported as key field(s)") {
+        for (fmt <- Seq("parquet", "orc", "iceberg")) {
+            val base = pgKeyed("city")("id", "name", "city")
+            val cfg =
+                base.copy(destination = base.destination.copy(objectStore = ObjectStore(prefixKey = "col_pg", fileFormat = fmt, partitionBy = keyList("city"))))
+            val persisted = ListBuffer[PipelineConfig]()
+            val e = intercept[DatrisException](DataUtil.evolveSchema(List("id", "name"), cfg, new LevelStatusUtil, c => persisted += c))
+            assert(
+                e.getMessage == "CSV is missing required key field(s): city. CSV columns: id, name. Expected columns: id, name, city",
+                fmt + ": v1.60.0's wording for a database key: " + e.getMessage
+            )
+            assert(persisted.isEmpty, fmt + ": " + persisted)
+
+            // with a new column in the same file: still the key text, still nothing stored
+            val e2 = intercept[DatrisException](DataUtil.evolveSchema(List("id", "name", "extra"), cfg, new LevelStatusUtil, c => persisted += c))
+            assert(
+                e2.getMessage == "CSV is missing required key field(s): city. CSV columns: id, name, extra. Expected columns: id, name, city, extra",
+                fmt + ": " + e2.getMessage
+            )
+            assert(persisted.isEmpty, fmt + ": " + persisted)
+        }
+    }
+
+    test("a file that adds a column and lacks a partition column persists nothing") {
+        for (fmt <- Seq("parquet", "orc", "iceberg")) {
+            val su = new LevelStatusUtil
+            val persisted = ListBuffer[PipelineConfig]()
+            val cfg = objectStoreConfig(ObjectStore(prefixKey = "os_cols", fileFormat = fmt, partitionBy = keyList("city")), "id", "name", "city")
+            val e = intercept[DatrisException](DataUtil.evolveSchema(List("id", "name", "extra"), cfg, su, c => persisted += c))
+            assert(e.getMessage.contains("partition column(s): city"), fmt + ": " + e.getMessage)
+            assert(persisted.isEmpty, fmt + ": " + persisted)
+            assert(!su.events.exists(_._2.startsWith("Schema evolution")), fmt + ": " + su.events)
+            assert(cfg.source.schemaProperties.fields.asScala.map(_.name).toList == List("id", "name", "city"))
+        }
+    }
+
     test("a missing stored config is not created by persistEvolved") {
         val store = new Store(null)
         val (evolved, _, _, _) =

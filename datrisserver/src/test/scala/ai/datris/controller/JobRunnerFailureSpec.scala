@@ -258,6 +258,69 @@ class JobRunnerFailureSpec extends AnyFunSuite {
         } finally TenantContext.clear()
     }
 
+    // plans/stories/missing-required-column-refusal-all-or-nothing.md, Decision 3:
+    // JobRunner runs the object-store guard on the final job context before
+    // it builds the destination futures, so a refusal ends the run with no
+    // destination touched. The second destination here is a REST endpoint on
+    // a local HTTP server, which records whether it was ever called.
+    test("rows that lack an object-store partition column end the run before any loader starts") {
+        val calls = new java.util.concurrent.CountDownLatch(1)
+        val server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext(
+            "/",
+            (ex: com.sun.net.httpserver.HttpExchange) => {
+                calls.countDown()
+                val body = """{"data":{"size":1}}""".getBytes("UTF-8")
+                ex.sendResponseHeaders(200, body.length.toLong)
+                ex.getResponseBody.write(body)
+                ex.close()
+            }
+        )
+        server.start()
+        try {
+            val su = new CapturingStatusUtil
+            val env = testEnv
+            val token = "run-preflight-" + System.nanoTime()
+            TenantContext.set(env)
+            val ctx =
+                try {
+                    // The rows carry id and name; the destination lists city, the partition column.
+                    val data = StagingArea.withToken(token)(
+                        Data(8L, List("id", "name"), List(SchemaField("id", "string"), SchemaField("name", "string")), List("1,a", "2,b"), null)
+                    )
+                    val endpoint = "http://127.0.0.1:" + server.getAddress.getPort + "/load"
+                    val config = new com.google.gson.Gson().fromJson(
+                        s"""{"name":"preflight_pipe","destination":{
+                           |"schemaProperties":{"dbName":"db","fields":[{"name":"id","type":"string"},{"name":"name","type":"string"},{"name":"city","type":"string"}]},
+                           |"objectStore":{"prefixKey":"preflight_pipe","fileFormat":"parquet","partitionBy":["city"]},
+                           |"restEndpoint":{"endpoint":"$endpoint","timeoutMs":5000}}}""".stripMargin,
+                        classOf[PipelineConfig]
+                    )
+                    JobContext(
+                        token,
+                        PipelineMetadata("preflight_pipe", "f.csv", null, token, bulkUpload = false),
+                        data,
+                        config,
+                        null,
+                        INITIALIZED,
+                        null,
+                        su,
+                        env
+                    )
+                } finally TenantContext.clear()
+
+            val e = intercept[DatrisException](new JobRunner(ctx).run())
+
+            assert(e.getMessage.contains("partition column(s): city"), e.getMessage)
+            assert(!calls.await(2, java.util.concurrent.TimeUnit.SECONDS), "the REST destination of the same pipeline must never be called")
+            assert(!su.events.exists(_._4.startsWith("Preprocessor calling endpoint")), "no loader starts: " + su.events)
+            assert(!su.events.exists(_._4 == "Writing data to object store"), "the object-store loader does not start either: " + su.events)
+            val errors = su.events.filter(_._3 == "error")
+            assert(errors.size == 1, "the refusal is reported once: " + errors)
+            assert(errors.head._4.contains("partition column(s): city"), errors.head.toString)
+        } finally server.stop(0)
+    }
+
     // Review round 2: a scratch rehearsal job suppresses every side effect a
     // real run has beyond its scratch result.
     test("sideEffectsFor: a rehearsal suppresses fix suggestions, incidents, run lineage and stored CodeGen scripts") {
