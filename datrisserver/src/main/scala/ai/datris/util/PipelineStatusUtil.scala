@@ -54,31 +54,46 @@ object PipelineStatusUtil {
       * descending) on summary table `table`, once per table per process, on a
       * background thread. Mongo store only (other stores: nothing). Never
       * throws: a failure is logged and the next call tries again. Called at
-      * start for the default environment and on a named query for any other. */
+      * start for the default environment and on a filtered summary read
+      * (named, or a limited caller's page) for any other. */
     def ensureSummaryPipelineIndex(table: String, db: NoSQLDbUtility = NoSQLDbUtil): Unit =
-        try {
-            db match {
-                case m: MongoDBUtil if table != null && summaryIndexRequested.add(table) =>
-                    indexExecutor.submit(new Runnable {
-                        def run(): Unit =
-                            try {
-                                m.ensureCompoundIndex(table, Seq(SummaryPipelineField -> 1, "created_at" -> -1))
-                                logger.info("Ensured index (" + SummaryPipelineField + ", created_at desc) on " + table)
-                            } catch {
-                                case e: Exception =>
-                                    summaryIndexRequested.remove(table)
-                                    val why = e.getClass.getSimpleName + MongoDBUtil.mongoErrorCode(e)
-                                    logger.warn("Could not create the pipeline-name index on " + table + " (continuing): " + why)
-                            }
-                    })
-                    ()
-                case _ =>
-            }
-        } catch {
-            case e: Exception =>
-                summaryIndexRequested.remove(table)
-                logger.warn("Could not schedule the pipeline-name index on " + table + " (continuing): " + e.getMessage)
+        db match {
+            case m: MongoDBUtil =>
+                ensureSummaryPipelineIndex(table, (t, keys) => m.ensureCompoundIndex(t, keys), r => { indexExecutor.submit(r); () })
+            case _ =>
         }
+
+    /** The summary index's key, in order. */
+    private[util] def SummaryPipelineIndexKeys: Seq[(String, Int)] = Seq(SummaryPipelineField -> 1, "created_at" -> -1)
+
+    /** [[ensureSummaryPipelineIndex]] with the build (`build(table, keys)`)
+      * and the way it is run (`submit`) given: a table is submitted once
+      * until its build fails, then submitted again on the next call. Nothing
+      * thrown by `submit` or `build` reaches the caller. */
+    private[util] def ensureSummaryPipelineIndex(
+        table: String,
+        build: (String, Seq[(String, Int)]) => Unit,
+        submit: Runnable => Unit
+    ): Unit =
+        if (table != null && summaryIndexRequested.add(table))
+            try
+                submit(new Runnable {
+                    def run(): Unit =
+                        try {
+                            build(table, SummaryPipelineIndexKeys)
+                            logger.info("Ensured index (" + SummaryPipelineField + ", created_at desc) on " + table)
+                        } catch {
+                            case e: Exception =>
+                                summaryIndexRequested.remove(table)
+                                val why = e.getClass.getSimpleName + MongoDBUtil.mongoErrorCode(e)
+                                logger.warn("Could not create the pipeline-name index on " + table + " (continuing): " + why)
+                        }
+                })
+            catch {
+                case e: Exception =>
+                    summaryIndexRequested.remove(table)
+                    logger.warn("Could not schedule the pipeline-name index on " + table + " (continuing): " + e.getMessage)
+            }
 
     /** Rows per page of the summary table ([[getPipelineStatusSummary]],
       * [[getVisiblePipelineStatusSummary]]). */
@@ -102,6 +117,7 @@ object PipelineStatusUtil {
         db: NoSQLDbUtility = NoSQLDbUtil
     ): java.util.List[PipelineStatusSummary] = {
         if (pipelines == null || pipelines.isEmpty) return new java.util.ArrayList[PipelineStatusSummary]()
+        ensureSummaryPipelineIndex(DatrisEnvironment.current.pipelineStatusSummaryTableName, db)
         val tableList = db.getPageOfItemsWhereInAsJSON(
             DatrisEnvironment.current.pipelineStatusSummaryTableName,
             SummaryPipelineField,

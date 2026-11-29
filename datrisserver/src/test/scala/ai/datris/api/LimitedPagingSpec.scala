@@ -412,6 +412,11 @@ class LimitedPagingSpec extends AnyFunSuite with BeforeAndAfterEach {
         val call = route.substring(start, route.indexOf("RunLineageIO.read", start) + 200)
         // once inside the unfiltered reader, and once more as summaryView's own argument
         assert("pipelinename".r.findAllIn(call).size >= 2, call)
+        // and that argument is exactly the one after the run reader, the last one
+        val afterRun = route.indexOf("RunLineageIO.read,", start)
+        assert(afterRun >= 0, call)
+        val lastArg = route.substring(afterRun + "RunLineageIO.read,".length, route.indexOf(")", afterRun)).trim
+        assert(lastArg == "pipelinename", call)
     }
 
     // ================================================================== GET /incidents

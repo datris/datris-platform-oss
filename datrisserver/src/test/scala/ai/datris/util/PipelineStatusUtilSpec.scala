@@ -276,4 +276,56 @@ class PipelineStatusUtilSpec extends AnyFunSuite {
             assert(got(1).status == "success")
         }
     }
+
+    // ---- the (json.pipeline, created_at desc) index: once per table, retried after a failure ----
+
+    private def uniqueTable(tag: String): String = "idx-" + tag + "-" + java.util.UUID.randomUUID()
+
+    test("index: two calls for one table give one build, with the summary index keys") {
+        val table = uniqueTable("once")
+        val builds = mutable.Buffer[(String, Seq[(String, Int)])]()
+        val submitted = mutable.Buffer[Runnable]()
+        def call(): Unit = PipelineStatusUtil.ensureSummaryPipelineIndex(table, (t, k) => builds += ((t, k)), r => { submitted += r; r.run() })
+        call()
+        call()
+        assert(submitted.size == 1)
+        assert(builds.toList == List((table, Seq("json.pipeline" -> 1, "created_at" -> -1))))
+        // another table is its own build
+        val other = uniqueTable("other")
+        PipelineStatusUtil.ensureSummaryPipelineIndex(other, (t, k) => builds += ((t, k)), _.run())
+        assert(builds.map(_._1).toList == List(table, other))
+    }
+
+    test("index: a build that throws is retried on the next call, and nothing reaches the caller") {
+        val table = uniqueTable("retry")
+        var attempts = 0
+        def failing(t: String, k: Seq[(String, Int)]): Unit = { attempts += 1; throw new RuntimeException("mongo down") }
+        PipelineStatusUtil.ensureSummaryPipelineIndex(table, failing, _.run())
+        assert(attempts == 1)
+        PipelineStatusUtil.ensureSummaryPipelineIndex(table, failing, _.run())
+        assert(attempts == 2, "a failed build is tried again")
+        var built = 0
+        PipelineStatusUtil.ensureSummaryPipelineIndex(table, (_, _) => built += 1, _.run())
+        PipelineStatusUtil.ensureSummaryPipelineIndex(table, (_, _) => built += 1, _.run())
+        assert(built == 1, "once it succeeds it is not built again")
+    }
+
+    test("index: a submit that throws reaches no caller and is retried on the next call") {
+        val table = uniqueTable("submit")
+        PipelineStatusUtil.ensureSummaryPipelineIndex(
+            table,
+            (_, _) => fail("not submitted"),
+            _ => throw new java.util.concurrent.RejectedExecutionException("full")
+        )
+        var built = 0
+        PipelineStatusUtil.ensureSummaryPipelineIndex(table, (_, _) => built += 1, _.run())
+        assert(built == 1)
+    }
+
+    test("index: a store that is not Mongo builds nothing, and a null table is ignored") {
+        withEnv {
+            PipelineStatusUtil.ensureSummaryPipelineIndex("status-summary", new SummaryDb(Nil))
+            PipelineStatusUtil.ensureSummaryPipelineIndex(null, (_, _) => fail("no table"), _.run())
+        }
+    }
 }
