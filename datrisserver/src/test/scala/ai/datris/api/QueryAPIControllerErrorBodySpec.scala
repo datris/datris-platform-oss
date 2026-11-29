@@ -231,4 +231,87 @@ class QueryAPIControllerErrorBodySpec extends AnyFunSuite {
             assert(line.contains("jsonError(e.getMessage)"), "/query/" + route + " 400 body is built without jsonError: " + line.trim)
         }
     }
+
+    // ------------------------------------------------------------------
+    // Review round 1 (lead ruling A): the trim is linear in the message and
+    // cannot overflow the stack, whatever the caller's text. Each call runs
+    // on its own thread with a hard bound so a slow trim fails the case
+    // instead of hanging the suite.
+
+    private val TrimBoundMs = 2000L
+
+    /** `f` on a daemon thread: its result, or a failure naming `label` when it
+      * throws anything (StackOverflowError included) or runs past the bound. */
+    private def bounded(label: String)(f: => String): String = {
+        @volatile var out: Either[Throwable, String] = null
+        val t = new Thread(() =>
+            out =
+                try Right(f)
+                catch { case e: Throwable => Left(e) }
+        )
+        t.setDaemon(true)
+        val start = System.nanoTime()
+        t.start()
+        t.join(TrimBoundMs)
+        val tookMs = (System.nanoTime() - start) / 1000000L
+        if (out == null) fail(label + ": did not finish within " + TrimBoundMs + " ms (still running)")
+        out match {
+            case Left(e) => fail(label + ": threw " + e.getClass.getName + " after " + tookMs + " ms")
+            case Right(body) => body
+        }
+    }
+
+    private def bothBodies(label: String, message: String): Seq[(String, String)] =
+        Seq(
+            ("errorBody " + label, bounded("errorBody " + label)(QueryAPIController.errorBody(new RuntimeException(message)))),
+            ("jsonError " + label, bounded("jsonError " + label)(QueryAPIController.jsonError(message)))
+        )
+
+    test("the trim is linear: a long whitespace run before 'Driver stacktrace:' finishes fast, through errorBody and jsonError") {
+        val message = "x" + (" " * 200000) + "y Driver stacktrace:"
+        bothBodies("200,000 spaces", message).foreach { case (label, body) =>
+            val error = errorOf(body)
+            assert(error.length <= Cap, label + ": length " + error.length)
+            assert(error.startsWith("x") && !error.contains("Driver stacktrace"), label + ": " + error.take(40))
+        }
+    }
+
+    test("the trim cannot overflow the stack: a 100,000-segment dotted name after 'at ', with and without '('") {
+        val dotted = "x\nat a" + (".a" * 100000)
+        bothBodies("dotted name with (", dotted + "(").foreach { case (label, body) =>
+            // frame-shaped: cut before it
+            assert(errorOf(body) == "x", label + ": " + errorOf(body).take(60))
+        }
+        bothBodies("dotted name without (", dotted).foreach { case (label, body) =>
+            // not a frame: the text, capped
+            val error = errorOf(body)
+            assert(error.length <= Cap && error.startsWith("x\nat a.a.a") && error.endsWith("..."), label + ": length " + error.length)
+        }
+    }
+
+    test("a message that is only a stack trace: errorBody answers the class's simple name, jsonError 'Request failed'") {
+        val onlyFrames =
+            "\tat org.apache.spark.sql.Dataset.collect(Dataset.scala:3)\n\tat ai.datris.util.ObjectStoreQueryUtil.query(ObjectStoreQueryUtil.scala:9)"
+        val onlyDriver = "Driver stacktrace:\n\tat org.apache.spark.scheduler.DAGScheduler.failJob(DAGScheduler.scala:1)"
+        for (m <- Seq(onlyFrames, onlyDriver)) {
+            assert(errorOf(QueryAPIController.errorBody(new IllegalStateException(m))) == "IllegalStateException", m)
+            assert(errorOf(QueryAPIController.jsonError(m)) == "Request failed", m)
+        }
+    }
+
+    test("a cut point beyond the first 2,000 characters cannot change the output") {
+        val lead = "a" * 1990 + (" " * 40) + ("b" * 500)
+        val variants = Seq(
+            lead,
+            lead + "\n\tat org.apache.spark.Foo.bar(Foo.scala:1)",
+            lead + " Driver stacktrace:\n\tat org.apache.spark.Foo.bar(Foo.scala:1)",
+            lead + " and more prose\nat least one more line",
+            lead + (" " * 3000) + "Driver stacktrace:"
+        )
+        val viaErrorBody = variants.map(m => errorOf(bounded("errorBody")(QueryAPIController.errorBody(new RuntimeException(m)))))
+        val viaJsonError = variants.map(m => errorOf(bounded("jsonError")(QueryAPIController.jsonError(m))))
+        assert(viaErrorBody.distinct.size == 1, "errorBody outputs differ: " + viaErrorBody.map(e => e.length + " ..." + e.takeRight(10)))
+        assert(viaJsonError.distinct.size == 1, "jsonError outputs differ: " + viaJsonError.map(e => e.length + " ..." + e.takeRight(10)))
+        assert(viaErrorBody.head == viaJsonError.head && viaErrorBody.head.length <= Cap)
+    }
 }

@@ -707,13 +707,19 @@ class ObjectStoreQueryReadSpec extends AnyFunSuite with BeforeAndAfterAll {
 
     // ------------------------------------------------ story: object-store-query-stray-files-error-text-fallback
     //
-    // Gap 10 (Decision 1): a file that is not of the format (README.md, a
-    // note) no longer fails the read: after a failure that says a file is
-    // not of the format, `readPath` reads once more with Spark's
-    // `pathGlobFilter` set to `*.parquet` / `*.orc` and logs one warning
-    // naming the location (and the file when the message names it).
+    // Gap 10 (Decision 1, as re-ruled after review round 1): a file that is
+    // not of the format (README.md, a note) no longer fails the read: after a
+    // failure that says a file is not of the format, `readPath` reads once
+    // more with Spark's `pathGlobFilter` set to `*.parquet` / `*.orc`. No
+    // retry when the file the failure names has a data-format ending of
+    // either format in any letter case (`.parquet`, `.orc`, `.PARQUET`, ...):
+    // the first error is answered, as on v1.63.0. A retry that answers says so
+    // in `QueryResult.skippedFiles` (the non-hidden files the ending filter
+    // left out; null, i.e. absent from the body, when no retry happened) and
+    // in one WARN naming the location, the file and how many files were left
+    // out.
     //
-    // Failures observed with local Spark 3.5 (file:// paths), today:
+    // Failures observed with local Spark 3.5 (file:// paths) on v1.63.0:
     //  - Parquet, README.md sorts first: the plain `load` fails (schema
     //    inference reads its footer): SparkException "Job aborted due to
     //    stage failure: ..." <- SparkException "Exception thrown in
@@ -737,84 +743,59 @@ class ObjectStoreQueryReadSpec extends AnyFunSuite with BeforeAndAfterAll {
     //    FileFormatException "Malformed ORC file ... Invalid postscript."
     //  - Only README.md, retried with the glob: AnalysisException
     //    "[UNABLE_TO_INFER_SCHEMA] Unable to infer schema for Parquet/ORC" --
-    //    which `readFiles` answers as an empty result today, so the retry
-    //    must answer the FIRST read's error instead.
+    //    which `readFiles` answers as an empty result, so the retry must
+    //    answer the FIRST read's error instead.
     //
-    // Gap 12 (Decision 4): in the `case None` branch the wide read gets at
-    // most half of the time left before the read's deadline; past that its
-    // Spark jobs (its own job tag) are cancelled and the narrow read answers.
-    // A failed or timed-out wide read is remembered per location (path, data
-    // file count, newest modification time) and the next read of the same
-    // location goes straight to the narrow read.
+    // Gap 12 (Decision 4, re-ruled to "remember only, no deadline"): the wide
+    // read runs as on v1.63.0 (no time share, no watchdog). A wide read that
+    // FAILED and was followed by the narrow read (not a not-of-format
+    // failure, not a cancel) is remembered per location (format, path, stored
+    // schema, data file count, newest modification time) with the limit L it
+    // failed at, for 10 minutes. A later read goes straight to the narrow
+    // read only when its limit is >= L; a smaller limit tries the wide read,
+    // and a failure there lowers L.
     //
-    // Seams (reached by reflection here so this file compiles before the
-    // story lands; each test fails naming the missing member):
+    // Seams:
     // {{{
-    // private[util] final class ReadStats(
-    //     val afterListing: () => Unit = () => (),
-    //     val beforeFooter: () => Unit = () => (),
-    //     // Run on the thread of the wide read, after its job tag is added and
-    //     // its time share armed, inside the wide read's failure handling (what
-    //     // it throws is a wide-read failure). Not run when the wide read is
-    //     // skipped.
-    //     val beforeWide: () => Unit = () => ()
-    // ) {
-    //     @volatile var retried: Boolean = false      // read again with pathGlobFilter
-    //     @volatile var wideSkipped: Boolean = false  // the memo sent the read straight to narrow
-    //     @volatile var narrowReads: Int = 0          // narrow reads issued
-    // }
-    // private[util] def readPath(..., cancelled: AtomicBoolean = new AtomicBoolean(false),
-    //     deadlineNanos: Long = Long.MaxValue): QueryResult   // System.nanoTime() by which the read must end
+    // // exist after c569243a (plain calls):
+    // private[util] final class ReadStats(afterListing, beforeFooter,
+    //     beforeWide: () => Unit = () => ()) { retried; wideSkipped; narrowReads }
+    // // new (reached by reflection; each test fails naming the member):
+    // case class QueryResult(..., snapshotTimestamp: String = null,
+    //     skippedFiles: java.lang.Integer = null)            // null: no retry
+    // private[util] var wideReadMemoClock: () => Long = () => System.currentTimeMillis()
+    // private[util] val WideReadMemoTtlMs: Long = 600000L    // 10 minutes
+    // // removed: readPath's deadlineNanos (no caller in these specs passes it)
     // }}}
 
-    private def member(st: ObjectStoreQueryUtil.ReadStats, name: String): Any = {
-        val m = st.getClass.getMethods.find(m => m.getName == name && m.getParameterCount == 0).getOrElse(
-            fail("ReadStats has no member '" + name + "' (added by the story)")
-        )
-        m.invoke(st)
-    }
-    private def retried(st: ObjectStoreQueryUtil.ReadStats): Boolean = member(st, "retried").asInstanceOf[Boolean]
-    private def wideSkipped(st: ObjectStoreQueryUtil.ReadStats): Boolean = member(st, "wideSkipped").asInstanceOf[Boolean]
-    private def narrowReads(st: ObjectStoreQueryUtil.ReadStats): Int = member(st, "narrowReads").asInstanceOf[Int]
+    private def retried(st: ObjectStoreQueryUtil.ReadStats): Boolean = st.retried
+    private def wideSkipped(st: ObjectStoreQueryUtil.ReadStats): Boolean = st.wideSkipped
+    private def narrowReads(st: ObjectStoreQueryUtil.ReadStats): Int = st.narrowReads
 
-    private def statsWithWide(beforeWide: () => Unit): ObjectStoreQueryUtil.ReadStats = {
-        val c = classOf[ObjectStoreQueryUtil.ReadStats].getConstructors.find(_.getParameterCount == 3).getOrElse(
-            fail("ReadStats has no (afterListing, beforeFooter, beforeWide) constructor (added by the story)")
+    private def statsWithWide(beforeWide: () => Unit): ObjectStoreQueryUtil.ReadStats =
+        new ObjectStoreQueryUtil.ReadStats(beforeWide = beforeWide)
+
+    /** `QueryResult.skippedFiles` (added by the story); null when absent. */
+    private def skippedFiles(r: ObjectStoreQueryUtil.QueryResult): java.lang.Integer = {
+        val m = r.getClass.getMethods.find(m => m.getName == "skippedFiles" && m.getParameterCount == 0).getOrElse(
+            fail("QueryResult has no member 'skippedFiles' (added by the story)")
         )
-        val noop: () => Unit = () => ()
-        c.newInstance(noop, noop, beforeWide).asInstanceOf[ObjectStoreQueryUtil.ReadStats]
+        m.invoke(r).asInstanceOf[java.lang.Integer]
     }
 
-    /** readPath with a deadline (System.nanoTime()). */
-    private def readWithDeadline(
-        out: String,
-        fmt: String,
-        cfg: PipelineConfig,
-        stats: ObjectStoreQueryUtil.ReadStats,
-        maxScan: Int,
-        cancelled: java.util.concurrent.atomic.AtomicBoolean,
-        deadlineNanos: Long
-    ): ObjectStoreQueryUtil.QueryResult = {
-        val m = ObjectStoreQueryUtil.getClass.getMethods.find(m => m.getName == "readPath" && m.getParameterCount == 12).getOrElse(
-            fail("ObjectStoreQueryUtil.readPath has no deadlineNanos parameter (added by the story)")
+    private def utilMember(name: String, params: Int): java.lang.reflect.Method =
+        ObjectStoreQueryUtil.getClass.getMethods.find(m => m.getName == name && m.getParameterCount == params).getOrElse(
+            fail("ObjectStoreQueryUtil has no member '" + name + "' (added by the story)")
         )
-        try
-            m.invoke(
-                ObjectStoreQueryUtil,
-                spark,
-                out,
-                fmt,
-                Integer.valueOf(100),
-                None,
-                null,
-                ObjectStoreQueryUtil.readSchemaFor(cfg),
-                Integer.valueOf(maxScan),
-                stats,
-                java.lang.Long.valueOf(ObjectStoreQueryUtil.FooterScanBudgetMs),
-                cancelled,
-                java.lang.Long.valueOf(deadlineNanos)
-            ).asInstanceOf[ObjectStoreQueryUtil.QueryResult]
-        catch { case e: java.lang.reflect.InvocationTargetException => throw e.getCause }
+
+    /** Runs `f` with the wide-read memo's clock at `now()`, then restores it. */
+    private def withMemoClock[T](now: () => Long)(f: => T): T = {
+        val get = utilMember("wideReadMemoClock", 0)
+        val set = utilMember("wideReadMemoClock_$eq", 1)
+        val saved = get.invoke(ObjectStoreQueryUtil)
+        set.invoke(ObjectStoreQueryUtil, now)
+        try f
+        finally set.invoke(ObjectStoreQueryUtil, saved)
     }
 
     private def withWarns[T](f: => T): (T, List[String]) = {
@@ -833,6 +814,17 @@ class ObjectStoreQueryReadSpec extends AnyFunSuite with BeforeAndAfterAll {
         } finally root.detachAppender(appender)
     }
 
+    /** Warnings logged while `f` fails, and the failure. */
+    private def failureWithWarns(f: => Any): (Throwable, List[String]) = {
+        var thrown: Throwable = null
+        val (_, warns) = withWarns {
+            try { f; () }
+            catch { case e: Exception => thrown = e }
+        }
+        assert(thrown != null, "expected the read to fail")
+        (thrown, warns)
+    }
+
     private def causeText(e: Throwable): String =
         Iterator.iterate(e)(_.getCause).takeWhile(_ != null).take(20).map(t => t.getClass.getName + ": " + t.getMessage).mkString("\n")
 
@@ -844,6 +836,18 @@ class ObjectStoreQueryReadSpec extends AnyFunSuite with BeforeAndAfterAll {
     private def plainIds(out: String, fmt: String): List[Any] =
         spark.read.format(fmt).load(out).collect().map(_.getAs[Any]("id")).toList
 
+    private def readWith(
+        out: String,
+        fmt: String,
+        cfg: PipelineConfig,
+        stats: ObjectStoreQueryUtil.ReadStats,
+        limit: Int = 100
+    ): ObjectStoreQueryUtil.QueryResult =
+        ObjectStoreQueryUtil.readPath(spark, out, fmt, limit, None, null, ObjectStoreQueryUtil.readSchemaFor(cfg), stats = stats)
+
+    /** A WARN that says how many files were left out: the number, then "file". */
+    private def saysCount(w: String, n: Int): Boolean = ("""\b""" + n + """\b[^0-9]{0,60}\bfiles?\b""").r.findFirstIn(w).isDefined
+
     test("a README.md that sorts first does not fail the read: the data files' rows come back, for parquet and for orc") {
         for (fmt <- Seq("parquet", "orc")) {
             val (root, out) = newDir(fmt + "-readme-first")
@@ -853,15 +857,19 @@ class ObjectStoreQueryReadSpec extends AnyFunSuite with BeforeAndAfterAll {
                 Files.list(dirOf(root)).iterator().asScala.map(_.getFileName.toString).filterNot(n => n.startsWith(".") || n.startsWith("_")).toList.sorted
             assert(names.head == "README.md", "README.md sorts first: " + names)
             val stats = new ObjectStoreQueryUtil.ReadStats()
-            val (r, warns) =
-                withWarns(ObjectStoreQueryUtil.readPath(spark, out, fmt, 100, None, null, ObjectStoreQueryUtil.readSchemaFor(config(fmt, f1)), stats = stats))
+            val (r, warns) = withWarns(readWith(out, fmt, config(fmt, f1), stats))
             assert(r.columns.asScala.toList == List("id", "region", "amount"), fmt + ": " + r.columns)
             assert(rowsBy(r, "id").keySet == Set(1, 2), fmt + ": " + r.rows)
             assert(rowsBy(r, "id")(1)("region") == "east", fmt)
             assert(retried(stats), fmt + ": the read was retried with the format's file ending")
+            assert(skippedFiles(r) == Integer.valueOf(1), fmt + ": one file left out, got " + skippedFiles(r))
+            // The retry's WARN names the location, the file and how many files
+            // were left out; other lines may name the file too.
             val loc = root.getFileName.toString
-            val named = warns.filter(w => w.contains(loc) && w.contains("README.md"))
-            assert(named.size == 1, fmt + ": one warning naming the location and the file, got " + warns)
+            assert(
+                warns.exists(w => w.contains(loc) && w.contains("README.md") && saysCount(w, 1)),
+                fmt + ": a warning naming the location, README.md and the 1 file left out, got " + warns
+            )
         }
     }
 
@@ -871,14 +879,26 @@ class ObjectStoreQueryReadSpec extends AnyFunSuite with BeforeAndAfterAll {
             load(out, fmt, f1, Nil, "1,east,1.5", "2,west,2.5")
             writeStray(root, "zzz.txt", "z" * 700)
             val stats = new ObjectStoreQueryUtil.ReadStats()
-            val (r, warns) =
-                withWarns(ObjectStoreQueryUtil.readPath(spark, out, fmt, lim, None, null, ObjectStoreQueryUtil.readSchemaFor(config(fmt, f1)), stats = stats))
+            val (r, warns) = withWarns(readWith(out, fmt, config(fmt, f1), stats, lim))
             assert(r.columns.asScala.toList == List("id", "region", "amount"), fmt + ": " + r.columns)
             assert(r.rows.size == math.min(lim, 2) && r.rows.asScala.forall(m => Set[Any](1, 2).contains(m.get("id"))), fmt + " limit " + lim + ": " + r.rows)
             if (lim == 100) {
                 assert(retried(stats), fmt + ": retried with the format's file ending")
+                assert(skippedFiles(r) == Integer.valueOf(1), fmt + ": " + skippedFiles(r))
                 assert(warns.exists(_.contains(root.getFileName.toString)), fmt + ": a warning names the location: " + warns)
             }
+        }
+    }
+
+    test("the footer scan's warning names the file it could not read, as on v1.63.0") {
+        for (fmt <- Seq("parquet", "orc")) {
+            val (root, out) = newDir(fmt + "-scan-warn")
+            load(out, fmt, f1, Nil, "1,east,1.5")
+            writeStray(root, "zzz-0001." + fmt, "not a data file at all " * 30)
+            val stats = new ObjectStoreQueryUtil.ReadStats()
+            val (_, warns) = failureWithWarns(readWith(out, fmt, config(fmt, f1), stats))
+            assert(!retried(stats), fmt + ": a ." + fmt + " file is data: no retry, so the warning below is the scan's")
+            assert(warns.exists(_.contains("zzz-0001." + fmt)), fmt + ": the scan's warning names the file: " + warns)
         }
     }
 
@@ -895,6 +915,7 @@ class ObjectStoreQueryReadSpec extends AnyFunSuite with BeforeAndAfterAll {
             assert(st.dataReads == 1, label + ": one Spark read, got " + st.dataReads)
             assert(!retried(st), label + ": no retry")
             assert(narrowReads(st) == 0 && !wideSkipped(st), label)
+            assert(skippedFiles(r) == null, label + ": no skippedFiles without a retry")
         }
     }
 
@@ -910,6 +931,7 @@ class ObjectStoreQueryReadSpec extends AnyFunSuite with BeforeAndAfterAll {
             assert(r.rows.asScala.map(_.get("id")).toSet == plainIds(out, fmt).toSet, fmt)
             assert(st.dataReads == 1, fmt + ": reads " + st.dataReads)
             assert(!retried(st), fmt + ": no retry")
+            assert(skippedFiles(r) == null, fmt)
         }
     }
 
@@ -936,6 +958,61 @@ class ObjectStoreQueryReadSpec extends AnyFunSuite with BeforeAndAfterAll {
         }
     }
 
+    test("data files with the ending, a valid data file without it and a README: the retry answers the files with the ending, skippedFiles 2") {
+        for (fmt <- Seq("parquet", "orc")) {
+            val (root, out) = newDir(fmt + "-mixed-ending")
+            load(out, fmt, f1, Nil, "9,north,9.5")
+            dataFiles(out).foreach(f => Files.move(f, f.resolveSibling("data-no-ending-" + java.util.UUID.randomUUID())))
+            load(out, fmt, f1, Nil, "1,east,1.5", "2,west,2.5")
+            writeStray(root, "README.md")
+            val stats = new ObjectStoreQueryUtil.ReadStats()
+            val (r, warns) = withWarns(readWith(out, fmt, config(fmt, f1), stats))
+            assert(retried(stats), fmt)
+            assert(rowsBy(r, "id").keySet == Set(1, 2), fmt + ": only the files with the ending: " + r.rows)
+            assert(skippedFiles(r) == Integer.valueOf(2), fmt + ": the file without the ending and README.md, got " + skippedFiles(r))
+            assert(warns.exists(w => w.contains(root.getFileName.toString) && saysCount(w, 2)), fmt + ": the WARN says 2 files were left out: " + warns)
+        }
+    }
+
+    test("no retry when the file the failure names has a data-format ending (either format, any letter case): the first error is answered") {
+        // A Parquet location holding only ORC data files.
+        val (_, orcOnly) = newDir("parquet-holding-orc")
+        load(orcOnly, "orc", f1, Nil, "1,east,1.5", "2,west,2.5")
+        val s1 = new ObjectStoreQueryUtil.ReadStats()
+        val e1 = intercept[Throwable](readWith(orcOnly, "parquet", config("parquet", f1), s1))
+        assert(causeText(e1).contains(".orc"), causeText(e1))
+        assert(!retried(s1), "a .orc file is data: no retry")
+
+        // A Parquet location whose fileFormat was switched without clearing
+        // the prefix: Parquet and ORC files.
+        val (_, switched) = newDir("parquet-and-orc")
+        load(switched, "parquet", f1, Nil, "1,east,1.5")
+        load(switched, "orc", f1, Nil, "2,west,2.5")
+        val s2 = new ObjectStoreQueryUtil.ReadStats()
+        val r2 = scala.util.Try(readWith(switched, "parquet", config("parquet", f1), s2))
+        assert(r2.isFailure, "files of both formats still fail, as on v1.63.0, got " + r2.map(_.rows))
+        assert(!retried(s2), "no retry")
+
+        // The same for an ORC location holding a Parquet file.
+        val (_, orcSwitched) = newDir("orc-and-parquet")
+        load(orcSwitched, "orc", f1, Nil, "1,east,1.5")
+        load(orcSwitched, "parquet", f1, Nil, "2,west,2.5")
+        val s3 = new ObjectStoreQueryUtil.ReadStats()
+        assert(scala.util.Try(readWith(orcSwitched, "orc", config("orc", f1), s3)).isFailure, "orc + parquet still fails")
+        assert(!retried(s3), "no retry")
+
+        // A corrupt data file whose ending is upper case.
+        for (fmt <- Seq("parquet", "orc")) {
+            val (root, out) = newDir(fmt + "-corrupt-upper")
+            load(out, fmt, f1, Nil, "1,east,1.5", "2,west,2.5")
+            writeStray(root, "zzz-0002." + fmt.toUpperCase, "not a data file at all " * 30)
+            val s = new ObjectStoreQueryUtil.ReadStats()
+            val r = scala.util.Try(readWith(out, fmt, config(fmt, f1), s))
+            assert(r.isFailure, fmt + ": a corrupt ." + fmt.toUpperCase + " file fails the read, got " + r.map(_.rows))
+            assert(!retried(s), fmt + ": no retry")
+        }
+    }
+
     test("a hidden file (_SUCCESS, .crc) is skipped as before") {
         for (fmt <- Seq("parquet", "orc")) {
             val (root, out) = newDir(fmt + "-hidden")
@@ -951,6 +1028,7 @@ class ObjectStoreQueryReadSpec extends AnyFunSuite with BeforeAndAfterAll {
             assert(rowsBy(r, "id").keySet == Set(1, 2), fmt + ": " + r.rows)
             assert(st.dataReads == 1, fmt + ": reads " + st.dataReads)
             assert(!retried(st), fmt + ": hidden files need no retry")
+            assert(skippedFiles(r) == null, fmt)
         }
     }
 
@@ -963,8 +1041,18 @@ class ObjectStoreQueryReadSpec extends AnyFunSuite with BeforeAndAfterAll {
         (root, out, config(fmt, f1 :+ SchemaField("extra", "string")))
     }
 
-    private def readWide(out: String, fmt: String, cfg: PipelineConfig, stats: ObjectStoreQueryUtil.ReadStats): ObjectStoreQueryUtil.QueryResult =
-        readWithDeadline(out, fmt, cfg, stats, 0, new java.util.concurrent.atomic.AtomicBoolean(false), Long.MaxValue)
+    private def readWide(
+        out: String,
+        fmt: String,
+        cfg: PipelineConfig,
+        stats: ObjectStoreQueryUtil.ReadStats,
+        limit: Int = 100,
+        cancelled: java.util.concurrent.atomic.AtomicBoolean = new java.util.concurrent.atomic.AtomicBoolean(false)
+    ): ObjectStoreQueryUtil.QueryResult =
+        ObjectStoreQueryUtil.readPath(spark, out, fmt, limit, None, null, ObjectStoreQueryUtil.readSchemaFor(cfg), 0, stats, cancelled = cancelled)
+
+    private def wideFails(count: () => Unit): ObjectStoreQueryUtil.ReadStats =
+        statsWithWide(() => { count(); throw new IllegalStateException("simulated wide-read failure") })
 
     test("a wide read that fails is followed by the narrow read, and the next query of the same location goes straight to the narrow read") {
         for (fmt <- Seq("parquet", "orc")) {
@@ -977,7 +1065,7 @@ class ObjectStoreQueryReadSpec extends AnyFunSuite with BeforeAndAfterAll {
             assert(narrowReads(ok) == 0 && !wideSkipped(ok) && ok.dataReads == 1, fmt + ": no extra read when the wide read answers")
 
             var attempts = 0
-            val failing = statsWithWide(() => { attempts += 1; throw new IllegalStateException("simulated wide-read failure") })
+            val failing = wideFails(() => attempts += 1)
             val r1 = readWide(out, fmt, cfg, failing)
             assert(attempts == 1, fmt + ": the wide read ran once")
             assert(narrowReads(failing) == 1, fmt + ": then the narrow read")
@@ -991,28 +1079,79 @@ class ObjectStoreQueryReadSpec extends AnyFunSuite with BeforeAndAfterAll {
         }
     }
 
-    test("a wide read that passes its share of the time is cancelled and the narrow read answers; the query's own cancel still stops both") {
+    test(
+        "a remembered wide-read failure sends a later read straight to narrow only at a limit >= the one it failed at; a failure at a smaller limit lowers it"
+    ) {
         val fmt = "parquet"
-        // 1. Share of the time: deadline 4 s out, so the wide read gets <= 2 s.
-        //    It runs a Spark job that never ends unless its job is cancelled.
-        val (_, out, cfg) = wideLocation(fmt, "wide-slow")
-        val slow = statsWithWide(() => { spark.sparkContext.parallelize(Seq(1), 1).map(ObjectStoreQueryReadSpecSlowTask.block).collect(); () })
-        val t0 = System.nanoTime()
-        val r = readWithDeadline(out, fmt, cfg, slow, 0, new java.util.concurrent.atomic.AtomicBoolean(false), System.nanoTime() + 4000L * 1000000L)
-        val tookMs = (System.nanoTime() - t0) / 1000000L
-        assert(tookMs < 15000, "the wide read was not cancelled at its share of the time: took " + tookMs + " ms")
-        assert(narrowReads(slow) == 1, "the narrow read answered")
-        assert(rowsBy(r, "id").keySet == Set(1, 2), r.rows)
-        // A wide read that ran out is remembered too.
+        val (_, out, cfg) = wideLocation(fmt, "wide-limits")
         var attempts = 0
-        val next = statsWithWide(() => { attempts += 1; () })
-        readWide(out, fmt, cfg, next)
-        assert(attempts == 0 && wideSkipped(next), "a timed-out wide read is remembered")
+        readWide(out, fmt, cfg, wideFails(() => attempts += 1), limit = 50)
+        assert(attempts == 1)
+        val at100 = statsWithWide(() => attempts += 1)
+        readWide(out, fmt, cfg, at100, limit = 100)
+        assert(attempts == 1 && wideSkipped(at100), "limit 100 >= 50: straight to narrow")
+        val atMax = statsWithWide(() => attempts += 1)
+        readWide(out, fmt, cfg, atMax, limit = Int.MaxValue)
+        assert(attempts == 1 && wideSkipped(atMax), "the largest limit: straight to narrow")
+        val at50 = statsWithWide(() => attempts += 1)
+        readWide(out, fmt, cfg, at50, limit = 50)
+        assert(attempts == 1 && wideSkipped(at50), "the same limit: straight to narrow")
 
-        // 2. The query's own cancel (as `query` does on its timeout: the
-        //    `cancelled` flag and cancelJobGroup) stops the wide read and no
-        //    narrow read follows. The read's deadline is far off.
-        val (_, out2, cfg2) = wideLocation(fmt, "wide-query-cancel")
+        // A smaller limit tries the wide read as on v1.63.0; it fails there too.
+        val at10 = wideFails(() => attempts += 1)
+        val r10 = readWide(out, fmt, cfg, at10, limit = 10)
+        assert(attempts == 2 && !wideSkipped(at10) && narrowReads(at10) == 1, "limit 10 < 50: the wide read is tried, attempts " + attempts)
+        assert(rowsBy(r10, "id").keySet == Set(1, 2), r10.rows)
+        // The remembered limit is now 10.
+        val at20 = statsWithWide(() => attempts += 1)
+        readWide(out, fmt, cfg, at20, limit = 20)
+        assert(attempts == 2 && wideSkipped(at20), "limit 20 >= the lowered 10: straight to narrow")
+        val at5 = statsWithWide(() => attempts += 1)
+        val r5 = readWide(out, fmt, cfg, at5, limit = 5)
+        assert(attempts == 3 && !wideSkipped(at5) && narrowReads(at5) == 0, "limit 5 < 10: the wide read is tried and answers")
+        assert(r5.columns.asScala.toList == List("id", "region", "amount", "extra"), r5.columns)
+    }
+
+    test("a remembered wide-read failure expires after 10 minutes") {
+        val fmt = "parquet"
+        val (_, out, cfg) = wideLocation(fmt, "wide-expiry")
+        val ttl = utilMember("WideReadMemoTtlMs", 0).invoke(ObjectStoreQueryUtil).asInstanceOf[Long]
+        assert(ttl == 10L * 60L * 1000L, "10 minutes, got " + ttl)
+        @volatile var now = 1000000000000L
+        withMemoClock(() => now) {
+            var attempts = 0
+            readWide(out, fmt, cfg, wideFails(() => attempts += 1))
+            assert(attempts == 1)
+            now += ttl - 1000L
+            val before = statsWithWide(() => attempts += 1)
+            readWide(out, fmt, cfg, before)
+            assert(attempts == 1 && wideSkipped(before), "still remembered just before 10 minutes")
+            now += 2000L
+            val after = statsWithWide(() => attempts += 1)
+            val r = readWide(out, fmt, cfg, after)
+            assert(attempts == 2 && !wideSkipped(after), "expired: the wide read is tried again")
+            assert(r.columns.asScala.toList == List("id", "region", "amount", "extra"), r.columns)
+        }
+    }
+
+    test("a wide read that fails because a file is not of the format is not remembered") {
+        val fmt = "parquet"
+        val (_, out, cfg) = wideLocation(fmt, "wide-not-of-format")
+        var attempts = 0
+        val notData = statsWithWide(() => {
+            attempts += 1; throw new RuntimeException("file:/tmp/x/zzz.txt is not a Parquet file. Expected magic number at tail")
+        })
+        scala.util.Try(readWide(out, fmt, cfg, notData))
+        assert(attempts == 1)
+        val next = statsWithWide(() => attempts += 1)
+        readWide(out, fmt, cfg, next)
+        assert(attempts == 2 && !wideSkipped(next), "not remembered: the wide read is tried again")
+    }
+
+    test("the query's own cancel stops the wide read, no narrow read follows, and the cancelled wide read is not remembered") {
+        val fmt = "parquet"
+        val (_, out, cfg) = wideLocation(fmt, "wide-query-cancel")
+        // As `query` does on its timeout: the `cancelled` flag and cancelJobGroup.
         val group = "objectstore-query-spec-" + java.util.UUID.randomUUID()
         val cancelled = new java.util.concurrent.atomic.AtomicBoolean(false)
         val stuck = statsWithWide(() => { spark.sparkContext.parallelize(Seq(1), 1).map(ObjectStoreQueryReadSpecSlowTask.block).collect(); () })
@@ -1025,40 +1164,48 @@ class ObjectStoreQueryReadSpec extends AnyFunSuite with BeforeAndAfterAll {
         val t1 = System.nanoTime()
         try {
             canceller.start()
-            intercept[Throwable](readWithDeadline(out2, fmt, cfg2, stuck, 0, cancelled, System.nanoTime() + 120000L * 1000000L))
+            intercept[Throwable](readWide(out, fmt, cfg, stuck, cancelled = cancelled))
         } finally {
             spark.sparkContext.clearJobGroup()
             canceller.join()
         }
-        val took2 = (System.nanoTime() - t1) / 1000000L
-        assert(took2 < 15000, "the query's cancel did not stop the wide read: took " + took2 + " ms")
+        val took = (System.nanoTime() - t1) / 1000000L
+        assert(took < 15000, "the query's cancel did not stop the wide read: took " + took + " ms")
         assert(narrowReads(stuck) == 0, "no narrow read after the query was cancelled")
+        var attempts = 0
+        val next = statsWithWide(() => attempts += 1)
+        readWide(out, fmt, cfg, next)
+        assert(attempts == 1 && !wideSkipped(next), "a cancelled wide read is not remembered")
     }
 
     test("a location whose files changed (count or newest time) tries the wide read again") {
         for (fmt <- Seq("parquet", "orc")) {
             val (_, out, cfg) = wideLocation(fmt, "wide-changed")
             var attempts = 0
-            def failing = statsWithWide(() => { attempts += 1; throw new IllegalStateException("simulated wide-read failure") })
+            def failing = wideFails(() => attempts += 1)
             readWide(out, fmt, cfg, failing)
             assert(attempts == 1, fmt)
             readWide(out, fmt, cfg, failing)
             assert(attempts == 1, fmt + ": unchanged location: remembered")
 
+            // A changed stored schema.
+            readWide(out, fmt, config(fmt, f1 ++ List(SchemaField("extra", "string"), SchemaField("extra2", "string"))), failing)
+            assert(attempts == 2, fmt + ": a changed stored schema: the wide read is tried again")
+
             // One more data file: the count changed.
             load(out, fmt, f1, Nil, "3,east,3.5")
             val r = readWide(out, fmt, cfg, failing)
-            assert(attempts == 2, fmt + ": a new file: the wide read is tried again")
+            assert(attempts == 3, fmt + ": a new file: the wide read is tried again")
             assert(rowsBy(r, "id").keySet == Set(1, 2, 3), fmt + ": " + r.rows)
             readWide(out, fmt, cfg, failing)
-            assert(attempts == 2, fmt + ": remembered again")
+            assert(attempts == 3, fmt + ": remembered again")
 
             // Same files, one rewritten later: the newest time changed.
             val f = dataFiles(out).head
             Files.setLastModifiedTime(f, java.nio.file.attribute.FileTime.fromMillis(Files.getLastModifiedTime(f).toMillis + 120000))
             val passing = statsWithWide(() => { attempts += 1; () })
             val r2 = readWide(out, fmt, cfg, passing)
-            assert(attempts == 3, fmt + ": a newer file: the wide read is tried again")
+            assert(attempts == 4, fmt + ": a newer file: the wide read is tried again")
             assert(!wideSkipped(passing) && narrowReads(passing) == 0, fmt)
             assert(r2.columns.asScala.toList == List("id", "region", "amount", "extra"), fmt + ": " + r2.columns)
         }
