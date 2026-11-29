@@ -54,6 +54,8 @@ object PolicyRoutes {
             case None =>
                 CapabilityRoutes.lookup(method, path) match {
                     case RouteCheck.Require(resource, action) => Some(resource + ":" + action)
+                    // The primary alternative: the policy names one action per route.
+                    case any: RouteCheck.RequireAny => Some(any.primary._1 + ":" + any.primary._2)
                     case _ => None
                 }
         }

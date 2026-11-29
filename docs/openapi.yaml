@@ -4804,7 +4804,7 @@ paths:
     post:
       tags: [Configuration]
       summary: Upload a configuration file
-      description: Upload a JSON Schema for pipeline dataQuality schema validation to storage. The uploaded file can then be referenced by pipeline configurations.
+      description: "Upload a validation schema (JSON Schema or XSD) for pipeline dataQuality schema validation to storage. The uploaded file can then be referenced by pipeline configurations. Needs `pipeline:update` or `config:write` for `validation-schema`, and `config:write` for `javascript`. A caller without `config:write` may not replace a validation schema that a pipeline it may not update names (409). `type` may be sent as a form field or a query parameter, once."
       requestBody:
         required: true
         content:
@@ -4829,9 +4829,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/ConfigUploadResponse'
         '400':
-          description: '`type` is not `validation-schema` or `javascript`, or the file name is missing, has no usable segment, or contains characters outside letters, digits, `.`, `_`, `-`. Body: `{"error": ...}`'
+          description: '`type` is not `validation-schema` or `javascript` (or is given more than once), or the file name is missing, has no usable segment, or contains characters outside letters, digits, `.`, `_`, `-`. Body: `{"error": ...}`'
+        '403':
+          description: 'The caller holds neither `pipeline:update` nor `config:write`, or uploads a `javascript` file without `config:write`. Capability-denied body (`errorKind: capability_denied`, `required: config:write`, `message`).'
+        '409':
+          description: "Replacing a validation schema that a pipeline the caller may not update names (callers without `config:write` only). Body: `{\"error\": \"A validation schema named '<filename>' is already in use. Choose another schema name.\"}`; names no pipeline. Nothing is stored."
         '500':
-          description: 'Storage failure. Body: `{"error": ...}`'
+          description: 'Storage failure, or the stored pipelines could not be read. Body: `{"error": ...}`; nothing is stored.'
 
   # ── Health Check ───────────────────────────────────────────
 

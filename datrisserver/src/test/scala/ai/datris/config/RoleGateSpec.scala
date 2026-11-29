@@ -187,4 +187,30 @@ class RoleGateSpec extends AnyFunSuite {
             assert(RoleEnforcementInterceptor.unauthenticated(Some(rk), None).isEmpty, rk.label)
         }
     }
+
+    // plans/stories/editor-schema-file-upload.md: a RequireAny route (POST
+    // /config/upload: config:write or pipeline:update) satisfies a role gate
+    // for a key holding any one alternative through a capability that is not
+    // a scoped wildcard, as the capability gate grants it.
+    test("a RequireAny route: any one alternative held, not as a scoped wildcard, satisfies a role gate") {
+        val upload = "/api/v1/config/upload"
+        assert(ai.datris.auth.CapabilityRoutes.lookup("POST", upload).isInstanceOf[ai.datris.auth.RouteCheck.RequireAny])
+        Seq(
+            key("config:write"),
+            key("pipeline:update"),
+            key("pipeline:read", "pipeline:update:catalog=Sales"),
+            key("pipeline:update:owner=self"),
+            stored("sales_pipe", "pipeline:*:catalog=Sales"),
+            full
+        )
+            .foreach(rk => assert(gate(rk, "POST", upload), rk.capabilities.map(_.raw)))
+        Seq(
+            key("pipeline:read"),
+            key("config:read"),
+            key("pipeline:read", "pipeline:create", "metadata:read"),
+            key("*:*:catalog=Sales"),
+            key("*:update:owner=self"),
+            key("*:write:owner=self")
+        ).foreach(rk => assert(!gate(rk, "POST", upload), rk.capabilities.map(_.raw)))
+    }
 }

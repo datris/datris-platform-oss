@@ -861,7 +861,7 @@ export class McpComponent implements OnInit {
     // --- Configuration ---
     {
       name: 'upload_config',
-      description: 'Upload a JSON Schema or JavaScript config file to the platform. Send content as base64.',
+      description: 'Upload a validation schema (JSON Schema or XSD) or a JavaScript config file. Send content as base64. A validation schema needs pipeline:update or config:write; a JavaScript file needs config:write.',
       category: 'Configuration',
       parameters: [
         { name: 'content', type: 'string', description: 'Base64-encoded file content', required: true, inputType: 'textarea' },

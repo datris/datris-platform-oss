@@ -580,6 +580,7 @@ object QueryAPIController {
                 case (Some(m), Some(p)) =>
                     ai.datris.auth.CapabilityRoutes.lookup(m, p) match {
                         case ai.datris.auth.RouteCheck.Require(r, a) => r + ":" + a
+                        case any: ai.datris.auth.RouteCheck.RequireAny => any.primary._1 + ":" + any.primary._2
                         case _ => "query"
                     }
                 case _ => "query"

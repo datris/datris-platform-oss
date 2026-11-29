@@ -2991,13 +2991,13 @@ def _base_tools():
         # --- Configuration Tools ---
         Tool(
             name="upload_config",
-            description="Upload a configuration file to the Datris platform. Supports 'validation-schema' (JSON Schema files used in pipeline dataQuality schema validation). Send the file content as base64.",
+            description="Upload a validation schema file (JSON Schema or XSD) that a pipeline names in dataQuality.validationSchema. Send the file content as base64. Needs pipeline:update or config:write. Replacing a schema file that is already named by a pipeline you may not update is refused (409, the pipeline is not named): choose another file name. The response's filename is the name to put on the pipeline.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "content": {"type": "string", "description": "Base64-encoded file content"},
-                    "filename": {"type": "string", "description": "Filename (e.g., schema.json, transform.js)"},
-                    "type": {"type": "string", "enum": ["validation-schema"], "description": "Config file type: 'validation-schema' for JSON Schema"},
+                    "filename": {"type": "string", "description": "Filename (letters, digits, . _ -; e.g. schema.json or schema.xsd). A path is reduced to its last segment."},
+                    "type": {"type": "string", "enum": ["validation-schema"], "description": "Config file type: 'validation-schema' for a JSON Schema or XSD file"},
                 },
                 "required": ["content", "filename", "type"]
             }

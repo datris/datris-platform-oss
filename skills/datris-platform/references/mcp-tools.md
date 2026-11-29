@@ -64,7 +64,7 @@ Grouped by purpose. Tool names are exact. Every tool that changes state accepts 
 | `create_tap_secret`, `delete_tap_secret` | Tap-owned secrets (tagged `_type=tap`). Create fails on collision unless `overwrite=true`. AI-provider names are reserved. |
 | `list_platform_secrets`, `get_platform_secret_fields` | Human-owned destination and infrastructure credentials. Read-only to agents. Use them to verify a `credentialsSecret` has the keys a destination needs. |
 | `update_secret` | AI provider keys only (anthropic, openai, azure, grok, ollama, embedding). |
-| `upload_config` | Upload a JSON Schema config file for schema validation. |
+| `upload_config` | Upload a validation schema file (JSON Schema or XSD) for schema validation; put the returned `filename` in `dataQuality.validationSchema`. Needs `pipeline:update` or `config:write`. Replacing a file that a pipeline the key may not update already names is refused (409, no pipeline named): pick another file name. |
 
 ## Reading data
 

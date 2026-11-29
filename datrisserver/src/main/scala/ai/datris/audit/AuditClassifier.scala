@@ -104,7 +104,12 @@ object AuditClassifier {
         if (m == "HEAD" || m == "OPTIONS") return None
         if (isNeverAudited(m, path)) return None
 
-        CapabilityRoutes.lookup(m, path) match {
+        val check = CapabilityRoutes.lookup(m, path) match {
+            // Classified by its primary alternative, the capability a refusal names.
+            case any: RouteCheck.RequireAny => RouteCheck.Require(any.primary._1, any.primary._2)
+            case other => other
+        }
+        check match {
             case RouteCheck.Require(resource, action) =>
                 if (isRead(resource, action) && !logReads && resource != "secret") None
                 else {

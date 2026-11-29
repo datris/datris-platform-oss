@@ -64,6 +64,11 @@ export class PipelineCreateComponent implements OnInit {
   editName = '';
   step = 1;
   error = '';
+  /** The message of the last refused validation-schema upload, so a later
+   *  successful upload clears it (and only it). */
+  private schemaUploadError = '';
+  /** A validation-schema upload is in flight (the Uploaded hint is hidden). */
+  schemaUploading = false;
   creating = false;
   generatingSchema = false;
   /** True when the last Generate Schema / sample analysis result says the
@@ -1295,14 +1300,21 @@ export class PipelineCreateComponent implements OnInit {
     const input = event.target as HTMLInputElement;
     if (input.files && input.files.length > 0) {
       const file = input.files[0];
-      this.dqValidationSchema = file.name;
-      // Upload to MinIO
+      // The schema name stays what it was until the server has stored the
+      // file, so the wizard never saves a pipeline naming a refused file.
+      this.schemaUploading = true;
       this.pipelineService.uploadConfigFile(file, 'validation-schema').subscribe({
         next: (resp) => {
-          this.dqValidationSchema = resp.filename;
+          this.schemaUploading = false;
+          this.dqValidationSchema = resp?.filename || file.name;
+          if (this.schemaUploadError && this.error === this.schemaUploadError) this.error = '';
+          this.schemaUploadError = '';
         },
         error: (err) => {
-          this.error = 'Failed to upload validation schema: ' + httpErrorText(err);
+          this.schemaUploading = false;
+          this.schemaUploadError = 'Failed to upload validation schema: ' + httpErrorExplanation(err, 'the server did not store the file');
+          this.error = this.schemaUploadError;
+          try { input.value = ''; } catch { /* not a file input */ }
         }
       });
     }

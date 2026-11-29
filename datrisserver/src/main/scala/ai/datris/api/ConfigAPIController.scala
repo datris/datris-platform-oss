@@ -8,9 +8,10 @@ Copyright (C) 2026 Datris (https://datris.ai)
 import com.google.common.base.Throwables
 import com.google.gson.{Gson, JsonElement, JsonObject, JsonParseException, JsonParser}
 import ai.datris.audit.AuditLog
-import ai.datris.auth.{CallerVisibility, CapabilityCheck}
+import ai.datris.auth.{CallerVisibility, CapabilityCheck, RequestPaths}
+import ai.datris.config.CapabilityInterceptor
 import ai.datris.model.{DatrisEnvironment, PipelineConfig, ResolvedKey, ValidationException}
-import ai.datris.util.{AISchemaUtil, APIKeyValidator, AiSampleValues, CatalogOps, ObjectStoreUtil, PipelineConfigIO}
+import ai.datris.util.{AISchemaUtil, APIKeyValidator, AiSampleValues, CatalogOps, LogSafe, ObjectStoreUtil, PipelineConfigIO}
 import jakarta.servlet.http.HttpServletRequest
 import org.slf4j.{Logger, LoggerFactory}
 import org.springframework.http.{HttpStatus, MediaType, ResponseEntity}
@@ -193,6 +194,110 @@ object ConfigAPIController {
                 (!k.restrictedSession && k.grants("pipeline", "update") && !CallerVisibility.keyScopeApplies(k, "pipeline", "read")))
     }
 
+    /** What POST /config/upload reads and writes, so the handler can be
+      * exercised without the object store or the config DB. */
+    trait UploadConfigDeps {
+
+        /** Every stored pipeline config. Throws when they cannot be read. */
+        def pipelines(): Seq[PipelineConfig]
+
+        def write(bucket: String, key: String, bytes: Array[Byte]): Unit
+    }
+
+    /** The live dependencies: config DB, object store. */
+    object LiveUploadConfigDeps extends UploadConfigDeps {
+        override def pipelines(): Seq[PipelineConfig] = PipelineConfigIO.readAll(DatrisEnvironment.current.pipelineTableName)
+        override def write(bucket: String, key: String, bytes: Array[Byte]): Unit =
+            ObjectStoreUtil.writeBucketObjectFromStream(bucket, key, new ByteArrayInputStream(bytes), bytes.length.toLong)
+    }
+
+    /** The `type` of a POST /config/upload, from every value the request
+      * carries for it (query parameter and multipart form field alike): the
+      * value when there is exactly one, otherwise the values joined with ","
+      * (as Spring binds a repeated parameter to a String), which no valid
+      * type equals, so a repeated or conflicting `type` fails the type check.
+      * Null when absent. Never trimmed or case-folded: the value checked is
+      * the value the storage key is built from. */
+    private[api] def uploadTypeFrom(values: Array[String]): String =
+        if (values == null || values.isEmpty) null
+        else if (values.length == 1) values(0)
+        else values.mkString(",")
+
+    /** Whether the caller holds `config:write` as the route gate decides it
+      * (scope-agnostic, [[ResolvedKey.matchesResourceAction]]): the
+      * requirement POST /config/upload had for every type on v1.63.0. No
+      * identity (keys off): yes. */
+    private[api] def holdsConfigWrite(request: HttpServletRequest): Boolean =
+        CapabilityCheck.resolvedKey(request) match {
+            case None => true
+            case Some(rk) => rk.matchesResourceAction("config", "write")
+        }
+
+    private def javascriptRefusalMessage(label: String): String =
+        "'" + label + "' does not hold capability 'config:write'. Uploading a javascript file needs config:write; " +
+            "pipeline:update is enough only for a validation-schema file."
+
+    /** POST /config/upload after the key check: the type and file-name
+      * checks (400, text unchanged), then the capability the type needs
+      * (403 naming `config:write` for `javascript` without it), then, for a
+      * `validation-schema` upload by a caller without `config:write`, the
+      * in-use rule of generate-schema ([[pipelineReadNeeded]],
+      * [[pipelinesUsing]], [[mayUpdatePipeline]], [[schemaOverwriteRefusal]]:
+      * 409, or 500 with nothing written when the stored pipelines cannot be
+      * read), then the write. A caller holding `config:write` is exempt from
+      * the in-use rule (it could replace any schema file before). The type
+      * checked is the type the storage key is built from. */
+    def uploadConfigWith(
+        request: HttpServletRequest,
+        fileType: String,
+        originalFilename: String,
+        bytes: Array[Byte],
+        deps: UploadConfigDeps
+    ): ResponseEntity[String] = {
+        try {
+            requireUploadType(fileType)
+            val filename = sanitizeKeySegment(originalFilename)
+            val bucket = DatrisEnvironment.current.environment + "-config"
+            val key = fileType + "/" + filename
+            val configWriter = holdsConfigWrite(request)
+
+            if (fileType != "validation-schema" && !configWriter) {
+                val label = CapabilityCheck.resolvedKey(request).map(_.label).getOrElse("anonymous")
+                val message = javascriptRefusalMessage(label)
+                companionLogger.info("Config upload refused: type " + fileType + " needs config:write (key '" + label + "')")
+                if (request != null) request.setAttribute(AuditLog.ErrorMessageAttr, message)
+                val method = Option(RequestPaths.method(request)).getOrElse("POST")
+                val path = Option(RequestPaths.path(request)).getOrElse("/api/v1/config/upload")
+                return ResponseEntity
+                    .status(HttpStatus.FORBIDDEN)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body[String](CapabilityInterceptor.deniedBody(label, "config", "write", method, path, Some(message)))
+            }
+
+            val inUse =
+                if (fileType != "validation-schema" || configWriter || !pipelineReadNeeded(CapabilityCheck.resolvedKey(request))) None
+                else schemaOverwriteRefusal(filename, pipelinesUsing(filename, bucket, deps.pipelines()), mayUpdatePipeline(request))
+            inUse match {
+                case Some(refusal) =>
+                    companionLogger.info("Config upload refused: " + filename + " is used by a pipeline the caller may not update")
+                    if (request != null) request.setAttribute(AuditLog.ErrorMessageAttr, inUseMessage(filename))
+                    refusal
+                case None =>
+                    deps.write(bucket, key, bytes)
+                    companionLogger.info("Config file uploaded: s3://" + bucket + "/" + key)
+                    val gson = new Gson
+                    val response = new java.util.LinkedHashMap[String, Any]()
+                    response.put("filename", filename)
+                    response.put("path", "s3://" + bucket + "/" + key)
+                    new ResponseEntity[String](gson.toJson(response), HttpStatus.OK)
+            }
+        } catch {
+            case e: Exception =>
+                companionLogger.error("Error: " + Throwables.getStackTraceAsString(e))
+                ApiErrors.internal(e)
+        }
+    }
+
     /** POST /config/generate-schema after the key check: the request checks
       * of [[parseGenerateSchema]] (400), then the in-use rule (409), then the
       * model call and the write. The stored pipelines are read only when
@@ -250,36 +355,35 @@ class ConfigAPIController {
 
     @PostMapping(path = Array("/config/upload"), produces = Array(MediaType.APPLICATION_JSON_VALUE))
     def uploadConfigFile(
+        request: HttpServletRequest,
         @RequestHeader(name = "x-api-key", required = false) apiKey: String,
         @RequestParam("type") fileType: String,
         @RequestPart("file") file: MultipartFile
     ): ResponseEntity[String] = {
-        try {
-            logger.info("API endpoint POST /config/upload called, type: " + fileType + ", filename: " + file.getOriginalFilename)
-            APIKeyValidator.validate(apiKey)
-
-            ConfigAPIController.requireUploadType(fileType)
-
-            val filename = ConfigAPIController.sanitizeKeySegment(file.getOriginalFilename)
-
-            val bucket = DatrisEnvironment.current.environment + "-config"
-            val key = fileType + "/" + filename
-
-            val bytes = file.getBytes
-            ObjectStoreUtil.writeBucketObjectFromStream(bucket, key, new ByteArrayInputStream(bytes), bytes.length.toLong)
-
-            logger.info("Config file uploaded: s3://" + bucket + "/" + key)
-
-            val gson = new Gson
-            val response = new java.util.LinkedHashMap[String, Any]()
-            response.put("filename", filename)
-            response.put("path", "s3://" + bucket + "/" + key)
-            new ResponseEntity[String](gson.toJson(response), HttpStatus.OK)
-        } catch {
-            case e: Exception =>
-                logger.error("Error: " + Throwables.getStackTraceAsString(e))
-                ApiErrors.internal(e)
-        }
+        val bytes =
+            try {
+                logger.info(
+                    "API endpoint POST /config/upload called, type: " + LogSafe.text(fileType) + ", filename: " + LogSafe.text(file.getOriginalFilename)
+                )
+                APIKeyValidator.validate(apiKey)
+                file.getBytes
+            } catch {
+                case e: Exception =>
+                    logger.error("Error: " + Throwables.getStackTraceAsString(e))
+                    return ApiErrors.internal(e)
+            }
+        // `type` from the query parameter or the multipart form field (both
+        // are request parameters; the UI sends the first, the MCP server the
+        // second). `fileType` (Spring's binding) only makes the parameter
+        // required; the value used is read from every value the request
+        // carries, so a repeated or conflicting `type` is refused (400).
+        ConfigAPIController.uploadConfigWith(
+            request,
+            ConfigAPIController.uploadTypeFrom(request.getParameterValues("type")),
+            file.getOriginalFilename,
+            bytes,
+            ConfigAPIController.LiveUploadConfigDeps
+        )
     }
 
     @PostMapping(
