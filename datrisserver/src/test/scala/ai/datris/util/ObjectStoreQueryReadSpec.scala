@@ -974,6 +974,87 @@ class ObjectStoreQueryReadSpec extends AnyFunSuite with BeforeAndAfterAll {
         }
     }
 
+    /** The data files of one loader write of `rows` to a scratch location in `fmt`. */
+    private def writtenFiles(fmt: String, rows: String*): List[java.nio.file.Path] = {
+        val (_, tmp) = newDir(fmt + "-scratch")
+        load(tmp, fmt, f1, Nil, rows: _*)
+        dataFiles(tmp)
+    }
+
+    test("review round 2: the retry reads a data file of the pipeline's format whatever the letter case of its ending") {
+        val (root, out) = newDir("parquet-upper-ending")
+        load(out, "parquet", f1, Nil, "1,east,1.5", "2,west,2.5", "3,east,3.5")
+        val upper = writtenFiles("parquet", (101 to 108).map(i => i + ",north," + i + ".5"): _*)
+        upper.zipWithIndex.foreach { case (f, i) => Files.copy(f, dirOf(root).resolve("zDATA-" + i + ".PARQUET")) }
+        writeStray(root, "README.md")
+        val stats = new ObjectStoreQueryUtil.ReadStats()
+        val r = readWith(out, "parquet", config("parquet", f1), stats)
+        assert(retried(stats))
+        assert(rowsBy(r, "id").keySet == (Set(1, 2, 3) ++ (101 to 108).toSet), "all 8 + 3 rows: " + r.rows)
+        assert(skippedFiles(r) == Integer.valueOf(1), "only README.md is left out, got " + skippedFiles(r))
+    }
+
+    test("review round 2: files of the other format are left out by the retry and counted") {
+        val (root, out) = newDir("orc-stale-parquet")
+        load(out, "orc", f1, Nil, "1,east,1.5", "2,west,2.5", "3,east,3.5")
+        Files.copy(writtenFiles("parquet", "9,north,9.5").head, dirOf(root).resolve("stale.parquet"))
+        writeStray(root, "README.md")
+        // Which unreadable file the read meets first depends on the listing
+        // and on Spark's split order: if it names README.md the retry runs
+        // and leaves out both files; if it names stale.parquet (a data
+        // ending) that error is the answer, with no retry (ruling B1).
+        val stats = new ObjectStoreQueryUtil.ReadStats()
+        scala.util.Try(readWith(out, "orc", config("orc", f1), stats)) match {
+            case scala.util.Success(r) =>
+                assert(retried(stats))
+                assert(rowsBy(r, "id").keySet == Set(1, 2, 3), r.rows)
+                assert(skippedFiles(r) == Integer.valueOf(2), "stale.parquet and README.md, got " + skippedFiles(r))
+            case scala.util.Failure(e) =>
+                assert(!retried(stats), "a failure after the retry: " + causeText(e))
+                assert(causeText(e).contains("stale.parquet"), causeText(e))
+        }
+        // Deterministic: a Parquet read infers its schema from the first file
+        // in path order, README.md, so the retry runs; it leaves out
+        // README.md and the ORC file.
+        val (root2, out2) = newDir("parquet-stale-orc")
+        load(out2, "parquet", f1, Nil, "1,east,1.5", "2,west,2.5", "3,east,3.5")
+        Files.copy(writtenFiles("orc", "9,north,9.5").head, dirOf(root2).resolve("zz-stale.orc"))
+        writeStray(root2, "README.md")
+        val s2 = new ObjectStoreQueryUtil.ReadStats()
+        val r2 = readWith(out2, "parquet", config("parquet", f1), s2)
+        assert(retried(s2))
+        assert(rowsBy(r2, "id").keySet == Set(1, 2, 3), r2.rows)
+        assert(skippedFiles(r2) == Integer.valueOf(2), "zz-stale.orc and README.md, got " + skippedFiles(r2))
+    }
+
+    test("review round 2: skippedFiles counts only what Spark's read would have listed: a non-partition subfolder is not counted, partition subfolders are") {
+        for (fmt <- Seq("parquet", "orc")) {
+            val (root, out) = newDir(fmt + "-nested")
+            load(out, fmt, f1, Nil, "1,east,1.5", "2,west,2.5")
+            writeStray(root, "README.md")
+            val archive = Files.createDirectories(dirOf(root).resolve("archive"))
+            Files.write(archive.resolve("old1.csv"), "1,a\n".getBytes(StandardCharsets.UTF_8))
+            Files.write(archive.resolve("old2.csv"), "2,b\n".getBytes(StandardCharsets.UTF_8))
+            Files.copy(writtenFiles(fmt, "7,south,7.5").head, archive.resolve("nested." + fmt))
+            val stats = new ObjectStoreQueryUtil.ReadStats()
+            val (r, warns) = withWarns(readWith(out, fmt, config(fmt, f1), stats))
+            assert(retried(stats), fmt)
+            assert(rowsBy(r, "id").keySet == Set(1, 2), fmt + ": " + r.rows)
+            assert(skippedFiles(r) == Integer.valueOf(1), fmt + ": only README.md; archive/ is read by neither read, got " + skippedFiles(r))
+            assert(warns.exists(w => w.contains(root.getFileName.toString) && saysCount(w, 1)), fmt + ": " + warns)
+
+            val (proot, pout) = newDir(fmt + "-nested-partitioned")
+            load(pout, fmt, f1, Seq("region"), "1,east,1.5", "2,west,2.5")
+            writeStray(proot, "README.md")
+            Files.write(dirOf(proot).resolve("region=east").resolve("notes.txt"), ("notes " * 100).getBytes(StandardCharsets.UTF_8))
+            val ps = new ObjectStoreQueryUtil.ReadStats()
+            val pr = readWith(pout, fmt, config(fmt, f1), ps)
+            assert(retried(ps), fmt + " partitioned")
+            assert(rowsBy(pr, "id").keySet == Set(1, 2), fmt + " partitioned: " + pr.rows)
+            assert(skippedFiles(pr) == Integer.valueOf(2), fmt + " partitioned: README.md and region=east/notes.txt, got " + skippedFiles(pr))
+        }
+    }
+
     test("no retry when the file the failure names has a data-format ending (either format, any letter case): the first error is answered") {
         // A Parquet location holding only ORC data files.
         val (_, orcOnly) = newDir("parquet-holding-orc")

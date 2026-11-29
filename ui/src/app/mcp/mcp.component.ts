@@ -702,7 +702,7 @@ export class McpComponent implements OnInit {
     },
     {
       name: 'query_objectstore',
-      description: 'Read rows from a pipeline\'s objectStore destination (Parquet files, ORC files, or an Iceberg table in MinIO or AWS S3). Pass the pipeline name; the server resolves the bucket, prefix, format, and credentials from the pipeline config. Returns up to `limit` rows as JSON, plus snapshotId (a decimal string) and snapshotTimestamp for Iceberg tables. Use when list_pipelines shows objectStore as the destination — query_postgres / query_mongodb / search_* will not work against objectStore data.',
+      description: 'Read rows from a pipeline\'s objectStore destination (Parquet files, ORC files, or an Iceberg table in MinIO or AWS S3). Pass the pipeline name; the server resolves the bucket, prefix, format, and credentials from the pipeline config. Returns up to `limit` rows as JSON, plus snapshotId (a decimal string) and snapshotTimestamp for Iceberg tables. When the response has skippedFiles (a number), files at the location that are not of the pipeline\'s format were left out, so the rows do not cover every file there. Use when list_pipelines shows objectStore as the destination — query_postgres / query_mongodb / search_* will not work against objectStore data.',
       category: 'Database Query',
       parameters: [
         { name: 'pipeline', type: 'string', description: 'Pipeline name (from list_pipelines)', required: true, inputType: 'text' },

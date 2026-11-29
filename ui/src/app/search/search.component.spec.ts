@@ -101,6 +101,39 @@ describe('SearchComponent — object-store snapshot id', () => {
     expect(text).not.toContain('null');
   });
 
+  it('says how many files were not read when the response has skippedFiles, singular for 1', () => {
+    searchService.queryObjectstore.and.returnValue(of({
+      pipeline: 'orders', path: 's3a://bucket/orders/daily', format: 'parquet',
+      columns: ['id'], results: [{ id: 1 }, { id: 2 }], count: 2,
+      snapshotId: null, snapshotTimestamp: null, skippedFiles: 3
+    }));
+    component.execute();
+    fixture.detectChanges();
+    expect(headerText()).toContain('2 results');
+    expect(headerText()).toContain('3 files at this location were not read');
+
+    searchService.queryObjectstore.and.returnValue(of({
+      pipeline: 'orders', path: 's3a://bucket/orders/daily', format: 'parquet',
+      columns: ['id'], results: [{ id: 1 }], count: 1,
+      snapshotId: null, snapshotTimestamp: null, skippedFiles: 1
+    }));
+    component.execute();
+    fixture.detectChanges();
+    expect(headerText()).toContain('1 file at this location was not read');
+  });
+
+  it('shows no skipped-files notice when the response has no skippedFiles', () => {
+    searchService.queryObjectstore.and.returnValue(of({
+      pipeline: 'orders', path: 's3a://bucket/orders/daily', format: 'parquet',
+      columns: ['id'], results: [{ id: 1 }], count: 1,
+      snapshotId: null, snapshotTimestamp: null
+    }));
+    component.execute();
+    fixture.detectChanges();
+    expect(headerText()).not.toMatch(/not read/);
+    expect(el.querySelector('.results-skipped')).toBeNull();
+  });
+
   it('shows the server error message from a 400 {"error": ...} response', () => {
     searchService.queryObjectstore.and.returnValue(throwError(() => new HttpErrorResponse({
       status: 400, error: { error: 'x' }

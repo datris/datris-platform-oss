@@ -308,6 +308,12 @@ option {
   font-family: ui-monospace, monospace;
 }
 
+.results-skipped {
+  font-size: 13px;
+  color: var(--text-secondary);
+  margin-left: 6px;
+}
+
 /* Table */
 .table-container {
   overflow-x: auto;

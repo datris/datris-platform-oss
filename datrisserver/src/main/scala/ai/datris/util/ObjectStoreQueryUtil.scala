@@ -306,26 +306,21 @@ object ObjectStoreQueryUtil {
         n.endsWith(".parquet") || n.endsWith(".orc")
     }
 
-    /** A name Spark's file listing skips (`_SUCCESS`, `.crc`, `._COPYING_`);
-      * a `_name=value` partition directory is not hidden. */
-    private def hiddenName(name: String): Boolean =
-        (name.startsWith("_") && !name.contains("=")) || name.startsWith(".") || name.endsWith("._COPYING_")
+    /** The `pathGlobFilter` of the retry: names ending `.<format>` in any
+      * letter case (`*.[pP][aA][rR][qQ][uU][eE][tT]`), so a data file of the
+      * pipeline's own format is read whatever the case of its ending. */
+    private[util] def formatGlob(format: String): String =
+        "*." + format.map(c => if (c.isLetter) "[" + c.toLower + c.toUpper + "]" else c.toString).mkString
 
-    /** The files under `path` that Spark lists (no hidden name on the way)
-      * and that lack the `.<format>` ending `pathGlobFilter` keeps: what the
-      * retry leaves out. One recursive listing. */
+    /** The files the retry leaves out: of the files Spark's own listing of
+      * `path` gives its read (InMemoryFileIndex.allFiles: hidden names
+      * skipped; the root's own files, or the files of the partition
+      * directories; never other subdirectories), those [[formatGlob]] does
+      * not accept, the test Spark's `pathGlobFilter` applies. One listing. */
     private def leftOutByEnding(spark: SparkSession, path: String, format: String): Int = {
-        val root = new Path(path)
-        val fs = root.getFileSystem(spark.sessionState.newHadoopConf())
-        val rootPath = fs.makeQualified(root).toUri.getPath.stripSuffix("/")
-        val it = fs.listFiles(root, true)
-        var n = 0
-        while (it.hasNext) {
-            val f = it.next().getPath
-            val rel = f.toUri.getPath.stripPrefix(rootPath).split('/').filter(_.nonEmpty)
-            if (!rel.exists(hiddenName) && !f.getName.endsWith("." + format)) n += 1
-        }
-        n
+        val index = new org.apache.spark.sql.execution.datasources.InMemoryFileIndex(spark, Seq(new Path(path)), Map.empty[String, String], None)
+        val keep = new org.apache.hadoop.fs.GlobFilter(formatGlob(format))
+        index.allFiles().count(f => !keep.accept(f.getPath))
     }
 
     /** How long a remembered wide-read failure ([[WideReadMemo]]) holds. */
@@ -624,7 +619,7 @@ object ObjectStoreQueryUtil {
         val plain =
             try {
                 val reader = spark.read.format(format)
-                (if (onlyFormatFiles) reader.option("pathGlobFilter", "*." + format) else reader).load(path)
+                (if (onlyFormatFiles) reader.option("pathGlobFilter", formatGlob(format)) else reader).load(path)
             } catch {
                 // Read again with the format's file ending and nothing left:
                 // the caller answers the first read's error, not "no data".
@@ -810,18 +805,20 @@ object ObjectStoreQueryUtil {
                     case e: Exception
                         if !e.isInstanceOf[QueryCancelled] && !cancelled.get && notOfFormat(e) && !notOfFormatFiles(e).exists(hasDataEnding) =>
                         stats.retried = true
-                        val leftOut =
-                            try leftOutByEnding(spark, path, format)
+                        // The count is never guessed: if the listing fails, 1 (the
+                        // failure proves at least one file is left out), said so.
+                        val (leftOut, exact) =
+                            try ((leftOutByEnding(spark, path, format), true))
                             catch {
                                 case le: Exception =>
                                     logger.warn("ObjectStoreQuery: " + path + ": could not count the files without the ." + format + " ending: " +
                                         String.valueOf(le.getMessage).split("\n").head.take(200))
-                                    math.max(1, notOfFormatFiles(e).size)
+                                    (1, false)
                             }
                         logger.warn(
                             "ObjectStoreQuery: " + path + ": " + notOfFormatFile(e).map("the file " + _).getOrElse("a file") +
-                                " is not " + formatName(format) + " file; reading only the files ending ." + format + ", leaving out " + leftOut +
-                                (if (leftOut == 1) " file" else " files")
+                                " is not " + formatName(format) + " file; reading only the files ending ." + format + " (any letter case), leaving out " +
+                                (if (exact) "" else "at least ") + leftOut + (if (leftOut == 1) " file" else " files")
                         )
                         val r =
                             try files(onlyFormatFiles = true)
