@@ -79,8 +79,8 @@ class ConfigUploadPolicyAndLogOnlySpec extends AnyFunSuite with BeforeAndAfterEa
     /** A person's session identity (never policy-gated). */
     private val editorSession = ai.datris.util.APIKeyValidator.resolveFromSession(User("ed", "h", User.RoleEditor, null, null, null))
 
-    private def multipart(rk: ResolvedKey): (HttpServletRequest, mutable.Map[String, AnyRef]) = {
-        val (r, attrs) = ChatAuthorityFixtures.request("POST", Path)
+    private def multipart(rk: ResolvedKey, headers: Seq[(String, String)]): (HttpServletRequest, mutable.Map[String, AnyRef]) = {
+        val (r, attrs) = ChatAuthorityFixtures.request("POST", Path, headers: _*)
         when(r.getQueryString).thenReturn("type=validation-schema")
         when(r.getContentType).thenReturn("multipart/form-data; boundary=x")
         when(r.getContentLengthLong).thenReturn(512L)
@@ -91,8 +91,14 @@ class ConfigUploadPolicyAndLogOnlySpec extends AnyFunSuite with BeforeAndAfterEa
     private case class Out(status: Int, body: String, written: Seq[String], bytesRead: Int, attrs: mutable.Map[String, AnyRef])
 
     /** The gate, the policy, then the handler when both pass. */
-    private def upload(rk: ResolvedKey, fileType: String = "validation-schema", file: String = "orders.json", deps: FakeDeps = new FakeDeps()): Out = {
-        val (r, attrs) = multipart(rk)
+    private def upload(
+        rk: ResolvedKey,
+        fileType: String = "validation-schema",
+        file: String = "orders.json",
+        deps: FakeDeps = new FakeDeps(),
+        headers: Seq[(String, String)] = Nil
+    ): Out = {
+        val (r, attrs) = multipart(rk, headers)
         val resp = new Resp
         var reads = 0
         val passed = new CapabilityInterceptor().preHandle(r, resp.response, handler) && new PolicyInterceptor().preHandle(r, resp.response, handler)
@@ -224,5 +230,74 @@ class ConfigUploadPolicyAndLogOnlySpec extends AnyFunSuite with BeforeAndAfterEa
         assert(refused.status == 409)
         assert(md(refused).get("file").getAsString == "orders.json")
         assert(refused.attrs.get(AuditLog.ErrorMessageAttr).contains("A validation schema named 'orders.json' is already in use. Choose another schema name."))
+    }
+
+    // ------------------------------------------------------------ review round 2: on-behalf-of and inert scopes, through the interceptors
+
+    test("a chat acting for a person: not gated without an agent session; with one, judged by the capability that admits the person's bundle") {
+        val uiCarrier = ResolvedKey(None, "ui", Seq(Capability.FullAccess), isLegacyFullAccess = true)
+        val forEditor = TenantInterceptor.onBehalfOfIdentity(uiCarrier, User("ed", "h", User.RoleEditor, null, null, null))
+        val forAdmin = TenantInterceptor.onBehalfOfIdentity(uiCarrier, User("root", "h", User.RoleAdmin, null, null, null))
+        val agentSession = Seq(ai.datris.audit.AuditActor.HeaderAgentSession -> "mcp-session-1")
+
+        PolicyIO.currentOverride = AgentPolicy(actions = Map("pipeline:update" -> PolicyMode.Deny))
+        // No agent session: a person's chat is never gated.
+        val plain = upload(forEditor)
+        assert(plain.status == 200, plain.body)
+        assert(plain.written == Seq("validation-schema/orders.json"))
+        // An agent session: the editor's bundle holds pipeline:update, not config:write.
+        val ed = upload(forEditor, headers = agentSession)
+        assert(ed.status == 403, ed.body)
+        assert(json(ed.body).get("action").getAsString == "pipeline:update", ed.body)
+        assert(ed.written.isEmpty)
+        // The admin's identity holds config:write: the pipeline:update rule does not apply ...
+        val adm = upload(forAdmin, headers = agentSession)
+        assert(adm.status == 200, adm.body)
+        // ... a config:write rule does.
+        PolicyIO.currentOverride = AgentPolicy.Recommended
+        val admRec = upload(forAdmin, headers = agentSession)
+        assert(admRec.status == 403, admRec.body)
+        assert(json(admRec.body).get("action").getAsString == "config:write", admRec.body)
+        val edRec = upload(forEditor, headers = agentSession)
+        assert(edRec.status == 200, edRec.body)
+    }
+
+    test(
+        "an inert config:write: refused by default, so the key is judged (and held to the in-use rule) as pipeline:update; under the opt-out it is config:write"
+    ) {
+        val (kept, inert) =
+            ai.datris.auth.CapabilityScopes.partition(Capability.parseList(Seq("config:write:catalog=Sales", "pipeline:read", "pipeline:update")))
+        assert(inert.map(_.raw) == Seq("config:write:catalog=Sales"))
+        val rk = ResolvedKey(None, "inert-agent", kept, isLegacyFullAccess = false, inertCapabilities = inert)
+        val prop = ai.datris.auth.CapabilityScopes.InertScopesProperty
+        val before = sys.props.get(prop)
+        try {
+            sys.props.put(prop, "refuse")
+            PolicyIO.currentOverride = AgentPolicy(actions = Map("pipeline:update" -> PolicyMode.Deny))
+            val denied = upload(rk)
+            assert(denied.status == 403, denied.body)
+            assert(json(denied.body).get("action").getAsString == "pipeline:update", denied.body)
+            PolicyIO.currentOverride = AgentPolicy.Recommended
+            val ok = upload(rk)
+            assert(ok.status == 200, ok.body)
+            // Not a config:write holder: javascript is refused by the handler.
+            val js = upload(rk, fileType = "javascript", file = "t.js")
+            assert(js.status == 403, js.body)
+            assert(js.written.isEmpty)
+
+            sys.props.put(prop, "allow")
+            PolicyIO.currentOverride = AgentPolicy(actions = Map("pipeline:update" -> PolicyMode.Deny))
+            val allowed = upload(rk)
+            assert(allowed.status == 200, allowed.body)
+            PolicyIO.currentOverride = AgentPolicy.Recommended
+            val rec = upload(rk)
+            assert(rec.status == 403, rec.body)
+            assert(json(rec.body).get("action").getAsString == "config:write", rec.body)
+        } finally {
+            before match {
+                case Some(v) => sys.props.put(prop, v)
+                case None => sys.props.remove(prop)
+            }
+        }
     }
 }
