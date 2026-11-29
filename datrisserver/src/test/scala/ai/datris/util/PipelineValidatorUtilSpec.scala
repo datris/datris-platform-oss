@@ -1386,4 +1386,37 @@ class PipelineValidatorUtilSpec extends AnyFunSuite {
         )
         PipelineValidatorUtil.validate(cfg, () => null)
     }
+
+    // Story: iceberg-partition-spec-is-the-guard (Decision 4). The existing-
+    // pipeline partition rules are driven through validate's stored-config
+    // overload: the refusal text must name the direction of the change, and
+    // an empty partitionBy list is no partitioning.
+
+    private def partitionedConfig(partitionBy: String): PipelineConfig =
+        objectStoreConfig(""""fileFormat":"parquet"""" + (if (partitionBy == null) "" else s""","partitionBy":$partitionBy"""))
+
+    private def partitionEditError(stored: String, candidate: String): Option[String] =
+        try { PipelineValidatorUtil.validate(partitionedConfig(candidate), () => partitionedConfig(stored)); None }
+        catch { case e: DatrisException => Some(e.getMessage) }
+
+    test("removing partitionBy is refused as partitioned to not partitioned, adding it as not partitioned to partitioned") {
+        val addsTo = "(?s).*from (no partition|not partitioned|unpartitioned) to partitioned.*"
+        for ((stored, candidate) <- Seq("""["name"]""" -> null, """["name"]""" -> "[]")) {
+            val err = partitionEditError(stored, candidate)
+            assert(err.exists(_.contains("from partitioned to not partitioned")), s"removing ($stored -> $candidate): $err")
+            assert(!err.exists(_.matches(addsTo)), s"removing ($stored -> $candidate) must not read as adding: $err")
+        }
+        for ((stored, candidate) <- Seq((null: String) -> """["name"]""", "[]" -> """["name"]""")) {
+            val err = partitionEditError(stored, candidate)
+            assert(err.exists(_.matches(addsTo)), s"adding ($stored -> $candidate): $err")
+            assert(!err.exists(_.contains("to not partitioned")), s"adding ($stored -> $candidate) must not read as removing: $err")
+        }
+    }
+
+    test("null to an empty list is not a change") {
+        assert(partitionEditError(null, "[]").isEmpty, "null -> []")
+        assert(partitionEditError("[]", null).isEmpty, "[] -> null")
+        assert(partitionEditError("[]", "[]").isEmpty, "[] -> []")
+        assert(partitionEditError(null, null).isEmpty, "null -> null")
+    }
 }

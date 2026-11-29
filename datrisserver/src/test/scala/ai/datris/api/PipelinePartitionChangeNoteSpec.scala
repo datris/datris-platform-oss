@@ -1,0 +1,84 @@
+package ai.datris.api
+
+/*
+Datris
+Copyright (C) 2026 Datris (https://datris.ai)
+ */
+
+import ai.datris.model.{Destination, ObjectStore, PipelineConfig}
+import org.scalatest.funsuite.AnyFunSuite
+
+import scala.collection.JavaConverters._
+
+/** Story: iceberg-partition-spec-is-the-guard (Decision 2a). A save that
+  * changes which columns `partitionBy` names on an existing object-store
+  * pipeline is accepted, and `warnings` gains one line saying what the
+  * change will and will not do. The line comes from the pure helper
+  * `PipelineAPIController.partitionChangeNote(stored, candidate)`, which
+  * `savePipelineCore` adds where `warnings` is assembled; None leaves the
+  * save body as it is today. */
+class PipelinePartitionChangeNoteSpec extends AnyFunSuite {
+
+    private val prefix = "orders_lake"
+
+    private def os(fileFormat: String, partitionBy: Seq[String]): PipelineConfig =
+        PipelineConfig(
+            name = "orders",
+            destination = Destination(objectStore =
+                ObjectStore(prefixKey = prefix, fileFormat = fileFormat, partitionBy = if (partitionBy == null) null else new java.util.ArrayList[String](partitionBy.asJava))
+            )
+        )
+
+    private def note(stored: PipelineConfig, candidate: PipelineConfig): Option[String] =
+        PipelineAPIController.partitionChangeNote(stored, candidate)
+
+    private val icebergEdit = () => note(os("iceberg", Seq("region")), os("iceberg", Seq("year")))
+    private val parquetEdit = () => note(os("parquet", Seq("region")), os("parquet", Seq("year")))
+    private val orcEdit = () => note(os("orc", Seq("region")), os("orc", Seq("region", "year")))
+
+    test("an edited partitionBy on a stored iceberg pipeline is accepted with the iceberg line") {
+        val line = icebergEdit()
+        assert(line.isDefined, "an iceberg partitionBy edit must produce a save warning")
+        val l = line.get
+        assert(l.contains("The Iceberg table at"), l)
+        assert(l.contains(prefix), "names the table's prefix: " + l)
+        assert(l.matches("(?s).*keeps the partitioning it was created with \\(\\W*region\\W*\\).*"), "names the table's old list: " + l)
+        assert(l.contains("the new partitionBy takes effect only if the table is rebuilt"), l)
+        assert(l.contains("deleteBeforeWrite"), l)
+        assert(!l.contains("New files will be partitioned by"), "not the parquet/orc line: " + l)
+    }
+
+    test("on parquet with the layout line") {
+        for ((label, line, newList) <- Seq(("parquet", parquetEdit(), "year"), ("orc", orcEdit(), "region\\W+year"))) {
+            assert(line.isDefined, label + ": a partitionBy edit must produce a save warning")
+            val l = line.get
+            assert(l.matches(s"(?s).*New files will be partitioned by\\W*$newList\\W*;.*"), label + ": names the new list: " + l)
+            assert(l.matches(s"(?s).*files already at .*$prefix.* keep\\W*region\\b.*"), label + ": names the prefix and the old list: " + l)
+            assert(l.contains("readers may not read both layouts together"), label + ": " + l)
+            assert(!l.contains("Iceberg"), label + ": not the iceberg line: " + l)
+        }
+        // A parquet pipeline with no fileFormat is parquet (the default).
+        assert(note(os(null, Seq("region")), os(null, Seq("year"))).exists(_.contains("New files will be partitioned by")))
+    }
+
+    test("an unchanged partitionBy, a reordered-case-only list and a create yield no line") {
+        for (format <- Seq("iceberg", "parquet", "orc", null)) {
+            assert(note(os(format, Seq("region")), os(format, Seq("region"))).isEmpty, s"$format: unchanged")
+            assert(note(os(format, Seq("region", "year")), os(format, Seq("Year", "REGION"))).isEmpty, s"$format: reordered and case only")
+            assert(note(null, os(format, Seq("region"))).isEmpty, s"$format: a create (nothing stored)")
+            assert(note(os(format, null), os(format, null)).isEmpty, s"$format: unpartitioned both sides")
+        }
+        // Not an object-store pipeline on either side: nothing to say.
+        val noObjectStore = PipelineConfig(name = "orders", destination = Destination())
+        assert(note(noObjectStore, noObjectStore).isEmpty)
+    }
+
+    test("no line contains error or exception") {
+        val lines = Seq(icebergEdit(), parquetEdit(), orcEdit())
+        assert(lines.forall(_.isDefined), lines.toString)
+        lines.flatten.foreach { l =>
+            assert(!l.toLowerCase.contains("error"), l)
+            assert(!l.toLowerCase.contains("exception"), l)
+        }
+    }
+}
