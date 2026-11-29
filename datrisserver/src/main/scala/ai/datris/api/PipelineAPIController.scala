@@ -2962,12 +2962,26 @@ object PipelineAPIController {
       * None also when nothing at the stored location is kept: a flip to or
       * from Iceberg (refused unless deleteBeforeWrite clears the prefix), a
       * candidate that moves the bucket or prefix (this pipeline no longer
-      * writes the old location), and a candidate with deleteBeforeWrite (the
+      * writes the old location), a candidate with deleteBeforeWrite (the
       * loader deletes the whole prefix, an Iceberg table's metadata included,
       * before every write, and an Iceberg table is created again from the
-      * config's list) unless the pipeline has a Unity Catalog block on either
-      * side: a table Unity Catalog holds refuses deleteBeforeWrite at run
-      * time (IcebergRestSession.guardFailure), so the table is not rebuilt.
+      * config's list), and a non-Iceberg candidate with writeMode overwrite:
+      * SaveMode.Overwrite replaces every file at the prefix (an Iceberg
+      * overwrite keeps the table and its spec).
+      *
+      * The deleteBeforeWrite exception: an Iceberg table committed through
+      * Unity Catalog (catalogMode rest) refuses deleteBeforeWrite at run time
+      * (IcebergRestSession.guardFailure, which holds after the block is
+      * switched off or removed, and `open`), so the table is not rebuilt and
+      * the line says so without offering deleteBeforeWrite. Decided from a
+      * rest block on the candidate or the stored config; register mode and a
+      * disabled block delete and recreate the table (no line); managed with
+      * deleteBeforeWrite is refused by the validator.
+      *
+      * Parquet and ORC writeMode ignore and errorifexists write nothing while
+      * the prefix holds files (ignore skips the write, errorifexists fails
+      * the run), so their line says the new layout appears only once the
+      * prefix is empty.
       *
       * The text never says "error" or "exception" (the MCP server reads
       * those words in a save body as a failure). */
@@ -2977,31 +2991,41 @@ object PipelineAPIController {
         def names(o: ai.datris.model.ObjectStore): Seq[String] = Option(o.partitionBy).map(_.asScala.toList).getOrElse(Nil).filter(_ != null)
         def location(o: ai.datris.model.ObjectStore) =
             (Option(o.destinationBucketOverride).map(_.trim).getOrElse(""), ObjectStoreSpark.normalizePrefix(o.prefixKey))
+        def mode(o: ai.datris.model.ObjectStore) = Option(o.writeMode).map(_.trim.toLowerCase).filter(_.nonEmpty).getOrElse("append")
+        def throughCatalog(uc: ai.datris.model.UnityCatalogSync) = uc != null && uc.enabled && uc.registerOn && uc.throughCatalog
         def show(cols: Seq[String]) = cols.mkString(", ")
         (objectStoreOf(stored), objectStoreOf(candidate)) match {
             case (Some(before), Some(after)) =>
                 val was = names(before)
                 val now = names(after)
                 val iceberg = isIceberg(before)
-                val catalogHeld = stored.unityCatalog != null || candidate.unityCatalog != null
-                val rebuilt = after.deleteBeforeWrite && !(iceberg && catalogHeld)
+                val catalogKeepsTable = iceberg && (throughCatalog(candidate.unityCatalog) || throughCatalog(stored.unityCatalog))
+                val rebuilt = (after.deleteBeforeWrite && !catalogKeepsTable) || (!iceberg && mode(after) == "overwrite")
                 val unchanged =
                     if (iceberg) was.map(_.toLowerCase).toSet == now.map(_.toLowerCase).toSet
                     else was.map(_.toLowerCase) == now.map(_.toLowerCase)
                 if (unchanged || iceberg != isIceberg(after) || location(before) != location(after) || rebuilt) None
                 else {
                     val prefix = location(before)._2
-                    val rebuild = "the new partitionBy takes effect only if the table is rebuilt (deleteBeforeWrite, or delete the data and re-register)."
+                    val rebuild =
+                        if (after.deleteBeforeWrite)
+                            "deleteBeforeWrite does not rebuild a table held by Unity Catalog, so the new partitionBy takes effect only if the table is dropped there and re-registered."
+                        else "the new partitionBy takes effect only if the table is rebuilt (deleteBeforeWrite, or delete the data and re-register)."
+                    val existing = "files already at " + prefix + (if (was.isEmpty) " are not partitioned" else " keep [" + show(was) + "]")
                     if (iceberg)
                         Some(
                             if (was.isEmpty) "The Iceberg table at " + prefix + " was created without partitioning and stays that way; " + rebuild
                             else "The Iceberg table at " + prefix + " keeps the partitioning it was created with (" + show(was) + "); " + rebuild
                         )
+                    else if (mode(after) == "ignore" || mode(after) == "errorifexists")
+                        Some(
+                            existing.capitalize + "; with this writeMode nothing is written while the prefix holds files, so new files are " +
+                                (if (now.isEmpty) "written without partitioning" else "partitioned by [" + show(now) + "]") + " only once it is empty."
+                        )
                     else
                         Some(
                             (if (now.isEmpty) "New files will not be partitioned; " else "New files will be partitioned by [" + show(now) + "]; ") +
-                                "files already at " + prefix + (if (was.isEmpty) " are not partitioned" else " keep [" + show(was) + "]") +
-                                ", and readers may not read both layouts together."
+                                existing + ", and readers may not read both layouts together."
                         )
                 }
             case _ => None

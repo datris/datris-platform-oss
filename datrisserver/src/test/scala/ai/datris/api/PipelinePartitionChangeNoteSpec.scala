@@ -193,18 +193,96 @@ class PipelinePartitionChangeNoteSpec extends AnyFunSuite {
         }
     }
 
-    test("a partitionBy edit with deleteBeforeWrite yields no line, except on an iceberg table Unity Catalog may hold") {
-        for (format <- Seq("iceberg", "parquet", "orc", null); (from, to) <- Seq(Seq("region") -> Seq("year"), Seq("region") -> Nil, Nil -> Seq("year"))) {
+    private val edits = Seq(Seq("region") -> Seq("year"), Seq("region") -> Nil, Nil -> Seq("year"))
+    private def noBadWords(l: String): Unit = {
+        assert(!l.toLowerCase.contains("error"), l)
+        assert(!l.toLowerCase.contains("exception"), l)
+    }
+    private def uc(mode: String, enabled: Boolean = true) = ai.datris.model.UnityCatalogSync(enabled = enabled, catalogMode = mode)
+
+    test("a partitionBy edit with deleteBeforeWrite yields no line where the run deletes and recreates the location") {
+        for (format <- Seq("iceberg", "parquet", "orc", null); (from, to) <- edits) {
             val stored = os(format, from)
             val candidate = edited(withList(stored, to), _.copy(deleteBeforeWrite = true))
             assert(note(stored, candidate).isEmpty, s"$format $from -> $to: the prefix is cleared before the next write")
+            // Unity Catalog register mode (the default) and a disabled block: the path table is deleted and recreated.
+            for (block <- Seq(uc(null), uc("register"), uc("rest", enabled = false))) {
+                val s2 = stored.copy(unityCatalog = block)
+                assert(note(s2, candidate.copy(unityCatalog = block)).isEmpty, s"$format $from -> $to with $block")
+            }
         }
-        val uc = ai.datris.model.UnityCatalogSync(enabled = true)
-        val stored = os("iceberg", Seq("region")).copy(unityCatalog = uc)
-        val candidate = edited(withList(stored, Seq("year")), _.copy(deleteBeforeWrite = true))
-        assert(note(stored, candidate).exists(_.contains("keeps the partitioning it was created with")), "catalog block on both sides")
-        assert(note(stored, candidate.copy(unityCatalog = null)).isDefined, "catalog block on the stored side only")
-        val parquetStored = os("parquet", Seq("region")).copy(unityCatalog = uc)
+        // Parquet with a rest block: the prefix is still cleared.
+        val parquetStored = os("parquet", Seq("region")).copy(unityCatalog = uc("rest"))
         assert(note(parquetStored, edited(withList(parquetStored, Seq("year")), _.copy(deleteBeforeWrite = true))).isEmpty, "parquet: cleared")
+    }
+
+    test("on iceberg committed through Unity Catalog (rest) deleteBeforeWrite does not rebuild, and the line does not offer it") {
+        for ((from, to) <- edits.filter(_._1.nonEmpty) ++ Seq(Nil -> Seq("year"))) {
+            val stored = os("iceberg", from).copy(unityCatalog = uc("rest"))
+            val candidate = edited(withList(stored, to), _.copy(deleteBeforeWrite = true))
+            for ((label, c) <- Seq("rest on both sides" -> candidate, "rest on the stored side only" -> candidate.copy(unityCatalog = null))) {
+                val line = note(stored, c)
+                assert(line.isDefined, s"$from -> $to, $label")
+                val l = line.get
+                assert(l.contains("The Iceberg table at " + prefix), l)
+                if (from.isEmpty) assert(l.contains("was created without partitioning and stays that way;"), l)
+                else assert(l.matches("(?s).*keeps the partitioning it was created with \\(\\W*region\\W*\\);.*"), l)
+                assert(
+                    l.contains(
+                        "deleteBeforeWrite does not rebuild a table held by Unity Catalog, so the new partitionBy takes effect only if the table is dropped there and re-registered."
+                    ),
+                    l
+                )
+                assert(!l.contains("(deleteBeforeWrite, or delete the data"), l)
+                noBadWords(l)
+            }
+        }
+        // Without deleteBeforeWrite the usual iceberg line is kept.
+        val stored = os("iceberg", Seq("region")).copy(unityCatalog = uc("rest"))
+        assert(note(stored, withList(stored, Seq("year"))).exists(_.contains("(deleteBeforeWrite, or delete the data and re-register)")))
+    }
+
+    test("on parquet and orc writeMode overwrite replaces every file at the prefix, so no line") {
+        for (format <- Seq("parquet", "orc", null); (from, to) <- edits; m <- Seq("overwrite", " OVERWRITE ")) {
+            val stored = os(format, from)
+            assert(note(stored, edited(withList(stored, to), _.copy(writeMode = m))).isEmpty, s"$format $from -> $to, writeMode '$m'")
+        }
+        // An iceberg overwrite keeps the table and its spec: the line stays.
+        val ice = os("iceberg", Seq("region"))
+        assert(note(ice, edited(withList(ice, Seq("year")), _.copy(writeMode = "overwrite"))).exists(_.contains("keeps the partitioning")))
+    }
+
+    test("on parquet and orc writeMode ignore and errorifexists say the new layout appears only once the prefix is empty") {
+        for (format <- Seq("parquet", "orc", null); m <- Seq("ignore", "errorifexists", "Ignore")) {
+            def line(from: Seq[String], to: Seq[String]) = {
+                val stored = os(format, from)
+                note(stored, edited(withList(stored, to), _.copy(writeMode = m)))
+            }
+            val edit = line(Seq("region"), Seq("year"))
+            assert(
+                edit.contains(
+                    "Files already at " + prefix + " keep [region]; with this writeMode nothing is written while the prefix holds files, so new files are partitioned by [year] only once it is empty."
+                ),
+                s"$format $m: $edit"
+            )
+            val emptied = line(Seq("region"), Nil)
+            assert(
+                emptied.exists(_.contains("keep [region]; ")) && emptied.exists(
+                    _.contains("new files are written without partitioning only once it is empty.")
+                ),
+                s"$format $m: $emptied"
+            )
+            val filled = line(Nil, Seq("year"))
+            assert(
+                filled.exists(_.startsWith("Files already at " + prefix + " are not partitioned; ")) && filled.exists(
+                    _.contains("partitioned by [year] only once")
+                ),
+                s"$format $m: $filled"
+            )
+            Seq(edit, emptied, filled).flatten.foreach { l =>
+                assert(!l.contains("New files will"), l)
+                noBadWords(l)
+            }
+        }
     }
 }

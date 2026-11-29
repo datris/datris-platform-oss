@@ -23,12 +23,12 @@ ICEBERG_LINE = (
     "the data and re-register)."
 )
 PARQUET_LINE = (
-    "New files will be partitioned by year; files already at datris/orders_lake keep region, "
+    "New files will be partitioned by [year]; files already at datris/orders_lake keep [region], "
     "and readers may not read both layouts together."
 )
 # A column or prefix the user named may itself spell one of the failure words.
 USER_NAMED_LINE = (
-    "New files will be partitioned by error_code; files already at datris/exception_log keep region, "
+    "New files will be partitioned by [error_code]; files already at datris/exception_log keep [region], "
     "and readers may not read both layouts together."
 )
 

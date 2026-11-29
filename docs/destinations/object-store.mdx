@@ -70,7 +70,9 @@ Every other change to the list is accepted, and the save's `warnings` says what 
 - a list emptied to `[]`: `New files will not be partitioned; files already at <prefix> keep [<old columns>], and readers may not read both layouts together.`
 - an empty list filled: `New files will be partitioned by [<new columns>]; files already at <prefix> are not partitioned, and readers may not read both layouts together.`
 
-Engines that read the prefix as one partitioned dataset may fail on, or misread, a prefix holding both layouts. To keep one layout, set `deleteBeforeWrite: true` in the same save (the next run removes what is already there, so there is no warning) or move the pipeline to a new prefix (no warning either, since the old location is no longer written). A change of letter case only is not a change and gets no warning. For Iceberg, see [Iceberg partitioning](/destinations/iceberg#partitioning).
+With `writeMode: ignore` or `errorifexists`, nothing is written while the prefix holds files (`ignore` skips the write, `errorifexists` fails the run), so the warning says so instead: `Files already at <prefix> keep [<old columns>]; with this writeMode nothing is written while the prefix holds files, so new files are partitioned by [<new columns>] only once it is empty.` (with `are not partitioned` or `written without partitioning` for an empty list).
+
+Engines that read the prefix as one partitioned dataset may fail on, or misread, a prefix holding both layouts. To keep one layout, set `deleteBeforeWrite: true` in the same save (the next run removes what is already there), use `writeMode: overwrite` (each run replaces every file at the prefix), or move the pipeline to a new prefix (the old location is no longer written); none of these saves gets a warning. A change of letter case only is not a change and gets no warning. The warning is given for any stored pipeline, including one that has never run; if nothing has been written to the prefix yet, there are no old files and the first run uses the new list. For Iceberg, see [Iceberg partitioning](/destinations/iceberg#partitioning).
 
 ## Delete Before Write
 
