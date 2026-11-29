@@ -69,6 +69,11 @@ export class PipelineCreateComponent implements OnInit {
   private schemaUploadError = '';
   /** A validation-schema upload is in flight (the Uploaded hint is hidden). */
   schemaUploading = false;
+  /** The schema file name the server stored in this session; the
+   *  "Uploaded:" hint shows only while it is the pipeline's schema. */
+  schemaUploadedName = '';
+  /** Counts upload requests; only the latest one's answer is applied. */
+  private schemaUploadSeq = 0;
   creating = false;
   generatingSchema = false;
   /** True when the last Generate Schema / sample analysis result says the
@@ -1301,16 +1306,20 @@ export class PipelineCreateComponent implements OnInit {
     if (input.files && input.files.length > 0) {
       const file = input.files[0];
       // The schema name stays what it was until the server has stored the
-      // file, so the wizard never saves a pipeline naming a refused file.
+      // file, so the wizard never saves a pipeline naming a refused file. A
+      // later choice supersedes this one: an earlier request's answer is ignored.
+      const seq = ++this.schemaUploadSeq;
       this.schemaUploading = true;
+      this.clearSchemaUploadError();
       this.pipelineService.uploadConfigFile(file, 'validation-schema').subscribe({
         next: (resp) => {
+          if (seq !== this.schemaUploadSeq) return;
           this.schemaUploading = false;
           this.dqValidationSchema = resp?.filename || file.name;
-          if (this.schemaUploadError && this.error === this.schemaUploadError) this.error = '';
-          this.schemaUploadError = '';
+          this.schemaUploadedName = this.dqValidationSchema;
         },
         error: (err) => {
+          if (seq !== this.schemaUploadSeq) return;
           this.schemaUploading = false;
           this.schemaUploadError = 'Failed to upload validation schema: ' + httpErrorExplanation(err, 'the server did not store the file');
           this.error = this.schemaUploadError;
@@ -1318,6 +1327,12 @@ export class PipelineCreateComponent implements OnInit {
         }
       });
     }
+  }
+
+  /** Clear the last upload refusal (and the page error, if it is still that refusal). */
+  private clearSchemaUploadError(): void {
+    if (this.schemaUploadError && this.error === this.schemaUploadError) this.error = '';
+    this.schemaUploadError = '';
   }
 
   loadSampleFileForSchema(): void {

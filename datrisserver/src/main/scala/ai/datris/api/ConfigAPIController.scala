@@ -253,6 +253,18 @@ object ConfigAPIController {
         originalFilename: String,
         bytes: Array[Byte],
         deps: UploadConfigDeps
+    ): ResponseEntity[String] = uploadConfigWith(request, fileType, originalFilename, () => bytes, deps)
+
+    /** [[uploadConfigWith]] with the file content read only once the upload
+      * is decided: `bytes` is called only for a request that is stored, never
+      * for a 400, 403, 409 or a failed pipelines read, so a refused request
+      * never reads the file into memory. */
+    def uploadConfigWith(
+        request: HttpServletRequest,
+        fileType: String,
+        originalFilename: String,
+        bytes: () => Array[Byte],
+        deps: UploadConfigDeps
     ): ResponseEntity[String] = {
         try {
             requireUploadType(fileType)
@@ -260,6 +272,14 @@ object ConfigAPIController {
             val bucket = DatrisEnvironment.current.environment + "-config"
             val key = fileType + "/" + filename
             val configWriter = holdsConfigWrite(request)
+
+            // The audit row names the file, as generate-schema's does.
+            if (request != null) {
+                val md = new JsonObject()
+                md.addProperty("file", filename)
+                md.addProperty("type", fileType)
+                request.setAttribute(AuditLog.MetadataAttr, md)
+            }
 
             if (fileType != "validation-schema" && !configWriter) {
                 val label = CapabilityCheck.resolvedKey(request).map(_.label).getOrElse("anonymous")
@@ -283,7 +303,7 @@ object ConfigAPIController {
                     if (request != null) request.setAttribute(AuditLog.ErrorMessageAttr, inUseMessage(filename))
                     refusal
                 case None =>
-                    deps.write(bucket, key, bytes)
+                    deps.write(bucket, key, bytes())
                     companionLogger.info("Config file uploaded: s3://" + bucket + "/" + key)
                     val gson = new Gson
                     val response = new java.util.LinkedHashMap[String, Any]()
@@ -360,28 +380,27 @@ class ConfigAPIController {
         @RequestParam("type") fileType: String,
         @RequestPart("file") file: MultipartFile
     ): ResponseEntity[String] = {
-        val bytes =
-            try {
-                logger.info(
-                    "API endpoint POST /config/upload called, type: " + LogSafe.text(fileType) + ", filename: " + LogSafe.text(file.getOriginalFilename)
-                )
-                APIKeyValidator.validate(apiKey)
-                file.getBytes
-            } catch {
-                case e: Exception =>
-                    logger.error("Error: " + Throwables.getStackTraceAsString(e))
-                    return ApiErrors.internal(e)
-            }
+        try {
+            logger.info(
+                "API endpoint POST /config/upload called, type: " + LogSafe.text(fileType) + ", filename: " + LogSafe.text(file.getOriginalFilename)
+            )
+            APIKeyValidator.validate(apiKey)
+        } catch {
+            case e: Exception =>
+                logger.error("Error: " + Throwables.getStackTraceAsString(e))
+                return ApiErrors.internal(e)
+        }
         // `type` from the query parameter or the multipart form field (both
         // are request parameters; the UI sends the first, the MCP server the
         // second). `fileType` (Spring's binding) only makes the parameter
         // required; the value used is read from every value the request
         // carries, so a repeated or conflicting `type` is refused (400).
+        // The file content is read only once the upload is decided.
         ConfigAPIController.uploadConfigWith(
             request,
             ConfigAPIController.uploadTypeFrom(request.getParameterValues("type")),
             file.getOriginalFilename,
-            bytes,
+            () => file.getBytes,
             ConfigAPIController.LiveUploadConfigDeps
         )
     }

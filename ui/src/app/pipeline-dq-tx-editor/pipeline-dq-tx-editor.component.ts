@@ -35,6 +35,8 @@ export class PipelineDqTxEditorComponent implements OnChanges {
   dqUploadedName = '';
   dqUploadError = '';
   dqUploading = false;
+  /** Counts upload requests; only the latest one's answer is applied. */
+  private uploadSeq = 0;
   dqUseAiRule = false;
   dqAiInstruction = '';
   dqAiOnFailureIsError = false;
@@ -64,6 +66,7 @@ export class PipelineDqTxEditorComponent implements OnChanges {
     this.dqUploadedName = '';
     this.dqUploadError = '';
     this.dqUploading = false;
+    this.uploadSeq++;
     this.dqUseAiRule = false;
     this.dqAiInstruction = '';
     this.dqAiOnFailureIsError = false;
@@ -118,11 +121,16 @@ export class PipelineDqTxEditorComponent implements OnChanges {
     const file = input.files[0];
     // The pipeline keeps the schema name it had until the server has stored
     // the file; a refused file is never named on the pipeline.
+    // A later choice supersedes this one: an answer to an earlier request is
+    // ignored, so it can neither undo nor overwrite the later result.
     const previous = this.dqValidationSchema;
+    const seq = ++this.uploadSeq;
     this.dqUploading = true;
     this.dqUploadedName = '';
+    this.dqUploadError = '';
     this.pipelineService.uploadConfigFile(file, 'validation-schema').subscribe({
       next: (resp: any) => {
+        if (seq !== this.uploadSeq) return;
         this.dqUploading = false;
         this.dqUploadError = '';
         this.dqValidationSchema = resp?.filename || file.name;
@@ -130,6 +138,7 @@ export class PipelineDqTxEditorComponent implements OnChanges {
         this.emit();
       },
       error: (err: any) => {
+        if (seq !== this.uploadSeq) return;
         this.dqUploading = false;
         this.dqValidationSchema = previous;
         this.dqUploadedName = '';

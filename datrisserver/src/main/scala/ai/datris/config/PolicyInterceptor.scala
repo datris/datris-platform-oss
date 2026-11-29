@@ -64,7 +64,9 @@ class PolicyInterceptor extends HandlerInterceptor {
         // sends again.
         val method = ai.datris.auth.RequestPaths.method(request)
         val path = ai.datris.auth.RequestPaths.path(request)
-        val actionKey = PolicyRoutes.actionKey(method, path).getOrElse(return true)
+        // A route any of several capabilities admits is judged by the one
+        // that admits this caller (PolicyRoutes.actionKey with the caller).
+        val actionKey = PolicyRoutes.actionKey(method, path, ai.datris.auth.ResolvedKeyAccess.fromRequest(request)).getOrElse(return true)
 
         // Hard rules, independent of the policy document.
         if (actionKey == "policy:update" || actionKey == "approval:decide")

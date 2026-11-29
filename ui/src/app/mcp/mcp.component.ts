@@ -861,12 +861,12 @@ export class McpComponent implements OnInit {
     // --- Configuration ---
     {
       name: 'upload_config',
-      description: 'Upload a validation schema (JSON Schema or XSD) or a JavaScript config file. Send content as base64. A validation schema needs pipeline:update or config:write; a JavaScript file needs config:write.',
+      description: 'Upload a validation schema file (JSON Schema or XSD) that a pipeline names in dataQuality.validationSchema. Send content as base64. Needs pipeline:update or config:write; replacing a file named by a pipeline you may not update is refused.',
       category: 'Configuration',
       parameters: [
         { name: 'content', type: 'string', description: 'Base64-encoded file content', required: true, inputType: 'textarea' },
-        { name: 'filename', type: 'string', description: 'Filename (e.g., schema.json, transform.js)', required: true, inputType: 'text' },
-        { name: 'type', type: 'string', description: 'Config type: validation-schema or javascript', required: true, inputType: 'text' }
+        { name: 'filename', type: 'string', description: 'Filename (e.g., schema.json or schema.xsd)', required: true, inputType: 'text' },
+        { name: 'type', type: 'string', description: 'Config type: validation-schema', required: true, inputType: 'text' }
       ],
       playgroundEnabled: true
     },

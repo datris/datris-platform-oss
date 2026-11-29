@@ -402,9 +402,28 @@ class ConfigUploadAuthoritySpec extends AnyFunSuite with BeforeAndAfterEach {
 
     // ------------------------------------------------------------ lead ruling C: policy and audit unchanged
 
-    test("the agent-policy action key for the upload is still config:write, so the Recommended policy still denies it") {
+    // Lead ruling (review round 1, reversing the earlier ruling C): agent policy
+    // is judged on the capability that admits the caller.
+    test(
+        "the agent-policy action key for the upload is the capability that admits the caller: config:write for a config:write holder, pipeline:update otherwise"
+    ) {
+        // No caller in hand: the primary, as before.
         assert(PolicyRoutes.actionKey("POST", Path) == Some("config:write"))
-        assert(AgentPolicy.Recommended.actions.get("config:write") == Some(PolicyMode.Deny))
+        // A config:write holder is judged on config:write, which the Recommended policy denies.
+        Seq(configWriteKey, configWriteMarketingKey, fullAccessKey, key("both", "config:write", "pipeline:update")).foreach { rk =>
+            assert(PolicyRoutes.actionKey("POST", Path, Some(rk)) == Some("config:write"), rk.label)
+        }
+        assert(AgentPolicy.Recommended.decide("config:write", Some("config"), None) == PolicyMode.Deny)
+        // A caller admitted only by pipeline:update is judged on pipeline:update, as generate-schema is.
+        Seq(authorKey, marketingKey, key("upd", "pipeline:update")).foreach { rk =>
+            assert(PolicyRoutes.actionKey("POST", Path, Some(rk)) == Some("pipeline:update"), rk.label)
+        }
+        assert(PolicyRoutes.actionKey("POST", "/api/v1/config/generate-schema", Some(authorKey)) == Some("pipeline:update"))
+        // The Recommended policy leaves pipeline:update to run on its own.
+        assert(AgentPolicy.Recommended.decide("pipeline:update", Some("pipeline"), None) == PolicyMode.Auto)
+        // Every other route answers as without a caller.
+        assert(PolicyRoutes.actionKey("POST", "/api/v1/pipeline/dest-types", Some(configWriteKey)) == Some("pipeline:update:dest-types"))
+        assert(PolicyRoutes.actionKey("POST", "/api/v1/tap/run", Some(authorKey)) == Some("tap:run"))
     }
 
     test("the audit classification of the upload is unchanged") {

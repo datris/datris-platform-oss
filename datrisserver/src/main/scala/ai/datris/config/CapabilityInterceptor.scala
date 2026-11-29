@@ -31,6 +31,10 @@ object CapabilityInterceptor {
       * granted. */
     val LogOnlyWouldDenyAttr = "ai.datris.capability.logOnlyWouldDeny"
 
+    /** Spec seam: when set, an interceptor constructed afterwards uses this
+      * mode (true = enforce) instead of `CAPABILITY_ENFORCEMENT`. */
+    @volatile private[datris] var enforceOverride: Option[Boolean] = None
+
     /** Body returned when a presented x-api-key failed resolution. */
     val RejectedKeyBody: String = "{\"error\":\"API key is revoked or invalid\"}"
 
@@ -127,7 +131,7 @@ class CapabilityInterceptor extends HandlerInterceptor {
     // without rejecting traffic: set CAPABILITY_ENFORCEMENT=log-only in .env.
     // Legacy `*:*` keys are unaffected either way — they pass everything.
     private val enforce: Boolean =
-        !sys.env.getOrElse("CAPABILITY_ENFORCEMENT", "enforce").equalsIgnoreCase("log-only")
+        CapabilityInterceptor.enforceOverride.getOrElse(!sys.env.getOrElse("CAPABILITY_ENFORCEMENT", "enforce").equalsIgnoreCase("log-only"))
 
     logger.info(
         "CapabilityInterceptor active: mode={}",
