@@ -3795,13 +3795,20 @@ paths:
           in: query
           schema:
             type: string
-          description: Pipeline name for summary view
+          description: >-
+            Pipeline name for the summary view: only that pipeline's jobs, 20
+            per page, newest first. Exact match on the stored name, letter case
+            included (surrounding spaces are ignored). Jobs recorded under an
+            earlier name of a renamed pipeline are not included. A name with no
+            jobs returns an empty array; a name the caller cannot see answers
+            the same as an unknown name. Absent or blank means every pipeline's
+            jobs.
         - name: page
           in: query
           schema:
             type: integer
             default: 1
-          description: Page number for paginated results (pipelinename queries only)
+          description: Page number of the summary view (queries without a token)
         - name: withrollup
           in: query
           schema:

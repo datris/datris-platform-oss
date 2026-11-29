@@ -475,11 +475,11 @@ export class McpComponent implements OnInit {
     },
     {
       name: 'get_job_status',
-      description: 'Get job status. Pass pipeline_token for a {rollup, events} response — poll rollup.allDone, then read rollup.status (success / warning / error). Pass pipeline_name for a paginated summary across recent jobs.',
+      description: 'Get job status. Pass pipeline_token for a {rollup, events} response — poll rollup.allDone, then read rollup.status (success / warning / error). Pass pipeline_name for a paginated summary of that pipeline\'s recent jobs (exact name, case-sensitive; newest first).',
       category: 'Pipeline Management',
       parameters: [
         { name: 'pipeline_token', type: 'string', description: 'Pipeline token from upload_data — returns rollup + events for a single job', required: false, inputType: 'text' },
-        { name: 'pipeline_name', type: 'string', description: 'Pipeline name — returns a paginated summary array of recent jobs', required: false, inputType: 'text' },
+        { name: 'pipeline_name', type: 'string', description: 'Exact pipeline name (case-sensitive) — returns a paginated summary array of that pipeline\'s recent jobs', required: false, inputType: 'text' },
         { name: 'page', type: 'integer', description: 'Page number (default: 1)', required: false, inputType: 'number' }
       ],
       playgroundEnabled: true

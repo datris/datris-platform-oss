@@ -16,39 +16,69 @@ import scala.collection.JavaConverters._
 object PipelineStatusUtil {
     private val logger: Logger = LoggerFactory.getLogger(getClass)
 
-    def getPipelineStatusSummary(pipelineName: String, page: Int): java.util.List[PipelineStatusSummary] = {
-        val tableList = NoSQLDbUtil.getPageOfItemsAsJSON(DatrisEnvironment.current.pipelineStatusSummaryTableName, page - 1, 20, "created_at")
+    /** Page `page` (1-based, [[SummaryPageSize]] rows, newest first) of the
+      * summary rows. With a pipeline name (trimmed, not blank): only the rows
+      * whose stored `json.pipeline` is exactly that name (case-sensitive; rows
+      * recorded under an earlier name of a renamed pipeline are not included),
+      * one filtered store read; a name that matches no row gives an empty
+      * page. Without a name (null, empty or blank): every pipeline's rows, the
+      * unfiltered page read. Each row returned is brought up to date by
+      * [[currentSummary]]. */
+    def getPipelineStatusSummary(pipelineName: String, page: Int, db: NoSQLDbUtility = NoSQLDbUtil): java.util.List[PipelineStatusSummary] = {
+        val table = DatrisEnvironment.current.pipelineStatusSummaryTableName
+        val name = Option(pipelineName).map(_.trim).filter(_.nonEmpty)
+        val tableList = name match {
+            case Some(n) =>
+                ensureSummaryPipelineIndex(table, db)
+                db.getPageOfItemsWhereInAsJSON(table, SummaryPipelineField, Set(n), page - 1, SummaryPageSize, "created_at")
+            case None =>
+                db.getPageOfItemsAsJSON(table, page - 1, 20, "created_at")
+        }
         val gson = new Gson
-        tableList.map(json => {
-            val pipelineStatusSummaryTable = gson.fromJson(json, classOf[PipelineStatusSummaryTable])
-
-            // If summary says 'processing', the raw events are the ground truth — the summary
-            // write path is racey and can leave a row stuck on 'processing' even after JobRunner
-            // emits its end event.
-            val pipelineStatusSummary = pipelineStatusSummaryTable.json
-            if (pipelineStatusSummary.status.compareToIgnoreCase("processing") == 0) {
-                deriveStatusFromEvents(pipelineStatusSummary.pipelineToken) match {
-                    case Some((terminalStatus, latestEventMillis)) =>
-                        val (elapsed, _) = ElapsedTimeUtil.getElapsedTime(latestEventMillis - pipelineStatusSummary.createdAt)
-                        pipelineStatusSummary.copy(totalTime = elapsed, status = terminalStatus)
-                    case None =>
-                        val nowInMillis = new Timestamp(new Date().getTime).getTime
-                        val (elapsed, timedout) = ElapsedTimeUtil.getElapsedTime(nowInMillis - pipelineStatusSummary.createdAt)
-                        val totalTime = {
-                            if (timedout)
-                                "timed out"
-                            else
-                                elapsed
-                        }
-                        if (timedout)
-                            pipelineStatusSummary.copy(totalTime = totalTime, status = "error")
-                        else
-                            pipelineStatusSummary.copy(totalTime = totalTime)
-                }
-            } else
-                pipelineStatusSummary
-        }).sortWith(_.createdAt > _.createdAt).asJava
+        tableList.map(json => currentSummary(gson.fromJson(json, classOf[PipelineStatusSummaryTable]).json, db)).sortWith(_.createdAt > _.createdAt).asJava
     }
+
+    /** Summary tables whose (`json.pipeline`, `created_at` desc) index has
+      * been requested in this process (in flight or done). */
+    private val summaryIndexRequested = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
+
+    /** One daemon thread builds the summary indexes, so a build on a large
+      * collection never holds up a request or the server's start. */
+    private lazy val indexExecutor = java.util.concurrent.Executors.newSingleThreadExecutor((r: Runnable) => {
+        val t = new Thread(r, "summary-index")
+        t.setDaemon(true)
+        t
+    })
+
+    /** Ensure the compound index (`json.pipeline` ascending, `created_at`
+      * descending) on summary table `table`, once per table per process, on a
+      * background thread. Mongo store only (other stores: nothing). Never
+      * throws: a failure is logged and the next call tries again. Called at
+      * start for the default environment and on a named query for any other. */
+    def ensureSummaryPipelineIndex(table: String, db: NoSQLDbUtility = NoSQLDbUtil): Unit =
+        try {
+            db match {
+                case m: MongoDBUtil if table != null && summaryIndexRequested.add(table) =>
+                    indexExecutor.submit(new Runnable {
+                        def run(): Unit =
+                            try {
+                                m.ensureCompoundIndex(table, Seq(SummaryPipelineField -> 1, "created_at" -> -1))
+                                logger.info("Ensured index (" + SummaryPipelineField + ", created_at desc) on " + table)
+                            } catch {
+                                case e: Exception =>
+                                    summaryIndexRequested.remove(table)
+                                    val why = e.getClass.getSimpleName + MongoDBUtil.mongoErrorCode(e)
+                                    logger.warn("Could not create the pipeline-name index on " + table + " (continuing): " + why)
+                            }
+                    })
+                    ()
+                case _ =>
+            }
+        } catch {
+            case e: Exception =>
+                summaryIndexRequested.remove(table)
+                logger.warn("Could not schedule the pipeline-name index on " + table + " (continuing): " + e.getMessage)
+        }
 
     /** Rows per page of the summary table ([[getPipelineStatusSummary]],
       * [[getVisiblePipelineStatusSummary]]). */

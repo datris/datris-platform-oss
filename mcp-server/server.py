@@ -2455,7 +2455,8 @@ def _base_tools():
                 "Per-job detail is in `rollup.jobs[]` with `pipelineToken`, `pipeline`, `filename`, `status`, `startedAt`, `lastEventAt`, `elapsed`, and `lastError` (populated on failure with `processName` and `description`). "
                 "`events[]` is the raw begin/info/end audit trail; the rollup is the source of truth for completion. "
                 "A failed run's `description` gives the error and its causes in plain words; the full stack trace is not included here (it is in the server log under the run's token and in the Ops activity view). "
-                "When queried by `pipeline_name`, the response is a paginated array of summary rows; the most recent job is index 0 and its `status` field is `success` | `processing` | `error`. "
+                "When queried by `pipeline_name`, the response is a paginated array (20 per page, newest first) of that pipeline's summary rows only; the most recent job is index 0 and its `status` field is `success` | `warning` | `processing` | `error`. "
+                "The name must match the pipeline's name exactly, including letter case (surrounding spaces are ignored); runs recorded under an earlier name of a renamed pipeline are not included, and a name that matches no runs you can see returns an empty array. "
                 "Do NOT proceed to query/search until the job is in a terminal state."
             ),
             inputSchema={
@@ -2467,7 +2468,7 @@ def _base_tools():
                     },
                     "pipeline_name": {
                         "type": "string",
-                        "description": "Pipeline name to get a paginated summary of recent jobs"
+                        "description": "Exact pipeline name (case-sensitive) to get a paginated summary of that pipeline's recent jobs"
                     },
                     "page": {
                         "type": "integer",

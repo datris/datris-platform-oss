@@ -100,7 +100,12 @@ object PipelineStatusAPIController {
       * filters on), the page read with that set as the store filter
       * (`readVisiblePage(page, names)`, one store read, page N being rows
       * [20(N-1), 20N) of the rows it may see, newest first), then
-      * [[restrictedViewShown]] on the same set with `taps()` (listed once). */
+      * [[restrictedViewShown]] on the same set with `taps()` (listed once).
+      * With `pipelineName` (trimmed, not blank) a limited caller's store
+      * filter is that set narrowed to exactly that name: an empty set (no
+      * store read, an empty page) when the name is hidden or unknown, so the
+      * two answer alike. A caller that is not limited reads `readPage`, which
+      * carries the name itself. */
     def summaryView(
         request: jakarta.servlet.http.HttpServletRequest,
         page: Int,
@@ -108,12 +113,15 @@ object PipelineStatusAPIController {
         readVisiblePage: (Int, Set[String]) => java.util.List[PipelineStatusSummary],
         pipelines: () => Seq[ai.datris.model.PipelineConfig],
         taps: () => Seq[ai.datris.model.TapConfig],
-        run: String => Option[ai.datris.model.RunLineage]
+        run: String => Option[ai.datris.model.RunLineage],
+        pipelineName: String = null
     ): Either[ResponseEntity[String], AnyRef] =
         if (!ai.datris.auth.CapabilityCheck.isLimited(request)) Right(readPage(page))
         else {
             val visible = visibleRecordNames(request, pipelines())
-            restrictedViewShown(request, readVisiblePage(page, visible), visible, taps(), run)
+            val name = Option(pipelineName).map(_.trim).filter(_.nonEmpty)
+            val filter = name.fold(visible)(n => visible.intersect(Set(n)))
+            restrictedViewShown(request, readVisiblePage(page, filter), visible, taps(), run)
         }
 
     /** The record names a limited caller may see among `pipelines`: the
@@ -424,7 +432,8 @@ class PipelineStatusAPIController {
                         (n, names) => PipelineStatusUtil.getVisiblePipelineStatusSummary(names, n),
                         () => PipelineConfigIO.readAll(DatrisEnvironment.current.pipelineTableName),
                         () => TapConfigIO.readAll(DatrisEnvironment.current.tapTableName),
-                        ai.datris.util.RunLineageIO.read
+                        ai.datris.util.RunLineageIO.read,
+                        pipelinename
                     )
                 } else {
                     val data: AnyRef = {
