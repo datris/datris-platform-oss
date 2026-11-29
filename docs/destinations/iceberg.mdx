@@ -71,7 +71,9 @@ Rows that lack one of the `keyFields` columns (left out by the file or a transfo
 
 `partitionBy` creates an identity partition on each named column. Data files land under `data/<column>=<value>/` inside the prefix, and engines that understand Iceberg partition pruning skip partitions your query does not touch. Every column in `partitionBy` must exist in the destination schema.
 
-Adding partitioning to, or removing it from, an existing pipeline is refused because the table would have to be rebuilt: delete the pipeline's destination data first, then re-register it with the new `partitionBy`.
+Adding partitioning to, or removing it from, an existing pipeline is refused because the table would have to be rebuilt: delete the pipeline's destination data first, then re-register it with the new `partitionBy`. The refusal says which way the change went (`from no partition to partitioned` or `from partitioned to not partitioned`). An empty `partitionBy` list is the same as none, so changing between no `partitionBy` and `[]` is not a change.
+
+Changing which columns `partitionBy` names on a pipeline whose table already exists is accepted, but an existing Iceberg table keeps the partition spec it was created with: the new list takes effect only when the table is created again. The save's `warnings` says so: `The Iceberg table at <prefix> keeps the partitioning it was created with (<old columns>); the new partitionBy takes effect only if the table is rebuilt (deleteBeforeWrite, or delete the data and re-register).` To apply the new list, run the pipeline once with `deleteBeforeWrite: true` (this drops the table and its rows) and then clear it, or delete the data and re-register. Listing the same columns in another order, or in another letter case, is not a change for Iceberg and gets no warning. Until the table is rebuilt, runs are checked against the columns the table is partitioned by (see above).
 
 ## Schema evolution
 

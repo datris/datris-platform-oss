@@ -49,7 +49,7 @@ class PipelinePartitionChangeNoteSpec extends AnyFunSuite {
         assert(l.matches("(?s).*keeps the partitioning it was created with \\(\\W*region\\W*\\).*"), "names the table's old list: " + l)
         assert(l.contains("the new partitionBy takes effect only if the table is rebuilt"), l)
         assert(l.contains("deleteBeforeWrite"), l)
-        assert(!l.contains("New files will be partitioned by"), "not the parquet/orc line: " + l)
+        assert(!l.contains("New files will be partitioned by"), "not the Parquet and ORC line: " + l)
     }
 
     test("on parquet with the layout line") {

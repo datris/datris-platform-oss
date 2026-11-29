@@ -551,13 +551,16 @@ object PipelineValidatorUtil {
             val existingConfig = stored()
             if (existingConfig != null) {
                 if (existingConfig.destination.objectStore != null) {
-                    if (existingConfig.destination.objectStore.partitionBy != null && config.destination.objectStore.partitionBy == null)
-                        throw new DatrisException(
-                            "Cannot change an existing object store pipeline from no partition to partitioned. Delete all S3 data for this pipeline first and then re-register"
-                        )
-                    if (existingConfig.destination.objectStore.partitionBy == null && config.destination.objectStore.partitionBy != null)
+                    // An empty partitionBy list is no partitioning, the same as none.
+                    val wasPartitioned = isPartitioned(existingConfig.destination.objectStore.partitionBy)
+                    val isNowPartitioned = isPartitioned(config.destination.objectStore.partitionBy)
+                    if (wasPartitioned && !isNowPartitioned)
                         throw new DatrisException(
                             "Cannot change an existing object store pipeline from partitioned to not partitioned. Delete all S3 data for this pipeline first and then re-register"
+                        )
+                    if (!wasPartitioned && isNowPartitioned)
+                        throw new DatrisException(
+                            "Cannot change an existing object store pipeline from no partition to partitioned. Delete all S3 data for this pipeline first and then re-register"
                         )
                     checkIcebergFormatFlip(existingConfig.destination.objectStore, config.destination.objectStore)
                 }
@@ -708,6 +711,12 @@ object PipelineValidatorUtil {
                 "'" + label + "' value '" + value + "' is invalid. Valid characters are a-z, A-Z, 0-9 and _"
             )
     }
+
+    /** A partitionBy list partitions only when it names at least one column; null
+      * and an empty list both mean unpartitioned.
+      */
+    private def isPartitioned(partitionBy: java.util.List[String]): Boolean =
+        partitionBy != null && !partitionBy.isEmpty
 
     /** Iceberg tables carry metadata that plain parquet and orc layouts do not (and
       * vice versa), so flipping an existing pipeline's fileFormat to or from

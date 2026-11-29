@@ -514,10 +514,13 @@ class PipelineAPIController {
                 SecretsUtil.getSecretMap(DatrisEnvironment.current.environment + "/" + s)
                     .exists(f => UnityCatalogAPIController.canRead(request, f))
             ).getOrElse(false)
+        // Advisory too: an edited partitionBy on a stored object-store
+        // pipeline does not re-partition what is already there; say what it
+        // will and will not do. None for a save that leaves the list alone.
         val warnings = UnityCatalogSaveHints.forConfig(
             preserved,
             PipelineAPIController.hintHostOf(canReadSecret, UnityCatalogSaveHints.resolveHost)
-        )
+        ) ++ PipelineAPIController.partitionChangeNote(existing, preserved)
         warnings.foreach(w => logger.warn("POST /pipeline " + preserved.name + ": " + w))
         // CodeGen scripts: generate (or keep) the AI rule / AI
         // transformation script now. Never fails the save: a script that
@@ -2945,6 +2948,50 @@ object PipelineAPIController {
         ResponseEntity
             .status(HttpStatus.NOT_FOUND)
             .body[String](QueryAPIController.errorBody(new DatrisException("Pipeline: " + name + " is not configured in the NoSQL database")))
+
+    /** Save warning for an edit of `partitionBy` on a stored object-store
+      * pipeline (advisory: the save goes ahead). None for a create, for a
+      * pipeline unpartitioned on either side (adding or removing
+      * partitioning is refused by the validator), for a flip to or from
+      * Iceberg (refused unless deleteBeforeWrite clears the prefix) and when
+      * the list is unchanged ignoring case. An existing Iceberg table keeps
+      * the spec it was created with, so a reorder is no change there; Parquet
+      * and ORC apply the list on every write, so a reorder changes the
+      * directory nesting. `<prefix>` is the stored prefixKey, where the
+      * existing data is. A null fileFormat is parquet. The text never says
+      * "error" or "exception" (the MCP server reads those words in a save
+      * body as a failure). */
+    def partitionChangeNote(stored: PipelineConfig, candidate: PipelineConfig): Option[String] = {
+        def objectStoreOf(c: PipelineConfig) = Option(c).flatMap(c => Option(c.destination)).flatMap(d => Option(d.objectStore))
+        def isIceberg(o: ai.datris.model.ObjectStore) = o.fileFormat != null && o.fileFormat.trim.toLowerCase == "iceberg"
+        def names(o: ai.datris.model.ObjectStore): Seq[String] = Option(o.partitionBy).map(_.asScala.toList).getOrElse(Nil).filter(_ != null)
+        def show(cols: Seq[String]) = cols.mkString(", ")
+        (objectStoreOf(stored), objectStoreOf(candidate)) match {
+            case (Some(before), Some(after)) =>
+                val was = names(before)
+                val now = names(after)
+                if (was.isEmpty || now.isEmpty || isIceberg(before) != isIceberg(after)) None
+                else {
+                    val wasLower = was.map(_.toLowerCase)
+                    val nowLower = now.map(_.toLowerCase)
+                    val prefix = ObjectStoreSpark.normalizePrefix(before.prefixKey)
+                    if (isIceberg(before)) {
+                        if (wasLower.toSet == nowLower.toSet) None
+                        else
+                            Some(
+                                "The Iceberg table at " + prefix + " keeps the partitioning it was created with (" + show(was) +
+                                    "); the new partitionBy takes effect only if the table is rebuilt (deleteBeforeWrite, or delete the data and re-register)."
+                            )
+                    } else if (wasLower == nowLower) None
+                    else
+                        Some(
+                            "New files will be partitioned by [" + show(now) + "]; files already at " + prefix + " keep [" + show(was) +
+                                "], and readers may not read both layouts together."
+                        )
+                }
+            case _ => None
+        }
+    }
 
     /** POST /api/v1/pipeline body: `warnings` (the given ones plus one per
       * pending CodeGen script, naming its reason) and `codegenScripts`
