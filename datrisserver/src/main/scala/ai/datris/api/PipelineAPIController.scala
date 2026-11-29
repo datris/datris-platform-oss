@@ -527,9 +527,19 @@ class PipelineAPIController {
         // left, none when another pipeline still writes it. A failed read of
         // the other configs reached here as Nil: the line is given. A version
         // or catalog restore discards the body; the log line is its record.
+        // Never fails the save (it is already written). Skipped when the
+        // destination is unchanged: Destination and every block in it are
+        // case classes (java collections compare by content), so equality
+        // holds only when every field is the same.
         val left =
-            if (existing == null) Nil
-            else PipelineAPIController.destinationsLeft(preserved, existing, others, PipelineAPIController.datasetEnv())
+            if (existing == null || existing.destination == preserved.destination) Nil
+            else
+                try PipelineAPIController.destinationsLeft(preserved, existing, others, PipelineAPIController.datasetEnv())
+                catch {
+                    case e: Exception =>
+                        logger.warn("POST /pipeline " + preserved.name + ": destination-left check failed: " + e.getMessage)
+                        Nil
+                }
         left.foreach(l => logger.info("POST /pipeline " + preserved.name + ": " + l))
         // CodeGen scripts: generate (or keep) the AI rule / AI
         // transformation script now. Never fails the save: a script that
@@ -1850,9 +1860,15 @@ object PipelineAPIController {
             .filterNot(k => candidateKeys.exists(covers(_, k)) || otherKeys.exists(covers(_, k)))
             .map(SharedDatasets.label)
         val candidateVectors = VectorContainers.keysOf(candidate).toSet
+        // A pgvector table is also a Postgres table: a Postgres destination
+        // (the candidate's or another pipeline's) on the same table still
+        // writes it.
+        val storedPgvector = SharedDatasets.keysOf(stored, env).filter(_.kind == "pgvector")
+        def pgTableStillWritten(k: VectorContainers.Key): Boolean =
+            k.store == "pgvector" && storedPgvector.exists(sk => (candidateKeys ++ otherKeys).exists(SharedDatasets.overlaps(_, sk)))
         val vectors = VectorContainers
             .keysOf(stored)
-            .filterNot(k => candidateVectors.contains(k) || VectorContainers.namers(k, rest).nonEmpty)
+            .filterNot(k => candidateVectors.contains(k) || VectorContainers.namers(k, rest).nonEmpty || pgTableStillWritten(k))
             .map(k => VectorContainers.label(VectorContainers.displayKey(k, stored)))
         (structured ++ vectors).distinct.map(SharedDatasets.leftOnSaveMessage)
     }
@@ -2111,9 +2127,14 @@ object PipelineAPIController {
       * database. Never throws: an unreadable environment or pgvector secret
       * leaves that value unknown (an unknown pgvector database matches any
       * Postgres database, the safe direction). */
+    /** This environment's default bucket (`<environment>-data`); "" when the
+      * environment cannot be read. Never throws. */
+    def defaultBucketName(): String =
+        scala.util.Try(DatrisEnvironment.current).toOption.flatMap(Option(_)).flatMap(e => scala.util.Try(e.environment + "-data").toOption).getOrElse("")
+
     def datasetEnv(): SharedDatasets.Env = {
         val env = scala.util.Try(DatrisEnvironment.current).toOption.flatMap(Option(_))
-        val defaultBucket = env.flatMap(e => scala.util.Try(e.environment + "-data").toOption).getOrElse("")
+        val defaultBucket = defaultBucketName()
         val multiTenant = env.exists(e => scala.util.Try(e.multiTenant).getOrElse(false))
         val tenantDatabase = if (multiTenant) env.flatMap(e => Option(e.environment)) else None
         val pgvectorDatabase =
@@ -3014,8 +3035,12 @@ object PipelineAPIController {
       *
       * None also when nothing at the stored location is kept: a flip to or
       * from Iceberg (refused unless deleteBeforeWrite clears the prefix), a
-      * candidate that moves the bucket or prefix (this pipeline no longer
-      * writes the old location), a candidate with deleteBeforeWrite (the
+      * candidate whose location does not equal or contain the stored one
+      * (a move down, sideways or to another bucket: the save's
+      * destination-left line says the old location is kept; a move up still
+      * gets this line, the old files being under the new prefix; the
+      * locations resolve the default bucket as [[destinationsLeft]] does,
+      * `defaultBucket` None = this environment's), a candidate with deleteBeforeWrite (the
       * loader deletes the whole prefix, an Iceberg table's metadata included,
       * before every write, and an Iceberg table is created again from the
       * config's list), and a non-Iceberg candidate with writeMode overwrite:
@@ -3038,12 +3063,17 @@ object PipelineAPIController {
       *
       * The text never says "error" or "exception" (the MCP server reads
       * those words in a save body as a failure). */
-    def partitionChangeNote(stored: PipelineConfig, candidate: PipelineConfig): Option[String] = {
+    def partitionChangeNote(stored: PipelineConfig, candidate: PipelineConfig, defaultBucket: Option[String] = None): Option[String] = {
         def objectStoreOf(c: PipelineConfig) = Option(c).flatMap(c => Option(c.destination)).flatMap(d => Option(d.objectStore))
         def isIceberg(o: ai.datris.model.ObjectStore) = o.fileFormat != null && o.fileFormat.trim.toLowerCase == "iceberg"
         def names(o: ai.datris.model.ObjectStore): Seq[String] = Option(o.partitionBy).map(_.asScala.toList).getOrElse(Nil).filter(_ != null)
         def location(o: ai.datris.model.ObjectStore) =
             (Option(o.destinationBucketOverride).map(_.trim).getOrElse(""), ObjectStoreSpark.normalizePrefix(o.prefixKey))
+        lazy val locEnv = SharedDatasets.Env(defaultBucket.getOrElse(defaultBucketName()), None, None)
+        def locationKey(o: ai.datris.model.ObjectStore) =
+            SharedDatasets.keysOf(PipelineConfig(name = "", destination = ai.datris.model.Destination(objectStore = o)), locEnv).headOption.orNull
+        def moved(before: ai.datris.model.ObjectStore, after: ai.datris.model.ObjectStore) =
+            !SharedDatasets.containsLocation(locationKey(after), locationKey(before))
         def mode(o: ai.datris.model.ObjectStore) = Option(o.writeMode).map(_.trim.toLowerCase).filter(_.nonEmpty).getOrElse("append")
         def throughCatalog(uc: ai.datris.model.UnityCatalogSync) = uc != null && uc.enabled && uc.registerOn && uc.throughCatalog
         def show(cols: Seq[String]) = cols.mkString(", ")
@@ -3057,7 +3087,7 @@ object PipelineAPIController {
                 val unchanged =
                     if (iceberg) was.map(_.toLowerCase).toSet == now.map(_.toLowerCase).toSet
                     else was.map(_.toLowerCase) == now.map(_.toLowerCase)
-                if (unchanged || iceberg != isIceberg(after) || location(before) != location(after) || rebuilt) None
+                if (unchanged || iceberg != isIceberg(after) || moved(before, after) || rebuilt) None
                 else {
                     val prefix = location(before)._2
                     val rebuild =

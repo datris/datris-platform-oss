@@ -227,14 +227,16 @@ object SharedDatasets {
             ". The data already there is kept and will not be removed when this pipeline is deleted; remove it yourself if it is no longer needed."
 
     /** True when the object-store location `outer` equals or contains
-      * `inner` (same bucket; an empty prefix is the whole bucket; containment
-      * on a path-segment boundary). False for any other family. */
+      * `inner` (same bucket; containment on a path-segment boundary). An
+      * empty prefix contains only an empty prefix: a delete never removes an
+      * empty prefix, so it does not cover the files under another one. False
+      * for any other family. */
     def containsLocation(outer: Key, inner: Key): Boolean =
         outer != null && inner != null && outer.family == "objectstore" && inner.family == "objectstore" &&
             outer.parts.head == inner.parts.head && {
                 val po = outer.parts(1)
                 val pi = inner.parts(1)
-                po.isEmpty || po == pi || pi.startsWith(po + "/")
+                po == pi || (po.nonEmpty && pi.startsWith(po + "/"))
             }
 
     /** Delete warning for a kept shared table or collection; names the other
