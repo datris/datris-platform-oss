@@ -551,14 +551,17 @@ object PipelineValidatorUtil {
             val existingConfig = stored()
             if (existingConfig != null) {
                 if (existingConfig.destination.objectStore != null) {
-                    // An empty partitionBy list is no partitioning, the same as none.
-                    val wasPartitioned = isPartitioned(existingConfig.destination.objectStore.partitionBy)
-                    val isNowPartitioned = isPartitioned(config.destination.objectStore.partitionBy)
-                    if (wasPartitioned && !isNowPartitioned)
+                    // Only adding or removing the field itself is refused. An
+                    // empty list is no partitioning, so null <-> [] is no change;
+                    // a list to or from [] is accepted (the save warns, see
+                    // PipelineAPIController.partitionChangeNote).
+                    val before = existingConfig.destination.objectStore.partitionBy
+                    val after = config.destination.objectStore.partitionBy
+                    if (isPartitioned(before) && after == null)
                         throw new DatrisException(
                             "Cannot change an existing object store pipeline from partitioned to not partitioned. Delete all S3 data for this pipeline first and then re-register"
                         )
-                    if (!wasPartitioned && isNowPartitioned)
+                    if (before == null && isPartitioned(after))
                         throw new DatrisException(
                             "Cannot change an existing object store pipeline from no partition to partitioned. Delete all S3 data for this pipeline first and then re-register"
                         )

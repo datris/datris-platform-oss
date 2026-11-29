@@ -2950,43 +2950,58 @@ object PipelineAPIController {
             .body[String](QueryAPIController.errorBody(new DatrisException("Pipeline: " + name + " is not configured in the NoSQL database")))
 
     /** Save warning for an edit of `partitionBy` on a stored object-store
-      * pipeline (advisory: the save goes ahead). None for a create, for a
-      * pipeline unpartitioned on either side (adding or removing
-      * partitioning is refused by the validator), for a flip to or from
-      * Iceberg (refused unless deleteBeforeWrite clears the prefix) and when
-      * the list is unchanged ignoring case. An existing Iceberg table keeps
-      * the spec it was created with, so a reorder is no change there; Parquet
-      * and ORC apply the list on every write, so a reorder changes the
-      * directory nesting. `<prefix>` is the stored prefixKey, where the
-      * existing data is. A null fileFormat is parquet. The text never says
-      * "error" or "exception" (the MCP server reads those words in a save
-      * body as a failure). */
+      * pipeline (advisory: the save goes ahead). An empty list is no
+      * partitioning, the same as none; a list to or from [] gets a line
+      * (adding or removing the field itself is refused by the validator,
+      * which runs first). An existing Iceberg table keeps the spec it was
+      * created with, so a reorder is no change there; Parquet and ORC apply
+      * the list on every write, so a reorder changes the directory nesting.
+      * Case is ignored. `<prefix>` is the stored prefixKey, where the
+      * existing data is. A null fileFormat is parquet.
+      *
+      * None also when nothing at the stored location is kept: a flip to or
+      * from Iceberg (refused unless deleteBeforeWrite clears the prefix), a
+      * candidate that moves the bucket or prefix (this pipeline no longer
+      * writes the old location), and a candidate with deleteBeforeWrite (the
+      * loader deletes the whole prefix, an Iceberg table's metadata included,
+      * before every write, and an Iceberg table is created again from the
+      * config's list) unless the pipeline has a Unity Catalog block on either
+      * side: a table Unity Catalog holds refuses deleteBeforeWrite at run
+      * time (IcebergRestSession.guardFailure), so the table is not rebuilt.
+      *
+      * The text never says "error" or "exception" (the MCP server reads
+      * those words in a save body as a failure). */
     def partitionChangeNote(stored: PipelineConfig, candidate: PipelineConfig): Option[String] = {
         def objectStoreOf(c: PipelineConfig) = Option(c).flatMap(c => Option(c.destination)).flatMap(d => Option(d.objectStore))
         def isIceberg(o: ai.datris.model.ObjectStore) = o.fileFormat != null && o.fileFormat.trim.toLowerCase == "iceberg"
         def names(o: ai.datris.model.ObjectStore): Seq[String] = Option(o.partitionBy).map(_.asScala.toList).getOrElse(Nil).filter(_ != null)
+        def location(o: ai.datris.model.ObjectStore) =
+            (Option(o.destinationBucketOverride).map(_.trim).getOrElse(""), ObjectStoreSpark.normalizePrefix(o.prefixKey))
         def show(cols: Seq[String]) = cols.mkString(", ")
         (objectStoreOf(stored), objectStoreOf(candidate)) match {
             case (Some(before), Some(after)) =>
                 val was = names(before)
                 val now = names(after)
-                if (was.isEmpty || now.isEmpty || isIceberg(before) != isIceberg(after)) None
+                val iceberg = isIceberg(before)
+                val catalogHeld = stored.unityCatalog != null || candidate.unityCatalog != null
+                val rebuilt = after.deleteBeforeWrite && !(iceberg && catalogHeld)
+                val unchanged =
+                    if (iceberg) was.map(_.toLowerCase).toSet == now.map(_.toLowerCase).toSet
+                    else was.map(_.toLowerCase) == now.map(_.toLowerCase)
+                if (unchanged || iceberg != isIceberg(after) || location(before) != location(after) || rebuilt) None
                 else {
-                    val wasLower = was.map(_.toLowerCase)
-                    val nowLower = now.map(_.toLowerCase)
-                    val prefix = ObjectStoreSpark.normalizePrefix(before.prefixKey)
-                    if (isIceberg(before)) {
-                        if (wasLower.toSet == nowLower.toSet) None
-                        else
-                            Some(
-                                "The Iceberg table at " + prefix + " keeps the partitioning it was created with (" + show(was) +
-                                    "); the new partitionBy takes effect only if the table is rebuilt (deleteBeforeWrite, or delete the data and re-register)."
-                            )
-                    } else if (wasLower == nowLower) None
+                    val prefix = location(before)._2
+                    val rebuild = "the new partitionBy takes effect only if the table is rebuilt (deleteBeforeWrite, or delete the data and re-register)."
+                    if (iceberg)
+                        Some(
+                            if (was.isEmpty) "The Iceberg table at " + prefix + " was created without partitioning and stays that way; " + rebuild
+                            else "The Iceberg table at " + prefix + " keeps the partitioning it was created with (" + show(was) + "); " + rebuild
+                        )
                     else
                         Some(
-                            "New files will be partitioned by [" + show(now) + "]; files already at " + prefix + " keep [" + show(was) +
-                                "], and readers may not read both layouts together."
+                            (if (now.isEmpty) "New files will not be partitioned; " else "New files will be partitioned by [" + show(now) + "]; ") +
+                                "files already at " + prefix + (if (was.isEmpty) " are not partitioned" else " keep [" + show(was) + "]") +
+                                ", and readers may not read both layouts together."
                         )
                 }
             case _ => None

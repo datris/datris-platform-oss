@@ -173,4 +173,38 @@ class PipelinePartitionChangeNoteSpec extends AnyFunSuite {
             assert(!l.toLowerCase.contains("exception"), l)
         }
     }
+
+    // Implementer's cases (lead's ruling on a moved location and
+    // deleteBeforeWrite): no partition line when the stored location is not
+    // kept as it is.
+    private def edited(c: PipelineConfig, f: ObjectStore => ObjectStore): PipelineConfig =
+        c.copy(destination = c.destination.copy(objectStore = f(c.destination.objectStore)))
+    private def withList(c: PipelineConfig, cols: Seq[String]): PipelineConfig =
+        edited(c, _.copy(partitionBy = new java.util.ArrayList[String](cols.asJava)))
+
+    test("a partitionBy edit that also moves the prefix or the bucket yields no line") {
+        for (format <- Seq("iceberg", "parquet", "orc", null); (from, to) <- Seq(Seq("region") -> Seq("year"), Seq("region") -> Nil, Nil -> Seq("year"))) {
+            val stored = os(format, from)
+            val candidate = withList(stored, to)
+            assert(note(stored, candidate).isDefined, s"$format $from -> $to: the edit alone gets a line")
+            assert(note(stored, edited(candidate, _.copy(prefixKey = "orders_lake_v2"))).isEmpty, s"$format $from -> $to: prefix moved")
+            assert(note(stored, edited(candidate, _.copy(destinationBucketOverride = "other-bucket"))).isEmpty, s"$format $from -> $to: bucket moved")
+            assert(note(stored, edited(candidate, _.copy(prefixKey = "/" + prefix + "/"))).isDefined, s"$format $from -> $to: same prefix, slashes only")
+        }
+    }
+
+    test("a partitionBy edit with deleteBeforeWrite yields no line, except on an iceberg table Unity Catalog may hold") {
+        for (format <- Seq("iceberg", "parquet", "orc", null); (from, to) <- Seq(Seq("region") -> Seq("year"), Seq("region") -> Nil, Nil -> Seq("year"))) {
+            val stored = os(format, from)
+            val candidate = edited(withList(stored, to), _.copy(deleteBeforeWrite = true))
+            assert(note(stored, candidate).isEmpty, s"$format $from -> $to: the prefix is cleared before the next write")
+        }
+        val uc = ai.datris.model.UnityCatalogSync(enabled = true)
+        val stored = os("iceberg", Seq("region")).copy(unityCatalog = uc)
+        val candidate = edited(withList(stored, Seq("year")), _.copy(deleteBeforeWrite = true))
+        assert(note(stored, candidate).exists(_.contains("keeps the partitioning it was created with")), "catalog block on both sides")
+        assert(note(stored, candidate.copy(unityCatalog = null)).isDefined, "catalog block on the stored side only")
+        val parquetStored = os("parquet", Seq("region")).copy(unityCatalog = uc)
+        assert(note(parquetStored, edited(withList(parquetStored, Seq("year")), _.copy(deleteBeforeWrite = true))).isEmpty, "parquet: cleared")
+    }
 }

@@ -62,9 +62,15 @@ Rows that lack one of the `partitionBy` columns, because the file, an [AI transf
 
 ### Changing partitionBy
 
-Adding `partitionBy` to an existing pipeline, or removing it, is refused: delete the pipeline's data first, then re-register it. The refusal says which way the change went (`from no partition to partitioned` or `from partitioned to not partitioned`). An empty `partitionBy` list is the same as none, so changing between no `partitionBy` and `[]` is not a change.
+Adding the `partitionBy` field to an existing pipeline that has none, or removing the field from one that names columns, is refused: delete the pipeline's data first, then re-register it. The refusal says which way the change went (`from no partition to partitioned` or `from partitioned to not partitioned`). An empty `partitionBy` list is the same as none, so changing between no `partitionBy` and `[]` is not a change and is accepted.
 
-Changing which columns `partitionBy` names is accepted. Parquet and ORC apply the list on every write, so a different list, or the same columns in another order, changes the directory layout of new files while the files already written keep theirs. The save's `warnings` says so: `New files will be partitioned by [<new columns>]; files already at <prefix> keep [<old columns>], and readers may not read both layouts together.` Engines that read the prefix as one partitioned dataset may fail on, or misread, a prefix holding both layouts; to keep one layout, run the pipeline once with `deleteBeforeWrite: true` (which removes what is already there) or use a new prefix. A change of letter case only is not a change and gets no warning. For Iceberg, see [Iceberg partitioning](/destinations/iceberg#partitioning).
+Every other change to the list is accepted, and the save's `warnings` says what it does. That includes emptying the list (`[]`), filling an empty list, naming other columns, and naming the same columns in another order. Parquet and ORC apply the list on every write, so new files get the new directory layout while the files already written keep theirs:
+
+- a different list: `New files will be partitioned by [<new columns>]; files already at <prefix> keep [<old columns>], and readers may not read both layouts together.`
+- a list emptied to `[]`: `New files will not be partitioned; files already at <prefix> keep [<old columns>], and readers may not read both layouts together.`
+- an empty list filled: `New files will be partitioned by [<new columns>]; files already at <prefix> are not partitioned, and readers may not read both layouts together.`
+
+Engines that read the prefix as one partitioned dataset may fail on, or misread, a prefix holding both layouts. To keep one layout, set `deleteBeforeWrite: true` in the same save (the next run removes what is already there, so there is no warning) or move the pipeline to a new prefix (no warning either, since the old location is no longer written). A change of letter case only is not a change and gets no warning. For Iceberg, see [Iceberg partitioning](/destinations/iceberg#partitioning).
 
 ## Delete Before Write
 
