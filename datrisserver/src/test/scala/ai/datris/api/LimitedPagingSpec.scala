@@ -40,7 +40,8 @@ import scala.collection.mutable
   *   def summaryView(request: HttpServletRequest, page: Int, readPage: Int => java.util.List[PipelineStatusSummary],
   *                   readVisiblePage: (Int, Set[String]) => java.util.List[PipelineStatusSummary],
   *                   pipelines: () => Seq[PipelineConfig], taps: () => Seq[TapConfig],
-  *                   run: String => Option[RunLineage]): Either[ResponseEntity[String], AnyRef]
+  *                   run: String => Option[RunLineage],
+  *                   pipelineName: String = null): Either[ResponseEntity[String], AnyRef]
   * }
   * object IncidentsAPIController {
   *   def listedFor(request: HttpServletRequest, limit: Int, read: Int => List[Incident], readPipeline: String => PipelineConfig,
@@ -293,6 +294,124 @@ class LimitedPagingSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(route.contains("n => PipelineStatusUtil.getPipelineStatusSummary(pipelinename, n)"))
         val util = source("datrisserver/src/main/scala/ai/datris/util/PipelineStatusUtil.scala")
         assert(!util.contains("def filledSummaryPage(") && !util.contains("SummaryOverReadPages"))
+    }
+
+    // ================================================================== summary rows by pipeline name
+    // Story: job status by pipeline name (plans/stories/status-pipelinename-filter.md),
+    // lead ruling 3: a limited caller's named query is its store-filtered page
+    // narrowed to exactly that name (trimmed, exact case) when it may see it,
+    // an empty page when the name is hidden or unknown (indistinguishable),
+    // and without a name exactly the v1.63.0 view.
+
+    private def namedView(
+        rk: ResolvedKey,
+        page: Int,
+        name: String,
+        db: SummaryDb,
+        names: mutable.ArrayBuffer[Set[String]]
+    ): Either[ResponseEntity[String], AnyRef] =
+        PipelineStatusAPIController.summaryView(
+            req(rk),
+            page,
+            failReadPage,
+            (n, v) => { names += v; db.page(v, n) },
+            () => renamedPipelines,
+            () => taps,
+            _ => None,
+            name
+        )
+
+    test("pipeline name: a limited caller's named query for a pipeline it may see returns only that pipeline's rows, paged, newest first") {
+        for ((who, rk) <- limited; sent <- Seq("orders", "  orders ")) {
+            val db = new SummaryDb(1000, renamedHistory)
+            val names = mutable.ArrayBuffer[Set[String]]()
+            val own = db.tokensOf(_ == "orders")
+            assert(own.size == 67)
+            val pages = (1 to 5).map(n => rows(namedView(rk, n, sent, db, names)))
+            assert(pages.map(_.size) == Seq(20, 20, 20, 7, 0), who + " '" + sent + "': " + pages.map(_.size))
+            pages.foreach(p => assertNewestFirst(p, who))
+            assert(pages.flatMap(tokens) == own, who + " '" + sent + "'")
+            // exact name: the rows under the earlier name orders_old are not included
+            assert(pages.flatMap(_.asScala.map(_.pipeline)).toSet == Set("orders"), who)
+            assert(names.toSet == Set(Set("orders")), who + ": the store read is filtered to the name: " + names)
+            assert(db.filteredReads.size == 5, who + ": one store read per page")
+        }
+    }
+
+    test("pipeline name: a hidden or unknown name gives a limited caller an empty page, the same answer for both") {
+        val gson = new com.google.gson.Gson
+        for ((who, rk) <- limited) {
+            def answer(name: String): (String, String) = {
+                val db = new SummaryDb(300, renamedHistory)
+                val got = namedView(rk, 1, name, db, mutable.ArrayBuffer())
+                assert(db.filteredReads.forall(_._2.isEmpty) && db.eventReads.isEmpty, who + " '" + name + "': nothing read for a name it may not see")
+                got match {
+                    case Right(data) => ("200", gson.toJson(data))
+                    case Left(r) => (r.getStatusCode.value.toString, r.getBody)
+                }
+            }
+            val unknown = answer("no_such_pipeline")
+            assert(unknown == ("200", "[]"), who + ": " + unknown)
+            for (hidden <- Seq("payroll", " payroll ", "Orders", "ORDERS"))
+                assert(answer(hidden) == unknown, who + " '" + hidden + "'")
+        }
+    }
+
+    test("pipeline name: without a name (absent, empty or blank) a limited caller's view is exactly as before") {
+        for ((who, rk) <- limited; page <- Seq(1, 3, 7)) {
+            val before = {
+                val db = new SummaryDb(1000, renamedHistory)
+                val names = mutable.ArrayBuffer[Set[String]]()
+                val got = PipelineStatusAPIController.summaryView(
+                    req(rk),
+                    page,
+                    failReadPage,
+                    (n, v) => { names += v; db.page(v, n) },
+                    () => renamedPipelines,
+                    () => taps,
+                    _ => None
+                )
+                (tokens(rows(got)), names.toList, db.filteredReads.toList)
+            }
+            assert(before._2 == List(Set("orders", "orders_old")), who)
+            for (name <- Seq(null, "", "   ")) {
+                val db = new SummaryDb(1000, renamedHistory)
+                val names = mutable.ArrayBuffer[Set[String]]()
+                val got = namedView(rk, page, name, db, names)
+                assert((tokens(rows(got)), names.toList, db.filteredReads.toList) == before, who + " page " + page + " name '" + name + "'")
+            }
+        }
+    }
+
+    test("pipeline name: a caller that is not limited still reads one unfiltered-route page and no store list, named or not") {
+        for ((who, r) <- unchanged; name <- Seq(null, "orders", "payroll")) {
+            val asked = mutable.ArrayBuffer[Int]()
+            val page = new java.util.ArrayList[PipelineStatusSummary]()
+            val got = PipelineStatusAPIController.summaryView(
+                r,
+                2,
+                n => { asked += n; page },
+                (_, _) => fail("the filtered page must not be read for this caller"),
+                failPipelines,
+                failTaps,
+                _ => fail("run read"),
+                name
+            )
+            assert(asked == Seq(2), who + " '" + name + "': " + asked)
+            assert(got == Right(page), who)
+        }
+    }
+
+    test("wiring: GET /pipeline/status passes pipelinename to summaryView") {
+        var dir = java.nio.file.Paths.get("").toAbsolutePath
+        val path = "datrisserver/src/main/scala/ai/datris/api/PipelineStatusAPIController.scala"
+        while (dir != null && !java.nio.file.Files.exists(dir.resolve(path))) dir = dir.getParent
+        val route = new String(java.nio.file.Files.readAllBytes(dir.resolve(path)), "UTF-8")
+        val start = route.indexOf("PipelineStatusAPIController.summaryView(")
+        assert(start >= 0)
+        val call = route.substring(start, route.indexOf("RunLineageIO.read", start) + 200)
+        // once inside the unfiltered reader, and once more as summaryView's own argument
+        assert("pipelinename".r.findAllIn(call).size >= 2, call)
     }
 
     // ================================================================== GET /incidents

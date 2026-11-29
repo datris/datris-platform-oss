@@ -221,12 +221,11 @@ class PipelineStatusUtilSpec extends AnyFunSuite {
         }
     }
 
-    // Bullet 5 ("the name matches whatever case the caller sends") is held for
-    // a ruling: a pipeline's name is stored as the caller saved it (no case or
-    // whitespace normalisation on save), and the run writes that name into
-    // json.pipeline, so a lower-cased parameter would never match a mixed-case
-    // name. Pinned here: the stored name is matched as stored, the parameter
-    // trimmed.
+    // Bullet 5, lead ruling 2026-11-29: exact match on the stored name, the
+    // parameter trimmed; no lower-casing and no case-insensitive fallback. A
+    // pipeline's name is stored as saved and the run writes that name into
+    // json.pipeline, so "Orders" and "orders" can be two pipelines. A run
+    // recorded under an earlier name of a renamed pipeline is not included.
     test("the filter matches the stored name as a save stores it (verbatim; the parameter trimmed)") {
         withEnv {
             val rows = (0 until 30).map(i => row(i, if (i % 2 == 0) "Orders_Daily" else "payroll"))
@@ -236,6 +235,23 @@ class PipelineStatusUtilSpec extends AnyFunSuite {
                 val got = PipelineStatusUtil.getPipelineStatusSummary(sent, 1, db)
                 assert(tokens(got) == expected, sent)
             }
+        }
+    }
+
+    test("a name differing only in letter case from a stored one returns an empty page; \"Orders\" and \"orders\" each return only their own rows") {
+        withEnv {
+            val rows = (0 until 40).map(i => row(i, Seq("Orders", "orders", "payroll", "Orders_Daily")(i % 4)))
+            val db = new SummaryDb(rows)
+            def own(n: String) = rows.filter(_.pipeline == n).sortBy(-_.createdAt).take(20).map(_.pipelineToken)
+            assert(own("Orders").size == 10 && own("orders").size == 10)
+            assert(tokens(PipelineStatusUtil.getPipelineStatusSummary("Orders", 1, db)) == own("Orders"))
+            assert(tokens(PipelineStatusUtil.getPipelineStatusSummary("orders", 1, db)) == own("orders"))
+            assert(tokens(PipelineStatusUtil.getPipelineStatusSummary(" orders ", 1, db)) == own("orders"))
+            for (sent <- Seq("ORDERS", "oRdErS", "orders_daily", "PAYROLL", "Payroll")) {
+                val got = PipelineStatusUtil.getPipelineStatusSummary(sent, 1, db)
+                assert(got != null && got.isEmpty, sent + ": " + tokens(got))
+            }
+            assert(db.pageCalls.isEmpty, "a named query must not read the unfiltered page")
         }
     }
 
