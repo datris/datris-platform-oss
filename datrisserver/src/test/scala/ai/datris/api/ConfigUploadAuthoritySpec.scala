@@ -6,7 +6,9 @@ Copyright (C) 2026 Datris (https://datris.ai)
  */
 
 import ai.datris.audit.{AuditEntry, AuditLog}
+import ai.datris.audit.{AuditClassifier, AuditRoute}
 import ai.datris.auth.TapRunTokens
+import ai.datris.policy.{AgentPolicy, PolicyMode, PolicyRoutes}
 import ai.datris.config.{CapabilityInterceptor, TenantInterceptor}
 import ai.datris.model._
 import ai.datris.util.{APIKeyValidator, InMemoryUserDb}
@@ -59,7 +61,7 @@ import scala.collection.mutable
   * refused with 403 naming `config:write` and nothing is written. */
 class ConfigUploadAuthoritySpec extends AnyFunSuite with BeforeAndAfterEach {
 
-    import ConfigAPIController.{generateSchemaWith, uploadConfigWith, GenerateSchemaDeps, UploadConfigDeps}
+    import ConfigAPIController.{generateSchemaWith, pipelineReadNeeded, uploadConfigWith, GenerateSchemaDeps, UploadConfigDeps}
 
     private val Path = "/api/v1/config/upload"
 
@@ -246,12 +248,12 @@ class ConfigUploadAuthoritySpec extends AnyFunSuite with BeforeAndAfterEach {
     // ------------------------------------------------------------ Acceptance (server) 3
 
     test("a key with pipeline:read only may upload neither") {
-        assertRefused("pipeline:read key", upload(pipelineReadKey, "validation-schema"), "validation-schema")
+        assertRefused("pipeline:read key", upload(pipelineReadKey, "validation-schema"), "validation-schema", naming = Some("\"required\":\"config:write\""))
         assertRefused("pipeline:read key", upload(pipelineReadKey, "javascript", file = "transform.js"), "javascript", naming = Some("config:write"))
         // The read-only template and a tap callback token: the same.
         Seq("read-only template" -> template("read-only"), "tap callback token" -> tapToken).foreach { case (what, rk) =>
-            assertRefused(what, upload(rk, "validation-schema"), "validation-schema")
-            assertRefused(what, upload(rk, "javascript", file = "transform.js"), "javascript")
+            assertRefused(what, upload(rk, "validation-schema"), "validation-schema", naming = Some("\"required\":\"config:write\""))
+            assertRefused(what, upload(rk, "javascript", file = "transform.js"), "javascript", naming = Some("\"required\":\"config:write\""))
         }
     }
 
@@ -282,15 +284,15 @@ class ConfigUploadAuthoritySpec extends AnyFunSuite with BeforeAndAfterEach {
     // ------------------------------------------------------------ Acceptance (server) 5
 
     test("a viewer session may upload neither") {
-        assertRefused("viewer session", upload(viewer, "validation-schema"), "validation-schema")
+        assertRefused("viewer session", upload(viewer, "validation-schema"), "validation-schema", naming = Some("\"required\":\"config:write\""))
         assertRefused("viewer session", upload(viewer, "javascript", file = "transform.js"), "javascript", naming = Some("config:write"))
         Seq(
             "restricted viewer, edit grant" -> restricted(User.RoleViewer, "Sales" -> "edit"),
             "restricted editor, view grant" -> restricted(User.RoleEditor, "Sales" -> "view"),
             "chat acting for a viewer" -> chatFor(user(User.RoleViewer))
         ).foreach { case (what, rk) =>
-            assertRefused(what, upload(rk, "validation-schema"), "validation-schema")
-            assertRefused(what, upload(rk, "javascript", file = "transform.js"), "javascript")
+            assertRefused(what, upload(rk, "validation-schema"), "validation-schema", naming = Some("\"required\":\"config:write\""))
+            assertRefused(what, upload(rk, "javascript", file = "transform.js"), "javascript", naming = Some("\"required\":\"config:write\""))
         }
     }
 
@@ -305,7 +307,10 @@ class ConfigUploadAuthoritySpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(hidden._2 == visible._2)
         assertInUse("catalog-limited key", upload(marketingKey, "validation-schema", deps = new FakeDeps(Seq(mktOrders, hrPayroll))))
         // The uploaded name in path form is the object it reduces to.
-        assertInUse("catalog-limited key, path-form name", upload(marketingKey, "validation-schema", file = "../orders.json", deps = new FakeDeps(Seq(hrPayroll))))
+        assertInUse(
+            "catalog-limited key, path-form name",
+            upload(marketingKey, "validation-schema", file = "../orders.json", deps = new FakeDeps(Seq(hrPayroll)))
+        )
     }
 
     test("the upload refusal is the generate-schema refusal, word for word") {
@@ -358,6 +363,54 @@ class ConfigUploadAuthoritySpec extends AnyFunSuite with BeforeAndAfterEach {
                 assert(d.pipelineReads == 1)
             }
         }
+    }
+
+    // ------------------------------------------------------------ lead ruling B: config:write is exempt from the in-use rule
+
+    /** config:write plus pipeline:update and read limited to Marketing. */
+    private val configWriteMarketingKey =
+        key("cfg-mkt", "config:write", "pipeline:read:catalog=Marketing", "pipeline:update:catalog=Marketing")
+
+    test("a config:write-only key replaces a schema file a pipeline names: 200, written, and the stored pipelines are not read") {
+        Seq("config:write-only key" -> configWriteKey, "config:write key with Marketing-scoped pipeline rights" -> configWriteMarketingKey)
+            .foreach { case (what, rk) =>
+                val d = new FakeDeps(Seq(salesOrders, hrPayroll, mktOrders), pipelinesFail = true)
+                assertStored(what, upload(rk, "validation-schema", deps = d), "validation-schema")
+                assert(d.pipelineReads == 0, what)
+            }
+    }
+
+    test("generate-schema is unchanged: the shared helper still checks a config:write key that holds scoped pipeline:update, as on v1.63.0") {
+        // pipelineReadNeeded answers as before for these callers ...
+        assert(pipelineReadNeeded(Some(configWriteMarketingKey)))
+        assert(pipelineReadNeeded(Some(configWriteKey)))
+        assert(pipelineReadNeeded(Some(bob)))
+        assert(pipelineReadNeeded(Some(marketingKey)))
+        assert(!pipelineReadNeeded(Some(editor)))
+        assert(!pipelineReadNeeded(Some(authorKey)))
+        assert(!pipelineReadNeeded(Some(admin)))
+        assert(!pipelineReadNeeded(None))
+        // ... and generate-schema still refuses that key a name a pipeline outside Marketing uses.
+        val genBody = """{"type":"json-schema","name":"orders","sampleData":"[{\"id\":1}]"}"""
+        val r =
+            generateSchemaWith(req(configWriteMarketingKey, null, "/api/v1/config/generate-schema"), genBody, new FakeGenerateDeps(Seq(mktOrders, hrPayroll)))
+        assert(r.getStatusCode.value == 409, r.getBody)
+        assert(r.getBody == ApiErrors.errorBody(InUse), r.getBody)
+        val own = generateSchemaWith(req(configWriteMarketingKey, null, "/api/v1/config/generate-schema"), genBody, new FakeGenerateDeps(Seq(mktOrders)))
+        assert(own.getStatusCode.value == 200, own.getBody)
+    }
+
+    // ------------------------------------------------------------ lead ruling C: policy and audit unchanged
+
+    test("the agent-policy action key for the upload is still config:write, so the Recommended policy still denies it") {
+        assert(PolicyRoutes.actionKey("POST", Path) == Some("config:write"))
+        assert(AgentPolicy.Recommended.actions.get("config:write") == Some(PolicyMode.Deny))
+    }
+
+    test("the audit classification of the upload is unchanged") {
+        val expected = Some(AuditRoute("config", "write", "config"))
+        assert(AuditClassifier.classify("POST", Path, logReads = false) == expected)
+        assert(AuditClassifier.classify("POST", Path, logReads = true) == expected)
     }
 
     // ------------------------------------------------------------ input errors unchanged

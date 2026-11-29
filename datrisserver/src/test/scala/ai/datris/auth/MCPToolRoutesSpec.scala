@@ -390,4 +390,31 @@ class MCPToolRoutesSpec extends AnyFunSuite {
         listing.foreach(t => assert(!keySeen.contains(t), s"$t must be hidden from a catalog-scoped API key"))
         kept.foreach(t => assert(keySeen.contains(t), s"catalog-scoped API key sees $t"))
     }
+
+    // Story: Pipeline editor: uploading a validation schema file works for the
+    // people who may edit the pipeline (plans/stories/editor-schema-file-upload.md).
+    // Lead ruling A: POST /api/v1/config/upload is RequireAny(config:write,
+    // pipeline:update), config:write first (the primary). Ruling D: the
+    // upload_config tool follows the gate.
+    test("upload_config is visible to a key holding config:write or pipeline:update, and hidden from one holding neither") {
+        assert(
+            CapabilityRoutes.lookup("POST", "/api/v1/config/upload") ==
+                RouteCheck.RequireAny(Seq(("config", "write"), ("pipeline", "update")))
+        )
+        Seq(
+            key("config:write"),
+            key("pipeline:update"),
+            key("pipeline:read", "pipeline:update"),
+            key("pipeline:read:catalog=Sales", "pipeline:update:catalog=Sales"),
+            key("pipeline:read:owner=self", "pipeline:update:owner=self"),
+            key("config:write", "pipeline:update")
+        ).foreach(k => assert(MCPToolRoutes.allowedTools(k).contains("upload_config"), k.capabilities.map(_.raw)))
+        Seq(
+            key("pipeline:read"),
+            key("pipeline:read", "pipeline:create", "metadata:read", "config:read"),
+            key("config:read"),
+            ragBuilder
+        ).foreach(k => assert(!MCPToolRoutes.allowedTools(k).contains("upload_config"), k.capabilities.map(_.raw)))
+        assert(MCPToolRoutes.allowedTools(legacyKey).contains("upload_config"))
+    }
 }

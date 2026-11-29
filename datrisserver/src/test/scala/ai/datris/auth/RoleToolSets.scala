@@ -22,7 +22,8 @@ import ai.datris.util.APIKeyValidator
   * a0d875c8. */
 object RoleToolSets {
 
-    /** An unrestricted editor's role bundle: 76 tools. */
+    /** An unrestricted editor's role bundle: 77 tools (upload_config joined
+      * with plans/stories/editor-schema-file-upload.md, lead ruling D). */
     val Editor: Seq[String] = Seq(
         "list_pipelines",
         "get_pipeline",
@@ -69,6 +70,7 @@ object RoleToolSets {
         "list_chroma_collections",
         "list_pgvector_collections",
         "ai_answer",
+        "upload_config",
         "create_tap",
         "list_taps",
         "run_tap",
@@ -102,9 +104,9 @@ object RoleToolSets {
         "browse_unity_catalog"
     )
 
-    /** The 14 tools an unrestricted editor's chat loses (the story's table). */
+    /** The 13 tools an unrestricted editor's chat loses (the story's table,
+      * less upload_config: editor-schema-file-upload.md, lead ruling D). */
     val EditorLoses: Seq[String] = Seq(
-        "upload_config",
         "update_secret",
         "list_tap_secrets",
         "get_tap_secret_fields",
@@ -180,7 +182,9 @@ object RoleToolSets {
         "browse_unity_catalog"
     )
 
-    /** A restricted editor granted `Sales -> edit` (unchanged by the story): 57 tools. */
+    /** A restricted editor granted `Sales -> edit` (unchanged by the story): 58 tools
+      * (upload_config joined through its pipeline:update grant:
+      * editor-schema-file-upload.md, lead rulings A and D). */
     val RestrictedEditorSales: Seq[String] = Seq(
         "list_pipelines",
         "get_pipeline",
@@ -210,6 +214,7 @@ object RoleToolSets {
         "query_snowflake",
         "query_databricks",
         "query_sqlserver",
+        "upload_config",
         "create_tap",
         "list_taps",
         "run_tap",
@@ -394,6 +399,10 @@ object RoleToolSets {
             case Some(MCPToolRoutes.Mapped(method, path)) =>
                 CapabilityRoutes.lookup(method, path) match {
                     case RouteCheck.Require(resource, action) => !(action == "read" || ReadResources.contains(resource))
+                    // Classified by its primary (first) alternative, as policy and audit are.
+                    case RouteCheck.RequireAny(alternatives) =>
+                        val (resource, action) = alternatives.head
+                        !(action == "read" || ReadResources.contains(resource))
                     case RouteCheck.Skip => method != "GET"
                     case RouteCheck.Unmapped => true
                 }

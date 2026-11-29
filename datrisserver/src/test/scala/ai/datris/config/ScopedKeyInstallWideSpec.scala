@@ -735,7 +735,9 @@ class ScopedKeyInstallWideSpec extends AnyFunSuite with BeforeAndAfterEach {
         ("POST", "/api/v1/config/generate-schema") -> Allowed(
             "reads stored pipelines only to refuse a schema name used by one the caller may not update (pipeline:update per pipeline, controller); returns none of them"
         ),
-        ("POST", "/api/v1/config/upload") -> OwnCap,
+        ("POST", "/api/v1/config/upload") -> Allowed(
+            "config:write, or pipeline:update for a validation schema; a scoped pipeline:update may replace a file only when it may update every pipeline naming it (catalog/owner, controller)"
+        ),
         ("GET", "/api/v1/ai/model-catalog") -> OwnCap,
         ("GET", "/api/v1/ai/models") -> OwnCap,
         ("GET", "/api/v1/doctor") -> OwnCap,
@@ -812,18 +814,22 @@ class ScopedKeyInstallWideSpec extends AnyFunSuite with BeforeAndAfterEach {
         refuseMode {
             tableRows.foreach { case (method, pattern) =>
                 val path = concrete(pattern)
-                val req = CapabilityRoutes.lookup(method, path) match {
-                    case RouteCheck.Require(r, a) => r + ":" + a
+                // A RequireAny route: each alternative on its own.
+                val reqs = CapabilityRoutes.lookup(method, path) match {
+                    case RouteCheck.Require(r, a) => Seq(r + ":" + a)
+                    case RouteCheck.RequireAny(alternatives) => alternatives.map { case (r, a) => r + ":" + a }
                     case other => fail(s"$method $path ($pattern) -> $other")
                 }
-                val rk = stored("route-sales", req, "pipeline:read:catalog=Sales", "tap:read:catalog=Sales")
-                assert(CallerVisibility.limited(rk))
-                captured.clear()
-                val g = gate(rk, method, path)
-                Decisions((method, pattern)) match {
-                    case Refused => assertKeyRefusal(rk, method, path, g, s"$method $pattern")
-                    case Allowed(reason) =>
-                        assert(g.cont, s"$method $pattern is allowlisted ($reason) but the gate refused a limited key holding $req: ${g.status} ${g.body}")
+                reqs.foreach { req =>
+                    val rk = stored("route-sales", req, "pipeline:read:catalog=Sales", "tap:read:catalog=Sales")
+                    assert(CallerVisibility.limited(rk))
+                    captured.clear()
+                    val g = gate(rk, method, path)
+                    Decisions((method, pattern)) match {
+                        case Refused => assertKeyRefusal(rk, method, path, g, s"$method $pattern")
+                        case Allowed(reason) =>
+                            assert(g.cont, s"$method $pattern is allowlisted ($reason) but the gate refused a limited key holding $req: ${g.status} ${g.body}")
+                    }
                 }
             }
         }

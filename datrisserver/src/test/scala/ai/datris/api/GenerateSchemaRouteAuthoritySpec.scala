@@ -195,7 +195,8 @@ class GenerateSchemaRouteAuthoritySpec extends AnyFunSuite with BeforeAndAfterEa
     // ------------------------------------------------------------ unchanged guards: the other routes
 
     test("config upload and the other schema routes keep their requirements") {
-        assert(CapabilityRoutes.lookup("POST", "/api/v1/config/upload") == RouteCheck.Require("config", "write"))
+        // editor-schema-file-upload.md, lead ruling A: config:write OR pipeline:update, config:write primary.
+        assert(CapabilityRoutes.lookup("POST", "/api/v1/config/upload") == RouteCheck.RequireAny(Seq(("config", "write"), ("pipeline", "update"))))
         assert(CapabilityRoutes.lookup("POST", "/api/v1/pipeline/propose-schema") == RouteCheck.Require("pipeline", "read"))
         assert(CapabilityRoutes.lookup("POST", "/api/v1/pipeline/generate") == RouteCheck.Require("pipeline", "create"))
         assert(CapabilityRoutes.lookup("POST", "/api/v1/pipeline/profile") == RouteCheck.Require("metadata", "read"))
@@ -207,17 +208,18 @@ class GenerateSchemaRouteAuthoritySpec extends AnyFunSuite with BeforeAndAfterEa
         assert(!CapabilityRoutes.refusedForLimited("POST", Path))
     }
 
-    test("config upload answers each caller as before") {
+    test("config upload: callers holding config:write or pipeline:update pass the gate; the rest are refused naming config:write") {
         val upload = "/api/v1/config/upload"
-        // config:write: admins, full-access keys and keys-off pass; editors,
-        // read-only keys and tap tokens do not.
+        // config:write or pipeline:update (editor-schema-file-upload.md, lead
+        // ruling A): admins, full-access keys, keys-off, editors and
+        // pipeline-authoring keys pass; read-only keys and tap tokens do not.
         Seq(
             ("admin session", session(user(User.RoleAdmin)), true),
             ("full-access template", template("full-access"), true),
             ("keys-off anonymous", keysOff, true),
-            ("editor session", session(user(User.RoleEditor)), false),
+            ("editor session", session(user(User.RoleEditor)), true),
             ("read-only template", template("read-only"), false),
-            ("unscoped pipeline-authoring key", key("author", Seq("pipeline:read", "pipeline:create", "pipeline:update")), false),
+            ("unscoped pipeline-authoring key", key("author", Seq("pipeline:read", "pipeline:create", "pipeline:update")), true),
             ("tap callback token", ResolvedKey(None, "tap:orders_tap", TapRunTokens.Capabilities, isLegacyFullAccess = false), false)
         ).foreach { case (what, rk, allowed) =>
             val (cont, status, body) = gate(rk, path = upload)
