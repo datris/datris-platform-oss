@@ -1,0 +1,675 @@
+package ai.datris.util
+
+/*
+Datris
+Copyright (C) 2026 Datris (https://datris.ai)
+ */
+
+import ai.datris.controller.UploadLaneProbe
+import ai.datris.model._
+import com.google.gson.{Gson, JsonParser}
+import com.sun.net.httpserver.{HttpExchange, HttpHandler, HttpServer}
+import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.scalatest.BeforeAndAfterAll
+import org.scalatest.funsuite.AnyFunSuite
+
+import java.net.InetSocketAddress
+import java.nio.charset.StandardCharsets
+import java.nio.file.{Files, Path, Paths}
+import scala.collection.JavaConverters._
+import scala.collection.mutable.ListBuffer
+
+/** Object store: the column-order refusal says what is true, and is lifted
+  * where columns are now matched by name
+  * (plans/stories/object-store-column-order-refusal-text.md).
+  *
+  * Rulings: the refusal at ingest (`DataUtil.evolveSchema`, a new source
+  * column the destination schema already declares, on a pipeline with an
+  * object store) is lifted when the loader's by-name read is certain: the
+  * source schema after evolution has no name twice (case-insensitively) and
+  * every source column is in the merged destination schema, by the SAME rule
+  * the loader uses (`SparkObjectStoreLoader.mapsByName`, shared). Otherwise it
+  * stays, with the text
+  *   "Object store pipelines match columns by name only when every source
+  *    column is a destination column and no name repeats. Here <reason>. Make
+  *    the source and destination schemas list the same columns, or remove the
+  *    repeated name."
+  * A run that proceeds with the orders different gets the status line
+  *   "Source and destination schemas list columns in a different order; values
+  *    are matched by name."
+  *
+  * The ingest read is the upload lane's real one (`UploadLaneProbe.stage`,
+  * i.e. `StreamNotifier.stageData` with the schema write off), and the load
+  * read is the loader's (`SparkObjectStoreLoader.refuseNullFilledRequired`,
+  * `stagedDataFrameFor`, and `projectToSchema` + `IcebergWriter.write` for
+  * Iceberg), then written to a temp directory and read back.
+  *
+  * "proof:" tests run the same ingest on a twin of the pipeline without an
+  * object store (for these fixtures the order refusal is the only step of the
+  * ingest read that depends on the object store), so they show today, before
+  * anything is lifted, where the by-name read places each value. */
+class ObjectStoreColumnOrderSpec extends AnyFunSuite with BeforeAndAfterAll {
+
+    private val root: Path = Files.createTempDirectory("os-column-order-spec")
+    private val TOKEN = "os-column-order"
+
+    private def env: DatrisEnvironment = DatrisEnvironment(
+        initialized = true,
+        environment = "test",
+        fileNotifierQueue = null,
+        ttlFileNotifierQueueMessages = 0,
+        pipelineTopic = null,
+        pipelineTableName = null,
+        archivedMetadataTableName = null,
+        pipelineStatusTableName = null,
+        fileNotifierMessageTableName = null,
+        dataPullTableName = null,
+        useApiKeys = false,
+        apiKeysSecretName = null,
+        postgresSecretName = null,
+        mongoDbSecretName = null,
+        kafkaProducerSecretName = null,
+        kafkaConsumerConfig = null,
+        mongoDbConfig = null,
+        minIOConfig = null,
+        activeMQConfig = null,
+        aiConfig = null,
+        aiEnabled = false,
+        embeddingSecretName = null,
+        qdrantSecretName = null,
+        weaviateSecretName = null,
+        milvusSecretName = null,
+        chromaSecretName = null,
+        pgvectorSecretName = null,
+        multiTenant = false,
+        tempDir = root.toString
+    )
+
+    private var spark: SparkSession = _
+    private var server: HttpServer = _
+    private val gson = new Gson
+
+    /** REST row function endpoint: echoes each row back unchanged. */
+    private val echoRow = new HttpHandler {
+        override def handle(exchange: HttpExchange): Unit = {
+            val body = new String(exchange.getRequestBody.readAllBytes(), StandardCharsets.UTF_8)
+            val req = JsonParser.parseString(body).getAsJsonObject
+            val resp = new com.google.gson.JsonObject
+            resp.addProperty("status", "success")
+            resp.add("row", req.getAsJsonObject("row"))
+            val bytes = gson.toJson(resp).getBytes(StandardCharsets.UTF_8)
+            exchange.getResponseHeaders.set("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, bytes.length.toLong)
+            exchange.getResponseBody.write(bytes)
+            exchange.close()
+        }
+    }
+
+    override def beforeAll(): Unit = {
+        TenantContext.set(env)
+        spark = SparkSession.builder()
+            .master("local[1]")
+            .appName("ObjectStoreColumnOrderSpec")
+            .config("spark.ui.enabled", "false")
+            .config("spark.sql.shuffle.partitions", "1")
+            .config("spark.sql.extensions", "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions")
+            .config("spark.sql.catalog.datris", "org.apache.iceberg.spark.SparkCatalog")
+            .config("spark.sql.catalog.datris.type", "hadoop")
+            .config("spark.sql.catalog.datris.warehouse", root.resolve("warehouse").toUri.toString)
+            .getOrCreate()
+        // Loopback is blocked by SsrfGuard by default; the row function here is local.
+        System.setProperty("datris.allowPrivateEgress", "true")
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/rowfn", echoRow)
+        server.setExecutor(java.util.concurrent.Executors.newCachedThreadPool())
+        server.start()
+    }
+
+    override def afterAll(): Unit = {
+        if (server != null) server.stop(0)
+        System.clearProperty("datris.allowPrivateEgress")
+        if (spark != null) spark.stop()
+        TenantContext.clear()
+    }
+
+    // ---- texts ---------------------------------------------------------------
+
+    private val NewLead =
+        "Object store pipelines match columns by name only when every source column is a destination column and no name repeats. Here "
+    private val NewTail = ". Make the source and destination schemas list the same columns, or remove the repeated name."
+    private val OrderLine = "Source and destination schemas list columns in a different order; values are matched by name."
+    private val OldPhrase = "map columns by position"
+
+    /** The `<reason>` of the new refusal, failing the test when `m` is not that refusal. */
+    private def newRefusalReason(m: String): String = {
+        assert(!m.contains(OldPhrase), "the old text is still used: " + m)
+        val start = m.indexOf(NewLead)
+        assert(start >= 0, "not the new refusal text: " + m)
+        val end = m.indexOf(NewTail, start + NewLead.length)
+        assert(end > start, "the new refusal must end with the advice sentence: " + m)
+        m.substring(start + NewLead.length, end)
+    }
+
+    // ---- fixtures ------------------------------------------------------------
+
+    private class Status extends StatusUtil {
+        val events: ListBuffer[(String, String)] = ListBuffer[(String, String)]()
+        override def overrideProcessName(processName: String): Unit = ()
+        override def info(state: String, description: String): Unit = events += (("info", description))
+        override def warn(state: String, description: String): Unit = events += (("warn", description))
+        override def error(state: String, description: String): Unit = events += (("error", description))
+        def lines: List[String] = events.map(_._2).toList
+    }
+
+    private def sf(n: String, t: String = "string"): SchemaField = SchemaField(n, t)
+    private def jfields(fs: Seq[SchemaField]): java.util.List[SchemaField] = new java.util.ArrayList[SchemaField](fs.asJava)
+    private def jl(xs: String*): java.util.List[String] = new java.util.ArrayList[String](java.util.Arrays.asList(xs: _*))
+
+    private def config(
+        source: Seq[String],
+        dest: Seq[SchemaField],
+        os: ObjectStore = ObjectStore(prefixKey = "os_cols", fileFormat = "parquet"),
+        name: String = "os_cols"
+    ): PipelineConfig =
+        PipelineConfig(
+            name = name,
+            source =
+                Source(schemaProperties = SchemaProperties("db", jfields(source.map(sf(_)))), fileAttributes = FileAttributes(csvAttributes = CsvAttributes())),
+            destination = Destination(schemaProperties = SchemaProperties("db", jfields(dest)), objectStore = os)
+        )
+
+    private def withoutObjectStore(cfg: PipelineConfig): PipelineConfig = cfg.copy(destination = cfg.destination.copy(objectStore = null))
+
+    private def withObjectStore(cfg: PipelineConfig, os: ObjectStore): PipelineConfig = cfg.copy(destination = cfg.destination.copy(objectStore = os))
+
+    private def destFieldsOf(cfg: PipelineConfig): List[SchemaField] = cfg.destination.schemaProperties.fields.asScala.toList
+
+    /** Run `body` under one staging token; the run's staged files go afterwards. */
+    private def inRun[T](body: => T): T = {
+        val token = TOKEN + "-" + java.util.UUID.randomUUID().toString
+        try StagingArea.withToken(token)(body)
+        finally StagingArea.delete(token)
+    }
+
+    /** The upload lane's ingest read: Left when it refuses the file. */
+    private def ingest(csv: String, cfg: PipelineConfig, status: StatusUtil = new Status): Either[DatrisException, (Data, PipelineConfig)] =
+        try Right(UploadLaneProbe.stage(csv, cfg, status))
+        catch { case e: DatrisException => Left(e) }
+
+    private def ingested(csv: String, cfg: PipelineConfig): (Data, PipelineConfig) =
+        ingest(csv, cfg) match {
+            case Right(r) => r
+            case Left(e) => fail("the ingest read refused the file: " + e.getMessage)
+        }
+
+    private def ctx(cfg: PipelineConfig, data: Data, status: StatusUtil = new Status): JobContext =
+        JobContext(
+            pipelineToken = TOKEN,
+            metadata = PipelineMetadata(cfg.name, "rows.csv", "/tmp/rows.csv", "pub-1", bulkUpload = false),
+            data = data,
+            config = cfg,
+            pipelineProperties = null,
+            state = null,
+            thread = null,
+            statusUtil = status
+        )
+
+    /** The loader's read of `data` under `cfg` (its guard, then
+      * `stagedDataFrameFor`), materialised before the staged file goes. */
+    private def loaderFrame(cfg: PipelineConfig, data: Data): DataFrame = {
+        val fields = destFieldsOf(cfg)
+        SparkObjectStoreLoader.refuseNullFilledRequired(cfg, fields, data.header, data.rowCount)
+        val df = SparkObjectStoreLoader.stagedDataFrameFor(spark, data.staged.path, fields, data.header, ",")
+        spark.createDataFrame(java.util.Arrays.asList(df.collect(): _*), df.schema)
+    }
+
+    private def writeAndReadBack(df: DataFrame, fmt: String): DataFrame = {
+        val out = Files.createTempDirectory(root, "out-" + fmt).resolve("t").toUri.toString
+        df.write.mode("append").format(fmt).save(out)
+        spark.read.format(fmt).load(out)
+    }
+
+    private def date(s: String): java.sql.Date = java.sql.Date.valueOf(s)
+
+    private def rowsOf(df: DataFrame): List[List[Any]] =
+        df.collect().toList.map(r =>
+            r.toSeq.toList.map {
+                case d: java.math.BigDecimal => d.stripTrailingZeros().toPlainString
+                case v => v
+            }
+        )
+
+    // The story's fixture: destination id int, admit_date date, name string;
+    // source schema id, name; a file id,name,admit_date. A positional read of
+    // the file would put a name into admit_date (date) and fail the cast.
+    private val admitDest = Seq(sf("id", "int"), sf("admit_date", "date"), sf("name"))
+    private val admitCsv = "id,name,admit_date\n1,alice,2024-01-02\n2,bob,2024-03-04\n"
+    private val admitRows = List(List(1, date("2024-01-02"), "alice"), List(2, date("2024-03-04"), "bob"))
+
+    // ==========================================================================
+    // Acceptance 1: parquet and orc
+    // ==========================================================================
+
+    test("Acceptance 1: a declared destination column that arrives in a different position loads under its own name, for parquet and orc") {
+        for (fmt <- Seq("parquet", "orc")) inRun {
+            val cfg = config(Seq("id", "name"), admitDest, ObjectStore(prefixKey = "os_cols", fileFormat = fmt))
+            val (data, evolved) = ingested(admitCsv, cfg)
+            assert(destFieldsOf(evolved).map(f => f.name -> f.`type`) == List("id" -> "int", "admit_date" -> "date", "name" -> "string"), fmt)
+            assert(evolved.source.schemaProperties.fields.asScala.map(_.name).toList == List("id", "name", "admit_date"), fmt)
+            val back = writeAndReadBack(loaderFrame(evolved, data), fmt)
+            assert(back.columns.toSeq == Seq("id", "admit_date", "name"), fmt)
+            assert(rowsOf(back).sortBy(_.head.asInstanceOf[Int]) == admitRows, fmt)
+        }
+    }
+
+    test("Acceptance 1: a declared column arriving while the destination also declares a column the file lacks loads, the lacking one null") {
+        // On v1.63.0 this is refused by the second check ("same columns in the
+        // same order"); the by-name read fills discharge_date with null.
+        for (fmt <- Seq("parquet", "orc")) inRun {
+            val dest = admitDest :+ sf("discharge_date", "date")
+            val cfg = config(Seq("id", "name"), dest, ObjectStore(prefixKey = "os_cols", fileFormat = fmt))
+            val (data, evolved) = ingested(admitCsv, cfg)
+            val back = writeAndReadBack(loaderFrame(evolved, data), fmt)
+            assert(back.columns.toSeq == Seq("id", "admit_date", "name", "discharge_date"), fmt)
+            assert(rowsOf(back).sortBy(_.head.asInstanceOf[Int]) == admitRows.map(_ :+ null), fmt)
+        }
+    }
+
+    // ==========================================================================
+    // Acceptance 2: Iceberg merge
+    // ==========================================================================
+
+    /** The Iceberg write the loader makes: projectToSchema to the destination
+      * schema, then IcebergWriter.write with the null-filled columns. */
+    private def icebergLoad(cfg: PipelineConfig, data: Data, location: String, mode: String): DataFrame = {
+        val fields = destFieldsOf(cfg)
+        val schema = SparkObjectStoreLoader.buildSchema(fields)
+        val projected = SparkObjectStoreLoader.projectToSchema(loaderFrame(cfg, data), schema)
+        assert(projected.columns.toSeq == fields.map(_.name), "the frame reaches the writer in destination order: " + projected.columns.toSeq)
+        val nullFilled = if (data.rowCount > 0) SparkObjectStoreLoader.nullFilledColumns(fields, data.header) else Nil
+        IcebergWriter.write(projected, location, mode, Nil, Seq("id"), schema, new Status, cfg.name, None, nullFilled)
+        projected
+    }
+
+    private def readIceberg(location: String): List[List[Any]] =
+        rowsOf(spark.read.format("iceberg").load(location)).sortBy(_.head.asInstanceOf[Int])
+
+    test("Acceptance 2: the same for an Iceberg merge: the frame reaches the writer in destination order") {
+        val location = root.resolve("iceberg-acceptance-2").toUri.toString.stripSuffix("/")
+        val merge = ObjectStore(prefixKey = "os_cols", fileFormat = "iceberg", writeMode = "merge", keyFields = jl("id"))
+        // An earlier file without admit_date: loads with admit_date null.
+        val (_, afterFirst) = inRun {
+            val cfg = config(Seq("id", "name"), admitDest, merge)
+            val (data, evolved) = ingested("id,name\n1,alice\n2,bob\n", cfg)
+            icebergLoad(evolved, data, location, "append")
+            (data, evolved)
+        }
+        // admit_date arrives, after name: refused on v1.63.0; merged now.
+        inRun {
+            val (data, evolved) = ingested("id,name,admit_date\n2,bobby,2024-03-05\n3,carol,2024-05-06\n", afterFirst)
+            icebergLoad(evolved, data, location, "merge")
+        }
+        assert(
+            readIceberg(location) == List(
+                List(1, null, "alice"),
+                List(2, date("2024-03-05"), "bobby"),
+                List(3, date("2024-05-06"), "carol")
+            )
+        )
+    }
+
+    // ==========================================================================
+    // Acceptance 3 and the conservative side: the refusal stays, new text
+    // ==========================================================================
+
+    test("Acceptance 3: a source schema that repeats a name is still refused, with the new text") {
+        // The stored source schema lists `name` twice (case differs). The loader
+        // reads such a header by position, so the order mismatch would misplace
+        // values: the refusal must stay, naming the repeated name.
+        Seq(Seq("id", "name", "NAME"), Seq("id", "Name", "name")).foreach { source =>
+            val persisted = ListBuffer[PipelineConfig]()
+            val cfg = config(source, admitDest.map(f => sf(f.name)))
+            val e = intercept[DatrisException](DataUtil.evolveSchema(List("id", "name", "admit_date"), cfg, new Status, c => persisted += c))
+            val reason = newRefusalReason(e.getMessage)
+            assert(reason.toLowerCase.contains("name"), "the reason names the repeated name: " + e.getMessage)
+            assert(persisted.isEmpty, "a refused file stores nothing: " + persisted)
+        }
+    }
+
+    test("conservative: a source column the destination schema lacks is still refused when a declared column arrives out of order, naming it") {
+        // source id, note; destination id, admit_date (no note). The rows'
+        // header (id, note, admit_date) names a column the destination lacks,
+        // so the loader reads by position: admit_date would get the note.
+        val persisted = ListBuffer[PipelineConfig]()
+        val cfg = config(Seq("id", "note"), Seq(sf("id"), sf("admit_date")))
+        val e = intercept[DatrisException](DataUtil.evolveSchema(List("id", "note", "admit_date"), cfg, new Status, c => persisted += c))
+        val reason = newRefusalReason(e.getMessage)
+        assert(reason.contains("note"), "the reason names the source column the destination lacks: " + e.getMessage)
+        assert(!reason.toLowerCase.contains("repeat"), "the reason names the actual cause, not a repeated name: " + e.getMessage)
+        assert(persisted.isEmpty)
+    }
+
+    /** Tagged string values: the value of column c in row i is "c#i", so any
+      * value under another column's name is visible. */
+    private def taggedCsv(header: Seq[String], rows: Int): String =
+        (header.mkString(",") +: (1 to rows).map(i => header.map(h => h.trim.toLowerCase + "#" + i).mkString(","))).mkString("\n") + "\n"
+
+    test("every ingest outcome is the new refusal or a load with every value under its own name (one by-name rule for ingest and loader)") {
+        case class Case(label: String, source: Seq[String], dest: Seq[String], fileHeader: Seq[String], mustLoad: Option[Boolean])
+        val cases = Seq(
+            Case(
+                "declared column after the shared ones, out of order",
+                Seq("id", "name"),
+                Seq("id", "admit_date", "name"),
+                Seq("id", "name", "admit_date"),
+                Some(true)
+            ),
+            Case(
+                "declared columns swapped",
+                Seq("id", "name"),
+                Seq("id", "name", "admit_date", "discharge_date"),
+                Seq("id", "name", "discharge_date", "admit_date"),
+                Some(true)
+            ),
+            Case("source schema out of order", Seq("name", "id"), Seq("id", "name", "admit_date"), Seq("id", "name", "admit_date"), Some(true)),
+            Case("destination declares one more column", Seq("id"), Seq("id", "admit_date", "extra"), Seq("id", "admit_date"), Some(true)),
+            Case("destination names in another case", Seq("id", "name"), Seq("ID", "Admit_Date", "NAME"), Seq("id", "name", "admit_date"), Some(true)),
+            Case(
+                "a source column missing from the file",
+                Seq("id", "name", "note"),
+                Seq("id", "admit_date", "name", "note"),
+                Seq("id", "name", "admit_date"),
+                Some(true)
+            ),
+            Case("orders agree (v1.63.0 loads)", Seq("id", "name"), Seq("id", "name", "admit_date"), Seq("id", "name", "admit_date"), Some(true)),
+            Case("source column the destination lacks", Seq("id", "note"), Seq("id", "admit_date"), Seq("id", "note", "admit_date"), Some(false)),
+            Case("source schema repeats a name", Seq("id", "name", "NAME"), Seq("id", "admit_date", "name"), Seq("id", "name", "admit_date"), Some(false)),
+            // The ingest compares names trimmed; the loader does not. Whatever the
+            // shared rule decides, the outcome must not misplace a value.
+            Case("stored source name with a trailing space", Seq("id", "name "), Seq("id", "admit_date", "name"), Seq("id", "name ", "admit_date"), None)
+        )
+        val problems = ListBuffer[String]()
+        cases.foreach { c =>
+            inRun {
+                val cfg = config(c.source, c.dest.map(sf(_)))
+                ingest(taggedCsv(c.fileHeader, 2), cfg) match {
+                    case Left(e) =>
+                        if (c.mustLoad.contains(true)) problems += c.label + ": refused, must load: " + e.getMessage
+                        else if (e.getMessage.contains(OldPhrase) || !e.getMessage.contains(NewLead))
+                            problems += c.label + ": refused without the new text: " + e.getMessage
+                    case Right((data, evolved)) =>
+                        if (c.mustLoad.contains(false)) problems += c.label + ": loaded, must be refused"
+                        val df = scala.util.Try(loaderFrame(evolved, data))
+                        df.failed.foreach(t => problems += c.label + ": the load failed: " + t.getMessage)
+                        df.foreach { frame =>
+                            val fileKeys = c.fileHeader.map(_.trim.toLowerCase).toSet
+                            frame.collect().zipWithIndex.foreach { case (row, _) =>
+                                val i = row.toSeq.collectFirst { case s: String if s.contains("#") => s.substring(s.indexOf('#') + 1) }.getOrElse("?")
+                                frame.columns.foreach { col =>
+                                    val key = col.trim.toLowerCase
+                                    val expected = if (fileKeys.contains(key)) key + "#" + i else null
+                                    val actual = row.getAs[String](col)
+                                    if (actual != expected) problems += c.label + ": column " + col + " holds " + actual + ", expected " + expected
+                                }
+                            }
+                        }
+                }
+            }
+        }
+        assert(problems.isEmpty, problems.mkString("\n"))
+    }
+
+    test("a REST row function pipeline: a declared column out of order is refused with the new text, or every value lands under its own name") {
+        // Row functions (restEndpoint, javascript) write each row in the
+        // DESTINATION schema's order and keep the rows' header (the source
+        // schema's order). The loader then reads by that header.
+        val rowFn = ai.datris.model.Transformation(rowFunctions =
+            new java.util.ArrayList[RowFunction](List(RowFunction("restEndpoint", List(rowFnUrl, "row").asJava)).asJava)
+        )
+        val cfg = config(Seq("id", "name"), Seq(sf("id"), sf("admit_date"), sf("name"))).copy(transformation = rowFn)
+        inRun {
+            ingest(taggedCsv(Seq("id", "name", "admit_date"), 2), cfg) match {
+                case Left(e) => newRefusalReason(e.getMessage)
+                case Right((data, evolved)) =>
+                    val out = new ai.datris.util.Transformation(ctx(evolved, data)).process()
+                    val rows = rowsOf(loaderFrame(out.config, out.data)).sortBy(_.head.toString)
+                    assert(rows == List(List("id#1", "admit_date#1", "name#1"), List("id#2", "admit_date#2", "name#2")), "header " + out.data.header)
+            }
+        }
+    }
+
+    private def rowFnUrl: String = "http://127.0.0.1:" + server.getAddress.getPort + "/rowfn"
+
+    // ==========================================================================
+    // Acceptance 4: the matched-by-name status line
+    // ==========================================================================
+
+    test("Acceptance 4: the run's status has the matched-by-name line when the orders differ, and not when they agree") {
+        val differ = new Status
+        DataUtil.evolveSchema(List("id", "name", "admit_date"), config(Seq("id", "name"), admitDest), differ, _ => ())
+        assert(differ.lines.count(_ == OrderLine) == 1, "one matched-by-name line: " + differ.lines)
+
+        val agree = new Status
+        DataUtil.evolveSchema(
+            List("id", "name", "admit_date"),
+            config(Seq("id", "name"), Seq(sf("id", "int"), sf("name"), sf("admit_date", "date"))),
+            agree,
+            _ => ()
+        )
+        assert(!agree.lines.exists(_.contains("values are matched by name")), "no line when the orders agree: " + agree.lines)
+
+        // A file with no new column (nothing to evolve) gets no line either.
+        val nothingNew = new Status
+        DataUtil.evolveSchema(List("id", "name"), config(Seq("id", "name"), admitDest), nothingNew, _ => ())
+        assert(!nothingNew.lines.exists(_.contains("values are matched by name")), nothingNew.lines)
+
+        // And in the status of a run on the upload lane's ingest read.
+        inRun {
+            val su = new Status
+            ingest(admitCsv, config(Seq("id", "name"), admitDest), su).left.foreach(e => fail("refused: " + e.getMessage))
+            assert(su.lines.count(_ == OrderLine) == 1, su.lines)
+        }
+    }
+
+    // ==========================================================================
+    // Acceptance 5 (pin, passes today): a pipeline without an object store
+    // ==========================================================================
+
+    test("Acceptance 5 (pin): without an object store the same reordered file evolves as before, with no matched-by-name line") {
+        val su = new Status
+        val persisted = ListBuffer[PipelineConfig]()
+        val cfg = withoutObjectStore(config(Seq("id", "name"), admitDest))
+        val (evolved, schemaColumns, present, missing) = DataUtil.evolveSchema(List("id", "name", "admit_date"), cfg, su, c => persisted += c)
+        assert(schemaColumns == List("id", "name", "admit_date") && present == schemaColumns && missing.isEmpty)
+        assert(destFieldsOf(evolved).map(_.name) == List("id", "admit_date", "name"))
+        assert(persisted.size == 1)
+        assert(!su.lines.exists(_.contains("values are matched by name")), su.lines)
+        // and a repeated source name is not refused there either (loaders map by name)
+        DataUtil.evolveSchema(List("id", "name", "admit_date"), withoutObjectStore(config(Seq("id", "name", "NAME"), admitDest)), new Status, _ => ())
+    }
+
+    // ==========================================================================
+    // Acceptance 6: the old phrase is gone from server source and docs
+    // ==========================================================================
+
+    private lazy val repoRoot: Path = {
+        var p = Paths.get("").toAbsolutePath
+        while (p != null && !(Files.isDirectory(p.resolve("datrisserver")) && Files.isDirectory(p.resolve("docs")))) p = p.getParent
+        assert(p != null, "repository root not found from " + Paths.get("").toAbsolutePath)
+        p
+    }
+
+    private def hits(dir: Path, phrase: String): List[String] = {
+        val s = Files.walk(dir)
+        try s.iterator().asScala.filter(Files.isRegularFile(_)).flatMap { f =>
+                val text = new String(Files.readAllBytes(f), StandardCharsets.UTF_8)
+                text.split("\n").zipWithIndex.collect { case (l, n) if l.contains(phrase) => repoRoot.relativize(f).toString + ":" + (n + 1) }
+            }.toList
+        finally s.close()
+    }
+
+    test("Acceptance 6: no remaining occurrence of the old refusal phrase in datrisserver/src/main or docs/") {
+        val found = hits(repoRoot.resolve("datrisserver/src/main"), OldPhrase) ++ hits(repoRoot.resolve("docs"), OldPhrase)
+        assert(found.isEmpty, found.mkString("\n"))
+    }
+
+    test("docs: the declared-column paragraph no longer says the two schemas must list the same columns in the same order") {
+        val found = hits(repoRoot.resolve("docs"), "same columns in the same order") ++
+            hits(repoRoot.resolve("datrisserver/src/main"), "same columns in the same order")
+        assert(found.isEmpty, found.mkString("\n"))
+    }
+
+    // ==========================================================================
+    // Step 2 proofs (pass today): where the by-name read places each value
+    // ==========================================================================
+
+    test("proof: a declared column in a different position, typed int, date and string, lands under its own name (parquet and orc)") {
+        for (fmt <- Seq("parquet", "orc")) inRun {
+            val os = ObjectStore(prefixKey = "os_cols", fileFormat = fmt)
+            val (data, evolved) = ingested(admitCsv, withoutObjectStore(config(Seq("id", "name"), admitDest)))
+            assert(data.header == List("id", "name", "admit_date"), "the ingest header is the source schema's order")
+            val loadCfg = withObjectStore(evolved, os)
+            assert(SparkObjectStoreLoader.nullFilledColumns(destFieldsOf(loadCfg), data.header) == Nil, "read by name, nothing null-filled")
+            val back = writeAndReadBack(loaderFrame(loadCfg, data), fmt)
+            assert(back.columns.toSeq == Seq("id", "admit_date", "name"), fmt)
+            assert(rowsOf(back).sortBy(_.head.asInstanceOf[Int]) == admitRows, fmt)
+        }
+    }
+
+    test("proof: several declared columns reordered, typed int, date and decimal, land under their own names (parquet and orc)") {
+        val dest = Seq(sf("id", "int"), sf("admit_date", "date"), sf("score", "decimal(10,2)"), sf("name"), sf("visits", "int"))
+        val csv = "visits,name,admit_date,id,score\n7,alice,2024-01-02,1,12.50\n9,bob,2024-03-04,2,0.25\n"
+        for (fmt <- Seq("parquet", "orc")) inRun {
+            val (data, evolved) = ingested(csv, withoutObjectStore(config(Seq("name", "id"), dest)))
+            assert(data.header == List("name", "id", "visits", "admit_date", "score"), data.header)
+            val back = writeAndReadBack(loaderFrame(withObjectStore(evolved, ObjectStore(prefixKey = "os_cols", fileFormat = fmt)), data), fmt)
+            assert(back.columns.toSeq == Seq("id", "admit_date", "score", "name", "visits"), fmt)
+            assert(
+                rowsOf(back).sortBy(_.head.asInstanceOf[Int]) == List(
+                    List(1, date("2024-01-02"), "12.5", "alice", 7),
+                    List(2, date("2024-03-04"), "0.25", "bob", 9)
+                ),
+                fmt
+            )
+        }
+    }
+
+    test("proof: a destination column absent from the file is null-filled with its type while the declared column lands by name") {
+        val dest = Seq(sf("id", "int"), sf("admit_date", "date"), sf("name"), sf("discharge_date", "date"), sf("visits", "bigint"))
+        for (fmt <- Seq("parquet", "orc")) inRun {
+            val (data, evolved) = ingested(admitCsv, withoutObjectStore(config(Seq("id", "name"), dest)))
+            val loadCfg = withObjectStore(evolved, ObjectStore(prefixKey = "os_cols", fileFormat = fmt))
+            assert(SparkObjectStoreLoader.nullFilledColumns(destFieldsOf(loadCfg), data.header) == List("discharge_date", "visits"))
+            val out = Files.createTempDirectory(root, "null-typed-" + fmt).resolve("t").toUri.toString
+            loaderFrame(loadCfg, data).write.mode("append").format(fmt).save(out)
+            val back = spark.read.format(fmt).load(out)
+            assert(back.schema("discharge_date").dataType == org.apache.spark.sql.types.DateType, fmt)
+            assert(back.schema("visits").dataType == org.apache.spark.sql.types.LongType, fmt)
+            assert(rowsOf(back).sortBy(_.head.asInstanceOf[Int]) == admitRows.map(_ ++ List(null, null)), fmt)
+        }
+    }
+
+    test("proof: an Iceberg append then merge through projectToSchema keeps every value in its column") {
+        val location = root.resolve("iceberg-proof").toUri.toString.stripSuffix("/")
+        val merge = ObjectStore(prefixKey = "os_cols", fileFormat = "iceberg", writeMode = "merge", keyFields = jl("id"))
+        val first = inRun {
+            val (data, evolved) = ingested("id,name\n1,alice\n2,bob\n", withoutObjectStore(config(Seq("id", "name"), admitDest)))
+            icebergLoad(withObjectStore(evolved, merge), data, location, "append")
+            evolved
+        }
+        inRun {
+            val (data, evolved) = ingested("id,name,admit_date\n2,bobby,2024-03-05\n3,carol,2024-05-06\n", first)
+            assert(data.header == List("id", "name", "admit_date"))
+            icebergLoad(withObjectStore(evolved, merge), data, location, "merge")
+        }
+        assert(readIceberg(location) == List(List(1, null, "alice"), List(2, date("2024-03-05"), "bobby"), List(3, date("2024-05-06"), "carol")))
+    }
+
+    test("proof: a transformation that reorders the rows and carries its header forward still lands every value by name") {
+        // A CodeGen transformation hands the loader its own header
+        // (Transformation.runAITransformation), then TransformedColumns.reconcile;
+        // simulated here: the staged rows rewritten as admit_date, name, id.
+        for (fmt <- Seq("parquet", "orc")) inRun {
+            val os = ObjectStore(prefixKey = "os_cols", fileFormat = fmt)
+            val (data, evolved) = ingested(admitCsv, withoutObjectStore(config(Seq("id", "name"), admitDest)))
+            val it = data.rowIterator()
+            val rows =
+                try it.toList
+                finally it.close()
+            val idx = List("admit_date", "name", "id").map(data.header.indexOf(_))
+            val staged = PayloadStager.stageRowIterator("codegen-sim", rows.map(r => { val v = r.split(",", -1); idx.map(v(_)).mkString(",") }).iterator, ",")
+            val transformed = data.withStaged(staged).copy(header = List("admit_date", "name", "id"))
+            val reconciled = TransformedColumns.reconcile(ctx(withObjectStore(evolved, os), transformed), data.header, (_, _) => fail("nothing is stored"))
+            assert(reconciled.data.header == List("admit_date", "name", "id"))
+            val back = writeAndReadBack(loaderFrame(reconciled.config, reconciled.data), fmt)
+            assert(rowsOf(back).sortBy(_.head.asInstanceOf[Int]) == admitRows, fmt)
+        }
+    }
+
+    test("proof: with the provenance stamp on, the stamp columns and every value land under their own names") {
+        for (fmt <- Seq("parquet", "orc")) inRun {
+            val os = ObjectStore(prefixKey = "os_cols", fileFormat = fmt)
+            val (data, evolved) = ingested(admitCsv, withoutObjectStore(config(Seq("id", "name"), admitDest)))
+            val stampedCfg = withObjectStore(evolved, os).copy(provenance = ProvenanceConfig(stamp = true, fields = jl(ProvenanceStamper.RunId)))
+            val stamped = ProvenanceStamper.stamp(ctx(stampedCfg, data), strict = true)
+            assert(stamped.data.header == List("id", "name", "admit_date", ProvenanceStamper.RunId), stamped.data.header)
+            val back = writeAndReadBack(loaderFrame(stamped.config, stamped.data), fmt)
+            assert(back.columns.toSeq == Seq("id", "admit_date", "name", ProvenanceStamper.RunId), fmt)
+            assert(rowsOf(back).sortBy(_.head.asInstanceOf[Int]) == admitRows.map(_ :+ TOKEN), fmt)
+        }
+    }
+
+    test("pin: the loader reads by position for a header equal to destination order, an empty header, a repeated name and a non-destination column") {
+        // These are the cases the ingest rule must never call certain when the
+        // orders differ: the loader places values by position, not by name.
+        val dest = List(sf("a"), sf("b"), sf("c"))
+        val path = Files.createTempFile(root, "positional-", ".csv")
+        Files.write(path, "x1,x2,x3\n".getBytes(StandardCharsets.UTF_8))
+        def read(header: List[String]): List[Any] =
+            SparkObjectStoreLoader.stagedDataFrameFor(spark, path.toString, dest, header, ",").collect().head.toSeq.toList
+        Seq(List("a", "b", "c"), List("A", "B", "C"), Nil, null, List("c", "b", "b"), List("c", "note", "a")).foreach { h =>
+            assert(read(h) == List("x1", "x2", "x3"), "positional for header " + h)
+            assert(SparkObjectStoreLoader.nullFilledColumns(dest, h) == Nil, "nothing null-filled for header " + h)
+        }
+        // and by name for a duplicate-free header of destination names in another order
+        assert(read(List("c", "a", "b")) == List("x2", "x3", "x1"))
+    }
+
+    test("pre-existing on v1.63.0 (no declared column involved): a REST row function's rows are read by the source-order header") {
+        // source schema name, id; destination id, name; no new column, so no
+        // ingest check runs, on v1.63.0 or now. The row function writes the
+        // rows as id,name; the header stays name,id; the loader reads by name.
+        val rowFn = ai.datris.model.Transformation(rowFunctions =
+            new java.util.ArrayList[RowFunction](List(RowFunction("restEndpoint", List(rowFnUrl, "row").asJava)).asJava)
+        )
+        val cfg = config(Seq("name", "id"), Seq(sf("id"), sf("name"))).copy(transformation = rowFn)
+        pendingUntilFixed {
+            inRun {
+                val (data, evolved) = ingested(taggedCsv(Seq("name", "id"), 1), cfg)
+                val out = new ai.datris.util.Transformation(ctx(evolved, data)).process()
+                assert(rowsOf(loaderFrame(out.config, out.data)) == List(List("id#1", "name#1")), "header " + out.data.header)
+            }
+        }
+    }
+
+    test("proof, BLOCKED: after the ingest the lift would allow, a REST row function's rows land under their own names") {
+        // The ingest the lift would let through (same as the twin without an
+        // object store), then the row function, then the loader's read. Today
+        // the row function writes id,admit_date,name under the header
+        // id,name,admit_date and the by-name read swaps name and admit_date.
+        // Pending until the row function stage carries the header it writes
+        // (or the ingest keeps refusing such pipelines and this case is moot).
+        val rowFn = ai.datris.model.Transformation(rowFunctions =
+            new java.util.ArrayList[RowFunction](List(RowFunction("restEndpoint", List(rowFnUrl, "row").asJava)).asJava)
+        )
+        val cfg = config(Seq("id", "name"), Seq(sf("id"), sf("admit_date"), sf("name"))).copy(transformation = rowFn)
+        pendingUntilFixed {
+            inRun {
+                val (data, evolved) = ingested(taggedCsv(Seq("id", "name", "admit_date"), 2), withoutObjectStore(cfg))
+                val out = new ai.datris.util.Transformation(ctx(withObjectStore(evolved, cfg.destination.objectStore), data)).process()
+                val rows = rowsOf(loaderFrame(out.config, out.data)).sortBy(_.head.toString)
+                assert(rows == List(List("id#1", "admit_date#1", "name#1"), List("id#2", "admit_date#2", "name#2")), "header " + out.data.header)
+            }
+        }
+    }
+}
