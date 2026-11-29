@@ -340,8 +340,9 @@ class StreamNotifier(statusUtilOverride: StatusUtil = null) {
 
 object StreamNotifier {
 
-    /** Where schema evolution writes: the stored config, or — for a config
-      * override (the scratch lane) — nowhere. */
+    /** Where schema evolution writes: merged into the stored config
+      * (`DataUtil.persistEvolved`, under the pipeline's lock), or — for a
+      * config override (the scratch lane) — nowhere. */
     private[controller] def schemaPersist(persistSchema: Boolean): PipelineConfig => Unit =
-        if (persistSchema) PipelineConfigIO.write else (_: PipelineConfig) => ()
+        if (persistSchema) (c: PipelineConfig) => DataUtil.persistEvolved(c) else (_: PipelineConfig) => ()
 }

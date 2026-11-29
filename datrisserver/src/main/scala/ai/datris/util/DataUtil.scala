@@ -5,7 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
-import ai.datris.model.{CsvAttributes, PipelineConfig, PipelineMetadata, DatrisException, SchemaField, StagedFormat, StagedPayload}
+import ai.datris.model.{CsvAttributes, DatrisEnvironment, PipelineConfig, PipelineMetadata, DatrisException, SchemaField, StagedFormat, StagedPayload}
 import ai.datris.model.Data
 import org.slf4j.{Logger, LoggerFactory}
 
@@ -67,15 +67,80 @@ object DataUtil {
         if (src.map(key) == dest.map(key)) None else Some((src, dest))
     }
 
+    /** Store what schema evolution changed (`evolved`, the config a run built
+      * from its own copy) into the pipeline config stored NOW, under the
+      * pipeline's lock ([[PipelineConfigIO.updateStored]]), instead of writing
+      * the run's whole copy over it
+      * (plans/stories/run-time-schema-writes-serialised.md, Decision 3):
+      *  - source fields of `evolved` the stored source schema does not list
+      *    (names trimmed, case-insensitive) are appended, with their `protect`;
+      *  - destination fields of `evolved` the stored destination schema does
+      *    not list are appended, and a name the stored destination lists twice
+      *    keeps its first entry (the duplicate repair);
+      *  - when source fields were added, the stored source and destination
+      *    `schemaVersion` become the stored source version + 1.
+      * Everything else stored (a save, another run's column) is kept. The
+      * change is worked out against the stored config, since only the evolved
+      * config reaches the persister: a column a person removed while the run
+      * was in progress is therefore added back by that run. A missing stored
+      * config is not created. */
+    private[datris] def persistEvolved(
+        evolved: PipelineConfig,
+        read: String => PipelineConfig = n => PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, n),
+        write: PipelineConfig => Unit = c => PipelineConfigIO.write(c)
+    ): Unit =
+        PipelineConfigIO.updateStored(evolved.name, read, write)(stored => mergeEvolved(stored, evolved))
+
+    private def fieldsOf(sp: ai.datris.model.SchemaProperties): List[SchemaField] =
+        if (sp == null || sp.fields == null) Nil else sp.fields.asScala.toList.filter(_ != null)
+
+    private def mergeEvolved(stored: PipelineConfig, evolved: PipelineConfig): PipelineConfig = {
+        def key(f: SchemaField): String = Option(f.name).map(_.trim.toLowerCase).getOrElse("")
+        val storedSourceSp = Option(stored.source).map(_.schemaProperties).orNull
+        if (storedSourceSp == null) return stored
+        val storedSource = fieldsOf(storedSourceSp)
+        val haveSource = storedSource.map(key).toSet
+        val addedSource = fieldsOf(Option(evolved.source).map(_.schemaProperties).orNull).filterNot(f => haveSource.contains(key(f)))
+        val newVersion = storedSourceSp.schemaVersion + 1
+
+        val source =
+            if (addedSource.isEmpty) stored.source
+            else
+                stored.source.copy(schemaProperties =
+                    storedSourceSp.copy(fields = new java.util.ArrayList[SchemaField]((storedSource ++ addedSource).asJava), schemaVersion = newVersion)
+                )
+
+        val storedDestSp = Option(stored.destination).map(_.schemaProperties).orNull
+        val destination =
+            if (storedDestSp == null || storedDestSp.fields == null) stored.destination
+            else {
+                val existing = storedDestSp.fields.asScala.toList
+                val merged = mergeDestFields(existing, fieldsOf(Option(evolved.destination).map(_.schemaProperties).orNull))
+                if (merged == existing && addedSource.isEmpty) stored.destination
+                else {
+                    val version = if (addedSource.nonEmpty) newVersion else storedDestSp.schemaVersion
+                    stored.destination.copy(schemaProperties =
+                        storedDestSp.copy(fields = new java.util.ArrayList[SchemaField](merged.asJava), schemaVersion = version)
+                    )
+                }
+            }
+
+        if ((source eq stored.source) && (destination eq stored.destination)) stored
+        else stored.copy(source = source, destination = destination)
+    }
+
     /**
      * Schema evolution: detect new/missing columns and update config.
      * Returns (updatedConfig, updatedSchemaColumns, presentColumns, missingColumns).
+     * `persist` stores the change; by default [[persistEvolved]], which merges
+     * it into the config stored now. The returned config is built from
+     * `storedConfig` (the run's copy) either way.
      */
     def evolveSchema(
         sourceColumns: List[String],
         storedConfig: PipelineConfig,
         statusUtil: StatusUtil,
-        persist: PipelineConfig => Unit = PipelineConfigIO.write
+        persist: PipelineConfig => Unit = c => DataUtil.persistEvolved(c)
     ): (PipelineConfig, List[String], List[String], List[String]) = {
         // Repair a destination schema that already lists a column twice (written
         // by an earlier run before the duplicate check existed): first entry wins.
@@ -203,7 +268,8 @@ object DataUtil {
             } else config.destination
 
             updatedConfig = config.copy(source = updatedSource, destination = updatedDest)
-            // Gson write of the whole config: `protect` and `protection` survive.
+            // The default persist merges the new fields (with `protect`) into
+            // the stored config; the rest of the stored config is kept.
             persist(updatedConfig)
             reportRepair(config, removedDuplicates, statusUtil)
 

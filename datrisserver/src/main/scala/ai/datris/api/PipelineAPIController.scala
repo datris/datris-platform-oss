@@ -905,7 +905,10 @@ class PipelineAPIController {
                 catch { case e: Exception => logger.warn("Rename " + name + " -> " + newName + ": old version cleanup failed: " + e.getMessage) }
                 try warnings ++= PipelineScripts.deleteAll(name, keepHistory = historyWarnings.nonEmpty)
                 catch { case e: Exception => logger.warn("Rename " + name + " -> " + newName + ": old CodeGen script cleanup failed: " + e.getMessage) }
-                NoSQLDbUtil.deleteItemJSON(table, "name", name)
+                // Under the old name's lock (the new name's lock is not held
+                // here): a run's schema change of the old name cannot write the
+                // row back after it is deleted.
+                PipelineConfigIO.withPipelineLock(name)(NoSQLDbUtil.deleteItemJSON(table, "name", name))
 
                 logger.info("Pipeline renamed " + name + " -> " + newName + " (version " + renamed.version + ") by " + actor)
                 val out = PipelineAPIController.renameResponseBody(request, renamed, name, moved, visibleFailed, warnings.result())
@@ -1091,7 +1094,9 @@ class PipelineAPIController {
             // A failure here is a 500; after the data was removed it says so.
             PipelineAPIController.deleteConfigRow(
                 dataRemoved = dataRemoved,
-                () => NoSQLDbUtil.deleteItemJSON(DatrisEnvironment.current.pipelineTableName, "name", pipeline)
+                // Under the pipeline's lock: a run's schema change cannot write
+                // the row back after it is deleted.
+                () => PipelineConfigIO.withPipelineLock(pipeline)(NoSQLDbUtil.deleteItemJSON(DatrisEnvironment.current.pipelineTableName, "name", pipeline))
             )
             // Hard-delete all definition-version snapshots for this pipeline
             // (snapshots pin no scripts; the stored CodeGen scripts are removed below).

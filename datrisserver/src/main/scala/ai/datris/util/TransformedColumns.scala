@@ -62,19 +62,17 @@ object TransformedColumns {
 
     /** Add `fields` to the stored pipeline's destination schema. The stored
       * config is read fresh: the run's own copy can differ from it (field
-      * protection, provenance). */
+      * protection, provenance). Through [[PipelineConfigIO.updateStored]], so
+      * two overlapping runs that each add a column both keep theirs. */
     private[util] def persistStored(
         pipelineName: String,
         fields: List[SchemaField],
         read: String => PipelineConfig = name => PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, name),
-        write: PipelineConfig => Unit = PipelineConfigIO.write
-    ): Unit = {
-        val stored = read(pipelineName)
-        if (stored != null && destFieldsOf(stored).isDefined) {
-            val updated = withDestFields(stored, fields)
-            if (updated ne stored) write(updated)
+        write: PipelineConfig => Unit = c => PipelineConfigIO.write(c)
+    ): Unit =
+        PipelineConfigIO.updateStored(pipelineName, read, write) { stored =>
+            if (destFieldsOf(stored).isDefined) withDestFields(stored, fields) else stored
         }
-    }
 
     /** The job context after an AI transformation wrote rows in `ctx.data.header`
       * order: unchanged when the transformation created no column (see
