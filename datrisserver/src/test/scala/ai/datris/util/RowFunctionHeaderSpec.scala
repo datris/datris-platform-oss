@@ -1,0 +1,504 @@
+package ai.datris.util
+
+/*
+Datris
+Copyright (C) 2026 Datris (https://datris.ai)
+ */
+
+import ai.datris.controller.UploadLaneProbe
+import ai.datris.model._
+import com.google.gson.{Gson, JsonParser}
+import com.sun.net.httpserver.{HttpExchange, HttpHandler, HttpServer}
+import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.scalatest.BeforeAndAfterAll
+import org.scalatest.funsuite.AnyFunSuite
+
+import java.net.InetSocketAddress
+import java.nio.charset.StandardCharsets
+import java.nio.file.{Files, Path}
+import scala.collection.JavaConverters._
+import scala.collection.mutable.ListBuffer
+import scala.util.Try
+
+/** Row functions leave `data.header` describing the rows they wrote
+  * (plans/stories/object-store-column-order-refusal-text.md, lead ruling on
+  * BLOCKED 1 and 2: option (b)).
+  *
+  * Every row function (`restEndpoint` row mode, `restEndpoint` batch mode with
+  * and without a batch size, `javascript`) writes each row in the DESTINATION
+  * schema's order (`config.destination.schemaProperties.fields`), and on
+  * v1.63.0 keeps the incoming header (the source schema's order). Every
+  * consumer after the stage that reads rows by header (the object-store
+  * by-name read, the SQL projection, scratch, the REST destination) then puts
+  * values under the wrong names whenever the two orders differ.
+  *
+  * Recommended fix (the pins below hold it to v1.63.0 where v1.63.0 is
+  * correct): the stage writes, and names in the header, the destination
+  * columns the incoming header carries, in destination order; a destination
+  * column the incoming header does not carry is neither written nor named, so
+  * the SQL column list still leaves it to the table default and the
+  * object-store guard still sees it as null-filled.
+  *
+  * JavaScript needs a seam to run without the object store that holds the
+  * script (smallest, default keeps `new Transformation(ctx)` compiling):
+  * {{{
+  * class Transformation(jobContext: JobContext, readScript: String => Option[String] = <ObjectStoreUtil.readBucketObject of the url>)
+  * }}}
+  * where `readScript` gets the resolved script url. This spec finds it by
+  * reflection so the file compiles today; until it exists the javascript
+  * cases fail with "seam missing". */
+class RowFunctionHeaderSpec extends AnyFunSuite with BeforeAndAfterAll {
+
+    private val root: Path = Files.createTempDirectory("row-function-header-spec")
+    private val TOKEN = "row-function-header"
+    private val gson = new Gson
+
+    private def env: DatrisEnvironment = DatrisEnvironment(
+        initialized = true,
+        environment = "test",
+        fileNotifierQueue = null,
+        ttlFileNotifierQueueMessages = 0,
+        pipelineTopic = null,
+        pipelineTableName = null,
+        archivedMetadataTableName = null,
+        pipelineStatusTableName = null,
+        fileNotifierMessageTableName = null,
+        dataPullTableName = null,
+        useApiKeys = false,
+        apiKeysSecretName = null,
+        postgresSecretName = null,
+        mongoDbSecretName = null,
+        kafkaProducerSecretName = null,
+        kafkaConsumerConfig = null,
+        mongoDbConfig = null,
+        minIOConfig = null,
+        activeMQConfig = null,
+        aiConfig = null,
+        aiEnabled = false,
+        embeddingSecretName = null,
+        qdrantSecretName = null,
+        weaviateSecretName = null,
+        milvusSecretName = null,
+        chromaSecretName = null,
+        pgvectorSecretName = null,
+        multiTenant = false,
+        tempDir = root.toString
+    )
+
+    private var spark: SparkSession = _
+    private var server: HttpServer = _
+
+    /** Row function endpoint: echoes the row (row mode) or the rows (batch mode). */
+    private val echo = new HttpHandler {
+        override def handle(exchange: HttpExchange): Unit = {
+            val req = JsonParser.parseString(new String(exchange.getRequestBody.readAllBytes(), StandardCharsets.UTF_8)).getAsJsonObject
+            val resp = new com.google.gson.JsonObject
+            resp.addProperty("status", "success")
+            if (req.has("row")) resp.add("row", req.getAsJsonObject("row")) else resp.add("rows", req.getAsJsonArray("rows"))
+            val bytes = gson.toJson(resp).getBytes(StandardCharsets.UTF_8)
+            exchange.getResponseHeaders.set("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, bytes.length.toLong)
+            exchange.getResponseBody.write(bytes)
+            exchange.close()
+        }
+    }
+
+    override def beforeAll(): Unit = {
+        TenantContext.set(env)
+        spark = SparkSession.builder().master("local[1]").appName("RowFunctionHeaderSpec").config("spark.ui.enabled", "false").getOrCreate()
+        System.setProperty("datris.allowPrivateEgress", "true")
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/rowfn", echo)
+        server.setExecutor(java.util.concurrent.Executors.newCachedThreadPool())
+        server.start()
+    }
+
+    override def afterAll(): Unit = {
+        if (server != null) server.stop(0)
+        System.clearProperty("datris.allowPrivateEgress")
+        if (spark != null) spark.stop()
+        TenantContext.clear()
+    }
+
+    // ---- fixtures ------------------------------------------------------------
+
+    private class Status extends StatusUtil {
+        val events: ListBuffer[String] = ListBuffer[String]()
+        override def overrideProcessName(processName: String): Unit = ()
+        override def info(state: String, description: String): Unit = events += description
+        override def warn(state: String, description: String): Unit = events += description
+        override def error(state: String, description: String): Unit = events += description
+        override def scratchResult(result: ScratchResult): Unit = ()
+    }
+
+    private def url: String = "http://127.0.0.1:" + server.getAddress.getPort + "/rowfn"
+
+    /** The row function kinds Transformation.runRowFunctions has. */
+    private sealed trait Kind { def label: String; def function: RowFunction }
+    private case object RestRow extends Kind {
+        val label = "restEndpoint row"
+        def function: RowFunction = RowFunction("restEndpoint", List(url, "row").asJava)
+    }
+    private case object RestBatchSized extends Kind {
+        val label = "restEndpoint batch (batch size 2)"
+        def function: RowFunction = RowFunction("restEndpoint", List(url, "batch", "30000", "", "", "2").asJava)
+    }
+    private case object RestBatchWhole extends Kind {
+        val label = "restEndpoint batch (one call)"
+        def function: RowFunction = RowFunction("restEndpoint", List(url, "batch").asJava)
+    }
+    private case object Js extends Kind {
+        val label = "javascript"
+        def function: RowFunction = RowFunction("javascript", List("s3://test-config/javascript/echo.js").asJava)
+    }
+    private val kinds: Seq[Kind] = Seq(RestRow, RestBatchSized, RestBatchWhole, Js)
+
+    /** Returns no changed value: every column keeps its input value. */
+    private val echoScript = "var HashMap = Java.type('java.util.HashMap'); new HashMap();"
+
+    private def transformation(kind: Kind, c: JobContext): Transformation = kind match {
+        case Js =>
+            classOf[Transformation].getConstructors.find(k => k.getParameterCount == 2 && k.getParameterTypes()(1) == classOf[scala.Function1[_, _]]) match {
+                case Some(k) => k.newInstance(c, ((_: String) => Some(echoScript)): String => Option[String]).asInstanceOf[Transformation]
+                case None => fail("seam missing: class Transformation(jobContext: JobContext, readScript: String => Option[String] = ...)")
+            }
+        case _ => new Transformation(c)
+    }
+
+    private def sf(n: String, t: String = "string"): SchemaField = SchemaField(n, t)
+    private def jfields(fs: Seq[SchemaField]): java.util.List[SchemaField] = new java.util.ArrayList[SchemaField](fs.asJava)
+    private def jl(xs: String*): java.util.List[String] = new java.util.ArrayList[String](java.util.Arrays.asList(xs: _*))
+
+    private def config(
+        kind: Kind,
+        source: Seq[String],
+        dest: Seq[SchemaField],
+        os: ObjectStore = ObjectStore(prefixKey = "rowfn", fileFormat = "parquet")
+    ): PipelineConfig =
+        PipelineConfig(
+            name = "rowfn_header",
+            source =
+                Source(schemaProperties = SchemaProperties("db", jfields(source.map(sf(_)))), fileAttributes = FileAttributes(csvAttributes = CsvAttributes())),
+            destination = Destination(schemaProperties = SchemaProperties("db", jfields(dest)), objectStore = os),
+            transformation = ai.datris.model.Transformation(rowFunctions = new java.util.ArrayList[RowFunction](List(kind.function).asJava))
+        )
+
+    private def destFieldsOf(cfg: PipelineConfig): List[SchemaField] = cfg.destination.schemaProperties.fields.asScala.toList
+
+    private def ctx(cfg: PipelineConfig, data: Data): JobContext =
+        JobContext(
+            pipelineToken = TOKEN,
+            metadata = PipelineMetadata(cfg.name, "rows.csv", "/tmp/rows.csv", "pub-1", bulkUpload = false),
+            data = data,
+            config = cfg,
+            pipelineProperties = null,
+            state = null,
+            thread = null,
+            statusUtil = new Status
+        )
+
+    private def inRun[T](body: => T): T = {
+        val token = TOKEN + "-" + java.util.UUID.randomUUID().toString
+        try StagingArea.withToken(token)(body)
+        finally StagingArea.delete(token)
+    }
+
+    /** The upload lane's ingest read, then the row function stage. */
+    private def afterRowFunction(kind: Kind, cfg: PipelineConfig, csv: String): JobContext = {
+        val (data, evolved) = UploadLaneProbe.stage(csv, cfg, new Status)
+        transformation(kind, ctx(evolved, data)).process()
+    }
+
+    /** Tagged string values: column c of row i holds "c#i". */
+    private def taggedCsv(header: Seq[String], rows: Int): String =
+        (header.mkString(",") +: (1 to rows).map(i => header.map(h => h.toLowerCase + "#" + i).mkString(","))).mkString("\n") + "\n"
+
+    private def loaderFrame(c: JobContext): DataFrame = {
+        val fields = destFieldsOf(c.config)
+        SparkObjectStoreLoader.refuseNullFilledRequired(c.config, fields, c.data.header, c.data.rowCount)
+        val df = SparkObjectStoreLoader.stagedDataFrameFor(spark, c.data.staged.path, fields, c.data.header, ",")
+        spark.createDataFrame(java.util.Arrays.asList(df.collect(): _*), df.schema)
+    }
+
+    private def writeAndReadBack(df: DataFrame, fmt: String): DataFrame = {
+        val out = Files.createTempDirectory(root, "out-" + fmt).resolve("t").toUri.toString
+        df.write.mode("append").format(fmt).save(out)
+        spark.read.format(fmt).load(out)
+    }
+
+    /** Rows of `df` as column -> value maps. */
+    private def records(df: DataFrame): List[Map[String, Any]] =
+        df.collect().toList.map(r => df.columns.toList.map(c => c -> r.getAs[Any](c)).toMap)
+
+    /** Problems with tagged records: a value that is not "<its column>#<row>",
+      * or not null for a column the file does not carry. */
+    private def tagProblems(label: String, recs: List[Map[String, Any]], fileColumns: Set[String]): List[String] =
+        recs.flatMap { rec =>
+            val i = rec.values.collectFirst { case s: String if s.contains("#") => s.substring(s.indexOf('#') + 1) }.getOrElse("?")
+            rec.toList.collect {
+                case (col, v) if v != (if (fileColumns.contains(col.toLowerCase)) col.toLowerCase + "#" + i else null) =>
+                    label + ": " + col + " holds " + v
+            }
+        }
+
+    /** What the four SQL loaders send (Postgres, SQL Server, Snowflake,
+      * Databricks): the column list `copyFields()` builds (destination fields
+      * the header names, in destination order; identical in all four) and
+      * the body DestSchemaProjector.csvBody streams, as column -> value maps. */
+    private def sqlRecords(c: JobContext): (List[String], List[Map[String, String]]) = {
+        val dest = destFieldsOf(c.config)
+        val header = c.data.header
+        val columns =
+            if (header != null && header.nonEmpty) { val hs = header.map(_.toLowerCase).toSet; dest.filter(f => hs.contains(f.name.toLowerCase)) }
+            else dest
+        val body = DestSchemaProjector.csvBody(c)
+        val text =
+            try body.mkString
+            finally body.close()
+        val names = columns.map(_.name)
+        (names, text.split("\n").toList.map(line => names.zip(line.split(",", -1).toList).toMap))
+    }
+
+    private def collect(problems: ListBuffer[String], label: String)(body: => Unit): Unit =
+        Try(body).failed.foreach(t => problems += label + ": " + String.valueOf(t.getMessage).split("\n").head)
+
+    // ==========================================================================
+    // Object store: every value under its own name (fail today)
+    // ==========================================================================
+
+    test("object store, string columns, source order differs from the destination, no declared column: every value under its own name") {
+        val problems = ListBuffer[String]()
+        for (kind <- kinds; fmt <- Seq("parquet", "orc")) {
+            val label = kind.label + " / " + fmt
+            collect(problems, label) {
+                inRun {
+                    val cfg = config(kind, Seq("name", "id"), Seq(sf("id"), sf("name")), ObjectStore(prefixKey = "rowfn", fileFormat = fmt))
+                    val out = afterRowFunction(kind, cfg, taggedCsv(Seq("name", "id"), 2))
+                    problems ++= tagProblems(label + " (header " + out.data.header + ")", records(writeAndReadBack(loaderFrame(out), fmt)), Set("id", "name"))
+                }
+            }
+        }
+        assert(problems.isEmpty, problems.mkString("\n"))
+    }
+
+    test("object store, typed columns, source order differs from the destination, no declared column: every value under its own name") {
+        val problems = ListBuffer[String]()
+        val dest = Seq(sf("id", "int"), sf("admit_date", "date"), sf("name"))
+        for (kind <- kinds; fmt <- Seq("parquet", "orc")) {
+            val label = kind.label + " / " + fmt
+            collect(problems, label) {
+                inRun {
+                    val cfg = config(kind, Seq("name", "id", "admit_date"), dest, ObjectStore(prefixKey = "rowfn", fileFormat = fmt))
+                    val out = afterRowFunction(kind, cfg, "name,id,admit_date\nalice,1,2024-01-02\nbob,2,2024-03-04\n")
+                    val rows = records(writeAndReadBack(loaderFrame(out), fmt)).sortBy(_("id").asInstanceOf[Int])
+                    val expected = List(
+                        Map("id" -> 1, "admit_date" -> java.sql.Date.valueOf("2024-01-02"), "name" -> "alice"),
+                        Map("id" -> 2, "admit_date" -> java.sql.Date.valueOf("2024-03-04"), "name" -> "bob")
+                    )
+                    if (rows != expected) problems += label + ": " + rows + " (header " + out.data.header + ")"
+                }
+            }
+        }
+        assert(problems.isEmpty, problems.mkString("\n"))
+    }
+
+    test("object store, a declared column arriving in the same file out of order: every value under its own name") {
+        val problems = ListBuffer[String]()
+        val dest = Seq(sf("id", "int"), sf("admit_date", "date"), sf("name"))
+        for (kind <- kinds; fmt <- Seq("parquet", "orc")) {
+            val label = kind.label + " / " + fmt
+            collect(problems, label) {
+                inRun {
+                    val cfg = config(kind, Seq("id", "name"), dest, ObjectStore(prefixKey = "rowfn", fileFormat = fmt))
+                    val out = afterRowFunction(kind, cfg, "id,name,admit_date\n1,alice,2024-01-02\n2,bob,2024-03-04\n")
+                    val rows = records(writeAndReadBack(loaderFrame(out), fmt)).sortBy(_("id").asInstanceOf[Int])
+                    val expected = List(
+                        Map("id" -> 1, "admit_date" -> java.sql.Date.valueOf("2024-01-02"), "name" -> "alice"),
+                        Map("id" -> 2, "admit_date" -> java.sql.Date.valueOf("2024-03-04"), "name" -> "bob")
+                    )
+                    if (rows != expected) problems += label + ": " + rows + " (header " + out.data.header + ")"
+                }
+            }
+        }
+        assert(problems.isEmpty, problems.mkString("\n"))
+    }
+
+    // ==========================================================================
+    // Object store pins (pass today for the REST kinds): what must not change
+    // ==========================================================================
+
+    test("pin (v1.63.0): source order equal to the destination order loads exactly as before, string and typed") {
+        val problems = ListBuffer[String]()
+        for (kind <- kinds; fmt <- Seq("parquet", "orc")) {
+            val label = kind.label + " / " + fmt
+            collect(problems, label) {
+                inRun {
+                    val os = ObjectStore(prefixKey = "rowfn", fileFormat = fmt)
+                    val strings = afterRowFunction(kind, config(kind, Seq("id", "name"), Seq(sf("id"), sf("name")), os), taggedCsv(Seq("id", "name"), 2))
+                    assert(strings.data.header == List("id", "name"), "header " + strings.data.header)
+                    problems ++= tagProblems(label, records(writeAndReadBack(loaderFrame(strings), fmt)), Set("id", "name"))
+                    val typed = afterRowFunction(
+                        kind,
+                        config(kind, Seq("id", "admit_date", "name"), Seq(sf("id", "int"), sf("admit_date", "date"), sf("name")), os),
+                        "id,admit_date,name\n1,2024-01-02,alice\n"
+                    )
+                    val rows = records(writeAndReadBack(loaderFrame(typed), fmt))
+                    if (rows != List(Map("id" -> 1, "admit_date" -> java.sql.Date.valueOf("2024-01-02"), "name" -> "alice"))) problems += label + ": " + rows
+                }
+            }
+        }
+        assert(problems.isEmpty, problems.mkString("\n"))
+    }
+
+    test("pin (v1.63.0): a destination-only column after the source columns stays out of the SQL column list") {
+        // source id, name; destination id, name, created_at. On v1.63.0 the SQL
+        // loaders COPY (id, name) only, so the table's default fills created_at.
+        // Naming created_at in the header would COPY an explicit null over that
+        // default (or fail a NOT NULL column with a default).
+        val problems = ListBuffer[String]()
+        for (kind <- kinds) {
+            collect(problems, kind.label) {
+                inRun {
+                    val out =
+                        afterRowFunction(kind, config(kind, Seq("id", "name"), Seq(sf("id"), sf("name"), sf("created_at"))), taggedCsv(Seq("id", "name"), 2))
+                    val (columns, rows) = sqlRecords(out)
+                    if (columns != List("id", "name")) problems += kind.label + ": SQL column list " + columns
+                    problems ++= tagProblems(kind.label + " SQL", rows, Set("id", "name"))
+                }
+            }
+        }
+        assert(problems.isEmpty, problems.mkString("\n"))
+    }
+
+    test("object store: a destination-only column after the source columns loads null, the rest under their own names (parquet and orc)") {
+        // On v1.63.0 the row function writes id,name,<empty> under the header
+        // (id, name); the by-name read takes two columns from three-value rows
+        // and FAILFAST refuses them (malformed record), so the run fails.
+        val problems = ListBuffer[String]()
+        for (kind <- kinds; fmt <- Seq("parquet", "orc")) {
+            val label = kind.label + " / " + fmt
+            collect(problems, label) {
+                inRun {
+                    val cfg = config(kind, Seq("id", "name"), Seq(sf("id"), sf("name"), sf("created_at")), ObjectStore(prefixKey = "rowfn", fileFormat = fmt))
+                    val out = afterRowFunction(kind, cfg, taggedCsv(Seq("id", "name"), 2))
+                    problems ++= tagProblems(label + " (header " + out.data.header + ")", records(writeAndReadBack(loaderFrame(out), fmt)), Set("id", "name"))
+                }
+            }
+        }
+        assert(problems.isEmpty, problems.mkString("\n"))
+    }
+
+    test("pin (v1.63.0): an Iceberg merge key only the destination declares is still refused by the pre-flight after a row function") {
+        val problems = ListBuffer[String]()
+        val os = ObjectStore(prefixKey = "rowfn", fileFormat = "iceberg", writeMode = "merge", keyFields = jl("k"))
+        for (kind <- kinds) {
+            collect(problems, kind.label) {
+                inRun {
+                    val out = afterRowFunction(kind, config(kind, Seq("id", "name"), Seq(sf("id"), sf("name"), sf("k")), os), taggedCsv(Seq("id", "name"), 1))
+                    Try(SparkObjectStoreLoader.refuseBeforeLoaders(out)) match {
+                        case scala.util.Failure(e: DatrisException) if e.getMessage.contains("key field(s): k") => ()
+                        case other => problems += kind.label + ": not refused for the null merge key: " + other + " (header " + out.data.header + ")"
+                    }
+                }
+            }
+        }
+        assert(problems.isEmpty, problems.mkString("\n"))
+    }
+
+    // ==========================================================================
+    // SQL loaders (column list + projected body, the same for all four engines)
+    // ==========================================================================
+
+    test("SQL loaders: source order differs from the destination: every value under its own column") {
+        val problems = ListBuffer[String]()
+        for (kind <- kinds) {
+            collect(problems, kind.label) {
+                inRun {
+                    val out = afterRowFunction(kind, config(kind, Seq("name", "id"), Seq(sf("id"), sf("name"))), taggedCsv(Seq("name", "id"), 2))
+                    val (columns, rows) = sqlRecords(out)
+                    if (columns.toSet != Set("id", "name")) problems += kind.label + ": column list " + columns
+                    problems ++= tagProblems(kind.label + " (header " + out.data.header + ")", rows, Set("id", "name"))
+                }
+            }
+        }
+        assert(problems.isEmpty, problems.mkString("\n"))
+    }
+
+    test("SQL loaders: a source column the destination leaves out: every value under its own column") {
+        val problems = ListBuffer[String]()
+        for (kind <- kinds) {
+            collect(problems, kind.label) {
+                inRun {
+                    val out =
+                        afterRowFunction(kind, config(kind, Seq("id", "note", "name"), Seq(sf("id"), sf("name"))), taggedCsv(Seq("id", "note", "name"), 2))
+                    val (columns, rows) = sqlRecords(out)
+                    if (columns != List("id", "name")) problems += kind.label + ": column list " + columns
+                    problems ++= tagProblems(kind.label + " (header " + out.data.header + ")", rows, Set("id", "name"))
+                }
+            }
+        }
+        assert(problems.isEmpty, problems.mkString("\n"))
+    }
+
+    test("pin (v1.63.0): SQL loaders with the source order equal to the destination order send the same column list and body") {
+        val problems = ListBuffer[String]()
+        for (kind <- kinds) {
+            collect(problems, kind.label) {
+                inRun {
+                    val out = afterRowFunction(kind, config(kind, Seq("id", "name"), Seq(sf("id"), sf("name"))), taggedCsv(Seq("id", "name"), 2))
+                    val (columns, rows) = sqlRecords(out)
+                    if (columns != List("id", "name")) problems += kind.label + ": column list " + columns
+                    if (rows != List(Map("id" -> "id#1", "name" -> "name#1"), Map("id" -> "id#2", "name" -> "name#2"))) problems += kind.label + ": " + rows
+                }
+            }
+        }
+        assert(problems.isEmpty, problems.mkString("\n"))
+    }
+
+    // ==========================================================================
+    // Header-keyed destinations: scratch and the REST destination
+    // ==========================================================================
+
+    test("scratch destination: each record's keys hold their own values when the source order differs") {
+        val problems = ListBuffer[String]()
+        for (kind <- kinds) {
+            collect(problems, kind.label) {
+                inRun {
+                    val out = afterRowFunction(kind, config(kind, Seq("name", "id"), Seq(sf("id"), sf("name"))), taggedCsv(Seq("name", "id"), 2))
+                    val dir = Files.createTempDirectory(root, "scratch-")
+                    new ScratchLoader(out, ScratchLoader.Settings(dir.toUri.toString.stripSuffix("/"), 100, 1)).process()
+                    val files = Files.walk(dir).iterator().asScala.filter(p => Files.isRegularFile(p) && p.toString.endsWith(".jsonl")).toList
+                    val recs = files.flatMap(f => Files.readAllLines(f).asScala).map { line =>
+                        JsonParser.parseString(line).getAsJsonObject.entrySet().asScala.map(e => e.getKey -> (e.getValue.getAsString: Any)).toMap
+                    }
+                    if (recs.size != 2) problems += kind.label + ": " + recs.size + " records"
+                    problems ++= tagProblems(kind.label + " (header " + out.data.header + ")", recs, Set("id", "name"))
+                }
+            }
+        }
+        assert(problems.isEmpty, problems.mkString("\n"))
+    }
+
+    test("REST destination: the batch payload's header describes its rows when the source order differs") {
+        val problems = ListBuffer[String]()
+        for (kind <- kinds) {
+            collect(problems, kind.label) {
+                inRun {
+                    val out = afterRowFunction(kind, config(kind, Seq("name", "id"), Seq(sf("id"), sf("name"))), taggedCsv(Seq("name", "id"), 2))
+                    val runner = new ai.datris.controller.RestEndpointRunner(out, RestEndpoint(url, batchSize = 10), destination = true)
+                    val batches = runner.requestBatches()
+                    val bodies =
+                        try batches.toList
+                        finally batches.close()
+                    val recs = bodies.flatMap { case (json, _) =>
+                        val data = JsonParser.parseString(json).getAsJsonObject.getAsJsonObject("data")
+                        val header = data.getAsJsonArray("header").asScala.map(_.getAsString).toList
+                        data.getAsJsonArray("rows").asScala.map(r => header.zip(r.getAsString.split(",", -1).toList).toMap[String, Any]).toList
+                    }
+                    problems ++= tagProblems(kind.label + " (header " + out.data.header + ")", recs, Set("id", "name"))
+                }
+            }
+        }
+        assert(problems.isEmpty, problems.mkString("\n"))
+    }
+}

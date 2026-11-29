@@ -902,20 +902,30 @@ class StreamNotifierStagingSpec extends AnyFunSuite with BeforeAndAfterAll {
         assert(persisted.size == 1)
     }
 
-    test("object store: declared columns arriving in a different order fail before any write") {
+    private val matchedByNameLine = "Source and destination schemas list columns in a different order; values are matched by name."
+
+    private val byNameRefusalLead =
+        "Object store pipelines match columns by name only when every source column is a destination column and no name repeats. Here "
+    private val byNameRefusalTail = ". Make the source and destination schemas list the same columns, or remove the repeated name."
+
+    /** The `<reason>` of the by-name refusal; fails when `m` is not that refusal. */
+    private def byNameRefusalReason(m: String): String = {
+        val start = m.indexOf(byNameRefusalLead)
+        assert(start >= 0, m)
+        val end = m.indexOf(byNameRefusalTail, start + byNameRefusalLead.length)
+        assert(end > start, m)
+        m.substring(start + byNameRefusalLead.length, end)
+    }
+
+    test("object store: declared columns arriving in a different order load by name, with one write and the matched-by-name line") {
         val persisted = scala.collection.mutable.ListBuffer[PipelineConfig]()
-        val e = intercept[DatrisException](
-            ai.datris.util.DataUtil.evolveSchema(
-                List("id", "name", "discharge_date", "admit_date"),
-                objectStoreConfig,
-                new LevelStatusUtil,
-                c => persisted += c
-            )
-        )
-        assert(e.getMessage.contains("Object store pipelines map columns by position"), e.getMessage)
-        assert(e.getMessage.contains("(id, name, discharge_date, admit_date)"), e.getMessage)
-        assert(e.getMessage.contains("(id, name, admit_date, discharge_date)"), e.getMessage)
-        assert(persisted.isEmpty)
+        val su = new LevelStatusUtil
+        val (evolved, schemaColumns, present, _) =
+            ai.datris.util.DataUtil.evolveSchema(List("id", "name", "discharge_date", "admit_date"), objectStoreConfig, su, c => persisted += c)
+        assert(schemaColumns == List("id", "name", "discharge_date", "admit_date") && present == schemaColumns)
+        assert(evolved.destination.schemaProperties.fields.asScala.map(_.name).toList == List("id", "name", "admit_date", "discharge_date"))
+        assert(persisted.size == 1)
+        assert(su.events.map(_._2).count(_ == matchedByNameLine) == 1, s"lines: ${su.events}")
     }
 
     test("a non-object-store destination accepts the same reordered file (loaders map by name)") {
@@ -927,30 +937,53 @@ class StreamNotifierStagingSpec extends AnyFunSuite with BeforeAndAfterAll {
 
     // ---- Review round 2: message names the source schema; column-set check; repair line only when persisted ----
 
-    test("object store: the order message names the source schema order and says to reorder a schema") {
+    test("object store: a source schema in another order than the destination loads by name, with the matched-by-name line") {
         val cfg = objectStoreConfig.copy(source =
             objectStoreConfig.source.copy(schemaProperties = SchemaProperties("db", fields("name", "id")))
         )
-        val e = intercept[DatrisException](
-            ai.datris.util.DataUtil.evolveSchema(List("id", "name", "admit_date", "discharge_date"), cfg, new LevelStatusUtil, _ => ())
-        )
-        assert(e.getMessage.contains("the source schema's column order (name, id, admit_date, discharge_date)"), e.getMessage)
-        assert(e.getMessage.contains("differs from the destination schema (id, name, admit_date, discharge_date)"), e.getMessage)
-        assert(e.getMessage.contains("Reorder the source or destination schema"), e.getMessage)
-        assert(!e.getMessage.contains("file's column order"), e.getMessage)
+        val su = new LevelStatusUtil
+        val (evolved, schemaColumns, _, _) =
+            ai.datris.util.DataUtil.evolveSchema(List("id", "name", "admit_date", "discharge_date"), cfg, su, _ => ())
+        assert(schemaColumns == List("name", "id", "admit_date", "discharge_date"))
+        assert(evolved.destination.schemaProperties.fields.asScala.map(_.name).toList == List("id", "name", "admit_date", "discharge_date"))
+        assert(su.events.map(_._2).count(_ == matchedByNameLine) == 1, s"lines: ${su.events}")
     }
 
-    test("object store: a declared column arriving without the columns before it fails, naming both lists") {
+    test("object store: a declared column arriving without the columns before it loads, the missing one null, one write and no line") {
         val persisted = scala.collection.mutable.ListBuffer[PipelineConfig]()
+        val su = new LevelStatusUtil
+        val (evolved, schemaColumns, present, _) =
+            ai.datris.util.DataUtil.evolveSchema(List("id", "name", "discharge_date"), objectStoreConfig, su, c => persisted += c)
+        assert(schemaColumns == List("id", "name", "discharge_date") && present == schemaColumns)
+        // admit_date stays a destination column the rows do not carry: the
+        // by-name read fills it with null.
+        assert(evolved.destination.schemaProperties.fields.asScala.map(_.name).toList == List("id", "name", "admit_date", "discharge_date"))
+        assert(!present.exists(_.equalsIgnoreCase("admit_date")))
+        assert(persisted.size == 1)
+        assert(!su.events.exists(_._2.contains("values are matched by name")), s"same relative order, no line: ${su.events}")
+    }
+
+    test("object store: a source column the destination lacks is refused with the by-name text naming it, before any write") {
+        val persisted = scala.collection.mutable.ListBuffer[PipelineConfig]()
+        val cfg = objectStoreConfig.copy(source = objectStoreConfig.source.copy(schemaProperties = SchemaProperties("db", fields("id", "note"))))
         val e = intercept[DatrisException](
-            ai.datris.util.DataUtil.evolveSchema(List("id", "name", "discharge_date"), objectStoreConfig, new LevelStatusUtil, c => persisted += c)
+            ai.datris.util.DataUtil.evolveSchema(List("id", "note", "admit_date"), cfg, new LevelStatusUtil, c => persisted += c)
         )
-        assert(
-            e.getMessage.contains(
-                "the source schema (id, name, discharge_date) and the destination schema (id, name, admit_date, discharge_date) must list the same columns in the same order"
-            ),
-            e.getMessage
+        val reason = byNameRefusalReason(e.getMessage)
+        assert(reason.contains("note"), e.getMessage)
+        assert(!e.getMessage.contains("by position"), e.getMessage)
+        assert(persisted.isEmpty)
+    }
+
+    test("object store: a source schema that repeats a name is refused with the by-name text naming it, before any write") {
+        val persisted = scala.collection.mutable.ListBuffer[PipelineConfig]()
+        val cfg = objectStoreConfig.copy(source = objectStoreConfig.source.copy(schemaProperties = SchemaProperties("db", fields("id", "name", "NAME"))))
+        val e = intercept[DatrisException](
+            ai.datris.util.DataUtil.evolveSchema(List("id", "name", "admit_date"), cfg, new LevelStatusUtil, c => persisted += c)
         )
+        val reason = byNameRefusalReason(e.getMessage)
+        assert(reason.toLowerCase.contains("name"), e.getMessage)
+        assert(!e.getMessage.contains("by position"), e.getMessage)
         assert(persisted.isEmpty)
     }
 

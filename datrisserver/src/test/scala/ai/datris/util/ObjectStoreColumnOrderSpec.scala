@@ -384,8 +384,9 @@ class ObjectStoreColumnOrderSpec extends AnyFunSuite with BeforeAndAfterAll {
             Case("orders agree (v1.63.0 loads)", Seq("id", "name"), Seq("id", "name", "admit_date"), Seq("id", "name", "admit_date"), Some(true)),
             Case("source column the destination lacks", Seq("id", "note"), Seq("id", "admit_date"), Seq("id", "note", "admit_date"), Some(false)),
             Case("source schema repeats a name", Seq("id", "name", "NAME"), Seq("id", "admit_date", "name"), Seq("id", "name", "admit_date"), Some(false)),
-            // The ingest compares names trimmed; the loader does not. Whatever the
-            // shared rule decides, the outcome must not misplace a value.
+            // The ingest compares names trimmed; the loader does not. The ingest
+            // rule is the loader's (untrimmed), so this is refused at ingest or
+            // loads with every value in place; it must never misplace a value.
             Case("stored source name with a trailing space", Seq("id", "name "), Seq("id", "admit_date", "name"), Seq("id", "name ", "admit_date"), None)
         )
         val problems = ListBuffer[String]()
@@ -419,22 +420,20 @@ class ObjectStoreColumnOrderSpec extends AnyFunSuite with BeforeAndAfterAll {
         assert(problems.isEmpty, problems.mkString("\n"))
     }
 
-    test("a REST row function pipeline: a declared column out of order is refused with the new text, or every value lands under its own name") {
+    test("a REST row function pipeline: a declared column out of order loads with every value under its own name") {
         // Row functions (restEndpoint, javascript) write each row in the
-        // DESTINATION schema's order and keep the rows' header (the source
-        // schema's order). The loader then reads by that header.
+        // DESTINATION schema's order; the stage must leave the header naming
+        // what it wrote (lead ruling, option (b)), so the lift is safe here too.
+        // Every row function kind: RowFunctionHeaderSpec.
         val rowFn = ai.datris.model.Transformation(rowFunctions =
             new java.util.ArrayList[RowFunction](List(RowFunction("restEndpoint", List(rowFnUrl, "row").asJava)).asJava)
         )
         val cfg = config(Seq("id", "name"), Seq(sf("id"), sf("admit_date"), sf("name"))).copy(transformation = rowFn)
         inRun {
-            ingest(taggedCsv(Seq("id", "name", "admit_date"), 2), cfg) match {
-                case Left(e) => newRefusalReason(e.getMessage)
-                case Right((data, evolved)) =>
-                    val out = new ai.datris.util.Transformation(ctx(evolved, data)).process()
-                    val rows = rowsOf(loaderFrame(out.config, out.data)).sortBy(_.head.toString)
-                    assert(rows == List(List("id#1", "admit_date#1", "name#1"), List("id#2", "admit_date#2", "name#2")), "header " + out.data.header)
-            }
+            val (data, evolved) = ingested(taggedCsv(Seq("id", "name", "admit_date"), 2), cfg)
+            val out = new ai.datris.util.Transformation(ctx(evolved, data)).process()
+            val rows = rowsOf(loaderFrame(out.config, out.data)).sortBy(_.head.toString)
+            assert(rows == List(List("id#1", "admit_date#1", "name#1"), List("id#2", "admit_date#2", "name#2")), "header " + out.data.header)
         }
     }
 
@@ -457,6 +456,17 @@ class ObjectStoreColumnOrderSpec extends AnyFunSuite with BeforeAndAfterAll {
             _ => ()
         )
         assert(!agree.lines.exists(_.contains("values are matched by name")), "no line when the orders agree: " + agree.lines)
+
+        // Ruling 3: an extra destination column with the same relative order of
+        // the shared columns runs (by name, the extra one null) with no line.
+        val extra = new Status
+        DataUtil.evolveSchema(
+            List("id", "name", "admit_date"),
+            config(Seq("id", "name"), Seq(sf("id", "int"), sf("name"), sf("admit_date", "date"), sf("discharge_date", "date"))),
+            extra,
+            _ => ()
+        )
+        assert(!extra.lines.exists(_.contains("values are matched by name")), "no line for an extra destination column: " + extra.lines)
 
         // A file with no new column (nothing to evolve) gets no line either.
         val nothingNew = new Status
@@ -635,41 +645,36 @@ class ObjectStoreColumnOrderSpec extends AnyFunSuite with BeforeAndAfterAll {
         assert(read(List("c", "a", "b")) == List("x2", "x3", "x1"))
     }
 
-    test("pre-existing on v1.63.0 (no declared column involved): a REST row function's rows are read by the source-order header") {
+    test("released bug (v1.63.0, no declared column involved): a REST row function's rows land under their own names on the object store") {
         // source schema name, id; destination id, name; no new column, so no
         // ingest check runs, on v1.63.0 or now. The row function writes the
-        // rows as id,name; the header stays name,id; the loader reads by name.
+        // rows as id,name; on v1.63.0 the header stays name,id and the loader
+        // reads by that header, swapping the two.
         val rowFn = ai.datris.model.Transformation(rowFunctions =
             new java.util.ArrayList[RowFunction](List(RowFunction("restEndpoint", List(rowFnUrl, "row").asJava)).asJava)
         )
         val cfg = config(Seq("name", "id"), Seq(sf("id"), sf("name"))).copy(transformation = rowFn)
-        pendingUntilFixed {
-            inRun {
-                val (data, evolved) = ingested(taggedCsv(Seq("name", "id"), 1), cfg)
-                val out = new ai.datris.util.Transformation(ctx(evolved, data)).process()
-                assert(rowsOf(loaderFrame(out.config, out.data)) == List(List("id#1", "name#1")), "header " + out.data.header)
-            }
+        inRun {
+            val (data, evolved) = ingested(taggedCsv(Seq("name", "id"), 1), cfg)
+            val out = new ai.datris.util.Transformation(ctx(evolved, data)).process()
+            assert(rowsOf(loaderFrame(out.config, out.data)) == List(List("id#1", "name#1")), "header " + out.data.header)
         }
     }
 
-    test("proof, BLOCKED: after the ingest the lift would allow, a REST row function's rows land under their own names") {
-        // The ingest the lift would let through (same as the twin without an
-        // object store), then the row function, then the loader's read. Today
+    test("proof: after the ingest the lift allows, a REST row function's rows land under their own names") {
+        // The ingest the lift lets through (same as the twin without an object
+        // store), then the row function, then the loader's read. On v1.63.0
         // the row function writes id,admit_date,name under the header
         // id,name,admit_date and the by-name read swaps name and admit_date.
-        // Pending until the row function stage carries the header it writes
-        // (or the ingest keeps refusing such pipelines and this case is moot).
         val rowFn = ai.datris.model.Transformation(rowFunctions =
             new java.util.ArrayList[RowFunction](List(RowFunction("restEndpoint", List(rowFnUrl, "row").asJava)).asJava)
         )
         val cfg = config(Seq("id", "name"), Seq(sf("id"), sf("admit_date"), sf("name"))).copy(transformation = rowFn)
-        pendingUntilFixed {
-            inRun {
-                val (data, evolved) = ingested(taggedCsv(Seq("id", "name", "admit_date"), 2), withoutObjectStore(cfg))
-                val out = new ai.datris.util.Transformation(ctx(withObjectStore(evolved, cfg.destination.objectStore), data)).process()
-                val rows = rowsOf(loaderFrame(out.config, out.data)).sortBy(_.head.toString)
-                assert(rows == List(List("id#1", "admit_date#1", "name#1"), List("id#2", "admit_date#2", "name#2")), "header " + out.data.header)
-            }
+        inRun {
+            val (data, evolved) = ingested(taggedCsv(Seq("id", "name", "admit_date"), 2), withoutObjectStore(cfg))
+            val out = new ai.datris.util.Transformation(ctx(withObjectStore(evolved, cfg.destination.objectStore), data)).process()
+            val rows = rowsOf(loaderFrame(out.config, out.data)).sortBy(_.head.toString)
+            assert(rows == List(List("id#1", "admit_date#1", "name#1"), List("id#2", "admit_date#2", "name#2")), "header " + out.data.header)
         }
     }
 }
