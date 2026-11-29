@@ -72,7 +72,8 @@ class DestSchemaAPIController {
       * up to 1000 landed rows, infers, and returns the fields with per-column
       * evidence (sample values; for stayed-string columns, the first value
       * that blocked a type). `eligible: false` carries a `reason`:
-      * destination-not-supported, already-typed, or no-landed-rows. */
+      * destination-not-supported, shared-with-object-store (the pipeline
+      * also writes an object store), already-typed, or no-landed-rows. */
     @GetMapping(path = Array("/pipeline/dest-types"), produces = Array(MediaType.APPLICATION_JSON_VALUE))
     def propose(
         @RequestHeader(name = "x-api-key", required = false) apiKey: String,

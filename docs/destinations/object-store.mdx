@@ -84,12 +84,12 @@ Column types from the source schema are mapped to Spark types before writing:
 
 ## Column types beside a database
 
-A pipeline that writes a database table (PostgreSQL, Snowflake, Databricks or SQL Server) and an object store has one destination schema, and both destinations use it. Applying destination types after load (the Catalog's **text** badge, `get_dest_types` / `apply_dest_types`, or `POST /api/v1/pipeline/dest-types`) is not available for such a pipeline: it would retype the table while the files already written keep every column as text, and an Iceberg table would then refuse every later run. The proposal answers `eligible: false` with reason `shared-with-object-store`, an apply is refused with `400`, and nothing is changed.
+A pipeline that writes a database table (PostgreSQL, Snowflake, Databricks or SQL Server) and an object store has one destination schema, and both destinations use it. Applying destination types after load (the Catalog's **text** badge, `get_dest_types` / `apply_dest_types`, or `POST /api/v1/pipeline/dest-types`) is not available for such a pipeline: it would retype the table while the files already written keep every column as text, and an Iceberg table would then refuse every later run. The proposal answers `eligible: false` with reason `shared-with-object-store`, an apply is refused with `400`, and nothing is changed. The Pipelines list shows no **text** badge for such a pipeline and does not offer **Set types…**.
 
 To get typed columns on such a pipeline:
 
 - set the types in the pipeline's destination schema before the first load, or
-- for Parquet and ORC, edit the types in the destination schema and run the pipeline once with `deleteBeforeWrite: true`, so the location is rewritten with one type per column.
+- for Parquet and ORC on a pipeline already loaded as text, rebuild both destinations: edit the types in the destination schema, drop the database table yourself, and run the pipeline once with `deleteBeforeWrite: true` on the object store. Datris creates a missing table with the schema's types, and `deleteBeforeWrite` clears the object store location, so the table and the files come back with one type per column. Datris never retypes an existing table's columns on a load (it only adds missing ones), and `truncateBeforeWrite` keeps the table and its column types, so skipping the drop leaves the table as text. Everything loaded before that run is gone from both destinations, and a value that does not fit its new type fails the run. With `manageTableManually: true`, recreate the table with the new types yourself.
 
 ## Configuration Example
 
