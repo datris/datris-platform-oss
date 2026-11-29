@@ -402,3 +402,7 @@ A single pipeline can write to multiple destinations simultaneously. All destina
 ```
 
 `scratch` is the exception: a Live Read pipeline lands nothing, so it cannot be combined with another destination.
+
+## Changing a Destination
+
+Saving a pipeline with another table, collection, object-store prefix or bucket, topic, queue or vector collection (or another engine, schema or database, or with a destination removed) does not move, copy or drop the data already loaded at the earlier one. That data is kept, the pipeline no longer writes to it, and it is not removed when the pipeline is deleted: a delete removes only what the pipeline writes to now. The save's `warnings` says so, one line per destination left (`This pipeline no longer writes to <label>. ...`), and the UI shows the line on the Data Catalog page after the save. There is no line when another pipeline still writes to the earlier destination, when the new object-store location is the earlier one or contains it, or for a REST endpoint or Live Read destination, which keep no data of their own. Remove data you no longer need yourself. See **Changing a destination** in the [Pipeline API](/api-reference/pipeline-api#create-or-update-a-pipeline).

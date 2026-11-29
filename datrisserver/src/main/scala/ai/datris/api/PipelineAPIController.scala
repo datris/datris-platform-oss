@@ -522,6 +522,15 @@ class PipelineAPIController {
             PipelineAPIController.hintHostOf(canReadSecret, UnityCatalogSaveHints.resolveHost)
         ) ++ PipelineAPIController.partitionChangeNote(existing, preserved)
         warnings.foreach(w => logger.warn("POST /pipeline " + preserved.name + ": " + w))
+        // Advisory too: a destination the stored config named and this save
+        // drops is not removed (now or at delete); one line per destination
+        // left, none when another pipeline still writes it. A failed read of
+        // the other configs reached here as Nil: the line is given. A version
+        // or catalog restore discards the body; the log line is its record.
+        val left =
+            if (existing == null) Nil
+            else PipelineAPIController.destinationsLeft(preserved, existing, others, PipelineAPIController.datasetEnv())
+        left.foreach(l => logger.info("POST /pipeline " + preserved.name + ": " + l))
         // CodeGen scripts: generate (or keep) the AI rule / AI
         // transformation script now. Never fails the save: a script that
         // could not be generated is pending and the first run generates it.
@@ -534,7 +543,7 @@ class PipelineAPIController {
                     logger.warn("POST /pipeline " + preserved.name + ": CodeGen script save hook failed: " + e.getMessage)
                     PipelineScripts.SaveResult(Nil, Nil)
             }
-        val out = PipelineAPIController.saveResponseBody(warnings.toList ++ result.warnings, result.outcomes)
+        val out = PipelineAPIController.saveResponseBody(warnings.toList ++ left ++ result.warnings, result.outcomes)
         Right((saved, out.toString))
     }
 
@@ -1803,6 +1812,50 @@ object PipelineAPIController {
         if (DestinationTargets.blankVectorTableName(config))
             Some("The pgvector table was not dropped because this pipeline has no table name; drop it in PostgreSQL if it is no longer needed.")
         else None
+
+    /** POST /pipeline: one [[SharedDatasets.leftOnSaveMessage]] line per
+      * destination the stored config names that the candidate no longer
+      * does and that no other pipeline still writes. Pure.
+      *
+      * Same destination: a table, collection, topic or queue is the same when
+      * [[SharedDatasets.overlaps]] says so; an object-store location is kept
+      * when the candidate's (or another pipeline's) location equals or
+      * contains the stored one ([[SharedDatasets.containsLocation]]: a
+      * delete of the containing prefix removes the old files too), so moving
+      * down into a sub-prefix or sideways gives a line and moving up does
+      * not. Vector containers (pgvector included, listed once) compare as
+      * [[VectorContainers.keysOf]]. `others` entries that are null or carry
+      * this pipeline's name are skipped; `Nil` (the other configs could not
+      * be read) hides nothing. A create (`stored` null) and a REST endpoint
+      * or scratch destination (no identity key) give no line. Order: the
+      * structured destinations (database, object store, kafka, activemq),
+      * then the vector containers. */
+    def destinationsLeft(
+        candidate: PipelineConfig,
+        stored: PipelineConfig,
+        others: Seq[PipelineConfig],
+        env: SharedDatasets.Env
+    ): Seq[String] = {
+        if (stored == null || stored.destination == null) return Nil
+        val self = Set(Option(stored.name), Option(candidate).flatMap(c => Option(c.name))).flatten
+        val rest = Option(others).getOrElse(Nil).filter(o => o != null && !self.contains(o.name))
+        def covers(by: SharedDatasets.Key, k: SharedDatasets.Key): Boolean =
+            if (k.family == "objectstore") SharedDatasets.containsLocation(by, k)
+            else SharedDatasets.overlaps(by, k)
+        val candidateKeys = SharedDatasets.keysOf(candidate, env)
+        val otherKeys = rest.flatMap(o => SharedDatasets.keysOf(o, env, withScratch = true))
+        val structured = SharedDatasets
+            .keysOf(stored, env)
+            .filter(_.kind != "pgvector")
+            .filterNot(k => candidateKeys.exists(covers(_, k)) || otherKeys.exists(covers(_, k)))
+            .map(SharedDatasets.label)
+        val candidateVectors = VectorContainers.keysOf(candidate).toSet
+        val vectors = VectorContainers
+            .keysOf(stored)
+            .filterNot(k => candidateVectors.contains(k) || VectorContainers.namers(k, rest).nonEmpty)
+            .map(k => VectorContainers.label(VectorContainers.displayKey(k, stored)))
+        (structured ++ vectors).distinct.map(SharedDatasets.leftOnSaveMessage)
+    }
 
     /** POST /pipeline: the other configs for the authority and vector
       * container checks. A failed read is `Nil` (fail-open, as before)

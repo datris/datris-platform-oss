@@ -9,6 +9,7 @@ import { AuthService } from '../auth.service';
 import { editableCatalogsOf, isCatalogRefusal, isRestrictedUser } from '../shared/catalog-access';
 import { caseTwinMessage, findCaseTwin, sanitizeCatalogName, tapCatalogName, sanitizeIdentifier } from '../shared/sanitize';
 import { httpErrorExplanation, httpErrorText } from '../shared/http-error';
+import { deleteWarnings } from '../delete-warnings';
 
 interface FieldProtect {
   method: string;
@@ -1977,20 +1978,28 @@ export class PipelineCreateComponent implements OnInit {
     config.authoritative = this.derivedCopy ? false : null;
 
     this.pipelineService.createPipeline(config).subscribe({
-      next: () => {
+      next: (body: any) => {
+        // The save's `warnings` (a destination left behind, Unity Catalog
+        // hints, script notes) travel to the catalog in the navigation state
+        // and are shown there once, as a delete's are. Straight to /catalog
+        // (the /pipelines redirect lands there too).
+        const savedPipeline = this.pipelineName;
+        const saveWarnings = deleteWarnings(body).filter(w => w.trim().length > 0);
+        const done = () => this.router.navigate(['/catalog'],
+          saveWarnings.length > 0 ? { state: { savedPipeline, saveWarnings } } : undefined);
         // If created from a tap, link the tap to this pipeline
         if (this.pipelineSource === 'tap' && this.selectedTapName) {
           const tap = this.taps.find(t => t.name === this.selectedTapName);
           if (tap) {
             tap.targetPipeline = this.pipelineName;
             this.tapService.createOrUpdateTap(tap).subscribe({
-              next: () => this.router.navigate(['/pipelines']),
-              error: () => this.router.navigate(['/pipelines'])
+              next: () => done(),
+              error: () => done()
             });
             return;
           }
         }
-        this.router.navigate(['/pipelines']);
+        done();
       },
       error: (err: any) => {
         // The server answers a refused save (400; 500 on older servers) with

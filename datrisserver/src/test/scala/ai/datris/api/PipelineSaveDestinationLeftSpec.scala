@@ -105,7 +105,9 @@ class PipelineSaveDestinationLeftSpec extends AnyFunSuite {
         val edited = stored.copy(
             catalog = "finance",
             tags = new java.util.ArrayList[String](Seq("t1").asJava),
-            destination = stored.destination.copy(database = stored.destination.database.copy(truncateBeforeWrite = true, keyFields = new java.util.ArrayList[String](Seq("id").asJava)))
+            destination = stored.destination.copy(database =
+                stored.destination.database.copy(truncateBeforeWrite = true, keyFields = new java.util.ArrayList[String](Seq("id").asJava))
+            )
         )
         assert(left(edited, stored) == Nil, "unrelated fields")
         // Multi-tenant: the tenant database replaces dbName, so a dbName edit is the same table.
