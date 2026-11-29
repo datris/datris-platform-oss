@@ -112,9 +112,10 @@ object DataUtil {
 
         val storedDestSp = Option(stored.destination).map(_.schemaProperties).orNull
         val destination =
-            if (storedDestSp == null || storedDestSp.fields == null) stored.destination
+            if (storedDestSp == null) stored.destination
             else {
-                val existing = storedDestSp.fields.asScala.toList
+                // No `fields` reads as an empty list, as evolveSchema does.
+                val existing = Option(storedDestSp.fields).map(_.asScala.toList).getOrElse(Nil)
                 val merged = mergeDestFields(existing, fieldsOf(Option(evolved.destination).map(_.schemaProperties).orNull))
                 if (merged == existing && addedSource.isEmpty) stored.destination
                 else {

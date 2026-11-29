@@ -149,7 +149,7 @@ class PipelineConfigUpdateSpec extends AnyFunSuite {
         b.join(10000)
         a.join(10000)
         assert(!a.isAlive && !b.isAlive)
-        assert(aSawB, "pipeline b's update waited for pipeline a's")
+        assert(aSawB, "pipeline b's update finished while pipeline a's was in progress")
         assert(destNames(store.docs.get("update-spec-a")) == List("id", "a_col"))
         assert(destNames(store.docs.get("update-spec-b")) == List("id", "b_col"))
     }
@@ -163,5 +163,37 @@ class PipelineConfigUpdateSpec extends AnyFunSuite {
         }
         assert(store.writes.isEmpty, "nothing written for a pipeline that is not stored: " + store.writes)
         assert(!store.docs.containsKey(name))
+    }
+
+    test("updateStored and withPipelineLock share one lock per pipeline name") {
+        val name = "update-spec-shared"
+        val store = new Store(pipeline(name, "id"))
+        val inside = new CountDownLatch(1)
+        val release = new CountDownLatch(1)
+        @volatile var otherRan = false
+        val a = new Thread(() =>
+            PipelineConfigIO.updateStored(name, store.read, store.write) { c =>
+                inside.countDown()
+                release.await(10, TimeUnit.SECONDS)
+                withColumn("a_col")(c)
+            }
+        )
+        a.start()
+        assert(inside.await(10, TimeUnit.SECONDS), "the update started")
+        val b = new Thread(() => PipelineConfigIO.withPipelineLock(name) { otherRan = true })
+        b.start()
+        b.join(400)
+        assert(!otherRan, "a holder of the pipeline's lock ran while an update of the same pipeline was in progress")
+        release.countDown()
+        a.join(10000)
+        b.join(10000)
+        assert(!a.isAlive && !b.isAlive)
+        assert(otherRan, "the lock holder ran once the update finished")
+
+        // reentrant: an update inside the pipeline's lock does not deadlock
+        PipelineConfigIO.withPipelineLock(name) {
+            PipelineConfigIO.updateStored(name, store.read, store.write)(withColumn("b_col"))
+        }
+        assert(destNames(store.docs.get(name)) == List("id", "a_col", "b_col"))
     }
 }

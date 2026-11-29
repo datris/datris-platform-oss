@@ -387,4 +387,111 @@ class EvolveSchemaNameGuardSpec extends AnyFunSuite with BeforeAndAfterAll {
         assert(evolved.source.schemaProperties.schemaVersion == 4)
         assert(names(evolved.source.schemaProperties.fields) == List("id", "amount", "note"))
     }
+
+    // ---- review follow-ups: persistEvolved / mergeEvolved ----
+
+    private def json(c: PipelineConfig): String = new com.google.gson.Gson().toJson(c)
+
+    test("a single run with nobody else writing stores what v1.63.0 stored when the destination schema lists no fields") {
+        def noDestFields(): PipelineConfig = {
+            val c = postgresConfig("id")
+            c.copy(destination = c.destination.copy(schemaProperties = SchemaProperties("db", null)))
+        }
+        val store = new Store(noDestFields())
+        val (evolved, _, _, _) =
+            DataUtil.evolveSchema(List("id", "note"), noDestFields(), new LevelStatusUtil, c => DataUtil.persistEvolved(c, store.read, store.write))
+
+        assert(store.writes.size == 1, store.writes.toString)
+        // v1.63.0 wrote the evolved config itself
+        assert(names(store.doc.destination.schemaProperties.fields) == List("note"))
+        assert(store.doc.destination.schemaProperties.schemaVersion == 2)
+        assert(names(store.doc.source.schemaProperties.fields) == List("id", "note"))
+        assert(store.doc.source.schemaProperties.schemaVersion == 2)
+        assert(json(store.doc) == json(evolved), "stored and the run's config agree")
+    }
+
+    test("a single run that adds a column, nobody else writing, stores exactly the run's evolved config") {
+        val store = new Store(postgresConfig("id", "amount"))
+        val (evolved, _, _, _) =
+            DataUtil.evolveSchema(
+                List("id", "amount", "note"),
+                postgresConfig("id", "amount"),
+                new LevelStatusUtil,
+                c => DataUtil.persistEvolved(c, store.read, store.write)
+            )
+        assert(store.writes.size == 1)
+        assert(json(store.doc) == json(evolved))
+    }
+
+    test("a duplicate-repair-only run stores the deduplicated destination with versions unchanged, in one write") {
+        def dup(): PipelineConfig = {
+            val c = postgresConfig("id", "amount")
+            c.copy(destination = c.destination.copy(schemaProperties = SchemaProperties("db", fields("id", "amount", "AMOUNT "))))
+        }
+        val store = new Store(dup())
+        val (evolved, _, _, _) =
+            DataUtil.evolveSchema(List("id", "amount"), dup(), new LevelStatusUtil, c => DataUtil.persistEvolved(c, store.read, store.write))
+
+        assert(store.writes.size == 1, store.writes.toString)
+        assert(names(store.doc.destination.schemaProperties.fields) == List("id", "amount"))
+        assert(names(store.doc.source.schemaProperties.fields) == List("id", "amount"))
+        assert(store.doc.source.schemaProperties.schemaVersion == 1)
+        assert(store.doc.destination.schemaProperties.schemaVersion == 1)
+        assert(json(store.doc) == json(evolved))
+    }
+
+    test("a preset-protected new column reaches the stored source with its protect") {
+        def preset(): PipelineConfig = {
+            val c = postgresConfig("mrn", "visit_count")
+            c.copy(protection = ProtectionConfig(preset = "hipaa-safe-harbor"))
+        }
+        val store = new Store(preset())
+        val (evolved, _, _, _) =
+            DataUtil.evolveSchema(
+                List("mrn", "visit_count", "patient_phone"),
+                preset(),
+                new LevelStatusUtil,
+                c => DataUtil.persistEvolved(c, store.read, store.write)
+            )
+
+        assert(store.writes.size == 1)
+        val stored = store.doc.source.schemaProperties.fields.asScala.find(_.name == "patient_phone")
+        assert(stored.exists(f => f.protect != null && f.protect.method == "redact"), "stored: " + stored)
+        assert(stored == evolved.source.schemaProperties.fields.asScala.find(_.name == "patient_phone"))
+        assert(store.doc.protection != null && store.doc.protection.preset == "hipaa-safe-harbor")
+    }
+
+    test("a second run adding a column the stored config already has writes nothing and does not step the version") {
+        val store = new Store(postgresConfig("id", "amount"))
+        val runCopy = postgresConfig("id", "amount")
+        DataUtil.evolveSchema(List("id", "amount", "note"), runCopy, new LevelStatusUtil, c => DataUtil.persistEvolved(c, store.read, store.write))
+        assert(store.writes.size == 1)
+        assert(store.doc.source.schemaProperties.schemaVersion == 2)
+
+        // the overlapping run started from the same old copy and adds the same column
+        DataUtil.evolveSchema(
+            List("id", "amount", "NOTE"),
+            postgresConfig("id", "amount"),
+            new LevelStatusUtil,
+            c => DataUtil.persistEvolved(c, store.read, store.write)
+        )
+        assert(store.writes.size == 1, "nothing new, nothing written: " + store.writes)
+        assert(store.doc.source.schemaProperties.schemaVersion == 2)
+        assert(store.doc.destination.schemaProperties.schemaVersion == 2)
+        assert(names(store.doc.source.schemaProperties.fields) == List("id", "amount", "note"))
+    }
+
+    test("a missing stored config is not created by persistEvolved") {
+        val store = new Store(null)
+        val (evolved, _, _, _) =
+            DataUtil.evolveSchema(
+                List("id", "amount", "note"),
+                postgresConfig("id", "amount"),
+                new LevelStatusUtil,
+                c => DataUtil.persistEvolved(c, store.read, store.write)
+            )
+        assert(store.writes.isEmpty, store.writes.toString)
+        assert(store.doc == null)
+        assert(names(evolved.source.schemaProperties.fields) == List("id", "amount", "note"), "the run still evolves its own copy")
+    }
 }
