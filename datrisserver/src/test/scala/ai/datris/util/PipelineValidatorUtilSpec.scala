@@ -1401,16 +1401,20 @@ class PipelineValidatorUtilSpec extends AnyFunSuite {
 
     test("removing partitionBy is refused as partitioned to not partitioned, adding it as not partitioned to partitioned") {
         val addsTo = "(?s).*from (no partition|not partitioned|unpartitioned) to partitioned.*"
-        for ((stored, candidate) <- Seq("""["name"]""" -> null, """["name"]""" -> "[]")) {
-            val err = partitionEditError(stored, candidate)
-            assert(err.exists(_.contains("from partitioned to not partitioned")), s"removing ($stored -> $candidate): $err")
-            assert(!err.exists(_.matches(addsTo)), s"removing ($stored -> $candidate) must not read as adding: $err")
-        }
-        for ((stored, candidate) <- Seq((null: String) -> """["name"]""", "[]" -> """["name"]""")) {
-            val err = partitionEditError(stored, candidate)
-            assert(err.exists(_.matches(addsTo)), s"adding ($stored -> $candidate): $err")
-            assert(!err.exists(_.contains("to not partitioned")), s"adding ($stored -> $candidate) must not read as removing: $err")
-        }
+        val removing = partitionEditError("""["name"]""", null)
+        assert(removing.exists(_.contains("from partitioned to not partitioned")), s"removing ([name] -> null): $removing")
+        assert(!removing.exists(_.matches(addsTo)), s"removing ([name] -> null) must not read as adding: $removing")
+        val adding = partitionEditError(null, """["name"]""")
+        assert(adding.exists(_.matches(addsTo)), s"adding (null -> [name]): $adding")
+        assert(!adding.exists(_.contains("to not partitioned")), s"adding (null -> [name]) must not read as removing: $adding")
+    }
+
+    // Owner ruling (accept and warn; nothing accepted today is refused): on
+    // v1.63.0 only null on one side is refused, so a non-empty list to or
+    // from [] stays accepted; the save warning says what it does.
+    test("a non-empty partitionBy to or from an empty list is still accepted, as on v1.63.0") {
+        assert(partitionEditError("""["name"]""", "[]").isEmpty, "[name] -> []")
+        assert(partitionEditError("[]", """["name"]""").isEmpty, "[] -> [name]")
     }
 
     test("null to an empty list is not a change") {

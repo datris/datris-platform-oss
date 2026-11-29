@@ -108,8 +108,65 @@ class PipelinePartitionChangeNoteSpec extends AnyFunSuite {
         }
     }
 
+    // A non-empty list to or from [] stays accepted (only null on one side is
+    // refused by the validator), so the save says what it does.
+    private val toEmpty = (format: String) => note(os(format, Seq("region", "year")), os(format, Nil))
+    private val fromEmpty = (format: String) => note(os(format, Nil), os(format, Seq("region", "year")))
+
+    test("on parquet and orc a list to an empty list gets the not-partitioned layout line") {
+        for (format <- Seq("parquet", "orc", null)) {
+            val line = toEmpty(format)
+            assert(line.isDefined, s"$format: list -> [] must produce a save warning")
+            val l = line.get
+            assert(l.contains("New files will not be partitioned;"), s"$format: " + l)
+            assert(l.matches(s"(?s).*files already at .*$prefix.* keep\\W*region\\W+year\\b.*"), s"$format: names the prefix and the old list: " + l)
+            assert(l.contains("readers may not read both layouts together"), s"$format: " + l)
+            assert(!l.contains("Iceberg"), s"$format: not the iceberg line: " + l)
+        }
+    }
+
+    test("on parquet and orc an empty list to a list gets the layout line saying existing files are not partitioned") {
+        for (format <- Seq("parquet", "orc", null)) {
+            val line = fromEmpty(format)
+            assert(line.isDefined, s"$format: [] -> list must produce a save warning")
+            val l = line.get
+            assert(l.matches("(?s).*New files will be partitioned by\\W*region\\W+year\\W*;.*"), s"$format: names the new list: " + l)
+            assert(l.matches(s"(?s).*files already at .*$prefix.* are not partitioned\\b.*"), s"$format: names the prefix, not partitioned: " + l)
+            assert(l.contains("readers may not read both layouts together"), s"$format: " + l)
+            assert(!l.contains("Iceberg"), s"$format: not the iceberg line: " + l)
+        }
+    }
+
+    test("on iceberg a list to an empty list gets the iceberg line naming the table's partitioning") {
+        val line = toEmpty("iceberg")
+        assert(line.isDefined, "iceberg list -> [] must produce a save warning")
+        val l = line.get
+        assert(l.contains("The Iceberg table at") && l.contains(prefix), l)
+        assert(l.matches("(?s).*keeps the partitioning it was created with \\(\\W*region\\W+year\\W*\\).*"), "names the old list: " + l)
+        assert(l.contains("the new partitionBy takes effect only if the table is rebuilt (deleteBeforeWrite, or delete the data and re-register)"), l)
+    }
+
+    test("on iceberg an empty list to a list says the table was created without partitioning and stays that way") {
+        val line = fromEmpty("iceberg")
+        assert(line.isDefined, "iceberg [] -> list must produce a save warning")
+        val l = line.get
+        assert(l.contains("The Iceberg table at") && l.contains(prefix), l)
+        assert(l.contains("was created without partitioning and stays that way;"), l)
+        assert(l.contains("the new partitionBy takes effect only if the table is rebuilt (deleteBeforeWrite, or delete the data and re-register)"), l)
+        assert(!l.contains("keeps the partitioning it was created with"), l)
+    }
+
+    test("null to an empty list, an empty list to null and empty to empty yield no line") {
+        for (format <- Seq("iceberg", "parquet", "orc", null)) {
+            assert(note(os(format, null), os(format, Nil)).isEmpty, s"$format: null -> []")
+            assert(note(os(format, Nil), os(format, null)).isEmpty, s"$format: [] -> null")
+            assert(note(os(format, Nil), os(format, Nil)).isEmpty, s"$format: [] -> []")
+        }
+    }
+
     test("no line contains error or exception") {
-        val lines = Seq(icebergEdit(), parquetEdit(), orcEdit())
+        val lines = Seq(icebergEdit(), parquetEdit(), orcEdit()) ++
+            Seq("iceberg", "parquet", "orc", null).flatMap(f => Seq(toEmpty(f), fromEmpty(f)))
         assert(lines.forall(_.isDefined), lines.toString)
         lines.flatten.foreach { l =>
             assert(!l.toLowerCase.contains("error"), l)
