@@ -227,6 +227,24 @@ class JobRunner(jobContext: JobContext) extends Runnable {
             // below sees the same data. No-op when provenance.stamp is off.
             val jobContextStamped = ProvenanceStamper.stamp(jobContextTransform)
 
+            // Rows the object store cannot load (a missing Iceberg merge key or
+            // partition column) end the run here, before any destination loader
+            // starts, so no destination of this pipeline is touched. The same
+            // check the object-store loader makes on the same context; its own
+            // call stays as a second line. Reported as that loader's failure,
+            // as when the loader refused: one error event under its name, then
+            // JobRunner's end event (reportFailure).
+            if (config.destination.objectStore != null)
+                try SparkObjectStoreLoader.refuseBeforeLoaders(jobContextStamped)
+                catch {
+                    case e: DatrisException =>
+                        val loaderName = "SparkObjectStoreLoader"
+                        loaderFailure.compareAndSet(null, (loaderName, e))
+                        try statusUtil.errorAs(loaderName, "end", loaderName + " failed: " + JobRunner.loaderErrorMessage(e))
+                        catch { case se: Exception => logger.warn("could not record " + loaderName + " failure event: " + se.getMessage) }
+                        throw e
+                }
+
             // Run all destinations in parallel on the dedicated thread pool
             implicit val ec: ExecutionContext = JobRunner.destinationEC
 

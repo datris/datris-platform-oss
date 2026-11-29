@@ -139,6 +139,24 @@ object TransformedColumns {
                         "'. Change the instruction so each new column has its own name"
                 )
             }
+            // The object-store loader's guard, run here against the schema
+            // about to be stored (every created column, since none was refused
+            // above): rows that lost a merge key or partition column (a
+            // transformation that renamed it) fail before anything is stored.
+            val toStore = withDestFields(config, names.map(n => SchemaField(n, "string")))
+            val destFields = destFieldsOf(toStore).getOrElse(Nil)
+            if (!destFields.contains(null))
+                SparkObjectStoreLoader.guardRowCount(data).foreach { rowCount =>
+                    SparkObjectStoreLoader.requiredColumnProblem(toStore, destFields, header, rowCount).foreach {
+                        case (kind, nulls, _) if nulls.nonEmpty =>
+                            throw new DatrisException(
+                                "Pipeline " + config.name + ": the transformation's output lacks " + kind + " " + nulls.mkString(", ") +
+                                    ", which the object store cannot load as null. Change the instruction so the column keeps its name"
+                            )
+                        case (kind, _, absent) =>
+                            throw SparkObjectStoreLoader.requiredColumnRefusal(kind, Nil, absent, header, destFields.map(_.name))
+                    }
+                }
         }
 
         unholdable.foreach { case (n, _) =>

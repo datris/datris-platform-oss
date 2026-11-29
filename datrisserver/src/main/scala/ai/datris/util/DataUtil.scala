@@ -162,17 +162,38 @@ object DataUtil {
                 throw new DatrisException("Pipeline " + config.name + ": " + p + ". The run is stopped and the pipeline schema is unchanged")
             }
 
+        // Columns of the schema the file lacks. New columns are all in the
+        // file, so these are also the ones missing once the schema has evolved.
+        val missingColumns = schemaColumns.filterNot(col => sourceColumns.exists(_.equalsIgnoreCase(col)))
+        val expectedColumns = schemaColumns ++ newColumns
+
+        // Both missing-column refusals run here, before anything is persisted
+        // or reported, so a refused file leaves the stored schema unchanged.
+        // The database key check runs first: a column that is both a database
+        // key and an object-store partition column is reported as a key field,
+        // as on v1.60.0.
+        val keyFields = Option(config.destination)
+            .flatMap(d => Option(d.database))
+            .flatMap(db => Option(db.keyFields))
+            .map(_.asScala.map(_.toLowerCase).toSet)
+            .getOrElse(Set.empty)
+        val missingKeyFields = missingColumns.filter(col => keyFields.contains(col.toLowerCase))
+        if (missingKeyFields.nonEmpty)
+            throw new DatrisException(
+                "CSV is missing required key field(s): " + missingKeyFields.mkString(", ") +
+                    ". CSV columns: " + sourceColumns.mkString(", ") +
+                    ". Expected columns: " + expectedColumns.mkString(", ")
+            )
+
         // An object store cannot load a file that lacks an Iceberg merge key
         // (a null key never matches, so every row would be inserted again) or a
-        // partition column (the rows would land in the null partition). Refused
-        // here, before anything is persisted or reported. New columns are all
-        // in the file, so the columns missing now are the ones missing below.
-        objectStoreMissingRequired(config, schemaColumns.filterNot(col => sourceColumns.exists(_.equalsIgnoreCase(col)))).foreach {
+        // partition column (the rows would land in the null partition).
+        objectStoreMissingRequired(config, missingColumns).foreach {
             case (kind, cols) =>
                 throw new DatrisException(
                     "CSV is missing required " + kind + ": " + cols.mkString(", ") +
                         ". CSV columns: " + sourceColumns.mkString(", ") +
-                        ". Expected columns: " + (schemaColumns ++ newColumns).mkString(", ")
+                        ". Expected columns: " + expectedColumns.mkString(", ")
                 )
         }
 
@@ -280,30 +301,8 @@ object DataUtil {
             reportRepair(config, removedDuplicates, statusUtil)
         }
 
-        // Detect missing schema columns in the CSV header
-        val missingColumns = schemaColumns.filterNot(col =>
-            sourceColumns.exists(_.equalsIgnoreCase(col))
-        )
-
-        if (missingColumns.nonEmpty) {
-            // Fail if any missing column is a key field
-            val keyFields = Option(config.destination)
-                .flatMap(d => Option(d.database))
-                .flatMap(db => Option(db.keyFields))
-                .map(_.asScala.map(_.toLowerCase).toSet)
-                .getOrElse(Set.empty)
-
-            val missingKeyFields = missingColumns.filter(col => keyFields.contains(col.toLowerCase))
-            if (missingKeyFields.nonEmpty) {
-                throw new DatrisException(
-                    "CSV is missing required key field(s): " + missingKeyFields.mkString(", ") +
-                        ". CSV columns: " + sourceColumns.mkString(", ") +
-                        ". Expected columns: " + schemaColumns.mkString(", ")
-                )
-            }
-
+        if (missingColumns.nonEmpty)
             statusUtil.info("processing", "CSV is missing columns (will be NULL in destination): " + missingColumns.mkString(", "))
-        }
 
         // Only columns that exist in the CSV
         val presentColumns = schemaColumns.filter(col =>
