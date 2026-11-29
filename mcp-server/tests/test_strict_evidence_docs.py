@@ -1,5 +1,5 @@
 """Story: Strict evidence mode: a governed write fails when its provenance
-stamp or audit entry cannot be recorded (plans/stories/strict-evidence-mode.md).
+stamp or audit entry cannot be recorded (plans/archive/stories/strict-evidence-mode.md).
 
 File-content checks for the docs-shaped Acceptance bullet:
   "No .mdx page and no listed website file states 'every row' or
@@ -13,7 +13,8 @@ File-content checks for the docs-shaped Acceptance bullet:
   pointer). One line = one paragraph, bullet or table row in these pages.
 - README.md: the "records who did what" / "same audit trail" clauses carry
   the opt-in and the strict pointer.
-- The website files the story lists (separate repo, skipped when absent): the
+- The website files the story lists (separate repo, opt-in: set
+  DATRIS_WEBSITE_DIR to a datris-website checkout to run; skipped otherwise): the
   same rule, with the condition allowed on the claim line or the line next to
   it (title/body pairs in the .astro data arrays).
 - The strict sections the claims point to exist: audit-log.mdx and
@@ -32,7 +33,8 @@ import pytest
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 DOCS = os.path.join(REPO_ROOT, "docs")
 README = os.path.join(REPO_ROOT, "README.md")
-WEBSITE = "/Users/toddfearn/src/datris/datris-website"
+WEBSITE = os.environ.get("DATRIS_WEBSITE_DIR", "")
+WEBSITE_SKIP_REASON = "set DATRIS_WEBSITE_DIR to a datris-website checkout to run"
 WEBSITE_FILES = [
     "src/components/Hero.astro",
     "src/components/Overview.astro",
@@ -150,7 +152,7 @@ def test_readme_audit_claims_carry_the_opt_in_and_strict_pointer():
         assert re.search(r"\bstrict mode\b|_STRICT\b|#strict-mode", l, re.IGNORECASE), "README audit clause has no strict pointer: " + l[:200]
 
 
-@pytest.mark.skipif(not os.path.isdir(WEBSITE), reason="datris-website checkout not present")
+@pytest.mark.skipif(not (WEBSITE and os.path.isdir(WEBSITE)), reason=WEBSITE_SKIP_REASON)
 def test_listed_website_files_claim_nothing_without_the_condition():
     offenders = []
     for rel in WEBSITE_FILES:
@@ -161,7 +163,7 @@ def test_listed_website_files_claim_nothing_without_the_condition():
     assert not offenders, "unconditioned evidence claims on the website:\n" + "\n".join(offenders)
 
 
-@pytest.mark.skipif(not os.path.isdir(WEBSITE), reason="datris-website checkout not present")
+@pytest.mark.skipif(not (WEBSITE and os.path.isdir(WEBSITE)), reason=WEBSITE_SKIP_REASON)
 def test_website_security_page_strict_sentence_does_not_claim_xml():
     text = _read(os.path.join(WEBSITE, "src/pages/security.astro"))
     strict = [l for l in text.splitlines() if re.search(r"\bstrict mode\b|_STRICT\b", l, re.IGNORECASE)]
