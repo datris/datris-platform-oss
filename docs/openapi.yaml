@@ -4068,6 +4068,17 @@ paths:
                       type: object
                   count:
                     type: integer
+                  snapshotId:
+                    type: string
+                    nullable: true
+                    description: Iceberg only, the snapshot read (decimal string); null for Parquet and ORC
+                  snapshotTimestamp:
+                    type: string
+                    nullable: true
+                    description: Iceberg only, the snapshot's time (ISO-8601); null for Parquet and ORC
+                  skippedFiles:
+                    type: integer
+                    description: 'Present only when a file at the location was not a file of the pipeline''s format (for example a README) and the read fell back to the files ending in `.parquet` or `.orc`: the number of files that read left out. The rows do not cover those files. Absent otherwise.'
         '400':
           description: 'User-actionable error (e.g. unknown pipeline, no objectStore destination). Restricted users also get `The object-store prefix and bucket must be plain names: no wildcard or escape characters (* ? [ ] { } \), no leading or trailing spaces and no empty, ''.'' or ''..'' path segments. Choose a plain prefix.` when the pipeline''s saved prefix or bucket is not a plain path (a pipeline saved earlier with such a prefix can no longer be previewed by a restricted user).'
           content:

@@ -2727,7 +2727,9 @@ def _base_tools():
                 "Returns up to `limit` rows as JSON objects keyed by column name, plus the resolved s3a:// path "
                 "and format for transparency. For an Iceberg table the response also carries snapshotId (a decimal "
                 "string, not a number) and snapshotTimestamp (ISO-8601) of the snapshot read; both are null for "
-                "other formats. Returns 0 rows (not an error) when the pipeline has no successful "
+                "other formats. When the response has skippedFiles (a number), some files at the location "
+                "could not be read as the pipeline's format and were left out, so the rows do not cover every "
+                "file there; say so when reporting the result. Returns 0 rows (not an error) when the pipeline has no successful "
                 "runs yet. This is the right tool when list_pipelines shows objectStore as the destination — "
                 "query_postgres / query_mongodb / search_* will not work against objectStore data."
             ),

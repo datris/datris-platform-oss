@@ -742,7 +742,7 @@ class ObjectStoreQueryReadSpec extends AnyFunSuite with BeforeAndAfterAll {
     //    Malformed ORC file file:/.../zzz.txt. Invalid postscript." <-
     //    FileFormatException "Malformed ORC file ... Invalid postscript."
     //  - Only README.md, retried with the glob: AnalysisException
-    //    "[UNABLE_TO_INFER_SCHEMA] Unable to infer schema for Parquet/ORC" --
+    //    "[UNABLE_TO_INFER_SCHEMA] Unable to infer schema for Parquet" (or ORC) --
     //    which `readFiles` answers as an empty result, so the retry must
     //    answer the FIRST read's error instead.
     //

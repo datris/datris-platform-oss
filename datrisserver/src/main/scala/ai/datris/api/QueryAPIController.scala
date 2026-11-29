@@ -644,25 +644,71 @@ object QueryAPIController {
     /** Longest error message any body built by [[jsonError]] or [[errorBody]] carries. */
     private[api] val MaxErrorMessageLength: Int = 2000
 
-    /** A line that is a stack frame (`at pkg.Class.method(` after a newline
-      * and spaces or tabs, or at the very start), or Spark's "Driver
-      * stacktrace:" marker. A line of prose that starts with "at " (no
-      * `pkg.Class.method(` shape) is not a frame. */
-    private val FrameCutRe = """(?:(?:^|\r?\n)[ \t]*at [A-Za-z_$][\w$]*(?:[./][\w$<>-]+)+\(|Driver stacktrace:)""".r
+    /** How far into a message [[errorCut]] looks for a cut point. A cut past
+      * the cap cannot change the capped output, so a bounded head is enough;
+      * the margin covers whitespace that is stripped before a cut. */
+    private val ErrorCutHead: Int = MaxErrorMessageLength + 512
 
-    /** `message` cut at the first stack frame or "Driver stacktrace:"
-      * (trailing whitespace before the cut removed), then capped at
-      * [[MaxErrorMessageLength]] characters ending "...". A message with no
-      * frame and within the cap is returned unchanged; null stays null; a
-      * message that is nothing but a stack trace becomes `ifEmpty`. */
+    private val DriverStacktrace = "Driver stacktrace:"
+
+    private def isNameStart(c: Char): Boolean = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '$'
+    private def isNameChar(c: Char): Boolean = isNameStart(c) || (c >= '0' && c <= '9')
+    private def isSegmentChar(c: Char): Boolean = isNameChar(c) || c == '<' || c == '>' || c == '-'
+
+    /** True when `s` from `i` reads `[ \t]*at <name>(?:[./]<segment>)+\(`, a
+      * stack frame (`at org.apache.Foo.bar(`, `at java.base/java.lang.Thread.run(`).
+      * One forward pass that stops at the first character that does not
+      * fit; it never crosses a newline. */
+    private def frameAt(s: String, from: Int): Boolean = {
+        val n = s.length
+        var i = from
+        while (i < n && (s.charAt(i) == ' ' || s.charAt(i) == '\t')) i += 1
+        if (!s.startsWith("at ", i)) return false
+        i += 3
+        if (i >= n || !isNameStart(s.charAt(i))) return false
+        while (i < n && isNameChar(s.charAt(i))) i += 1
+        var segments = 0
+        while (i < n && (s.charAt(i) == '.' || s.charAt(i) == '/') && i + 1 < n && isSegmentChar(s.charAt(i + 1))) {
+            i += 1
+            while (i < n && isSegmentChar(s.charAt(i))) i += 1
+            segments += 1
+        }
+        segments > 0 && i < n && s.charAt(i) == '('
+    }
+
+    /** Where `s` is cut: the first "Driver stacktrace:" or the newline (its
+      * `\r` when there is one) before the first frame-shaped line, or 0 when
+      * the text starts with a frame; -1 when there is none. Only cut points
+      * in the first [[ErrorCutHead]] characters are looked for: each position
+      * there is checked once against the fixed marker and each line start
+      * there gets one [[frameAt]] pass, so the work is linear in the text
+      * looked at, with no regex and no recursion. */
+    private def errorCut(s: String): Int = {
+        val head = math.min(s.length, ErrorCutHead)
+        if (frameAt(s, 0)) return 0
+        var i = 0
+        while (i < head) {
+            val c = s.charAt(i)
+            if (c == 'D' && s.startsWith(DriverStacktrace, i)) return i
+            if (c == '\n' && frameAt(s, i + 1)) return if (i > 0 && s.charAt(i - 1) == '\r') i - 1 else i
+            i += 1
+        }
+        -1
+    }
+
+    /** `message` cut at the first stack frame (a line `at pkg.Class.method(`
+      * after spaces or tabs) or "Driver stacktrace:", with the whitespace
+      * before the cut removed, then capped at [[MaxErrorMessageLength]]
+      * characters ending "...". A line of prose that starts with "at " is not
+      * a frame. A message with no frame and within the cap is returned
+      * unchanged; null stays null; a message that is nothing but a stack
+      * trace becomes `ifEmpty`. Linear in the message (see [[errorCut]]). */
     private[api] def trimErrorMessage(message: String, ifEmpty: => String): String =
         if (message == null) null
         else {
-            val cut = FrameCutRe.findFirstMatchIn(message) match {
-                case Some(m) => message.substring(0, m.start).replaceAll("\\s+$", "")
-                case None => message
-            }
-            if (cut.trim.isEmpty && cut != message) ifEmpty
+            val at = errorCut(message)
+            val cut = if (at < 0) message else message.substring(0, at).stripTrailing()
+            if (at >= 0 && cut.trim.isEmpty) ifEmpty
             else DatabricksErrorText.cap(cut, MaxErrorMessageLength)
         }
 
@@ -756,6 +802,9 @@ object QueryAPIController {
         response.put("count", result.rows.size())
         response.put("snapshotId", Option(result.snapshotId).map(_.toString).orNull)
         response.put("snapshotTimestamp", result.snapshotTimestamp)
+        // Only after a read that left files out (see QueryResult.skippedFiles):
+        // otherwise the body is exactly the eight fields it always had.
+        if (result.skippedFiles != null) response.put("skippedFiles", result.skippedFiles)
         gson.toJson(response)
     }
 }
