@@ -551,7 +551,9 @@ class ObjectStoreQueryReadSpec extends AnyFunSuite with BeforeAndAfterAll {
         assert(rowsBy(r2, "id").keySet == Set(1, 2, 3), r2.rows)
     }
 
-    test("a stray non-data file or a truncated file: the result is what the plain read gives, at small and large limits") {
+    test(
+        "a stray non-data file returns the data files' rows; a truncated file with the format's ending gives what the plain read gives, at small and large limits"
+    ) {
         val cases: Seq[(String, Seq[(String, String)])] = Seq(
             ("parquet", Seq("zzz.txt" -> "x" * 700)),
             ("parquet", Seq("part-99999-trunc.parquet" -> ("PAR1" + "y" * 46))),
@@ -560,11 +562,20 @@ class ObjectStoreQueryReadSpec extends AnyFunSuite with BeforeAndAfterAll {
         for ((fmt, extras) <- cases; lim <- Seq(1, 2, 100)) {
             val (root, out) = newDir(fmt + "-stray")
             load(out, fmt, f1, Nil, "1,east,1.5", "2,west,2.5")
+            val dataRows = plainRows(out, fmt, 100).get
             extras.foreach { case (n, body) => Files.write(root.resolve("data").resolve(n), body.getBytes(StandardCharsets.UTF_8)) }
-            val main = plainRows(out, fmt, lim)
             val mine = scala.util.Try(read(out, fmt, config(fmt, f1), limit = lim))
-            assert(main.isSuccess == mine.isSuccess, fmt + " " + extras.map(_._1) + " limit " + lim + ": plain " + main + " vs " + mine)
-            mine.foreach(r => assert(mineRows(r, Seq("id", "region", "amount")) == main.get, fmt + " limit " + lim))
+            val label = fmt + " " + extras.map(_._1) + " limit " + lim
+            if (extras.forall { case (n, _) => !n.endsWith("." + fmt) }) {
+                // Not of the format: skipped (stray-files story, Decision 1).
+                assert(mine.isSuccess, label + ": " + mine)
+                val got = mineRows(mine.get, Seq("id", "region", "amount"))
+                assert(got.size == math.min(lim, dataRows.size) && got.subsetOf(dataRows), label + ": " + got + " vs the data files' " + dataRows)
+            } else {
+                val main = plainRows(out, fmt, lim)
+                assert(main.isSuccess == mine.isSuccess, label + ": plain " + main + " vs " + mine)
+                mine.foreach(r => assert(mineRows(r, Seq("id", "region", "amount")) == main.get, fmt + " limit " + lim))
+            }
         }
     }
 

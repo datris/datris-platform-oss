@@ -111,4 +111,18 @@ class QueryAPIControllerWarehouseErrorSpec extends AnyFunSuite {
         assert(e.getMessage == "limit must be an integer (got \"abc\")")
         assert(errorOf(QueryAPIController.jsonError(e.getMessage)) == "limit must be an integer (got \"abc\")")
     }
+
+    test("warehouse error text is unchanged by the errorBody trim (stray-files story, lead ruling 3): stripStack's cut and the 500 cap stay") {
+        // stripStack today also cuts at a line that starts with "at " (any
+        // shape); the warehouse helpers keep that, and keep the 500 cap.
+        assert(ai.datris.util.DatabricksErrorText.stripStack("Object does not exist\n  at least one grant is missing") == "Object does not exist")
+        assert(ai.datris.util.DatabricksErrorText.stripStack("Connection reset\n\tat a.b.C.d(C.java:1)") == "Connection reset")
+        assert(ai.datris.util.DatabricksErrorText.MaxMessageLength == 500)
+        assert(ai.datris.util.DatabricksErrorText.cap("q" * 3000).length == 500)
+        val sf = new java.sql.SQLException("SQL compilation error:\nObject 'A.B.C' does not exist or not authorized.\n  at least one role lacks USAGE")
+        assert(errorOf(QueryAPIController.snowflakeQueryError(sf)._2) == "SQL compilation error: Object 'A.B.C' does not exist or not authorized.")
+        val ss = new java.sql.SQLException("Invalid object name 'dbo.nosuch'.\n  at least one table is missing")
+        assert(errorOf(QueryAPIController.sqlServerQueryError(ss)._2) == "Invalid object name 'dbo.nosuch'.")
+        assert(errorOf(QueryAPIController.sqlServerQueryError(new java.sql.SQLException("w" * 3000))._2).length == 500)
+    }
 }
