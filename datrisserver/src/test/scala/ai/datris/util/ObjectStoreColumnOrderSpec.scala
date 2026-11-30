@@ -7,13 +7,10 @@ Copyright (C) 2026 Datris (https://datris.ai)
 
 import ai.datris.controller.UploadLaneProbe
 import ai.datris.model._
-import com.google.gson.{Gson, JsonParser}
-import com.sun.net.httpserver.{HttpExchange, HttpHandler, HttpServer}
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funsuite.AnyFunSuite
 
-import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path, Paths}
 import scala.collection.JavaConverters._
@@ -28,8 +25,9 @@ import scala.collection.mutable.ListBuffer
   * object store) is lifted when the loader's by-name read is certain: the
   * source schema after evolution has no name twice (case-insensitively) and
   * every source column is in the merged destination schema, by the SAME rule
-  * the loader uses (`SparkObjectStoreLoader.mapsByName`, shared). Otherwise it
-  * stays, with the text
+  * the loader uses (`SparkObjectStoreLoader.mapsByName`, shared), and the
+  * pipeline has no row function (owner ruling 2026-11-29: row functions keep
+  * the source-order header, a separate story). Otherwise it stays, with the text
   *   "Object store pipelines match columns by name only when every source
   *    column is a destination column and no name repeats. Here <reason>. Make
   *    the source and destination schemas list the same columns, or remove the
@@ -86,25 +84,6 @@ class ObjectStoreColumnOrderSpec extends AnyFunSuite with BeforeAndAfterAll {
     )
 
     private var spark: SparkSession = _
-    private var server: HttpServer = _
-    private val gson = new Gson
-
-    /** REST row function endpoint: echoes each row back unchanged. */
-    private val echoRow = new HttpHandler {
-        override def handle(exchange: HttpExchange): Unit = {
-            val body = new String(exchange.getRequestBody.readAllBytes(), StandardCharsets.UTF_8)
-            val req = JsonParser.parseString(body).getAsJsonObject
-            val resp = new com.google.gson.JsonObject
-            resp.addProperty("status", "success")
-            resp.add("row", req.getAsJsonObject("row"))
-            val bytes = gson.toJson(resp).getBytes(StandardCharsets.UTF_8)
-            exchange.getResponseHeaders.set("Content-Type", "application/json")
-            exchange.sendResponseHeaders(200, bytes.length.toLong)
-            exchange.getResponseBody.write(bytes)
-            exchange.close()
-        }
-    }
-
     override def beforeAll(): Unit = {
         TenantContext.set(env)
         spark = SparkSession.builder()
@@ -117,17 +96,9 @@ class ObjectStoreColumnOrderSpec extends AnyFunSuite with BeforeAndAfterAll {
             .config("spark.sql.catalog.datris.type", "hadoop")
             .config("spark.sql.catalog.datris.warehouse", root.resolve("warehouse").toUri.toString)
             .getOrCreate()
-        // Loopback is blocked by SsrfGuard by default; the row function here is local.
-        System.setProperty("datris.allowPrivateEgress", "true")
-        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
-        server.createContext("/rowfn", echoRow)
-        server.setExecutor(java.util.concurrent.Executors.newCachedThreadPool())
-        server.start()
     }
 
     override def afterAll(): Unit = {
-        if (server != null) server.stop(0)
-        System.clearProperty("datris.allowPrivateEgress")
         if (spark != null) spark.stop()
         TenantContext.clear()
     }
@@ -420,24 +391,86 @@ class ObjectStoreColumnOrderSpec extends AnyFunSuite with BeforeAndAfterAll {
         assert(problems.isEmpty, problems.mkString("\n"))
     }
 
-    test("a REST row function pipeline: a declared column out of order loads with every value under its own name") {
-        // Row functions (restEndpoint, javascript) write each row in the
-        // DESTINATION schema's order; the stage must leave the header naming
-        // what it wrote (lead ruling, option (b)), so the lift is safe here too.
-        // Every row function kind: RowFunctionHeaderSpec.
-        val rowFn = ai.datris.model.Transformation(rowFunctions =
-            new java.util.ArrayList[RowFunction](List(RowFunction("restEndpoint", List(rowFnUrl, "row").asJava)).asJava)
+    /** The row function kinds a config can express (Transformation.runRowFunctions:
+      * `javascript`, `restEndpoint` in row and batch mode). They are never run here:
+      * the refusal comes at ingest, before any row function. */
+    private val rowFunctionKinds: Seq[(String, RowFunction)] = Seq(
+        "restEndpoint row" -> RowFunction("restEndpoint", jl("http://127.0.0.1:9/rowfn", "row")),
+        "restEndpoint batch" -> RowFunction("restEndpoint", jl("http://127.0.0.1:9/rowfn", "batch", "30000", "", "", "2")),
+        "restEndpoint batch, one call" -> RowFunction("restEndpoint", jl("http://127.0.0.1:9/rowfn", "batch")),
+        "javascript" -> RowFunction("javascript", jl("s3://test-config/javascript/fn.js"))
+    )
+
+    private def withRowFunctions(cfg: PipelineConfig, fns: RowFunction*): PipelineConfig =
+        cfg.copy(transformation = ai.datris.model.Transformation(rowFunctions = new java.util.ArrayList[RowFunction](fns.asJava)))
+
+    test("a row function pipeline: a declared column out of order is still refused, with the by-name text and a reason that names the row function") {
+        // Row functions write each row in the destination schema's order and keep
+        // the source-order header (a separate story), so values cannot be matched
+        // by name: the refusal stays for these pipelines, before any write.
+        val cases = Seq(
+            ("orders differ", Seq(sf("id"), sf("admit_date"), sf("name"))),
+            ("column lists differ (one more destination column)", Seq(sf("id"), sf("name"), sf("admit_date"), sf("discharge_date")))
         )
-        val cfg = config(Seq("id", "name"), Seq(sf("id"), sf("admit_date"), sf("name"))).copy(transformation = rowFn)
-        inRun {
-            val (data, evolved) = ingested(taggedCsv(Seq("id", "name", "admit_date"), 2), cfg)
-            val out = new ai.datris.util.Transformation(ctx(evolved, data)).process()
-            val rows = rowsOf(loaderFrame(out.config, out.data)).sortBy(_.head.toString)
-            assert(rows == List(List("id#1", "admit_date#1", "name#1"), List("id#2", "admit_date#2", "name#2")), "header " + out.data.header)
+        val problems = ListBuffer[String]()
+        for ((kind, fn) <- rowFunctionKinds; (label, dest) <- cases) {
+            val persisted = ListBuffer[PipelineConfig]()
+            val cfg = withRowFunctions(config(Seq("id", "name"), dest), fn)
+            scala.util.Try(DataUtil.evolveSchema(List("id", "name", "admit_date"), cfg, new Status, c => persisted += c)) match {
+                case scala.util.Failure(e: DatrisException) =>
+                    val m = e.getMessage
+                    if (m.contains(OldPhrase) || !m.contains(NewLead) || !m.contains(NewTail))
+                        problems += kind + " / " + label + ": not the by-name text: " + m
+                    else {
+                        val reason = m.substring(m.indexOf(NewLead) + NewLead.length, m.indexOf(NewTail))
+                        if (!reason.toLowerCase.contains("row function")) problems += kind + " / " + label + ": the reason does not name the row function: " + m
+                    }
+                case other => problems += kind + " / " + label + ": not refused: " + other
+            }
+            if (persisted.nonEmpty) problems += kind + " / " + label + ": stored a schema before refusing"
         }
+        assert(problems.isEmpty, problems.mkString("\n"))
     }
 
-    private def rowFnUrl: String = "http://127.0.0.1:" + server.getAddress.getPort + "/rowfn"
+    test("pin (v1.63.0): a row function pipeline whose file met neither refusal is not newly refused") {
+        // The row-function condition only narrows "certain" inside the existing
+        // declared-column check; it adds no refusal elsewhere.
+        val problems = ListBuffer[String]()
+        for ((kind, fn) <- rowFunctionKinds) {
+            val cases = Seq(
+                // no new column at all, source order differs from the destination
+                ("no new column", config(Seq("name", "id"), Seq(sf("id"), sf("name"))), List("name", "id")),
+                // a declared column arriving, both schemas list the same columns in the same order
+                (
+                    "declared column in the destination's order",
+                    config(Seq("id", "name"), Seq(sf("id"), sf("name"), sf("admit_date"))),
+                    List("id", "name", "admit_date")
+                ),
+                // a new column the destination does not declare (appended to both)
+                ("new undeclared column", config(Seq("name", "id"), Seq(sf("id"), sf("name"))), List("name", "id", "note"))
+            )
+            cases.foreach { case (label, base, columns) =>
+                val su = new Status
+                scala.util.Try(DataUtil.evolveSchema(columns, withRowFunctions(base, fn), su, _ => ())).failed
+                    .foreach(e => problems += kind + " / " + label + ": refused: " + e.getMessage)
+                if (su.lines.exists(_.contains("values are matched by name"))) problems += kind + " / " + label + ": matched-by-name line: " + su.lines
+            }
+        }
+        assert(problems.isEmpty, problems.mkString("\n"))
+    }
+
+    test("a row function list Transformation runs nothing from (empty, or only unknown function types) does not keep the refusal") {
+        // Transformation.runRowFunctions only rewrites rows for `javascript` and
+        // `restEndpoint` (case-insensitive); an empty list or an unknown type
+        // leaves the rows and header as ingest wrote them, so the by-name read
+        // is certain and the declared column loads.
+        Seq(Seq.empty[RowFunction], Seq(RowFunction("python", jl("x")))).foreach { fns =>
+            val su = new Status
+            val cfg = withRowFunctions(config(Seq("id", "name"), admitDest), fns: _*)
+            DataUtil.evolveSchema(List("id", "name", "admit_date"), cfg, su, _ => ())
+            assert(su.lines.count(_ == OrderLine) == 1, fns + ": " + su.lines)
+        }
+    }
 
     // ==========================================================================
     // Acceptance 4: the matched-by-name status line
@@ -643,38 +676,5 @@ class ObjectStoreColumnOrderSpec extends AnyFunSuite with BeforeAndAfterAll {
         }
         // and by name for a duplicate-free header of destination names in another order
         assert(read(List("c", "a", "b")) == List("x2", "x3", "x1"))
-    }
-
-    test("released bug (v1.63.0, no declared column involved): a REST row function's rows land under their own names on the object store") {
-        // source schema name, id; destination id, name; no new column, so no
-        // ingest check runs, on v1.63.0 or now. The row function writes the
-        // rows as id,name; on v1.63.0 the header stays name,id and the loader
-        // reads by that header, swapping the two.
-        val rowFn = ai.datris.model.Transformation(rowFunctions =
-            new java.util.ArrayList[RowFunction](List(RowFunction("restEndpoint", List(rowFnUrl, "row").asJava)).asJava)
-        )
-        val cfg = config(Seq("name", "id"), Seq(sf("id"), sf("name"))).copy(transformation = rowFn)
-        inRun {
-            val (data, evolved) = ingested(taggedCsv(Seq("name", "id"), 1), cfg)
-            val out = new ai.datris.util.Transformation(ctx(evolved, data)).process()
-            assert(rowsOf(loaderFrame(out.config, out.data)) == List(List("id#1", "name#1")), "header " + out.data.header)
-        }
-    }
-
-    test("proof: after the ingest the lift allows, a REST row function's rows land under their own names") {
-        // The ingest the lift lets through (same as the twin without an object
-        // store), then the row function, then the loader's read. On v1.63.0
-        // the row function writes id,admit_date,name under the header
-        // id,name,admit_date and the by-name read swaps name and admit_date.
-        val rowFn = ai.datris.model.Transformation(rowFunctions =
-            new java.util.ArrayList[RowFunction](List(RowFunction("restEndpoint", List(rowFnUrl, "row").asJava)).asJava)
-        )
-        val cfg = config(Seq("id", "name"), Seq(sf("id"), sf("admit_date"), sf("name"))).copy(transformation = rowFn)
-        inRun {
-            val (data, evolved) = ingested(taggedCsv(Seq("id", "name", "admit_date"), 2), withoutObjectStore(cfg))
-            val out = new ai.datris.util.Transformation(ctx(withObjectStore(evolved, cfg.destination.objectStore), data)).process()
-            val rows = rowsOf(loaderFrame(out.config, out.data)).sortBy(_.head.toString)
-            assert(rows == List(List("id#1", "admit_date#1", "name#1"), List("id#2", "admit_date#2", "name#2")), "header " + out.data.header)
-        }
     }
 }

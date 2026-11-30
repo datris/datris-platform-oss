@@ -987,6 +987,25 @@ class StreamNotifierStagingSpec extends AnyFunSuite with BeforeAndAfterAll {
         assert(persisted.isEmpty)
     }
 
+    test("object store: a row function pipeline is still refused for declared columns in a different order, the reason naming the row function") {
+        val persisted = scala.collection.mutable.ListBuffer[PipelineConfig]()
+        val cfg = objectStoreConfig.copy(transformation =
+            Transformation(rowFunctions =
+                new java.util.ArrayList[RowFunction](java.util.Arrays.asList(RowFunction(
+                    "restEndpoint",
+                    java.util.Arrays.asList("http://127.0.0.1:9/rowfn", "row")
+                )))
+            )
+        )
+        val e = intercept[DatrisException](
+            ai.datris.util.DataUtil.evolveSchema(List("id", "name", "discharge_date", "admit_date"), cfg, new LevelStatusUtil, c => persisted += c)
+        )
+        val reason = byNameRefusalReason(e.getMessage)
+        assert(reason.toLowerCase.contains("row function"), e.getMessage)
+        assert(!e.getMessage.contains("by position"), e.getMessage)
+        assert(persisted.isEmpty)
+    }
+
     test("the repair status line is emitted only when the repair is persisted") {
         val dupOs = objectStoreConfig.copy(destination =
             objectStoreConfig.destination.copy(schemaProperties =
