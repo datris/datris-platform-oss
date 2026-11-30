@@ -1006,6 +1006,30 @@ class StreamNotifierStagingSpec extends AnyFunSuite with BeforeAndAfterAll {
         assert(persisted.isEmpty)
     }
 
+    test("object store: a preprocessor pipeline is still refused for declared columns in a different order, the reason naming the preprocessor") {
+        val persisted = scala.collection.mutable.ListBuffer[PipelineConfig]()
+        val cfg = objectStoreConfig.copy(preprocessor = RestEndpoint("http://127.0.0.1:9/pre"))
+        val e = intercept[DatrisException](
+            ai.datris.util.DataUtil.evolveSchema(List("id", "name", "discharge_date", "admit_date"), cfg, new LevelStatusUtil, c => persisted += c)
+        )
+        val reason = byNameRefusalReason(e.getMessage)
+        assert(reason.toLowerCase.contains("preprocessor"), e.getMessage)
+        assert(!e.getMessage.contains("by position"), e.getMessage)
+        assert(persisted.isEmpty)
+    }
+
+    test("object store: an AI transformation pipeline is still refused for declared columns in a different order, the reason naming the transformation") {
+        val persisted = scala.collection.mutable.ListBuffer[PipelineConfig]()
+        val cfg = objectStoreConfig.copy(transformation = Transformation(aiTransformation = AITransformation("Upper-case the name column")))
+        val e = intercept[DatrisException](
+            ai.datris.util.DataUtil.evolveSchema(List("id", "name", "discharge_date", "admit_date"), cfg, new LevelStatusUtil, c => persisted += c)
+        )
+        val reason = byNameRefusalReason(e.getMessage)
+        assert(reason.toLowerCase.contains("transformation"), e.getMessage)
+        assert(!e.getMessage.contains("by position"), e.getMessage)
+        assert(persisted.isEmpty)
+    }
+
     test("the repair status line is emitted only when the repair is persisted") {
         val dupOs = objectStoreConfig.copy(destination =
             objectStoreConfig.destination.copy(schemaProperties =

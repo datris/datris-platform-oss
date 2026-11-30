@@ -472,6 +472,200 @@ class ObjectStoreColumnOrderSpec extends AnyFunSuite with BeforeAndAfterAll {
         }
     }
 
+    // ---- review round 1: a preprocessor or an AI transformation keeps the refusal ----
+    //  Lead ruling: the refusal is lifted only for an object-store pipeline with
+    //  none of: a row function (Transformation.rowFunctionsRewriteRows), a REST
+    //  preprocessor (JobRunner runs one when `config.preprocessor != null`), an
+    //  AI/CodeGen transformation (Transformation.process runs one when
+    //  `PipelineScripts.instructionOf(config, PipelineScripts.Transformation)`
+    //  is defined). Each can change the rows' header after ingest.
+
+    private def withPreprocessor(cfg: PipelineConfig, pre: RestEndpoint = RestEndpoint("http://127.0.0.1:9/pre")): PipelineConfig =
+        cfg.copy(preprocessor = pre)
+
+    private def withAiTransformation(cfg: PipelineConfig, instruction: String = "Upper-case the name column"): PipelineConfig =
+        cfg.copy(transformation = ai.datris.model.Transformation(aiTransformation = AITransformation(instruction)))
+
+    /** Problems when `cfg` is not refused before any write with the by-name
+      * text and a reason containing `word`. */
+    private def keptRefusalProblems(label: String, cfg: PipelineConfig, columns: List[String], word: String): List[String] = {
+        val persisted = ListBuffer[PipelineConfig]()
+        val problems = ListBuffer[String]()
+        scala.util.Try(DataUtil.evolveSchema(columns, cfg, new Status, c => persisted += c)) match {
+            case scala.util.Failure(e: DatrisException) =>
+                val m = e.getMessage
+                if (m.contains(OldPhrase) || !m.contains(NewLead) || !m.contains(NewTail)) problems += label + ": not the by-name text: " + m
+                else {
+                    val reason = m.substring(m.indexOf(NewLead) + NewLead.length, m.indexOf(NewTail))
+                    if (!reason.toLowerCase.contains(word)) problems += label + ": the reason does not name the " + word + ": " + m
+                }
+            case other => problems += label + ": not refused: " + other
+        }
+        if (persisted.nonEmpty) problems += label + ": stored a schema before refusing"
+        problems.toList
+    }
+
+    /** The three files that met neither v1.63.0 refusal, as in the row function pin. */
+    private def notNewlyRefusedProblems(label: String, has: PipelineConfig => PipelineConfig): List[String] = {
+        val problems = ListBuffer[String]()
+        Seq(
+            ("no new column", config(Seq("name", "id"), Seq(sf("id"), sf("name"))), List("name", "id")),
+            (
+                "declared column in the destination's order",
+                config(Seq("id", "name"), Seq(sf("id"), sf("name"), sf("admit_date"))),
+                List("id", "name", "admit_date")
+            ),
+            ("new undeclared column", config(Seq("name", "id"), Seq(sf("id"), sf("name"))), List("name", "id", "note"))
+        ).foreach { case (file, base, columns) =>
+            val su = new Status
+            scala.util.Try(DataUtil.evolveSchema(columns, has(base), su, _ => ())).failed.foreach(e =>
+                problems += label + " / " + file + ": refused: " + e.getMessage
+            )
+            if (su.lines.exists(_.contains("values are matched by name"))) problems += label + " / " + file + ": matched-by-name line: " + su.lines
+        }
+        problems.toList
+    }
+
+    private val keptCases = Seq(
+        ("orders differ", Seq(sf("id"), sf("admit_date"), sf("name"))),
+        ("column lists differ (one more destination column)", Seq(sf("id"), sf("name"), sf("admit_date"), sf("discharge_date")))
+    )
+
+    test("a preprocessor pipeline: a declared column out of order is still refused, with the by-name text and a reason that names the preprocessor") {
+        val problems = ListBuffer[String]()
+        // A REST preprocessor runs whatever the endpoint config holds (JobRunner
+        // checks only that it is set), including a null endpoint.
+        for (
+            (pre, preLabel) <- Seq(
+                RestEndpoint("http://127.0.0.1:9/pre") -> "sync",
+                RestEndpoint("http://127.0.0.1:9/pre", async = true, batchSize = 2) -> "async batched",
+                RestEndpoint(null) -> "null endpoint"
+            ); (label, dest) <- keptCases
+        )
+            problems ++= keptRefusalProblems(
+                preLabel + " / " + label,
+                withPreprocessor(config(Seq("id", "name"), dest), pre),
+                List("id", "name", "admit_date"),
+                "preprocessor"
+            )
+        assert(problems.isEmpty, problems.mkString("\n"))
+    }
+
+    test("review scenario 1: a preprocessor that renames name to full_name is refused at ingest, not loaded with admit_date holding the name") {
+        // source id,name; destination id, admit_date, name; the preprocessor would
+        // return the header id,full_name,admit_date. On HEAD 6cb5d32d the ingest
+        // lifted the refusal and the loader read by position: admit_date='alice'.
+        val cfg = withPreprocessor(config(Seq("id", "name"), Seq(sf("id"), sf("admit_date"), sf("name"))))
+        inRun {
+            val su = new Status
+            ingest("id,name,admit_date\n1,alice,2024-01-02\n", cfg, su) match {
+                case Left(e) => assert(newRefusalReason(e.getMessage).toLowerCase.contains("preprocessor"), e.getMessage)
+                case Right((data, _)) => fail("loaded, header " + data.header + "; status " + su.lines)
+            }
+            assert(!su.lines.contains(OrderLine), su.lines)
+        }
+    }
+
+    test("pin (v1.63.0): a preprocessor pipeline whose file met neither refusal is not newly refused") {
+        val problems = notNewlyRefusedProblems("preprocessor", c => withPreprocessor(c))
+        assert(problems.isEmpty, problems.mkString("\n"))
+    }
+
+    test("an AI transformation pipeline: a declared column out of order is still refused, with the by-name text and a reason that names the transformation") {
+        val problems = ListBuffer[String]()
+        for ((label, dest) <- keptCases)
+            problems ++= keptRefusalProblems(label, withAiTransformation(config(Seq("id", "name"), dest)), List("id", "name", "admit_date"), "transformation")
+        // with a row function as well: both are named
+        val both = withAiTransformation(config(Seq("id", "name"), admitDest)).copy(transformation =
+            ai.datris.model.Transformation(
+                rowFunctions = new java.util.ArrayList[RowFunction](java.util.Arrays.asList(rowFunctionKinds.head._2)),
+                aiTransformation = AITransformation("Upper-case the name column")
+            )
+        )
+        problems ++= keptRefusalProblems("row function and AI transformation", both, List("id", "name", "admit_date"), "transformation")
+        problems ++= keptRefusalProblems("row function and AI transformation", both, List("id", "name", "admit_date"), "row function")
+        assert(problems.isEmpty, problems.mkString("\n"))
+    }
+
+    test("review scenario 2: an AI transformation that could repeat name is refused at ingest, not loaded by position") {
+        // source id,name; destination id, admit_date, name, notes; the script
+        // would emit id,name,admit_date,NAME (a repeat reconcile does not
+        // create), so the loader reads by position. On HEAD 6cb5d32d the ingest
+        // lifted the refusal: admit_date='alice', name='2024-01-02', notes='ALICE'.
+        val cfg = withAiTransformation(config(Seq("id", "name"), Seq(sf("id"), sf("admit_date"), sf("name"), sf("notes"))))
+        inRun {
+            ingest("id,name,admit_date\n1,alice,2024-01-02\n", cfg) match {
+                case Left(e) => assert(newRefusalReason(e.getMessage).toLowerCase.contains("transformation"), e.getMessage)
+                case Right((data, _)) => fail("loaded, header " + data.header)
+            }
+        }
+    }
+
+    test("pin (v1.63.0): an AI transformation pipeline whose file met neither refusal is not newly refused") {
+        val problems = notNewlyRefusedProblems("AI transformation", c => withAiTransformation(c))
+        assert(problems.isEmpty, problems.mkString("\n"))
+    }
+
+    test("the predicate agrees with the AI transformation stage: refused exactly when Transformation.process runs the AI step") {
+        // The stage runs the AI step when transformation.aiTransformation has a
+        // non-blank instruction (PipelineScripts.instructionOf); it says so
+        // first with "AI Transformation instruction: " before reading any data.
+        def stageRuns(cfg: PipelineConfig): Boolean = {
+            val su = new Status
+            val c = JobContext(
+                pipelineToken = TOKEN,
+                metadata = PipelineMetadata(cfg.name, "rows.csv", "/tmp/rows.csv", "pub-1", bulkUpload = false),
+                data = null,
+                config = cfg,
+                pipelineProperties = null,
+                state = null,
+                thread = null,
+                statusUtil = su
+            )
+            scala.util.Try(new ai.datris.util.Transformation(c).process())
+            su.lines.exists(_.startsWith("AI Transformation instruction: "))
+        }
+        val base = config(Seq("id", "name"), admitDest)
+        val variants = Seq(
+            "instruction" -> withAiTransformation(base),
+            "blank instruction" -> withAiTransformation(base, "   "),
+            "empty instruction" -> withAiTransformation(base, ""),
+            "null instruction" -> withAiTransformation(base, null),
+            "no aiTransformation (deduplicate only)" -> base.copy(transformation = ai.datris.model.Transformation(deduplicate = false))
+        )
+        val problems = ListBuffer[String]()
+        variants.foreach { case (label, cfg) =>
+            val runs = stageRuns(cfg)
+            val refused = scala.util.Try(DataUtil.evolveSchema(List("id", "name", "admit_date"), cfg, new Status, _ => ())).isFailure
+            if (runs != refused)
+                problems += label + ": the stage " + (if (runs) "runs" else "skips") + " the AI step, the ingest " + (if (refused) "refuses" else "lifts")
+        }
+        assert(problems.isEmpty, problems.mkString("\n"))
+    }
+
+    test("the refusal shows stored column names the way IngestColumnNames.display does: no raw newline, bounded length") {
+        val newline = "bad\nname"
+        val long = "x" * 5000
+        val plain = config(Seq("id", newline, long), Seq(sf("id"), sf("admit_date")))
+        val withRowFunction =
+            withRowFunctions(config(Seq("id", newline, long), Seq(sf("id"), sf("admit_date"), sf(newline), sf(long))), rowFunctionKinds.head._2)
+        val problems = ListBuffer[String]()
+        Seq("source columns not in the destination" -> plain, "row function, schema lists in the message" -> withRowFunction).foreach { case (label, cfg) =>
+            scala.util.Try(DataUtil.evolveSchema(List("id", newline, long, "admit_date"), cfg, new Status, _ => ())) match {
+                case scala.util.Failure(e: DatrisException) =>
+                    val m = e.getMessage
+                    if (m.contains("\n")) problems += label + ": raw newline in the message"
+                    if (m.contains(long)) problems += label + ": the 5,000-character name appears in full"
+                    if (m.length > 2000) problems += label + ": message is " + m.length + " characters"
+                    if (!m.contains(IngestColumnNames.display(newline)))
+                        problems += label + ": no " + IngestColumnNames.display(newline) + " in: " + m.take(300)
+                    if (!m.contains(IngestColumnNames.display(long))) problems += label + ": the long name is not shown as display() cuts it"
+                case other => problems += label + ": not refused: " + other
+            }
+        }
+        assert(problems.isEmpty, problems.mkString("\n"))
+    }
+
     // ==========================================================================
     // Acceptance 4: the matched-by-name status line
     // ==========================================================================
