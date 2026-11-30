@@ -3040,8 +3040,8 @@ object PipelineAPIController {
       * pipeline (advisory: the save goes ahead). An empty list is no
       * partitioning, the same as none; a list to or from [] gets a line
       * (adding or removing the field itself is refused by the validator,
-      * which runs first). An existing Iceberg table keeps the spec it was
-      * created with, so a reorder is no change there; Parquet and ORC apply
+      * which runs first). An existing Iceberg table keeps the spec it already
+      * has, so a reorder is no change there; Parquet and ORC apply
       * the list on every write, so a reorder changes the directory nesting.
       * Case is ignored. `<prefix>` is the stored prefixKey, where the
       * existing data is. A null fileFormat is parquet.
@@ -3089,7 +3089,6 @@ object PipelineAPIController {
             !SharedDatasets.containsLocation(locationKey(after), locationKey(before))
         def mode(o: ai.datris.model.ObjectStore) = Option(o.writeMode).map(_.trim.toLowerCase).filter(_.nonEmpty).getOrElse("append")
         def throughCatalog(uc: ai.datris.model.UnityCatalogSync) = uc != null && uc.enabled && uc.registerOn && uc.throughCatalog
-        def show(cols: Seq[String]) = cols.mkString(", ")
         (objectStoreOf(stored), objectStoreOf(candidate)) match {
             case (Some(before), Some(after)) =>
                 val was = names(before)
@@ -3102,27 +3101,23 @@ object PipelineAPIController {
                     else was.map(_.toLowerCase) == now.map(_.toLowerCase)
                 if (unchanged || iceberg != isIceberg(after) || moved(before, after) || rebuilt) None
                 else {
+                    // No partition list is named: the stored config's previous list
+                    // need not be what the table or the files really have (an
+                    // earlier edit changed only the config), so the line says
+                    // only what is true whatever they have.
                     val prefix = location(before)._2
                     val rebuild =
                         if (after.deleteBeforeWrite)
                             "deleteBeforeWrite does not rebuild a table held by Unity Catalog, so the new partitionBy takes effect only if the table is dropped there and re-registered."
                         else "the new partitionBy takes effect only if the table is rebuilt (deleteBeforeWrite, or delete the data and re-register)."
-                    val existing = "files already at " + prefix + (if (was.isEmpty) " are not partitioned" else " keep [" + show(was) + "]")
+                    val existing = "Files already at " + prefix + " keep the partitioning they already have; this edit does not repartition them. "
                     if (iceberg)
-                        Some(
-                            if (was.isEmpty) "The Iceberg table at " + prefix + " was created without partitioning and stays that way; " + rebuild
-                            else "The Iceberg table at " + prefix + " keeps the partitioning it was created with (" + show(was) + "); " + rebuild
-                        )
+                        Some("The Iceberg table at " + prefix + " keeps the partitioning it already has; this edit does not repartition it, and " + rebuild)
                     else if (mode(after) == "ignore" || mode(after) == "errorifexists")
                         Some(
-                            existing.capitalize + "; with this writeMode nothing is written while the prefix holds files, so new files are " +
-                                (if (now.isEmpty) "written without partitioning" else "partitioned by [" + show(now) + "]") + " only once it is empty."
+                            existing + "With this writeMode nothing is written while the prefix holds files, so the new partitionBy applies only once it is empty."
                         )
-                    else
-                        Some(
-                            (if (now.isEmpty) "New files will not be partitioned; " else "New files will be partitioned by [" + show(now) + "]; ") +
-                                existing + ", and readers may not read both layouts together."
-                        )
+                    else Some(existing + "New files are written with the new partitionBy, and readers may not read both layouts together.")
                 }
             case _ => None
         }

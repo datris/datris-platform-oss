@@ -82,8 +82,11 @@ object DataUtil {
       * different columns), the file now loads when the object store loader
       * matches the rows' columns by name for certain: every source column is a
       * destination column and no name repeats, by the loader's own rule
-      * ([[SparkObjectStoreLoader.namesMatchDestination]]; the rows' header is
-      * always a subset of the source schema, so it meets the rule too), and the
+      * ([[SparkObjectStoreLoader.namesMatchDestination]]), asked of the source
+      * schema after evolution AND of the run's own header (`header`, the rows'
+      * header: its names fold into the source schema's, but it can still list
+      * one name twice, `id,name,admit_date,NAME`, which the loader reads by
+      * position; v1.63.0 refused such a file by its order check), and the
       * pipeline has no later stage that can rewrite the rows or replace their
       * header ([[Transformation.laterStagesChangingRows]]: a REST preprocessor,
       * a row function, an AI transformation). Otherwise it throws, naming the
@@ -94,7 +97,11 @@ object DataUtil {
       * [[ObjectStoreMatchedByNameLine]]), `destOnly` the merged destination
       * columns the source schema does not list, which the by-name read fills
       * with null, and `destOrder` the merged destination columns. */
-    private def objectStoreDeclaredColumns(config: PipelineConfig, newColumns: List[String]): Option[(Boolean, List[String], List[String])] = {
+    private def objectStoreDeclaredColumns(
+        config: PipelineConfig,
+        newColumns: List[String],
+        header: List[String]
+    ): Option[(Boolean, List[String], List[String])] = {
         if (newColumns.isEmpty || config.destination == null || config.destination.schemaProperties == null || config.destination.objectStore == null)
             return None
         val existingDest = Option(config.destination.schemaProperties.fields).map(_.asScala.toList).getOrElse(Nil)
@@ -109,7 +116,10 @@ object DataUtil {
         if (!orderDiffers && keys(sourceOrder) == keys(destOrder)) return None
 
         val laterStages = Transformation.laterStagesChangingRows(config)
-        if (SparkObjectStoreLoader.namesMatchDestination(mergedDest, sourceOrder) && laterStages.isEmpty) {
+        if (
+            SparkObjectStoreLoader.namesMatchDestination(mergedDest, sourceOrder) &&
+            SparkObjectStoreLoader.namesMatchDestination(mergedDest, header) && laterStages.isEmpty
+        ) {
             val sourceKeys = keys(sourceOrder).toSet
             return Some((orderDiffers, destOrder.filterNot(n => sourceKeys.contains(keys(List(n)).head)), destOrder))
         }
@@ -120,6 +130,8 @@ object DataUtil {
         val notInDest = sourceOrder.filterNot(n => destKeys.contains(SparkObjectStoreLoader.columnKey(n)))
         val repeated = sourceOrder.groupBy(SparkObjectStoreLoader.columnKey).filter(_._2.size > 1)
         val repeatedInOrder = sourceOrder.map(SparkObjectStoreLoader.columnKey).distinct.filter(repeated.contains).map(repeated)
+        val headerRepeated = header.groupBy(SparkObjectStoreLoader.columnKey).filter(_._2.size > 1)
+        val headerRepeatedInOrder = header.map(SparkObjectStoreLoader.columnKey).distinct.filter(headerRepeated.contains).map(headerRepeated)
         def article(stage: String): String = (if (stage.startsWith("AI")) "an " else "a ") + stage
         val stagesText = laterStages.map(article) match {
             case Nil => ""
@@ -131,6 +143,10 @@ object DataUtil {
             else if (notInDest.size == 1) Some("source column " + quoted(notInDest) + " is not in the destination schema")
             else Some("source columns " + quoted(notInDest) + " are not in the destination schema"),
             repeatedInOrder.map(ns => "the source schema lists the name " + quoted(List(ns.head)) + " more than once (" + quoted(ns) + ")") match {
+                case Nil => None
+                case rs => Some(rs.mkString("; "))
+            },
+            headerRepeatedInOrder.map(ns => "the file's header lists the name " + quoted(List(ns.head)) + " more than once (" + shown(header) + ")") match {
                 case Nil => None
                 case rs => Some(rs.mkString("; "))
             },
@@ -306,7 +322,7 @@ object DataUtil {
         // A declared column arriving on an object store pipeline is refused
         // here too, with the other refusals, before anything is reported or
         // persisted.
-        val lifted = objectStoreDeclaredColumns(config, newColumns)
+        val lifted = objectStoreDeclaredColumns(config, newColumns, sourceColumns)
         // A lifted file loads the destination columns the source schema does
         // not list as null: one that is an Iceberg merge key or a partition
         // column refuses the file here, as a source column the file lacks does

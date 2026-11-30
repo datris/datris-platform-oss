@@ -307,6 +307,46 @@ class ObjectStoreColumnOrderSpec extends AnyFunSuite with BeforeAndAfterAll {
         }
     }
 
+    test("e2e FAIL 1: a file whose header repeats a name is refused at ingest as on v1.63.0, naming the header, and nothing is stored") {
+        // Fresh pipeline: source id,name; destination id int, admit_date date,
+        // name string (parquet). The file's header is id,name,admit_date,NAME
+        // (or name twice). The evolved source schema has no repeat (NAME folds
+        // into name), but the rows' header does, so the loader reads by position
+        // and the run failed at load after the schema had been stored.
+        // v1.63.0 refused the file at ingest (the order check).
+        Seq(Seq("id", "name", "admit_date", "NAME"), Seq("id", "name", "admit_date", "name")).foreach { header =>
+            // evolveSchema sees the header as the ingest read gives it (lower-cased).
+            val persisted = ListBuffer[PipelineConfig]()
+            val su = new Status
+            val cfg = config(Seq("id", "name"), admitDest)
+            val e = intercept[DatrisException](DataUtil.evolveSchema(header.map(_.toLowerCase).toList, cfg, su, c => persisted += c))
+            val reason = newRefusalReason(e.getMessage)
+            assert(reason.contains("header"), "the reason names the file's header: " + e.getMessage)
+            assert(reason.contains("'name'"), "the reason names the repeated name: " + e.getMessage)
+            assert(persisted.isEmpty, "a refused file stores nothing: " + persisted)
+            assert(su.lines.isEmpty, "nothing is reported before the refusal: " + su.lines)
+
+            // And on the upload lane's real ingest read.
+            inRun {
+                val lane = new Status
+                ingest(taggedCsv(header, 2), cfg, lane) match {
+                    case Left(err) => assert(newRefusalReason(err.getMessage).contains("header"), err.getMessage)
+                    case Right((data, _)) => fail(header + ": loaded, header " + data.header + "; status " + lane.lines)
+                }
+                assert(!lane.lines.exists(_.startsWith("Schema evolution")), lane.lines)
+            }
+        }
+    }
+
+    test("pin (v1.63.0): a header that repeats a name with the schemas' orders agreeing is not refused at ingest") {
+        // v1.63.0 let this file through ingest (and evolved the schema) as well;
+        // this story does not change that path.
+        val cfg = config(Seq("id", "name"), Seq(sf("id", "int"), sf("name"), sf("admit_date", "date")))
+        val persisted = ListBuffer[PipelineConfig]()
+        DataUtil.evolveSchema(List("id", "name", "admit_date", "name"), cfg, new Status, c => persisted += c)
+        assert(persisted.size == 1)
+    }
+
     test("conservative: a source column the destination schema lacks is still refused when a declared column arrives out of order, naming it") {
         // source id, note; destination id, admit_date (no note). The rows'
         // header (id, note, admit_date) names a column the destination lacks,
@@ -355,6 +395,22 @@ class ObjectStoreColumnOrderSpec extends AnyFunSuite with BeforeAndAfterAll {
             Case("orders agree (v1.63.0 loads)", Seq("id", "name"), Seq("id", "name", "admit_date"), Seq("id", "name", "admit_date"), Some(true)),
             Case("source column the destination lacks", Seq("id", "note"), Seq("id", "admit_date"), Seq("id", "note", "admit_date"), Some(false)),
             Case("source schema repeats a name", Seq("id", "name", "NAME"), Seq("id", "admit_date", "name"), Seq("id", "name", "admit_date"), Some(false)),
+            // Docker e2e FAIL 1: the source schema has no repeat (NAME folds into
+            // name), but the run's header does; the loader reads it by position.
+            Case(
+                "the file's header repeats a name in another case",
+                Seq("id", "name"),
+                Seq("id", "admit_date", "name"),
+                Seq("id", "name", "admit_date", "NAME"),
+                Some(false)
+            ),
+            Case(
+                "the file's header repeats a name",
+                Seq("id", "name"),
+                Seq("id", "admit_date", "name"),
+                Seq("id", "name", "admit_date", "name"),
+                Some(false)
+            ),
             // The ingest compares names trimmed; the loader does not. The ingest
             // rule is the loader's (untrimmed), so this is refused at ingest or
             // loads with every value in place; it must never misplace a value.

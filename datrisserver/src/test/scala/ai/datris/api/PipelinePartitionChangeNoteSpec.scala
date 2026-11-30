@@ -36,6 +36,19 @@ class PipelinePartitionChangeNoteSpec extends AnyFunSuite {
     private def note(stored: PipelineConfig, candidate: PipelineConfig): Option[String] =
         PipelineAPIController.partitionChangeNote(stored, candidate)
 
+    // The texts (Docker e2e FAIL 2, lead's direction): the stored config's
+    // previous list need not be the table's or the files' real partitioning
+    // (a second edit), so no line names a partition list or says how the
+    // table was created; each says the existing data keeps the partitioning
+    // it already has and the edit does not repartition it.
+    private val IcebergLead = "The Iceberg table at " + prefix + " keeps the partitioning it already has; this edit does not repartition it, and "
+    private val RebuildTail = "the new partitionBy takes effect only if the table is rebuilt (deleteBeforeWrite, or delete the data and re-register)."
+    private val CatalogTail =
+        "deleteBeforeWrite does not rebuild a table held by Unity Catalog, so the new partitionBy takes effect only if the table is dropped there and re-registered."
+    private val FilesLead = "Files already at " + prefix + " keep the partitioning they already have; this edit does not repartition them. "
+    private val LayoutTail = "New files are written with the new partitionBy, and readers may not read both layouts together."
+    private val EmptyPrefixTail = "With this writeMode nothing is written while the prefix holds files, so the new partitionBy applies only once it is empty."
+
     private val icebergEdit = () => note(os("iceberg", Seq("region")), os("iceberg", Seq("year")))
     private val parquetEdit = () => note(os("parquet", Seq("region")), os("parquet", Seq("year")))
     private val orcEdit = () => note(os("orc", Seq("region")), os("orc", Seq("region", "year")))
@@ -44,35 +57,25 @@ class PipelinePartitionChangeNoteSpec extends AnyFunSuite {
         val line = icebergEdit()
         assert(line.isDefined, "an iceberg partitionBy edit must produce a save warning")
         val l = line.get
-        assert(l.contains("The Iceberg table at"), l)
-        assert(l.contains(prefix), "names the table's prefix: " + l)
-        assert(l.matches("(?s).*keeps the partitioning it was created with \\(\\W*region\\W*\\).*"), "names the table's old list: " + l)
-        assert(l.contains("the new partitionBy takes effect only if the table is rebuilt"), l)
-        assert(l.contains("deleteBeforeWrite"), l)
-        assert(!l.contains("New files will be partitioned by"), "not the Parquet and ORC line: " + l)
+        assert(l == IcebergLead + RebuildTail, l)
+        assert(!l.contains("New files"), "not the Parquet and ORC line: " + l)
     }
 
     test("on parquet with the layout line") {
-        for ((label, line, newList) <- Seq(("parquet", parquetEdit(), "year"), ("orc", orcEdit(), "region\\W+year"))) {
+        for ((label, line) <- Seq(("parquet", parquetEdit()), ("orc", orcEdit()))) {
             assert(line.isDefined, label + ": a partitionBy edit must produce a save warning")
             val l = line.get
-            assert(l.matches(s"(?s).*New files will be partitioned by\\W*$newList\\W*;.*"), label + ": names the new list: " + l)
-            assert(l.matches(s"(?s).*files already at .*$prefix.* keep\\W*region\\b.*"), label + ": names the prefix and the old list: " + l)
-            assert(l.contains("readers may not read both layouts together"), label + ": " + l)
+            assert(l == FilesLead + LayoutTail, label + ": " + l)
             assert(!l.contains("Iceberg"), label + ": not the iceberg line: " + l)
         }
         // A parquet pipeline with no fileFormat is parquet (the default).
-        assert(note(os(null, Seq("region")), os(null, Seq("year"))).exists(_.contains("New files will be partitioned by")))
+        assert(note(os(null, Seq("region")), os(null, Seq("year"))).contains(FilesLead + LayoutTail))
     }
 
-    test("on parquet and orc a reordered list changes the directory nesting and gets the layout line, both lists in their own order") {
+    test("on parquet and orc a reordered list changes the directory nesting and gets the layout line") {
         for (format <- Seq("parquet", "orc", null)) {
             val line = note(os(format, Seq("region", "year")), os(format, Seq("year", "region")))
-            assert(line.isDefined, s"$format: a reorder must produce the layout line")
-            val l = line.get
-            assert(l.matches("(?s).*New files will be partitioned by\\W*year\\W+region\\W*;.*"), s"$format: the new list in its order: " + l)
-            assert(l.matches(s"(?s).*files already at .*$prefix.* keep\\W*region\\W+year\\b.*"), s"$format: the old list in its order: " + l)
-            assert(l.contains("readers may not read both layouts together"), s"$format: " + l)
+            assert(line.contains(FilesLead + LayoutTail), s"$format: a reorder must produce the layout line: " + line)
         }
     }
 
@@ -113,47 +116,52 @@ class PipelinePartitionChangeNoteSpec extends AnyFunSuite {
     private val toEmpty = (format: String) => note(os(format, Seq("region", "year")), os(format, Nil))
     private val fromEmpty = (format: String) => note(os(format, Nil), os(format, Seq("region", "year")))
 
-    test("on parquet and orc a list to an empty list gets the not-partitioned layout line") {
+    test("on parquet and orc a list to an empty list gets the layout line") {
         for (format <- Seq("parquet", "orc", null)) {
             val line = toEmpty(format)
-            assert(line.isDefined, s"$format: list -> [] must produce a save warning")
-            val l = line.get
-            assert(l.contains("New files will not be partitioned;"), s"$format: " + l)
-            assert(l.matches(s"(?s).*files already at .*$prefix.* keep\\W*region\\W+year\\b.*"), s"$format: names the prefix and the old list: " + l)
-            assert(l.contains("readers may not read both layouts together"), s"$format: " + l)
-            assert(!l.contains("Iceberg"), s"$format: not the iceberg line: " + l)
+            assert(line.contains(FilesLead + LayoutTail), s"$format: list -> [] must produce the layout line: " + line)
         }
     }
 
-    test("on parquet and orc an empty list to a list gets the layout line saying existing files are not partitioned") {
+    test("on parquet and orc an empty list to a list gets the layout line") {
         for (format <- Seq("parquet", "orc", null)) {
             val line = fromEmpty(format)
-            assert(line.isDefined, s"$format: [] -> list must produce a save warning")
-            val l = line.get
-            assert(l.matches("(?s).*New files will be partitioned by\\W*region\\W+year\\W*;.*"), s"$format: names the new list: " + l)
-            assert(l.matches(s"(?s).*files already at .*$prefix.* are not partitioned\\b.*"), s"$format: names the prefix, not partitioned: " + l)
-            assert(l.contains("readers may not read both layouts together"), s"$format: " + l)
-            assert(!l.contains("Iceberg"), s"$format: not the iceberg line: " + l)
+            assert(line.contains(FilesLead + LayoutTail), s"$format: [] -> list must produce the layout line: " + line)
         }
     }
 
-    test("on iceberg a list to an empty list gets the iceberg line naming the table's partitioning") {
-        val line = toEmpty("iceberg")
-        assert(line.isDefined, "iceberg list -> [] must produce a save warning")
-        val l = line.get
-        assert(l.contains("The Iceberg table at") && l.contains(prefix), l)
-        assert(l.matches("(?s).*keeps the partitioning it was created with \\(\\W*region\\W+year\\W*\\).*"), "names the old list: " + l)
-        assert(l.contains("the new partitionBy takes effect only if the table is rebuilt (deleteBeforeWrite, or delete the data and re-register)"), l)
+    test("on iceberg a list to an empty list and an empty list to a list get the same iceberg line") {
+        assert(toEmpty("iceberg").contains(IcebergLead + RebuildTail), toEmpty("iceberg"))
+        assert(fromEmpty("iceberg").contains(IcebergLead + RebuildTail), fromEmpty("iceberg"))
     }
 
-    test("on iceberg an empty list to a list says the table was created without partitioning and stays that way") {
-        val line = fromEmpty("iceberg")
-        assert(line.isDefined, "iceberg [] -> list must produce a save warning")
-        val l = line.get
-        assert(l.contains("The Iceberg table at") && l.contains(prefix), l)
-        assert(l.contains("was created without partitioning and stays that way;"), l)
-        assert(l.contains("the new partitionBy takes effect only if the table is rebuilt (deleteBeforeWrite, or delete the data and re-register)"), l)
-        assert(!l.contains("keeps the partitioning it was created with"), l)
+    test("e2e FAIL 2: no line names a partition list or says how the table was created (the stored list need not be the real one)") {
+        // e2e: a table partitioned by region, saved [] then [region], was
+        // described as "created without partitioning"; saved [year] then
+        // [region], as "created with (year)". Parquet: [year] -> [region]
+        // said the files "keep [year]" when none was written under year.
+        val columns = Seq("region", "year", "country")
+        val problems = scala.collection.mutable.ListBuffer[String]()
+        for (
+            format <- Seq("iceberg", "parquet", "orc", null);
+            mode <- Seq(null, "append", "merge", "ignore", "errorifexists", "overwrite");
+            (from, to) <- Seq(Nil -> Seq("region"), Seq("year") -> Seq("region"), Seq("region") -> Nil, Seq("region", "year") -> Seq("country"))
+        ) {
+            val stored = os(format, from)
+            for (block <- Seq(null, uc("rest")); dbw <- Seq(false, true)) {
+                val candidate = edited(withList(stored, to), _.copy(writeMode = mode, deleteBeforeWrite = dbw)).copy(unityCatalog = block)
+                note(stored.copy(unityCatalog = block), candidate).foreach { l =>
+                    val label = s"$format $mode $from -> $to uc=$block dbw=$dbw: "
+                    columns.filter(c => l.toLowerCase.contains(c)).foreach(c => problems += label + "names column " + c + ": " + l)
+                    if (l.contains("[") || l.contains("(" + from.mkString(", ") + ")")) problems += label + "names a list: " + l
+                    if (l.toLowerCase.contains("created")) problems += label + "says how the table was created: " + l
+                    if (!l.contains("already ha")) problems += label + "does not say the existing data keeps its partitioning: " + l
+                    if (!l.contains("does not repartition")) problems += label + "does not say the edit does not repartition: " + l
+                    if (l.toLowerCase.contains("error") || l.toLowerCase.contains("exception")) problems += label + "failure word: " + l
+                }
+            }
+        }
+        assert(problems.isEmpty, problems.mkString("\n"))
     }
 
     test("null to an empty list, an empty list to null and empty to empty yield no line") {
@@ -224,22 +232,14 @@ class PipelinePartitionChangeNoteSpec extends AnyFunSuite {
                 val line = note(stored, c)
                 assert(line.isDefined, s"$from -> $to, $label")
                 val l = line.get
-                assert(l.contains("The Iceberg table at " + prefix), l)
-                if (from.isEmpty) assert(l.contains("was created without partitioning and stays that way;"), l)
-                else assert(l.matches("(?s).*keeps the partitioning it was created with \\(\\W*region\\W*\\);.*"), l)
-                assert(
-                    l.contains(
-                        "deleteBeforeWrite does not rebuild a table held by Unity Catalog, so the new partitionBy takes effect only if the table is dropped there and re-registered."
-                    ),
-                    l
-                )
+                assert(l == IcebergLead + CatalogTail, l)
                 assert(!l.contains("(deleteBeforeWrite, or delete the data"), l)
                 noBadWords(l)
             }
         }
         // Without deleteBeforeWrite the usual iceberg line is kept.
         val stored = os("iceberg", Seq("region")).copy(unityCatalog = uc("rest"))
-        assert(note(stored, withList(stored, Seq("year"))).exists(_.contains("(deleteBeforeWrite, or delete the data and re-register)")))
+        assert(note(stored, withList(stored, Seq("year"))).contains(IcebergLead + RebuildTail))
     }
 
     test("on parquet and orc writeMode overwrite replaces every file at the prefix, so no line") {
@@ -249,7 +249,7 @@ class PipelinePartitionChangeNoteSpec extends AnyFunSuite {
         }
         // An iceberg overwrite keeps the table and its spec: the line stays.
         val ice = os("iceberg", Seq("region"))
-        assert(note(ice, edited(withList(ice, Seq("year")), _.copy(writeMode = "overwrite"))).exists(_.contains("keeps the partitioning")))
+        assert(note(ice, edited(withList(ice, Seq("year")), _.copy(writeMode = "overwrite"))).contains(IcebergLead + RebuildTail))
     }
 
     test("on parquet and orc writeMode ignore and errorifexists say the new layout appears only once the prefix is empty") {
@@ -258,29 +258,10 @@ class PipelinePartitionChangeNoteSpec extends AnyFunSuite {
                 val stored = os(format, from)
                 note(stored, edited(withList(stored, to), _.copy(writeMode = m)))
             }
-            val edit = line(Seq("region"), Seq("year"))
-            assert(
-                edit.contains(
-                    "Files already at " + prefix + " keep [region]; with this writeMode nothing is written while the prefix holds files, so new files are partitioned by [year] only once it is empty."
-                ),
-                s"$format $m: $edit"
-            )
-            val emptied = line(Seq("region"), Nil)
-            assert(
-                emptied.exists(_.contains("keep [region]; ")) && emptied.exists(
-                    _.contains("new files are written without partitioning only once it is empty.")
-                ),
-                s"$format $m: $emptied"
-            )
-            val filled = line(Nil, Seq("year"))
-            assert(
-                filled.exists(_.startsWith("Files already at " + prefix + " are not partitioned; ")) && filled.exists(
-                    _.contains("partitioned by [year] only once")
-                ),
-                s"$format $m: $filled"
-            )
-            Seq(edit, emptied, filled).flatten.foreach { l =>
-                assert(!l.contains("New files will"), l)
+            val lines = Seq(line(Seq("region"), Seq("year")), line(Seq("region"), Nil), line(Nil, Seq("year")))
+            lines.foreach(l => assert(l.contains(FilesLead + EmptyPrefixTail), s"$format $m: $l"))
+            lines.flatten.foreach { l =>
+                assert(!l.contains("New files"), l)
                 noBadWords(l)
             }
         }

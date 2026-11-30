@@ -16,20 +16,23 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import server  # noqa: E402
 
-# The two texts from the story's Decision 2(a), filled in.
+# The server's texts (story Decision 2(a), reworded after the Docker e2e: no
+# partition list is named), filled in.
 ICEBERG_LINE = (
-    "The Iceberg table at datris/orders_lake keeps the partitioning it was created with (region); "
-    "the new partitionBy takes effect only if the table is rebuilt (deleteBeforeWrite, or delete "
-    "the data and re-register)."
+    "The Iceberg table at datris/orders_lake keeps the partitioning it already has; this edit does "
+    "not repartition it, and the new partitionBy takes effect only if the table is rebuilt "
+    "(deleteBeforeWrite, or delete the data and re-register)."
 )
 PARQUET_LINE = (
-    "New files will be partitioned by [year]; files already at datris/orders_lake keep [region], "
-    "and readers may not read both layouts together."
+    "Files already at datris/orders_lake keep the partitioning they already have; this edit does not "
+    "repartition them. New files are written with the new partitionBy, and readers may not read both "
+    "layouts together."
 )
-# A column or prefix the user named may itself spell one of the failure words.
+# A prefix the user named may itself spell one of the failure words.
 USER_NAMED_LINE = (
-    "New files will be partitioned by [error_code]; files already at datris/exception_log keep [region], "
-    "and readers may not read both layouts together."
+    "Files already at datris/error_exception_log keep the partitioning they already have; this edit "
+    "does not repartition them. New files are written with the new partitionBy, and readers may not "
+    "read both layouts together."
 )
 
 
