@@ -283,7 +283,7 @@ class CatalogArchiveSpec extends AnyFunSuite {
             name = "rest_p",
             catalog = "sales",
             preprocessor = RestEndpoint(endpoint = "https://pre.example.com", bearerToken = "PRE-TOKEN-123", apiKey = "PRE-KEY-456"),
-            transformation = Transformation(rowFunctions =
+            transformation = ai.datris.model.Transformation(rowFunctions =
                 java.util.Arrays.asList(
                     RowFunction("restEndpoint", java.util.Arrays.asList("https://fn.example.com", "row", "30000", "FN-TOKEN-789", "FN-KEY-012"))
                 )
