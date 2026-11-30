@@ -482,9 +482,11 @@ object DataUtil {
     def validatedCsvHeader(headerLine: String, rawDelimiter: String, pipelineName: String): List[String] = {
         val delimiter = CsvAttributes.resolveDelimiter(rawDelimiter)
         val format = CSVFormat.RFC4180.builder().setDelimiter(delimiter).build()
+        // One leading byte order mark is not part of the first column's name.
+        val line = Option(headerLine).getOrElse("").stripPrefix(ByteOrderMark)
         val records =
             try {
-                val parser = new CSVParser(new StringReader(headerLine), format)
+                val parser = new CSVParser(new StringReader(line), format)
                 try parser.getRecords.asScala.toList
                 finally parser.close()
             } catch {
@@ -509,6 +511,42 @@ object DataUtil {
                     columns.mkString(delimiter) + "]"
             )
         columns
+    }
+
+    /** U+FEFF, the byte order mark some tools (Excel's "CSV UTF-8") write at
+      * the start of a file. */
+    val ByteOrderMark: String = "\uFEFF"
+
+    /** The header columns of a CSV file for `config`: [[validatedCsvHeader]]
+      * (a leading byte order mark stripped), and, when the line did start
+      * with a byte order mark, the first column read as the stored source
+      * column an earlier load named with that mark (`\uFEFFid`, or
+      * `\uFEFF"id"` for a quoted first cell) when the stored source schema
+      * lists that name and not the plain one, so such a pipeline keeps loading
+      * the first column where it did and evolves nothing. Without a byte order
+      * mark the columns are [[validatedCsvHeader]]'s, unchanged. */
+    def csvHeaderColumns(headerLine: String, rawDelimiter: String, config: PipelineConfig): List[String] = {
+        val columns = validatedCsvHeader(headerLine, rawDelimiter, config.name)
+        if (headerLine == null || !headerLine.startsWith(ByteOrderMark)) columns
+        else {
+            val stored = Option(config.source)
+                .flatMap(s => Option(s.schemaProperties))
+                .flatMap(sp => Option(sp.fields))
+                .map(_.asScala.toList.flatMap(f => Option(f).flatMap(f => Option(f.name))))
+                .getOrElse(Nil)
+            val first = columns.head
+            def unmarked(n: String): String = {
+                val rest = n.stripPrefix(ByteOrderMark)
+                if (rest.length >= 2 && rest.startsWith("\"") && rest.endsWith("\"")) rest.substring(1, rest.length - 1).replace("\"\"", "\"")
+                else rest
+            }
+            if (stored.exists(_.equalsIgnoreCase(first))) columns
+            else
+                stored.find(n => n.startsWith(ByteOrderMark) && unmarked(n).equalsIgnoreCase(first)) match {
+                    case Some(n) => n.toLowerCase :: columns.tail
+                    case None => columns
+                }
+        }
     }
 
     def read(bucket: String, key: String, config: PipelineConfig, metadata: PipelineMetadata, statusUtil: StatusUtil): (Data, PipelineConfig) = {
@@ -543,7 +581,7 @@ object DataUtil {
                     val reader = new BufferedReader(new InputStreamReader(open(files.head), StandardCharsets.UTF_8))
                     try {
                         val headerLine = Option(reader.readLine()).getOrElse("")
-                        validatedCsvHeader(headerLine, delimiter, config.name)
+                        csvHeaderColumns(headerLine, delimiter, config)
                     } finally reader.close()
                 } else
                     config.source.schemaProperties.fields.asScala.map(_.name).toList
