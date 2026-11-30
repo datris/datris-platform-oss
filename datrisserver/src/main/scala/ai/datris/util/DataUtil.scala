@@ -89,11 +89,12 @@ object DataUtil {
       * a row function, an AI transformation). Otherwise it throws, naming the
       * cause. Returns None when the file is not on this path (v1.63.0 loaded
       * it, or no declared column arrives), else Some((orderDiffers,
-      * destOnly)): `orderDiffers` when the shared columns are in a different
-      * relative order (the caller reports [[ObjectStoreMatchedByNameLine]]),
-      * `destOnly` the merged destination columns the source schema does not
-      * list, which the by-name read fills with null. */
-    private def objectStoreDeclaredColumns(config: PipelineConfig, newColumns: List[String]): Option[(Boolean, List[String])] = {
+      * destOnly, destOrder)): `orderDiffers` when the shared columns are in a
+      * different relative order (the caller reports
+      * [[ObjectStoreMatchedByNameLine]]), `destOnly` the merged destination
+      * columns the source schema does not list, which the by-name read fills
+      * with null, and `destOrder` the merged destination columns. */
+    private def objectStoreDeclaredColumns(config: PipelineConfig, newColumns: List[String]): Option[(Boolean, List[String], List[String])] = {
         if (newColumns.isEmpty || config.destination == null || config.destination.schemaProperties == null || config.destination.objectStore == null)
             return None
         val existingDest = Option(config.destination.schemaProperties.fields).map(_.asScala.toList).getOrElse(Nil)
@@ -110,7 +111,7 @@ object DataUtil {
         val laterStages = Transformation.laterStagesChangingRows(config)
         if (SparkObjectStoreLoader.namesMatchDestination(mergedDest, sourceOrder) && laterStages.isEmpty) {
             val sourceKeys = keys(sourceOrder).toSet
-            return Some((orderDiffers, destOrder.filterNot(n => sourceKeys.contains(keys(List(n)).head))))
+            return Some((orderDiffers, destOrder.filterNot(n => sourceKeys.contains(keys(List(n)).head)), destOrder))
         }
 
         def shown(ns: List[String]): String = ns.map(IngestColumnNames.display).mkString(", ")
@@ -148,6 +149,29 @@ object DataUtil {
                 reason + ". Make the source and destination schemas list the same columns, or remove the repeated name."
         )
     }
+
+    /** The columns the provenance stamp adds to this pipeline's rows after
+      * ingest: the stamper's own selection ([[ProvenanceStamper.stampValues]]
+      * behind [[ProvenanceStamper.enabled]], as `TransformedColumns.reconcile`
+      * asks it); empty with the stamp off. */
+    private def provenanceStampColumns(config: PipelineConfig): List[String] =
+        if (!ProvenanceStamper.enabled(config)) Nil
+        else
+            ProvenanceStamper
+                .stampValues(
+                    ai.datris.model.JobContext(
+                        pipelineToken = "",
+                        metadata = null,
+                        data = null,
+                        config = config,
+                        pipelineProperties = null,
+                        state = null,
+                        thread = null,
+                        statusUtil = null
+                    ),
+                    ""
+                )
+                .map(_._1)
 
     /** Store what schema evolution changed (`evolved`, the config a run built
       * from its own copy) into the pipeline config stored NOW, under the
@@ -287,13 +311,20 @@ object DataUtil {
         // not list as null: one that is an Iceberg merge key or a partition
         // column refuses the file here, as a source column the file lacks does
         // (same exemptions). v1.63.0 refused every such file by its order check.
-        lifted.foreach { case (_, destOnly) =>
-            objectStoreMissingRequired(config, destOnly).foreach {
+        // A provenance stamp column this run adds (ProvenanceStamper, after
+        // ingest) is not left null, so it is not checked here.
+        lifted.foreach { case (_, destOnly, destOrder) =>
+            val stamped = provenanceStampColumns(config).map(SparkObjectStoreLoader.columnKey).toSet
+            val nullFilled = destOnly.filterNot(n => stamped.contains(SparkObjectStoreLoader.columnKey(n)))
+            objectStoreMissingRequired(config, nullFilled).foreach {
                 case (kind, cols) =>
+                    def shown(ns: List[String]): String = ns.map(IngestColumnNames.display).mkString(", ")
                     throw new DatrisException(
-                        "CSV is missing required " + kind + ": " + cols.mkString(", ") +
-                            ". CSV columns: " + sourceColumns.mkString(", ") +
-                            ". Expected columns: " + expectedColumns.mkString(", ")
+                        "CSV is missing required " + kind + ": " + shown(cols) +
+                            ". CSV columns: " + shown(sourceColumns) +
+                            ". Destination columns: " + shown(destOrder) +
+                            (if (cols.size == 1) ". It is listed only in the destination schema, so this file would load it as null"
+                             else ". They are listed only in the destination schema, so this file would load them as null")
                     )
             }
         }

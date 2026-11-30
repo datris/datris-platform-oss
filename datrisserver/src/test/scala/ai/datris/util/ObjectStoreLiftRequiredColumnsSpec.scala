@@ -31,12 +31,12 @@ class ObjectStoreLiftRequiredColumnsSpec extends AnyFunSuite {
     private def jl(xs: String*): java.util.List[String] = new java.util.ArrayList[String](java.util.Arrays.asList(xs: _*))
     private def fields(ns: String*): java.util.List[SchemaField] = new java.util.ArrayList[SchemaField](ns.map(SchemaField(_, "string")).asJava)
 
-    /** Source `[id]`, destination `[id, admit_date, region]`. */
-    private def config(os: ObjectStore, database: Database = null): PipelineConfig =
+    /** Source `[id]`, destination `[id, admit_date, <third>]` (`region` by default). */
+    private def config(os: ObjectStore, database: Database = null, third: String = "region"): PipelineConfig =
         PipelineConfig(
             name = "lift_required",
             source = Source(schemaProperties = SchemaProperties("db", fields("id")), fileAttributes = FileAttributes(csvAttributes = CsvAttributes())),
-            destination = Destination(schemaProperties = SchemaProperties("db", fields("id", "admit_date", "region")), objectStore = os, database = database)
+            destination = Destination(schemaProperties = SchemaProperties("db", fields("id", "admit_date", third)), objectStore = os, database = database)
         )
 
     private val file = List("id", "admit_date")
@@ -45,7 +45,11 @@ class ObjectStoreLiftRequiredColumnsSpec extends AnyFunSuite {
         val persisted = ListBuffer[PipelineConfig]()
         val su = new Status
         val e = intercept[DatrisException](DataUtil.evolveSchema(file, cfg, su, c => persisted += c))
-        assert(e.getMessage.startsWith("CSV is missing required " + kind + ": region."), label + ": " + e.getMessage)
+        assert(
+            e.getMessage == "CSV is missing required " + kind + ": region. CSV columns: id, admit_date. Destination columns: id, admit_date, region. " +
+                "It is listed only in the destination schema, so this file would load it as null",
+            label + ": " + e.getMessage
+        )
         assert(persisted.isEmpty, label + ": stored " + persisted)
         assert(!su.lines.exists(_.contains("Schema evolution")), label + ": " + su.lines)
         assert(!su.lines.exists(_.contains("values are matched by name")), label + ": " + su.lines)
@@ -96,5 +100,33 @@ class ObjectStoreLiftRequiredColumnsSpec extends AnyFunSuite {
     test("pin: a file v1.63.0 loaded is not newly refused (declared column in the destination's order, destination lists the same columns)") {
         val cfg = config(ObjectStore(prefixKey = "p", fileFormat = "parquet", partitionBy = jl("region")))
         DataUtil.evolveSchema(List("id", "admit_date", "region"), cfg, new Status, _ => ())
+    }
+
+    test("a destination-only partition column the provenance stamp fills loads at ingest with the stamp on, and is refused with it off") {
+        val run = ProvenanceStamper.RunId
+        val base = config(ObjectStore(prefixKey = "p", fileFormat = "parquet", partitionBy = jl(run)), third = run)
+        val stampOn = base.copy(provenance = ProvenanceConfig(stamp = true, fields = jl(run)))
+        val persisted = ListBuffer[PipelineConfig]()
+        DataUtil.evolveSchema(file, stampOn, new Status, c => persisted += c)
+        assert(persisted.size == 1)
+
+        // the stamp on, but selecting another field: the column stays null-filled
+        val otherField = base.copy(provenance = ProvenanceConfig(stamp = true, fields = jl(ProvenanceStamper.IngestedAt)))
+        val e1 = intercept[DatrisException](DataUtil.evolveSchema(file, otherField, new Status, _ => fail("stored")))
+        assert(e1.getMessage.startsWith("CSV is missing required partition column(s): " + run + "."), e1.getMessage)
+
+        val stampOff = base.copy(provenance = ProvenanceConfig(stamp = false, fields = jl(run)))
+        val e2 = intercept[DatrisException](DataUtil.evolveSchema(file, stampOff, new Status, _ => fail("stored")))
+        assert(e2.getMessage.startsWith("CSV is missing required partition column(s): " + run + "."), e2.getMessage)
+        val e3 = intercept[DatrisException](DataUtil.evolveSchema(file, base, new Status, _ => fail("stored")))
+        assert(e3.getMessage.startsWith("CSV is missing required partition column(s): " + run + "."), e3.getMessage)
+    }
+
+    test("the refused names are shown as IngestColumnNames.display renders them") {
+        val odd = "re\ngion" + ("x" * 200)
+        val cfg = config(ObjectStore(prefixKey = "p", fileFormat = "parquet", partitionBy = jl(odd)), third = odd)
+        val e = intercept[DatrisException](DataUtil.evolveSchema(file, cfg, new Status, _ => fail("stored")))
+        assert(!e.getMessage.contains("\n") && !e.getMessage.contains(odd), e.getMessage)
+        assert(e.getMessage.contains(IngestColumnNames.display(odd)), e.getMessage)
     }
 }
