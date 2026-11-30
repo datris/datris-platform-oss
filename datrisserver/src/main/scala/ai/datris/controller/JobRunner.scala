@@ -235,7 +235,7 @@ class JobRunner(jobContext: JobContext) extends Runnable {
 
             // Preprocessor?
             val jobContextPreprocessed = {
-                if (config.preprocessor != null)
+                if (RestEndpointRunner.preprocessorRuns(config))
                     new RestEndpointRunner(jobContext, config.preprocessor).process()
                 else
                     jobContext

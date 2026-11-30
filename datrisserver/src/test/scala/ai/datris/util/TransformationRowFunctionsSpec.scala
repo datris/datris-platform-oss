@@ -5,9 +5,12 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
-import ai.datris.model.{DatrisException, JobContext, PipelineConfig, PipelineMetadata, RowFunction}
+import ai.datris.controller.RestEndpointRunner
+import ai.datris.model.{AITransformation, DatrisException, JobContext, PipelineConfig, PipelineMetadata, RestEndpoint, RowFunction}
 import org.scalatest.funsuite.AnyFunSuite
 
+import java.nio.charset.StandardCharsets
+import java.nio.file.{Files, Paths}
 import scala.collection.JavaConverters._
 import scala.collection.mutable.ListBuffer
 
@@ -73,5 +76,54 @@ class TransformationRowFunctionsSpec extends AnyFunSuite {
         val none = config(null)
         assert(!Transformation.rowFunctionsRewriteRows(none) && !stageRuns(none))
         assert(!Transformation.rowFunctionsRewriteRows(PipelineConfig(name = "rowfn")))
+    }
+
+    test("preprocessorRuns is JobRunner's own gate: true for any preprocessor section (sync, async batched, null endpoint), false without one") {
+        Seq(RestEndpoint("http://127.0.0.1:9/pre"), RestEndpoint("http://127.0.0.1:9/pre", async = true, batchSize = 2), RestEndpoint(null)).foreach { pre =>
+            assert(RestEndpointRunner.preprocessorRuns(PipelineConfig(name = "pre", preprocessor = pre)), pre)
+        }
+        assert(!RestEndpointRunner.preprocessorRuns(PipelineConfig(name = "pre")))
+        assert(!RestEndpointRunner.preprocessorRuns(null))
+        // JobRunner runs the preprocessor exactly when the predicate says so.
+        var dir = Paths.get("").toAbsolutePath
+        while (dir != null && !(Files.isDirectory(dir.resolve("datrisserver")) && Files.isDirectory(dir.resolve("docs")))) dir = dir.getParent
+        assert(dir != null)
+        val src = new String(
+            Files.readAllBytes(dir.resolve("datrisserver/src/main/scala/ai/datris/controller/JobRunner.scala")),
+            StandardCharsets.UTF_8
+        )
+        assert(src.contains(
+            "if (RestEndpointRunner.preprocessorRuns(config))\n                    new RestEndpointRunner(jobContext, config.preprocessor).process()"
+        ))
+        assert(!src.contains("config.preprocessor != null"))
+    }
+
+    test("aiTransformationRuns is the AI step's own condition: a non-blank instruction") {
+        def withAi(i: String): PipelineConfig =
+            PipelineConfig(name = "ai", transformation = ai.datris.model.Transformation(aiTransformation = AITransformation(i)))
+        assert(Transformation.aiTransformationRuns(withAi("Upper-case the name column")))
+        Seq("", "   ", null).foreach(i => assert(!Transformation.aiTransformationRuns(withAi(i)), "'" + i + "'"))
+        assert(!Transformation.aiTransformationRuns(PipelineConfig(name = "ai", transformation = ai.datris.model.Transformation())))
+        assert(!Transformation.aiTransformationRuns(PipelineConfig(name = "ai")))
+        assert(!Transformation.aiTransformationRuns(null))
+    }
+
+    test("laterStagesChangingRows names each stage the pipeline runs, in run order, and nothing for a pipeline without them") {
+        val all = PipelineConfig(
+            name = "all",
+            preprocessor = RestEndpoint("http://127.0.0.1:9/pre"),
+            transformation = ai.datris.model.Transformation(rowFunctions = list(RowFunction("javascript", null)), aiTransformation = AITransformation("x"))
+        )
+        assert(Transformation.laterStagesChangingRows(all) == List("REST preprocessor", "row function", "AI transformation"))
+        assert(Transformation.laterStagesChangingRows(all.copy(preprocessor = null)) == List("row function", "AI transformation"))
+        assert(
+            Transformation.laterStagesChangingRows(
+                PipelineConfig(
+                    name = "x",
+                    transformation = ai.datris.model.Transformation(rowFunctions = list(RowFunction("python", null)), aiTransformation = AITransformation(" "))
+                )
+            ) == Nil
+        )
+        assert(Transformation.laterStagesChangingRows(PipelineConfig(name = "x")) == Nil)
     }
 }

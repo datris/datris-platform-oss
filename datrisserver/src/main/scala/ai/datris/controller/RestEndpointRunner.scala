@@ -6,7 +6,7 @@ Copyright (C) 2026 Datris (https://datris.ai)
  */
 
 import com.google.gson.Gson
-import ai.datris.model.{CsvAttributes, DatrisException, RestEndpoint, StagedFormat}
+import ai.datris.model.{CsvAttributes, DatrisException, PipelineConfig, RestEndpoint, StagedFormat}
 import ai.datris.util.{CloseableIterator, HttpUtil, PayloadStager}
 import ai.datris.model.{Data, JobContext}
 import org.slf4j.LoggerFactory
@@ -331,4 +331,13 @@ class RestEndpointRunner(jobContext: JobContext, restEndpointConfig: RestEndpoin
             delimiter = CsvAttributes.delimiterOf(jobContext.config)
         )
     }
+}
+
+object RestEndpointRunner {
+
+    /** True when a run of this pipeline calls its REST preprocessor (JobRunner
+      * asks this before running it): a `preprocessor` section is set, in sync,
+      * async or batched mode, whatever its endpoint. The preprocessor's
+      * response can replace the rows and their header. */
+    def preprocessorRuns(config: PipelineConfig): Boolean = config != null && config.preprocessor != null
 }

@@ -84,8 +84,9 @@ object DataUtil {
       * destination column and no name repeats, by the loader's own rule
       * ([[SparkObjectStoreLoader.namesMatchDestination]]; the rows' header is
       * always a subset of the source schema, so it meets the rule too), and the
-      * pipeline has no row function ([[Transformation.rowFunctionsRewriteRows]]),
-      * whose rows cannot be matched by name. Otherwise it throws, naming the
+      * pipeline has no later stage that can rewrite the rows or replace their
+      * header ([[Transformation.laterStagesChangingRows]]: a REST preprocessor,
+      * a row function, an AI transformation). Otherwise it throws, naming the
       * cause. Returns true when the run proceeds with the shared columns in a
       * different relative order (the caller reports
       * [[ObjectStoreMatchedByNameLine]]); a file v1.63.0 loaded returns false. */
@@ -103,14 +104,21 @@ object DataUtil {
         // What v1.63.0 loaded is unchanged, with no line.
         if (!orderDiffers && keys(sourceOrder) == keys(destOrder)) return false
 
-        val rowFunctions = Transformation.rowFunctionsRewriteRows(config)
-        if (SparkObjectStoreLoader.namesMatchDestination(mergedDest, sourceOrder) && !rowFunctions) return orderDiffers
+        val laterStages = Transformation.laterStagesChangingRows(config)
+        if (SparkObjectStoreLoader.namesMatchDestination(mergedDest, sourceOrder) && laterStages.isEmpty) return orderDiffers
 
-        def quoted(ns: List[String]): String = ns.map(n => "'" + n + "'").mkString(", ")
+        def shown(ns: List[String]): String = ns.map(IngestColumnNames.display).mkString(", ")
+        def quoted(ns: List[String]): String = ns.map(n => "'" + IngestColumnNames.display(n) + "'").mkString(", ")
         val destKeys = mergedDest.map(f => SparkObjectStoreLoader.columnKey(f.name)).toSet
         val notInDest = sourceOrder.filterNot(n => destKeys.contains(SparkObjectStoreLoader.columnKey(n)))
         val repeated = sourceOrder.groupBy(SparkObjectStoreLoader.columnKey).filter(_._2.size > 1)
         val repeatedInOrder = sourceOrder.map(SparkObjectStoreLoader.columnKey).distinct.filter(repeated.contains).map(repeated)
+        def article(stage: String): String = (if (stage.startsWith("AI")) "an " else "a ") + stage
+        val stagesText = laterStages.map(article) match {
+            case Nil => ""
+            case one :: Nil => one
+            case many => many.init.mkString(", ") + " and " + many.last
+        }
         val reasons = List(
             if (notInDest.isEmpty) None
             else if (notInDest.size == 1) Some("source column " + quoted(notInDest) + " is not in the destination schema")
@@ -119,16 +127,16 @@ object DataUtil {
                 case Nil => None
                 case rs => Some(rs.mkString("; "))
             },
-            if (!rowFunctions) None
+            if (laterStages.isEmpty) None
             else
                 Some(
-                    "the pipeline has a row function, whose rows cannot be matched by name, so the source schema (" + sourceOrder.mkString(", ") +
-                        ") must list the destination schema's columns (" + destOrder.mkString(", ") + ") in the same order"
+                    "the pipeline has " + stagesText + ", which can rewrite the rows or replace their header after ingest, so values cannot be matched by name and the source schema (" +
+                        shown(sourceOrder) + ") must list the destination schema's columns (" + shown(destOrder) + ") in the same order"
                 )
         ).flatten
         val reason =
             if (reasons.nonEmpty) reasons.mkString("; ")
-            else "the source schema (" + sourceOrder.mkString(", ") + ") cannot be matched to the destination schema (" + destOrder.mkString(", ") + ")"
+            else "the source schema (" + shown(sourceOrder) + ") cannot be matched to the destination schema (" + shown(destOrder) + ")"
         throw new DatrisException(
             "Object store pipelines match columns by name only when every source column is a destination column and no name repeats. Here " +
                 reason + ". Make the source and destination schemas list the same columns, or remove the repeated name."
