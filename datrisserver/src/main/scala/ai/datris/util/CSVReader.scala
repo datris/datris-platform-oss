@@ -61,9 +61,14 @@ class CSVReader {
             )
         }
 
+        // The byte order mark check reads ahead of the parser; a failure there
+        // still closes the stream, as the parser would have.
+        val in =
+            try CSVReader.withoutByteOrderMark(inputStream)
+            catch { case e: Throwable => inputStream.close(); throw e }
         Loan.withResource(
             new CSVParser(
-                new InputStreamReader(CSVReader.withoutByteOrderMark(inputStream)),
+                new InputStreamReader(in),
                 CSVFormat.RFC4180.builder().setDelimiter(delimiter).setIgnoreEmptyLines(true).setTrim(trimColumns).build()
             )
         ) { parser =>
