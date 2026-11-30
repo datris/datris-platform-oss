@@ -85,7 +85,7 @@ Agents call the same query via the MCP `get_pipeline_status` tool — pass `publ
 curl "http://localhost:8080/api/v1/pipeline/status?pipelinename=sales_data&page=1"
 ```
 
-Returns an array of job summaries for the pipeline (20 per page):
+Returns an array of that pipeline's job summaries, 20 per page, newest first. The name must match exactly, including letter case (spaces around it are ignored); jobs recorded under an earlier name of a renamed pipeline are not included, and a name with no jobs returns an empty array. Leave `pipelinename` out for every pipeline's jobs. See the [status API reference](/api-reference/status-api#get-status-by-pipeline-name).
 
 ```json
 [
@@ -99,7 +99,7 @@ Returns an array of job summaries for the pipeline (20 per page):
     "startTime": "2026-03-15T10:00:00Z",
     "endTime": "2026-03-15T10:00:03Z",
     "totalTime": "3s",
-    "status": "end"
+    "status": "success"
   }
 ]
 ```

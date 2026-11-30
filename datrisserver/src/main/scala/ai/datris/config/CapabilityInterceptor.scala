@@ -31,6 +31,10 @@ object CapabilityInterceptor {
       * granted. */
     val LogOnlyWouldDenyAttr = "ai.datris.capability.logOnlyWouldDeny"
 
+    /** Spec seam: when set, an interceptor constructed afterwards uses this
+      * mode (true = enforce) instead of `CAPABILITY_ENFORCEMENT`. */
+    @volatile private[datris] var enforceOverride: Option[Boolean] = None
+
     /** Body returned when a presented x-api-key failed resolution. */
     val RejectedKeyBody: String = "{\"error\":\"API key is revoked or invalid\"}"
 
@@ -127,7 +131,7 @@ class CapabilityInterceptor extends HandlerInterceptor {
     // without rejecting traffic: set CAPABILITY_ENFORCEMENT=log-only in .env.
     // Legacy `*:*` keys are unaffected either way — they pass everything.
     private val enforce: Boolean =
-        !sys.env.getOrElse("CAPABILITY_ENFORCEMENT", "enforce").equalsIgnoreCase("log-only")
+        CapabilityInterceptor.enforceOverride.getOrElse(!sys.env.getOrElse("CAPABILITY_ENFORCEMENT", "enforce").equalsIgnoreCase("log-only"))
 
     logger.info(
         "CapabilityInterceptor active: mode={}",
@@ -280,157 +284,183 @@ class CapabilityInterceptor extends HandlerInterceptor {
                 true
 
             case RouteCheck.Require(resource, action) =>
-                val resolvedOpt = readResolvedKey(request)
-                resolvedOpt match {
-                    case None if presentedButRejected(request) =>
-                        // A key WAS presented but could not be resolved
-                        // (revoked, unknown, malformed). Authentication
-                        // failure, not a capability question — denied in both
-                        // enforce and log-only modes. Without this the request
-                        // fell into the no-key branch below and skipped the
-                        // capability check entirely.
-                        rejectPresentedKey(request, response, logMethod, logPath, required = Some(resource + ":" + action))
+                requireCapability(request, response, method, path, logMethod, logPath, resource, action)
 
-                    case None =>
-                        // No ResolvedKey on the request. This happens for
-                        // routes that don't require a key, or when auth is
-                        // disabled. We don't enforce here; the existing
-                        // per-controller `validate()` calls handle "key
-                        // required but missing". Kept at DEBUG — public/
-                        // unauthenticated probes are high-volume noise.
-                        logger.debug(
-                            "capability check: route={} {} required={}:{} outcome=no-key",
-                            Array[AnyRef](logMethod, logPath, resource, action): _*
-                        )
-                        true
+            case any @ RouteCheck.RequireAny(alternatives) =>
+                // Any one alternative passes. The decision below runs on the
+                // first alternative the caller holds (scope-agnostic, as for
+                // Require), so its inert-scope and scope-refusal handling is
+                // exactly Require's. A caller holding none is decided on the
+                // primary, so the refusal names it.
+                val (resource, action) = readResolvedKey(request) match {
+                    case Some(rk) => alternatives.find { case (r, a) => rk.matchesResourceAction(r, a) }.getOrElse(any.primary)
+                    case None => any.primary
+                }
+                requireCapability(request, response, method, path, logMethod, logPath, resource, action)
+        }
+    }
 
-                    case Some(rk) if CapabilityRoutes.scopeRefusal(rk, method, path).contains(CapabilityRoutes.RestrictedListing) =>
-                        // A restricted user's session holds metadata:read, but
-                        // raw table/collection listings cannot be narrowed to
-                        // its catalogs: refused with the capability-denied body
-                        // in both modes (the grants are a hard boundary).
-                        logger.info(
-                            "capability check: route={} {} required={}:{} key={} outcome=deny (restricted session, unfilterable listing)",
-                            Array[AnyRef](logMethod, logPath, resource, action, LogSafe.text(rk.label)): _*
-                        )
-                        denyCapability(
-                            request,
-                            response,
-                            rk,
+    /** The gate for a route requiring (resource, action). */
+    private def requireCapability(
+        request: HttpServletRequest,
+        response: HttpServletResponse,
+        method: String,
+        path: String,
+        logMethod: String,
+        logPath: String,
+        resource: String,
+        action: String
+    ): Boolean = {
+        val resolvedOpt = readResolvedKey(request)
+        resolvedOpt match {
+            case None if presentedButRejected(request) =>
+                // A key WAS presented but could not be resolved
+                // (revoked, unknown, malformed). Authentication
+                // failure, not a capability question — denied in both
+                // enforce and log-only modes. Without this the request
+                // fell into the no-key branch below and skipped the
+                // capability check entirely.
+                rejectPresentedKey(request, response, logMethod, logPath, required = Some(resource + ":" + action))
+
+            case None =>
+                // No ResolvedKey on the request. This happens for
+                // routes that don't require a key, or when auth is
+                // disabled. We don't enforce here; the existing
+                // per-controller `validate()` calls handle "key
+                // required but missing". Kept at DEBUG — public/
+                // unauthenticated probes are high-volume noise.
+                logger.debug(
+                    "capability check: route={} {} required={}:{} outcome=no-key",
+                    Array[AnyRef](logMethod, logPath, resource, action): _*
+                )
+                true
+
+            case Some(rk) if CapabilityRoutes.scopeRefusal(rk, method, path).contains(CapabilityRoutes.RestrictedListing) =>
+                // A restricted user's session holds metadata:read, but
+                // raw table/collection listings cannot be narrowed to
+                // its catalogs: refused with the capability-denied body
+                // in both modes (the grants are a hard boundary).
+                logger.info(
+                    "capability check: route={} {} required={}:{} key={} outcome=deny (restricted session, unfilterable listing)",
+                    Array[AnyRef](logMethod, logPath, resource, action, LogSafe.text(rk.label)): _*
+                )
+                denyCapability(
+                    request,
+                    response,
+                    rk,
+                    resource,
+                    action,
+                    method,
+                    path,
+                    Some(CapabilityInterceptor.restrictedListingMessage(rk.label, resource + ":" + action))
+                )
+                false
+
+            case Some(rk) =>
+                // Pre-action gate is scope-agnostic — we don't have
+                // the loaded resource yet (the controller hasn't run),
+                // so we only check that the key holds SOME capability
+                // for this resource+action. Scope predicates like
+                // `owner=self` or `_type=tap` are evaluated later by
+                // the controller via `CapabilityCheck.assertScope`
+                // once the resource is in hand. Without this split,
+                // any scoped capability would false-deny here because
+                // scope.forall on a non-empty scope with an empty
+                // context always fails.
+                val granted = rk.matchesResourceAction(resource, action)
+                val inert = CapabilityInterceptor.inertOutcome(rk, resource, action)
+                if (granted && CapabilityRoutes.scopeRefusal(rk, method, path).contains(CapabilityRoutes.InstallWide)) {
+                    // A caller limited to a catalog or to what it
+                    // created holds the capability, but the route
+                    // covers the whole installation and has nothing
+                    // to filter (InstallWideForLimited, Decision D3):
+                    // refused in both modes, before the handler runs,
+                    // as the restricted-session listing refusal is.
+                    // Only a caller that holds the capability reaches
+                    // here: one that does not keeps the does-not-hold
+                    // or inert-scope 403 below.
+                    val message = CallerVisibility.InstallWideRequestMessage
+                    logger.info(
+                        "capability check: route={} {} required={}:{} key={} outcome=deny (scope-limited caller, install-wide route)",
+                        Array[AnyRef](logMethod, logPath, resource, action, LogSafe.text(rk.label)): _*
+                    )
+                    denyCapability(request, response, rk, resource, action, method, path, Some(message), Some(message + " (key '" + rk.label + "')"))
+                    false
+                } else if (granted) {
+                    // INFO during Phase 1 so the rollout is visible.
+                    // After enforce mode is on and the route map is
+                    // stable, dial this back to DEBUG to cut volume.
+                    logger.info(
+                        "capability check: route={} {} required={}:{} key={} legacy={} outcome=grant",
+                        Array[AnyRef](
+                            logMethod,
+                            logPath,
                             resource,
                             action,
-                            method,
-                            path,
-                            Some(CapabilityInterceptor.restrictedListingMessage(rk.label, resource + ":" + action))
-                        )
-                        false
-
-                    case Some(rk) =>
-                        // Pre-action gate is scope-agnostic — we don't have
-                        // the loaded resource yet (the controller hasn't run),
-                        // so we only check that the key holds SOME capability
-                        // for this resource+action. Scope predicates like
-                        // `owner=self` or `_type=tap` are evaluated later by
-                        // the controller via `CapabilityCheck.assertScope`
-                        // once the resource is in hand. Without this split,
-                        // any scoped capability would false-deny here because
-                        // scope.forall on a non-empty scope with an empty
-                        // context always fails.
-                        val granted = rk.matchesResourceAction(resource, action)
-                        val inert = CapabilityInterceptor.inertOutcome(rk, resource, action)
-                        if (granted && CapabilityRoutes.scopeRefusal(rk, method, path).contains(CapabilityRoutes.InstallWide)) {
-                            // A caller limited to a catalog or to what it
-                            // created holds the capability, but the route
-                            // covers the whole installation and has nothing
-                            // to filter (InstallWideForLimited, Decision D3):
-                            // refused in both modes, before the handler runs,
-                            // as the restricted-session listing refusal is.
-                            // Only a caller that holds the capability reaches
-                            // here: one that does not keeps the does-not-hold
-                            // or inert-scope 403 below.
-                            val message = CallerVisibility.InstallWideRequestMessage
-                            logger.info(
-                                "capability check: route={} {} required={}:{} key={} outcome=deny (scope-limited caller, install-wide route)",
-                                Array[AnyRef](logMethod, logPath, resource, action, LogSafe.text(rk.label)): _*
-                            )
-                            denyCapability(request, response, rk, resource, action, method, path, Some(message), Some(message + " (key '" + rk.label + "')"))
-                            false
-                        } else if (granted) {
-                            // INFO during Phase 1 so the rollout is visible.
-                            // After enforce mode is on and the route map is
-                            // stable, dial this back to DEBUG to cut volume.
-                            logger.info(
-                                "capability check: route={} {} required={}:{} key={} legacy={} outcome=grant",
+                            LogSafe.text(rk.label),
+                            java.lang.Boolean.valueOf(rk.isLegacyFullAccess)
+                        ): _*
+                    )
+                    inert match {
+                        case Some(InertOutcome.UsedUnderOptOut(caps)) =>
+                            // DATRIS_KEY_INERT_SCOPES=allow: passed only
+                            // through a capability whose scope is not applied.
+                            val required = resource + ":" + action
+                            val reason = CapabilityScopes.inertUsedMessage(rk.label, required, caps)
+                            logger.warn(
+                                "capability check: route={} {} required={} key={} outcome=inert-scope-used ({}=allow): {}",
                                 Array[AnyRef](
                                     logMethod,
                                     logPath,
-                                    resource,
-                                    action,
+                                    required,
                                     LogSafe.text(rk.label),
-                                    java.lang.Boolean.valueOf(rk.isLegacyFullAccess)
+                                    CapabilityScopes.InertScopesEnv,
+                                    caps.map(_.raw).mkString(", ")
                                 ): _*
                             )
-                            inert match {
-                                case Some(InertOutcome.UsedUnderOptOut(caps)) =>
-                                    // DATRIS_KEY_INERT_SCOPES=allow: passed only
-                                    // through a capability whose scope is not applied.
-                                    val required = resource + ":" + action
-                                    val reason = CapabilityScopes.inertUsedMessage(rk.label, required, caps)
-                                    logger.warn(
-                                        "capability check: route={} {} required={} key={} outcome=inert-scope-used ({}=allow): {}",
-                                        Array[AnyRef](
-                                            logMethod,
-                                            logPath,
-                                            required,
-                                            LogSafe.text(rk.label),
-                                            CapabilityScopes.InertScopesEnv,
-                                            caps.map(_.raw).mkString(", ")
-                                        ): _*
-                                    )
-                                    AuditLog.inertScopeUsed(request, required, caps.map(_.raw), reason)
-                                case _ =>
-                            }
-                            true
-                        } else if (enforce) {
-                            inert match {
-                                case Some(InertOutcome.Refused(caps)) =>
-                                    val required = resource + ":" + action
-                                    val message = CapabilityScopes.inertDenialMessage(rk.label, required, caps)
-                                    logger.info(
-                                        "capability check: route={} {} required={} key={} outcome=deny (inert scope: {})",
-                                        Array[AnyRef](logMethod, logPath, required, LogSafe.text(rk.label), caps.map(_.raw).mkString(", ")): _*
-                                    )
-                                    denyCapability(request, response, rk, resource, action, method, path, Some(message), Some(message))
-                                case _ =>
-                                    logger.info(
-                                        "capability check: route={} {} required={}:{} key={} outcome=deny",
-                                        Array[AnyRef](logMethod, logPath, resource, action, LogSafe.text(rk.label)): _*
-                                    )
-                                    denyCapability(request, response, rk, resource, action, method, path)
-                            }
-                            false
-                        } else if (CapabilityRoutes.scopeRefusal(rk, method, path).contains(CapabilityRoutes.InstallWide)) {
-                            // Log-only never opens an install-wide route to a
-                            // caller limited to a catalog or to what it
-                            // created (a restricted session included): the
-                            // refusal above holds whether or not the caller
-                            // holds the capability. Enforce mode keeps the
-                            // does-not-hold / inert-scope answers above.
-                            val message = CallerVisibility.InstallWideRequestMessage
+                            AuditLog.inertScopeUsed(request, required, caps.map(_.raw), reason)
+                        case _ =>
+                    }
+                    true
+                } else if (enforce) {
+                    inert match {
+                        case Some(InertOutcome.Refused(caps)) =>
+                            val required = resource + ":" + action
+                            val message = CapabilityScopes.inertDenialMessage(rk.label, required, caps)
                             logger.info(
-                                "capability check: route={} {} required={}:{} key={} outcome=deny (log-only; scope-limited caller, install-wide route)",
+                                "capability check: route={} {} required={} key={} outcome=deny (inert scope: {})",
+                                Array[AnyRef](logMethod, logPath, required, LogSafe.text(rk.label), caps.map(_.raw).mkString(", ")): _*
+                            )
+                            denyCapability(request, response, rk, resource, action, method, path, Some(message), Some(message))
+                        case _ =>
+                            logger.info(
+                                "capability check: route={} {} required={}:{} key={} outcome=deny",
                                 Array[AnyRef](logMethod, logPath, resource, action, LogSafe.text(rk.label)): _*
                             )
-                            denyCapability(request, response, rk, resource, action, method, path, Some(message), Some(message + " (key '" + rk.label + "')"))
-                            false
-                        } else {
-                            logger.warn(
-                                "capability check: route={} {} required={}:{} key={} outcome=would-deny (log-only)",
-                                Array[AnyRef](logMethod, logPath, resource, action, LogSafe.text(rk.label)): _*
-                            )
-                            request.setAttribute(CapabilityInterceptor.LogOnlyWouldDenyAttr, resource + ":" + action)
-                            true
-                        }
+                            denyCapability(request, response, rk, resource, action, method, path)
+                    }
+                    false
+                } else if (CapabilityRoutes.scopeRefusal(rk, method, path).contains(CapabilityRoutes.InstallWide)) {
+                    // Log-only never opens an install-wide route to a
+                    // caller limited to a catalog or to what it
+                    // created (a restricted session included): the
+                    // refusal above holds whether or not the caller
+                    // holds the capability. Enforce mode keeps the
+                    // does-not-hold / inert-scope answers above.
+                    val message = CallerVisibility.InstallWideRequestMessage
+                    logger.info(
+                        "capability check: route={} {} required={}:{} key={} outcome=deny (log-only; scope-limited caller, install-wide route)",
+                        Array[AnyRef](logMethod, logPath, resource, action, LogSafe.text(rk.label)): _*
+                    )
+                    denyCapability(request, response, rk, resource, action, method, path, Some(message), Some(message + " (key '" + rk.label + "')"))
+                    false
+                } else {
+                    logger.warn(
+                        "capability check: route={} {} required={}:{} key={} outcome=would-deny (log-only)",
+                        Array[AnyRef](logMethod, logPath, resource, action, LogSafe.text(rk.label)): _*
+                    )
+                    request.setAttribute(CapabilityInterceptor.LogOnlyWouldDenyAttr, resource + ":" + action)
+                    true
                 }
         }
     }

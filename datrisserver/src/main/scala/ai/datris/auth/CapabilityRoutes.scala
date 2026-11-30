@@ -22,6 +22,19 @@ object RouteCheck {
 
     /** This route requires the named capability. */
     case class Require(resource: String, action: String) extends RouteCheck
+
+    /** This route requires ANY ONE of the named `(resource, action)`
+      * capabilities. The first alternative is the primary: the capability a
+      * refusal names, the agent-policy action key and the audit
+      * classification. The gate grants on any alternative; a handler may
+      * narrow further on the request (POST /config/upload refuses
+      * `type=javascript` without `config:write`). */
+    case class RequireAny(alternatives: Seq[(String, String)]) extends RouteCheck {
+        require(alternatives.nonEmpty, "RequireAny needs at least one alternative")
+
+        /** The first alternative. */
+        def primary: (String, String) = alternatives.head
+    }
 }
 
 /** Central declarative mapping from HTTP method + path pattern to the
@@ -33,7 +46,12 @@ object CapabilityRoutes {
 
     private val matcher = new AntPathMatcher()
 
-    private case class Route(method: String, pattern: String, resource: String, action: String)
+    /** One table row. `resource:action` is the capability the route needs
+      * (the primary when `alsoGrantedBy` is set); `alsoGrantedBy` lists the
+      * other capabilities that also pass the gate ([[RouteCheck.RequireAny]]).
+      * Keep `method` and `pattern` the first two fields (specs read them by
+      * position). */
+    private case class Route(method: String, pattern: String, resource: String, action: String, alsoGrantedBy: Seq[(String, String)] = Nil)
 
     /** Patterns whose requests bypass the capability check entirely. These
       * are handled by the user-session auth path (login, role enforcement)
@@ -218,8 +236,12 @@ object CapabilityRoutes {
         // also refuses a name used by a pipeline the caller may not update.
         Route("POST", "/api/v1/config/generate-schema", "pipeline", "update"),
 
-        // Config
-        Route("POST", "/api/v1/config/upload", "config", "write"),
+        // Config. Uploading a validation schema is a pipeline change, like
+        // generate-schema: config:write or pipeline:update passes the gate.
+        // The handler refuses type=javascript (a script file, platform code)
+        // without config:write, and applies the generate-schema in-use rule
+        // to a validation-schema upload by a caller without config:write.
+        Route("POST", "/api/v1/config/upload", "config", "write", alsoGrantedBy = Seq(("pipeline", "update"))),
         Route("GET", "/api/v1/ai/model-catalog", "config", "read"),
         // Live model discovery for a provider (Configuration tab).
         Route("GET", "/api/v1/ai/models", "config", "read"),
@@ -334,7 +356,8 @@ object CapabilityRoutes {
         else None
 
     /** Every `resource:action` pair the table grants — the vocabulary the
-      * agent policy is allowed to use. */
+      * agent policy is allowed to use. A [[RouteCheck.RequireAny]] row
+      * contributes its primary (the policy key of that route). */
     lazy val allActionKeys: Set[String] = routes.map(r => r.resource + ":" + r.action).toSet
 
     /** The capability `method path` requires. `path` is the matched path
@@ -349,6 +372,7 @@ object CapabilityRoutes {
         if (m == "OPTIONS") return RouteCheck.Skip
 
         routes.find(r => r.method.equalsIgnoreCase(m) && matcher.`match`(r.pattern, path)) match {
+            case Some(r) if r.alsoGrantedBy.nonEmpty => RouteCheck.RequireAny((r.resource, r.action) +: r.alsoGrantedBy)
             case Some(r) => RouteCheck.Require(r.resource, r.action)
             case None => RouteCheck.Unmapped
         }

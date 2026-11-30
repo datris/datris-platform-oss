@@ -1930,7 +1930,7 @@ paths:
                   $ref: '#/components/schemas/UnityCatalogSync'
       responses:
         '200':
-          description: Pipeline created/updated. `warnings` is advisory; the pipeline is saved either way (empty array when there is nothing to say). It warns when an object-store Iceberg pipeline's Unity Catalog secret points at a Databricks workspace with catalogMode register or rest, which Databricks cannot serve (set catalogMode managed or use the databricks destination), when a CodeGen script could not be generated at save, and when the save dropped an AI instruction whose script file was kept in the code repository (edited there since its recorded commit, or the repository could not be reached; the file is named so it can be removed by hand). `codegenScripts` reports, per AI data-quality rule and AI transformation, whether the script generated at save is `ready` or `pending` (empty array when the pipeline has neither). Saving a pipeline with an AI instruction can wait for up to two model calls; re-saving with an unchanged instruction and source schema makes none.
+          description: Pipeline created/updated. `warnings` is advisory; the pipeline is saved either way (empty array when there is nothing to say). It warns when an object-store Iceberg pipeline's Unity Catalog secret points at a Databricks workspace with catalogMode register or rest, which Databricks cannot serve (set catalogMode managed or use the databricks destination), when a CodeGen script could not be generated at save, when an update changes an object-store pipeline's `partitionBy` list, including to or from an empty list (an existing Iceberg table keeps the partitioning it already has, as do Parquet and ORC files already written, and the edit repartitions neither; the warning does not name the earlier list; Parquet and ORC write new files in the new layout beside the old one; Parquet and ORC with writeMode ignore or errorifexists write nothing while the prefix holds files; no warning when the same save sets deleteBeforeWrite, except for an Iceberg table committed through Unity Catalog with catalogMode rest, sets writeMode overwrite (Parquet and ORC), or moves the prefix down, sideways or to another bucket, which gets the destination-left line below instead; a move up to a prefix containing the old one still gets it), when the save dropped an AI instruction whose script file was kept in the code repository (edited there since its recorded commit, or the repository could not be reached; the file is named so it can be removed by hand), and when an update stops writing to a table, collection, object-store prefix, topic, queue or vector collection the stored pipeline wrote to (one line per destination left, starting `This pipeline no longer writes to <label>.`; the data there is kept, is no longer written, and is not removed when the pipeline is deleted; no line when another pipeline still writes it, when the new object-store location equals or contains the earlier one (an empty prefix contains no other), on a create, or for a REST endpoint or Live Read destination). `codegenScripts` reports, per AI data-quality rule and AI transformation, whether the script generated at save is `ready` or `pending` (empty array when the pipeline has neither). Saving a pipeline with an AI instruction can wait for up to two model calls; re-saving with an unchanged instruction and source schema makes none.
           content:
             application/json:
               schema:
@@ -2120,7 +2120,7 @@ paths:
           description: Delete pipeline configuration (default true). Set to false to delete data only.
       responses:
         '200':
-          description: Pipeline deleted. `warnings` lists follow-up actions, e.g. a vector collection, class or table kept because another pipeline also names it (the warning starts with `Kept` and names the container; the other pipeline is named only when the caller can see it), a Postgres, SQL Server, Snowflake or Databricks table or MongoDB collection kept because another pipeline also writes to it (including a pgvector table and a Postgres table with the same schema and name; the warning starts with `Kept` and names it; it is dropped with the last pipeline that writes to it), a Unity Catalog table (catalogMode rest) an admin has to drop, a catalogMode managed table Unity Catalog owns (Datris deleted nothing there), or an AI script file kept in the code repository because it was edited there since its recorded commit (or the repository could not be reached); the file is named so it can be removed by hand. A Qdrant, Milvus or Chroma collection or Weaviate class the store could not remove (store not configured, unreachable, no answer within 5 seconds, an HTTP error or a reported error) is listed as a warning starting `Could not remove <store> collection|class <name>`, then the reason, then `Its pipeline configuration was deleted; remove it in the store.` (delete) or `Run the reset again once the store is available.` (deleteConfig=false), with `The removal may still complete in the store; check it there.` before that when the reason is that the store did not answer in time, or `It was not removed.` when a Postgres or pgvector drop hit its time limit and was rolled back; the status stays 200 and the configuration is still deleted on a delete. A Postgres, SQL Server, Snowflake or Databricks table, MongoDB collection, pgvector table, object-store prefix or scratch folder that could not be removed is listed the same way (a warning starting `Could not remove <label>`, then the reason and the same closing sentence), with the reason one of `the store is not configured`, `the store could not be reached`, `the store did not answer in time`, `the store stopped the removal at its time limit and rolled it back` (Postgres and pgvector), `the store refused the credentials`, `the store refused permission to remove it` or `the store reported an error`; never the store's message, SQL, a host or a secret name. Each such drop is bounded at 30 seconds; a Databricks connection first waits for a stopped SQL warehouse to start, as before, for up to 15 minutes, and an unreachable Databricks workspace is reported after about 30 seconds (object-store and scratch deletes keep the object store's own timeouts and retries). Data already gone is not a failure, except a missing Snowflake database or schema or a missing SQL Server database, which is reported as `the store reported an error`. An object-store prefix kept because another pipeline's prefix overlaps it is listed as a warning starting `Kept object-store prefix <bucket>.<prefix>` that names no other pipeline. A full delete also lists document-tap ledgers, stored history, CodeGen scripts or Unity Catalog sync state that could not be removed; these are removed the next time a pipeline of that name is deleted, except document-tap ledgers, which belong to the tap; that warning says to clear the ledger of the tap (DELETE /api/v1/tap/ledger) before loading again. A data-only reset whose table, collection, prefix or vector collection could not be removed keeps the document-tap ledgers.
+          description: Pipeline deleted. The delete removes the tables, collections, object-store files and vector collections the pipeline writes to now (a Kafka topic, an ActiveMQ queue and a REST endpoint are never removed, and what is kept for another reason is listed in `warnings`); a table, collection, object-store prefix, topic or vector collection it wrote to before a save changed its destination is kept and not removed (that save's `warnings` said so). `warnings` lists follow-up actions, e.g. a vector collection, class or table kept because another pipeline also names it (the warning starts with `Kept` and names the container; the other pipeline is named only when the caller can see it), a Postgres, SQL Server, Snowflake or Databricks table or MongoDB collection kept because another pipeline also writes to it (including a pgvector table and a Postgres table with the same schema and name; the warning starts with `Kept` and names it; it is dropped with the last pipeline that writes to it), a Unity Catalog table (catalogMode rest) an admin has to drop, a catalogMode managed table Unity Catalog owns (Datris deleted nothing there), or an AI script file kept in the code repository because it was edited there since its recorded commit (or the repository could not be reached); the file is named so it can be removed by hand. A Qdrant, Milvus or Chroma collection or Weaviate class the store could not remove (store not configured, unreachable, no answer within 5 seconds, an HTTP error or a reported error) is listed as a warning starting `Could not remove <store> collection|class <name>`, then the reason, then `Its pipeline configuration was deleted; remove it in the store.` (delete) or `Run the reset again once the store is available.` (deleteConfig=false), with `The removal may still complete in the store; check it there.` before that when the reason is that the store did not answer in time, or `It was not removed.` when a Postgres or pgvector drop hit its time limit and was rolled back; the status stays 200 and the configuration is still deleted on a delete. A Postgres, SQL Server, Snowflake or Databricks table, MongoDB collection, pgvector table, object-store prefix or scratch folder that could not be removed is listed the same way (a warning starting `Could not remove <label>`, then the reason and the same closing sentence), with the reason one of `the store is not configured`, `the store could not be reached`, `the store did not answer in time`, `the store stopped the removal at its time limit and rolled it back` (Postgres and pgvector), `the store refused the credentials`, `the store refused permission to remove it` or `the store reported an error`; never the store's message, SQL, a host or a secret name. Each such drop is bounded at 30 seconds; a Databricks connection first waits for a stopped SQL warehouse to start, as before, for up to 15 minutes, and an unreachable Databricks workspace is reported after about 30 seconds (object-store and scratch deletes keep the object store's own timeouts and retries). Data already gone is not a failure, except a missing Snowflake database or schema or a missing SQL Server database, which is reported as `the store reported an error`. An object-store prefix kept because another pipeline's prefix overlaps it is listed as a warning starting `Kept object-store prefix <bucket>.<prefix>` that names no other pipeline. A full delete also lists document-tap ledgers, stored history, CodeGen scripts or Unity Catalog sync state that could not be removed; these are removed the next time a pipeline of that name is deleted, except document-tap ledgers, which belong to the tap; that warning says to clear the ledger of the tap (DELETE /api/v1/tap/ledger) before loading again. A data-only reset whose table, collection, prefix or vector collection could not be removed keeps the document-tap ledgers.
           content:
             application/json:
               schema:
@@ -3196,7 +3196,10 @@ paths:
         types deterministically, and returns them with per-column evidence:
         a few distinct sample values, and — for columns kept as string by a
         dirty value — the offending value and the type it blocked. Nothing is
-        stored or changed.
+        stored or changed. Not available when the pipeline also writes an
+        object store: the object store's files share the destination field
+        types and cannot be retyped in place, so the answer is eligible false
+        with reason shared-with-object-store.
       parameters:
         - name: pipeline
           in: query
@@ -3217,7 +3220,7 @@ paths:
                     type: boolean
                   reason:
                     type: string
-                    enum: [destination-not-supported, already-typed, no-landed-rows]
+                    enum: [destination-not-supported, shared-with-object-store, already-typed, no-landed-rows]
                     description: Present when eligible is false.
                   message:
                     type: string
@@ -3264,7 +3267,9 @@ paths:
         value that will not cast fails the whole apply with the column named
         and nothing changed. On success the pipeline definition is updated as
         a new version. The migration locks or replaces the table — do not
-        apply while a run is in flight.
+        apply while a run is in flight. A pipeline that also writes an object
+        store is refused with 400 before any table is touched or any version
+        written.
       requestBody:
         required: true
         content:
@@ -3307,7 +3312,7 @@ paths:
                     items:
                       type: object
         '400':
-          description: Unsupported destination, already typed, invalid fields, or a landed value would not cast
+          description: Unsupported destination, also writes an object store, already typed, invalid fields, or a landed value would not cast
         '500':
           description: Error
 
@@ -3790,13 +3795,20 @@ paths:
           in: query
           schema:
             type: string
-          description: Pipeline name for summary view
+          description: >-
+            Pipeline name for the summary view: only that pipeline's jobs, 20
+            per page, newest first. Exact match on the stored name, letter case
+            included (surrounding spaces are ignored). Jobs recorded under an
+            earlier name of a renamed pipeline are not included. A name with no
+            jobs returns an empty array; a name the caller cannot see answers
+            the same as an unknown name. Absent or blank means every pipeline's
+            jobs.
         - name: page
           in: query
           schema:
             type: integer
             default: 1
-          description: Page number for paginated results (pipelinename queries only)
+          description: Page number of the summary view (queries without a token)
         - name: withrollup
           in: query
           schema:
@@ -4056,6 +4068,17 @@ paths:
                       type: object
                   count:
                     type: integer
+                  snapshotId:
+                    type: string
+                    nullable: true
+                    description: Iceberg only, the snapshot read (decimal string); null for Parquet and ORC
+                  snapshotTimestamp:
+                    type: string
+                    nullable: true
+                    description: Iceberg only, the snapshot's time (ISO-8601); null for Parquet and ORC
+                  skippedFiles:
+                    type: integer
+                    description: 'Present only when a file at the location was not a file of the pipeline''s format (for example a README) and the read fell back to the files ending in the pipeline''s format (`.parquet` or `.orc`, any letter case): the number of files that read left out, files of the other format included (`1`, meaning at least one, if the location could not be listed). The rows do not cover those files. Absent otherwise.'
         '400':
           description: 'User-actionable error (e.g. unknown pipeline, no objectStore destination). Restricted users also get `The object-store prefix and bucket must be plain names: no wildcard or escape characters (* ? [ ] { } \), no leading or trailing spaces and no empty, ''.'' or ''..'' path segments. Choose a plain prefix.` when the pipeline''s saved prefix or bucket is not a plain path (a pipeline saved earlier with such a prefix can no longer be previewed by a restricted user).'
           content:
@@ -4792,7 +4815,7 @@ paths:
     post:
       tags: [Configuration]
       summary: Upload a configuration file
-      description: Upload a JSON Schema for pipeline dataQuality schema validation to storage. The uploaded file can then be referenced by pipeline configurations.
+      description: "Upload a validation schema (JSON Schema or XSD) for pipeline dataQuality schema validation to storage. The uploaded file can then be referenced by pipeline configurations. Needs `pipeline:update` or `config:write` for `validation-schema`, and `config:write` for `javascript`. A caller without `config:write` may not replace a validation schema that a pipeline it may not update names (409). `type` may be sent as a form field or a query parameter, once."
       requestBody:
         required: true
         content:
@@ -4817,9 +4840,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/ConfigUploadResponse'
         '400':
-          description: '`type` is not `validation-schema` or `javascript`, or the file name is missing, has no usable segment, or contains characters outside letters, digits, `.`, `_`, `-`. Body: `{"error": ...}`'
+          description: '`type` is not `validation-schema` or `javascript` (or is given more than once), or the file name is missing, has no usable segment, or contains characters outside letters, digits, `.`, `_`, `-`. Body: `{"error": ...}`'
+        '403':
+          description: 'The caller holds neither `pipeline:update` nor `config:write`, or uploads a `javascript` file without `config:write`. Capability-denied body (`errorKind: capability_denied`, `required: config:write`, `message`).'
+        '409':
+          description: "Replacing a validation schema that a pipeline the caller may not update names (callers without `config:write` only). Body: `{\"error\": \"A validation schema named '<filename>' is already in use. Choose another schema name.\"}`; names no pipeline. Nothing is stored."
         '500':
-          description: 'Storage failure. Body: `{"error": ...}`'
+          description: 'Storage failure, or the stored pipelines could not be read. Body: `{"error": ...}`; nothing is stored.'
 
   # ── Health Check ───────────────────────────────────────────
 

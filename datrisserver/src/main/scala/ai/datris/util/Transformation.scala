@@ -6,7 +6,7 @@ Copyright (C) 2026 Datris (https://datris.ai)
  */
 
 import com.google.gson.Gson
-import ai.datris.model.{CsvAttributes, DatrisEnvironment, DatrisException}
+import ai.datris.model.{CsvAttributes, DatrisEnvironment, DatrisException, PipelineConfig}
 import ai.datris.model.JobContext
 
 import java.text.SimpleDateFormat
@@ -43,7 +43,7 @@ class Transformation(jobContext: JobContext) {
             // no script for it, so the run skips it too.
             if (config.transformation.aiTransformation == null)
                 jobContextRF
-            else if (PipelineScripts.instructionOf(config, PipelineScripts.Transformation).isDefined)
+            else if (Transformation.aiTransformationRuns(config))
                 runAITransformation(jobContextRF)
             else {
                 statusUtil.info("processing", "AI Transformation instruction is blank; skipping the AI transformation")
@@ -400,4 +400,44 @@ class Transformation(jobContext: JobContext) {
 
         engine.eval(script, bindings).asInstanceOf[java.util.HashMap[String, Any]]
     }
+}
+
+object Transformation {
+
+    /** The row function types [[Transformation]]'s row function stage runs
+      * (its dispatch lower-cases `function`, untrimmed); any other type is
+      * skipped there. */
+    private[util] val RowFunctionTypes: Set[String] = Set("javascript", "restendpoint")
+
+    /** True when [[Transformation]] runs this pipeline's AI (CodeGen)
+      * transformation: its instruction is set and not blank. The step writes
+      * its own rows and header. */
+    def aiTransformationRuns(config: PipelineConfig): Boolean =
+        config != null && PipelineScripts.instructionOf(config, PipelineScripts.Transformation).isDefined
+
+    /** The stages of a run of this pipeline, after ingest, that can rewrite the
+      * rows or replace their header, in the order they run: "REST preprocessor"
+      * ([[ai.datris.controller.RestEndpointRunner.preprocessorRuns]]), "row
+      * function" ([[rowFunctionsRewriteRows]]) and "AI transformation"
+      * ([[aiTransformationRuns]]). Each is the stage's own condition. Empty when
+      * the rows reach the loaders with the header ingest wrote (field
+      * protection and the provenance stamp keep header and rows together).
+      * Schema evolution asks this before it lets an object store match a
+      * declared column by name (`DataUtil.evolveSchema`). */
+    def laterStagesChangingRows(config: PipelineConfig): List[String] =
+        List(
+            ai.datris.controller.RestEndpointRunner.preprocessorRuns(config) -> "REST preprocessor",
+            rowFunctionsRewriteRows(config) -> "row function",
+            aiTransformationRuns(config) -> "AI transformation"
+        ).collect { case (true, stage) => stage }
+
+    /** True when the row function stage of this pipeline rewrites rows: the
+      * pipeline has a transformation whose `rowFunctions` list holds at least
+      * one entry of a type the stage runs. An empty list, or one holding only
+      * types the stage skips, leaves the rows and their header as ingest wrote
+      * them. Schema evolution asks this before it lets an object store match
+      * columns by name (`DataUtil.evolveSchema`). */
+    def rowFunctionsRewriteRows(config: PipelineConfig): Boolean =
+        config != null && config.transformation != null && config.transformation.rowFunctions != null &&
+            config.transformation.rowFunctions.asScala.exists(rf => rf != null && rf.function != null && RowFunctionTypes.contains(rf.function.toLowerCase))
 }

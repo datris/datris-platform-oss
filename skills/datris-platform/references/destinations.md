@@ -25,7 +25,7 @@ Offer all of these when the user has not chosen; do not default silently.
 | SQL Server | The project runs Microsoft SQL Server or Azure SQL | A platform `credentialsSecret` (`host` plus the fields its `authMethod` needs: SQL login, Microsoft Entra ID or Kerberos), database; schema defaults to `dbo`. Also takes JSON or XML sources, landed as one document column. |
 | Object store | Files in a lake: Parquet, ORC, or an Iceberg table, in MinIO (bundled) or S3 | For S3, `provider: "s3"` and a platform `credentialsSecret` holding `accessKey`, `secretKey`, `region` |
 
-Column types: a pipeline created from a sample may land every column as text. `get_dest_types` proposes real types from landed rows; `apply_dest_types` migrates with the user's explicit approval.
+Column types: a pipeline created from a sample may land every column as text. `get_dest_types` proposes real types from landed rows; `apply_dest_types` migrates with the user's explicit approval. Not available when the pipeline also writes an object store (reason `shared-with-object-store`): set the types in the destination schema before the first load instead.
 
 Sharing a table: a destination written by a pipeline the caller cannot see (scoped catalog access, or a key scoped by catalog or owner) is refused on save whatever `authoritative` says; pick another table, collection, prefix or topic. Deleting a pipeline keeps a table or collection another pipeline also writes to and reports it in `warnings`; it is dropped with the last pipeline that writes to it.
 

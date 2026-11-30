@@ -1373,4 +1373,54 @@ class PipelineValidatorUtilSpec extends AnyFunSuite {
         val p = ColumnTypeText.changedProblem(out, null)
         assert(p.exists(t => t.contains("Invalid field type passed") && t.contains("'a'")), p.toString)
     }
+
+    // Story: dest-types-apply-with-object-store (Step 1 characterisation): no
+    // save rule forbids a database table and an object store on one pipeline.
+    test("a pipeline with a postgres table and a parquet object store passes validation") {
+        val cfg = parse(
+            """{"name":"p",
+              |"source":{"fileAttributes":{"csvAttributes":{}},"schemaProperties":{"fields":[{"name":"id","type":"string"},{"name":"name","type":"string"}]}},
+              |"destination":{
+              |  "database":{"dbName":"db","schema":"public","table":"t","usePostgres":true},
+              |  "objectStore":{"prefixKey":"p","fileFormat":"parquet"}}}""".stripMargin
+        )
+        PipelineValidatorUtil.validate(cfg, () => null)
+    }
+
+    // Story: iceberg-partition-spec-is-the-guard (Decision 4). The existing-
+    // pipeline partition rules are driven through validate's stored-config
+    // overload: the refusal text must name the direction of the change, and
+    // an empty partitionBy list is no partitioning.
+
+    private def partitionedConfig(partitionBy: String): PipelineConfig =
+        objectStoreConfig(""""fileFormat":"parquet"""" + (if (partitionBy == null) "" else s""","partitionBy":$partitionBy"""))
+
+    private def partitionEditError(stored: String, candidate: String): Option[String] =
+        try { PipelineValidatorUtil.validate(partitionedConfig(candidate), () => partitionedConfig(stored)); None }
+        catch { case e: DatrisException => Some(e.getMessage) }
+
+    test("removing partitionBy is refused as partitioned to not partitioned, adding it as not partitioned to partitioned") {
+        val addsTo = "(?s).*from (no partition|not partitioned|unpartitioned) to partitioned.*"
+        val removing = partitionEditError("""["name"]""", null)
+        assert(removing.exists(_.contains("from partitioned to not partitioned")), s"removing ([name] -> null): $removing")
+        assert(!removing.exists(_.matches(addsTo)), s"removing ([name] -> null) must not read as adding: $removing")
+        val adding = partitionEditError(null, """["name"]""")
+        assert(adding.exists(_.matches(addsTo)), s"adding (null -> [name]): $adding")
+        assert(!adding.exists(_.contains("to not partitioned")), s"adding (null -> [name]) must not read as removing: $adding")
+    }
+
+    // Owner ruling (accept and warn; nothing accepted today is refused): on
+    // v1.63.0 only null on one side is refused, so a non-empty list to or
+    // from [] stays accepted; the save warning says what it does.
+    test("a non-empty partitionBy to or from an empty list is still accepted, as on v1.63.0") {
+        assert(partitionEditError("""["name"]""", "[]").isEmpty, "[name] -> []")
+        assert(partitionEditError("[]", """["name"]""").isEmpty, "[] -> [name]")
+    }
+
+    test("null to an empty list is not a change") {
+        assert(partitionEditError(null, "[]").isEmpty, "null -> []")
+        assert(partitionEditError("[]", null).isEmpty, "[] -> null")
+        assert(partitionEditError("[]", "[]").isEmpty, "[] -> []")
+        assert(partitionEditError(null, null).isEmpty, "null -> null")
+    }
 }

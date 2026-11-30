@@ -17,9 +17,11 @@ Content-Type: multipart/form-data
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `file` | form-data | Yes | The configuration file to upload |
-| `type` | form-data | Yes | File type: `validation-schema` or `javascript` |
+| `type` | form-data or query | Yes | File type: `validation-schema` or `javascript`, exactly as written (given once) |
 
-The uploaded file is stored at `{env}-config/{type}/{filename}` in MinIO and can be referenced in pipeline configurations.
+The uploaded file is stored at `{env}-config/{type}/{filename}` in MinIO and can be referenced in pipeline configurations. A file name given with a path is reduced to its last segment (`../schemas/orders.json` is stored as `orders.json`); the `filename` in the response is the name to put in the pipeline's `dataQuality.validationSchema`.
+
+Uploading a validation schema is a pipeline change, like [generating one](#generate-schema-from-sample-data): an API key needs `pipeline:update` (any scope) or `config:write`, and a signed-in user needs to be an admin or an editor (one [limited to catalogs](/user-auth#catalog-access) needs edit or own on at least one). A `javascript` file needs `config:write` (admins and full-access keys). Schema file names are shared by every pipeline in the installation: a caller without `config:write` may not replace a file that a pipeline it may not update names (see Errors below); a name no pipeline uses, or one used only by pipelines the caller may update, is stored. A caller holding `config:write` replaces any file, as before.
 
 ### Example
 
@@ -40,7 +42,9 @@ curl -X POST http://localhost:8080/api/v1/config/upload \
 
 ### Errors
 
-A `type` other than `validation-schema` or `javascript`, or a file name with no usable segment or with characters outside letters, digits, `.`, `_` and `-`, returns HTTP 400 with `{"error": "<message>"}`. A storage failure returns HTTP 500 with the same body shape.
+A `type` other than `validation-schema` or `javascript` (including one given more than once), or a file name with no usable segment or with characters outside letters, digits, `.`, `_` and `-`, returns HTTP 400 with `{"error": "<message>"}`. A storage failure, or a failure reading the stored pipelines, returns HTTP 500 with the same body shape and stores nothing.
+
+A caller holding neither `pipeline:update` nor `config:write`, or uploading a `javascript` file without `config:write`, gets HTTP 403 with `errorKind: capability_denied`, `required: config:write` and a `message` explaining what is needed. Replacing a validation schema that a pipeline the caller may not update names gets HTTP 409 with `{"error": "A validation schema named '<filename>' is already in use. Choose another schema name."}` and nothing is stored; the answer names no pipeline and is the same as generating under that name. Choose another file name.
 
 ---
 

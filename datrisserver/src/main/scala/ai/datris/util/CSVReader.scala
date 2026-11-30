@@ -8,7 +8,7 @@ Copyright (C) 2026 Datris (https://datris.ai)
 import ai.datris.model.DatrisException
 import org.apache.commons.csv.{CSVFormat, CSVParser}
 
-import java.io.{InputStream, InputStreamReader, StringWriter, Writer}
+import java.io.{InputStream, InputStreamReader, PushbackInputStream, StringWriter, Writer}
 import scala.collection.JavaConverters._
 
 class CSVReader {
@@ -32,7 +32,9 @@ class CSVReader {
       * of rows written — the header line counts as a row unless
       * `header && removeHeader`. Takes ownership of `inputStream`: closing the
       * parser closes the reader chain (and with it the stream). `out` is not
-      * closed. */
+      * closed. A UTF-8 byte order mark at the start of `inputStream` is not
+      * read: it is neither part of the header's first name nor, in a file
+      * without a header, of the first value. */
     def readToWriter(
         inputStream: InputStream,
         header: Boolean,
@@ -59,9 +61,14 @@ class CSVReader {
             )
         }
 
+        // The byte order mark check reads ahead of the parser; a failure there
+        // still closes the stream, as the parser would have.
+        val in =
+            try CSVReader.withoutByteOrderMark(inputStream)
+            catch { case e: Throwable => inputStream.close(); throw e }
         Loan.withResource(
             new CSVParser(
-                new InputStreamReader(inputStream),
+                new InputStreamReader(in),
                 CSVFormat.RFC4180.builder().setDelimiter(delimiter).setIgnoreEmptyLines(true).setTrim(trimColumns).build()
             )
         ) { parser =>
@@ -134,5 +141,24 @@ class CSVReader {
             rows.tail.mkString("\n")
         else
             rows.mkString("\n")
+    }
+}
+
+object CSVReader {
+
+    /** `in` without a leading UTF-8 byte order mark (EF BB BF); any other
+      * first bytes are read back unchanged. */
+    def withoutByteOrderMark(in: InputStream): InputStream = {
+        val pushback = new PushbackInputStream(in, 3)
+        val head = new Array[Byte](3)
+        var n = 0
+        var eof = false
+        while (n < 3 && !eof) {
+            val r = pushback.read(head, n, 3 - n)
+            if (r < 0) eof = true else n += r
+        }
+        val bom = n == 3 && head(0) == 0xef.toByte && head(1) == 0xbb.toByte && head(2) == 0xbf.toByte
+        if (!bom && n > 0) pushback.unread(head, 0, n)
+        pushback
     }
 }

@@ -5,7 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
-import ai.datris.model.{CsvAttributes, PipelineConfig, PipelineMetadata, DatrisException, SchemaField, StagedFormat, StagedPayload}
+import ai.datris.model.{CsvAttributes, DatrisEnvironment, PipelineConfig, PipelineMetadata, DatrisException, SchemaField, StagedFormat, StagedPayload}
 import ai.datris.model.Data
 import org.slf4j.{Logger, LoggerFactory}
 
@@ -67,15 +67,203 @@ object DataUtil {
         if (src.map(key) == dest.map(key)) None else Some((src, dest))
     }
 
+    /** The status line of a run whose new declared column is matched by name
+      * while the source and destination schemas list the shared columns in a
+      * different order. */
+    private[datris] val ObjectStoreMatchedByNameLine =
+        "Source and destination schemas list columns in a different order; values are matched by name."
+
+    /** A new source column the destination schema already declares, on a
+      * pipeline with an object store
+      * (plans/stories/object-store-column-order-refusal-text.md).
+      *
+      * Where v1.63.0 refused the file (the shared columns in a different
+      * relative order, or the source and merged destination schemas listing
+      * different columns), the file now loads when the object store loader
+      * matches the rows' columns by name for certain: every source column is a
+      * destination column and no name repeats, by the loader's own rule
+      * ([[SparkObjectStoreLoader.namesMatchDestination]]), asked of the source
+      * schema after evolution AND of the run's own header (`header`, the rows'
+      * header: its names fold into the source schema's, but it can still list
+      * one name twice, `id,name,admit_date,NAME`, which the loader reads by
+      * position; v1.63.0 refused such a file by its order check), and the
+      * pipeline has no later stage that can rewrite the rows or replace their
+      * header ([[Transformation.laterStagesChangingRows]]: a REST preprocessor,
+      * a row function, an AI transformation). Otherwise it throws, naming the
+      * cause. Returns None when the file is not on this path (v1.63.0 loaded
+      * it, or no declared column arrives), else Some((orderDiffers,
+      * destOnly, destOrder)): `orderDiffers` when the shared columns are in a
+      * different relative order (the caller reports
+      * [[ObjectStoreMatchedByNameLine]]), `destOnly` the merged destination
+      * columns the source schema does not list, which the by-name read fills
+      * with null, and `destOrder` the merged destination columns. */
+    private def objectStoreDeclaredColumns(
+        config: PipelineConfig,
+        newColumns: List[String],
+        header: List[String]
+    ): Option[(Boolean, List[String], List[String])] = {
+        if (newColumns.isEmpty || config.destination == null || config.destination.schemaProperties == null || config.destination.objectStore == null)
+            return None
+        val existingDest = Option(config.destination.schemaProperties.fields).map(_.asScala.toList).getOrElse(Nil)
+        val declaredNew = newColumns.filter(n => existingDest.exists(d => d.name != null && d.name.trim.equalsIgnoreCase(n.trim)))
+        if (declaredNew.isEmpty) return None
+        val mergedDest = mergeDestFields(existingDest, newColumns.map(col => SchemaField(col, "string")))
+        val sourceOrder = config.source.schemaProperties.fields.asScala.map(_.name).toList ++ newColumns
+        val destOrder = mergedDest.map(_.name)
+        def keys(ns: List[String]): List[String] = ns.map(n => Option(n).map(_.trim.toLowerCase).getOrElse(""))
+        val orderDiffers = objectStoreOrderMismatch(sourceOrder, destOrder).isDefined
+        // What v1.63.0 loaded is unchanged, with no line.
+        if (!orderDiffers && keys(sourceOrder) == keys(destOrder)) return None
+
+        val laterStages = Transformation.laterStagesChangingRows(config)
+        if (
+            SparkObjectStoreLoader.namesMatchDestination(mergedDest, sourceOrder) &&
+            SparkObjectStoreLoader.namesMatchDestination(mergedDest, header) && laterStages.isEmpty
+        ) {
+            val sourceKeys = keys(sourceOrder).toSet
+            return Some((orderDiffers, destOrder.filterNot(n => sourceKeys.contains(keys(List(n)).head)), destOrder))
+        }
+
+        def shown(ns: List[String]): String = ns.map(IngestColumnNames.display).mkString(", ")
+        def quoted(ns: List[String]): String = ns.map(n => "'" + IngestColumnNames.display(n) + "'").mkString(", ")
+        val destKeys = mergedDest.map(f => SparkObjectStoreLoader.columnKey(f.name)).toSet
+        val notInDest = sourceOrder.filterNot(n => destKeys.contains(SparkObjectStoreLoader.columnKey(n)))
+        val repeated = sourceOrder.groupBy(SparkObjectStoreLoader.columnKey).filter(_._2.size > 1)
+        val repeatedInOrder = sourceOrder.map(SparkObjectStoreLoader.columnKey).distinct.filter(repeated.contains).map(repeated)
+        val headerRepeated = header.groupBy(SparkObjectStoreLoader.columnKey).filter(_._2.size > 1)
+        val headerRepeatedInOrder = header.map(SparkObjectStoreLoader.columnKey).distinct.filter(headerRepeated.contains).map(headerRepeated)
+        def article(stage: String): String = (if (stage.startsWith("AI")) "an " else "a ") + stage
+        val stagesText = laterStages.map(article) match {
+            case Nil => ""
+            case one :: Nil => one
+            case many => many.init.mkString(", ") + " and " + many.last
+        }
+        val reasons = List(
+            if (notInDest.isEmpty) None
+            else if (notInDest.size == 1) Some("source column " + quoted(notInDest) + " is not in the destination schema")
+            else Some("source columns " + quoted(notInDest) + " are not in the destination schema"),
+            repeatedInOrder.map(ns => "the source schema lists the name " + quoted(List(ns.head)) + " more than once (" + quoted(ns) + ")") match {
+                case Nil => None
+                case rs => Some(rs.mkString("; "))
+            },
+            headerRepeatedInOrder.map(ns => "the file's header lists the name " + quoted(List(ns.head)) + " more than once (" + shown(header) + ")") match {
+                case Nil => None
+                case rs => Some(rs.mkString("; "))
+            },
+            if (laterStages.isEmpty) None
+            else
+                Some(
+                    "the pipeline has " + stagesText + ", which can rewrite the rows or replace their header after ingest, so values cannot be matched by name and the source schema (" +
+                        shown(sourceOrder) + ") must list the destination schema's columns (" + shown(destOrder) + ") in the same order"
+                )
+        ).flatten
+        val reason =
+            if (reasons.nonEmpty) reasons.mkString("; ")
+            else "the source schema (" + shown(sourceOrder) + ") cannot be matched to the destination schema (" + shown(destOrder) + ")"
+        throw new DatrisException(
+            "Object store pipelines match columns by name only when every source column is a destination column and no name repeats. Here " +
+                reason + ". Make the source and destination schemas list the same columns, or remove the repeated name."
+        )
+    }
+
+    /** The columns the provenance stamp adds to this pipeline's rows after
+      * ingest: the stamper's own selection ([[ProvenanceStamper.stampValues]]
+      * behind [[ProvenanceStamper.enabled]], as `TransformedColumns.reconcile`
+      * asks it); empty with the stamp off. */
+    private def provenanceStampColumns(config: PipelineConfig): List[String] =
+        if (!ProvenanceStamper.enabled(config)) Nil
+        else
+            ProvenanceStamper
+                .stampValues(
+                    ai.datris.model.JobContext(
+                        pipelineToken = "",
+                        metadata = null,
+                        data = null,
+                        config = config,
+                        pipelineProperties = null,
+                        state = null,
+                        thread = null,
+                        statusUtil = null
+                    ),
+                    ""
+                )
+                .map(_._1)
+
+    /** Store what schema evolution changed (`evolved`, the config a run built
+      * from its own copy) into the pipeline config stored NOW, under the
+      * pipeline's lock ([[PipelineConfigIO.updateStored]]), instead of writing
+      * the run's whole copy over it
+      * (plans/stories/run-time-schema-writes-serialised.md, Decision 3):
+      *  - source fields of `evolved` the stored source schema does not list
+      *    (names trimmed, case-insensitive) are appended, with their `protect`;
+      *  - destination fields of `evolved` the stored destination schema does
+      *    not list are appended, and a name the stored destination lists twice
+      *    keeps its first entry (the duplicate repair);
+      *  - when source fields were added, the stored source and destination
+      *    `schemaVersion` become the stored source version + 1.
+      * Everything else stored (a save, another run's column) is kept. The
+      * change is worked out against the stored config, since only the evolved
+      * config reaches the persister: a column a person removed while the run
+      * was in progress is therefore added back by that run. A missing stored
+      * config is not created. */
+    private[datris] def persistEvolved(
+        evolved: PipelineConfig,
+        read: String => PipelineConfig = n => PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, n),
+        write: PipelineConfig => Unit = c => PipelineConfigIO.write(c)
+    ): Unit =
+        PipelineConfigIO.updateStored(evolved.name, read, write)(stored => mergeEvolved(stored, evolved))
+
+    private def fieldsOf(sp: ai.datris.model.SchemaProperties): List[SchemaField] =
+        if (sp == null || sp.fields == null) Nil else sp.fields.asScala.toList.filter(_ != null)
+
+    private def mergeEvolved(stored: PipelineConfig, evolved: PipelineConfig): PipelineConfig = {
+        def key(f: SchemaField): String = Option(f.name).map(_.trim.toLowerCase).getOrElse("")
+        val storedSourceSp = Option(stored.source).map(_.schemaProperties).orNull
+        if (storedSourceSp == null) return stored
+        val storedSource = fieldsOf(storedSourceSp)
+        val haveSource = storedSource.map(key).toSet
+        val addedSource = fieldsOf(Option(evolved.source).map(_.schemaProperties).orNull).filterNot(f => haveSource.contains(key(f)))
+        val newVersion = storedSourceSp.schemaVersion + 1
+
+        val source =
+            if (addedSource.isEmpty) stored.source
+            else
+                stored.source.copy(schemaProperties =
+                    storedSourceSp.copy(fields = new java.util.ArrayList[SchemaField]((storedSource ++ addedSource).asJava), schemaVersion = newVersion)
+                )
+
+        val storedDestSp = Option(stored.destination).map(_.schemaProperties).orNull
+        val destination =
+            if (storedDestSp == null) stored.destination
+            else {
+                // No `fields` reads as an empty list, as evolveSchema does.
+                val existing = Option(storedDestSp.fields).map(_.asScala.toList).getOrElse(Nil)
+                val merged = mergeDestFields(existing, fieldsOf(Option(evolved.destination).map(_.schemaProperties).orNull))
+                if (merged == existing && addedSource.isEmpty) stored.destination
+                else {
+                    val version = if (addedSource.nonEmpty) newVersion else storedDestSp.schemaVersion
+                    stored.destination.copy(schemaProperties =
+                        storedDestSp.copy(fields = new java.util.ArrayList[SchemaField](merged.asJava), schemaVersion = version)
+                    )
+                }
+            }
+
+        if ((source eq stored.source) && (destination eq stored.destination)) stored
+        else stored.copy(source = source, destination = destination)
+    }
+
     /**
      * Schema evolution: detect new/missing columns and update config.
      * Returns (updatedConfig, updatedSchemaColumns, presentColumns, missingColumns).
+     * `persist` stores the change; by default [[persistEvolved]], which merges
+     * it into the config stored now. The returned config is built from
+     * `storedConfig` (the run's copy) either way.
      */
     def evolveSchema(
         sourceColumns: List[String],
         storedConfig: PipelineConfig,
         statusUtil: StatusUtil,
-        persist: PipelineConfig => Unit = PipelineConfigIO.write
+        persist: PipelineConfig => Unit = c => DataUtil.persistEvolved(c)
     ): (PipelineConfig, List[String], List[String], List[String]) = {
         // Repair a destination schema that already lists a column twice (written
         // by an earlier run before the duplicate check existed): first entry wins.
@@ -96,19 +284,67 @@ object DataUtil {
                 throw new DatrisException("Pipeline " + config.name + ": " + p + ". The run is stopped and the pipeline schema is unchanged")
             }
 
+        // Columns of the schema the file lacks. New columns are all in the
+        // file, so these are also the ones missing once the schema has evolved.
+        val missingColumns = schemaColumns.filterNot(col => sourceColumns.exists(_.equalsIgnoreCase(col)))
+        val expectedColumns = schemaColumns ++ newColumns
+
+        // Both missing-column refusals run here, before anything is persisted
+        // or reported, so a refused file leaves the stored schema unchanged.
+        // The database key check runs first: a column that is both a database
+        // key and an object-store partition column is reported as a key field,
+        // as on v1.60.0.
+        val keyFields = Option(config.destination)
+            .flatMap(d => Option(d.database))
+            .flatMap(db => Option(db.keyFields))
+            .map(_.asScala.map(_.toLowerCase).toSet)
+            .getOrElse(Set.empty)
+        val missingKeyFields = missingColumns.filter(col => keyFields.contains(col.toLowerCase))
+        if (missingKeyFields.nonEmpty)
+            throw new DatrisException(
+                "CSV is missing required key field(s): " + missingKeyFields.mkString(", ") +
+                    ". CSV columns: " + sourceColumns.mkString(", ") +
+                    ". Expected columns: " + expectedColumns.mkString(", ")
+            )
+
         // An object store cannot load a file that lacks an Iceberg merge key
         // (a null key never matches, so every row would be inserted again) or a
-        // partition column (the rows would land in the null partition). Refused
-        // here, before anything is persisted or reported. New columns are all
-        // in the file, so the columns missing now are the ones missing below.
-        objectStoreMissingRequired(config, schemaColumns.filterNot(col => sourceColumns.exists(_.equalsIgnoreCase(col)))).foreach {
+        // partition column (the rows would land in the null partition).
+        objectStoreMissingRequired(config, missingColumns).foreach {
             case (kind, cols) =>
                 throw new DatrisException(
                     "CSV is missing required " + kind + ": " + cols.mkString(", ") +
                         ". CSV columns: " + sourceColumns.mkString(", ") +
-                        ". Expected columns: " + (schemaColumns ++ newColumns).mkString(", ")
+                        ". Expected columns: " + expectedColumns.mkString(", ")
                 )
         }
+
+        // A declared column arriving on an object store pipeline is refused
+        // here too, with the other refusals, before anything is reported or
+        // persisted.
+        val lifted = objectStoreDeclaredColumns(config, newColumns, sourceColumns)
+        // A lifted file loads the destination columns the source schema does
+        // not list as null: one that is an Iceberg merge key or a partition
+        // column refuses the file here, as a source column the file lacks does
+        // (same exemptions). v1.63.0 refused every such file by its order check.
+        // A provenance stamp column this run adds (ProvenanceStamper, after
+        // ingest) is not left null, so it is not checked here.
+        lifted.foreach { case (_, destOnly, destOrder) =>
+            val stamped = provenanceStampColumns(config).map(SparkObjectStoreLoader.columnKey).toSet
+            val nullFilled = destOnly.filterNot(n => stamped.contains(SparkObjectStoreLoader.columnKey(n)))
+            objectStoreMissingRequired(config, nullFilled).foreach {
+                case (kind, cols) =>
+                    def shown(ns: List[String]): String = ns.map(IngestColumnNames.display).mkString(", ")
+                    throw new DatrisException(
+                        "CSV is missing required " + kind + ": " + shown(cols) +
+                            ". CSV columns: " + shown(sourceColumns) +
+                            ". Destination columns: " + shown(destOrder) +
+                            (if (cols.size == 1) ". It is listed only in the destination schema, so this file would load it as null"
+                             else ". They are listed only in the destination schema, so this file would load them as null")
+                    )
+            }
+        }
+        val matchedByName = lifted.exists(_._1)
 
         if (newColumns.nonEmpty) {
             logger.info("Schema evolved: added fields [" + newColumns.mkString(", ") + "] to pipeline " + config.name)
@@ -175,35 +411,17 @@ object DataUtil {
                         )
                     }
                 }
-                // Object store loads read the staged file by position against the
-                // destination schema, so a declared column joining the source in a
-                // different relative order would land in the wrong column.
-                val declaredNew = newFields.filter(f => existingDest.exists(d => d.name != null && d.name.trim.equalsIgnoreCase(f.name.trim)))
+                // Checked before anything was reported (objectStoreDeclaredColumns).
+                if (matchedByName) statusUtil.info("processing", ObjectStoreMatchedByNameLine)
                 val mergedDest = mergeDestFields(existingDest, newFields)
-                if (declaredNew.nonEmpty && config.destination.objectStore != null) {
-                    val sourceOrder = updatedSourceSchema.fields.asScala.map(_.name).toList
-                    objectStoreOrderMismatch(sourceOrder, existingDest.map(_.name)).foreach {
-                        case (src, dest) =>
-                            throw new DatrisException(
-                                "Object store pipelines map columns by position: the source schema's column order (" + src.mkString(", ") +
-                                    ") differs from the destination schema (" + dest.mkString(", ") + "). Reorder the source or destination schema"
-                            )
-                    }
-                    val destOrder = mergedDest.map(_.name)
-                    def keys(ns: List[String]): List[String] = ns.map(n => Option(n).map(_.trim.toLowerCase).getOrElse(""))
-                    if (keys(sourceOrder) != keys(destOrder))
-                        throw new DatrisException(
-                            "Object store pipelines map columns by position: the source schema (" + sourceOrder.mkString(", ") +
-                                ") and the destination schema (" + destOrder.mkString(", ") + ") must list the same columns in the same order"
-                        )
-                }
                 val destFields = new java.util.ArrayList[SchemaField](mergedDest.asJava)
                 val updatedDestSchema = config.destination.schemaProperties.copy(fields = destFields, schemaVersion = newVersion)
                 config.destination.copy(schemaProperties = updatedDestSchema)
             } else config.destination
 
             updatedConfig = config.copy(source = updatedSource, destination = updatedDest)
-            // Gson write of the whole config: `protect` and `protection` survive.
+            // The default persist merges the new fields (with `protect`) into
+            // the stored config; the rest of the stored config is kept.
             persist(updatedConfig)
             reportRepair(config, removedDuplicates, statusUtil)
 
@@ -213,30 +431,8 @@ object DataUtil {
             reportRepair(config, removedDuplicates, statusUtil)
         }
 
-        // Detect missing schema columns in the CSV header
-        val missingColumns = schemaColumns.filterNot(col =>
-            sourceColumns.exists(_.equalsIgnoreCase(col))
-        )
-
-        if (missingColumns.nonEmpty) {
-            // Fail if any missing column is a key field
-            val keyFields = Option(config.destination)
-                .flatMap(d => Option(d.database))
-                .flatMap(db => Option(db.keyFields))
-                .map(_.asScala.map(_.toLowerCase).toSet)
-                .getOrElse(Set.empty)
-
-            val missingKeyFields = missingColumns.filter(col => keyFields.contains(col.toLowerCase))
-            if (missingKeyFields.nonEmpty) {
-                throw new DatrisException(
-                    "CSV is missing required key field(s): " + missingKeyFields.mkString(", ") +
-                        ". CSV columns: " + sourceColumns.mkString(", ") +
-                        ". Expected columns: " + schemaColumns.mkString(", ")
-                )
-            }
-
+        if (missingColumns.nonEmpty)
             statusUtil.info("processing", "CSV is missing columns (will be NULL in destination): " + missingColumns.mkString(", "))
-        }
 
         // Only columns that exist in the CSV
         val presentColumns = schemaColumns.filter(col =>
@@ -286,9 +482,11 @@ object DataUtil {
     def validatedCsvHeader(headerLine: String, rawDelimiter: String, pipelineName: String): List[String] = {
         val delimiter = CsvAttributes.resolveDelimiter(rawDelimiter)
         val format = CSVFormat.RFC4180.builder().setDelimiter(delimiter).build()
+        // One leading byte order mark is not part of the first column's name.
+        val line = Option(headerLine).getOrElse("").stripPrefix(ByteOrderMark)
         val records =
             try {
-                val parser = new CSVParser(new StringReader(headerLine), format)
+                val parser = new CSVParser(new StringReader(line), format)
                 try parser.getRecords.asScala.toList
                 finally parser.close()
             } catch {
@@ -313,6 +511,42 @@ object DataUtil {
                     columns.mkString(delimiter) + "]"
             )
         columns
+    }
+
+    /** U+FEFF, the byte order mark some tools (Excel's "CSV UTF-8") write at
+      * the start of a file. */
+    val ByteOrderMark: String = "\uFEFF"
+
+    /** The header columns of a CSV file for `config`: [[validatedCsvHeader]]
+      * (a leading byte order mark stripped), and, when the line did start
+      * with a byte order mark, the first column read as the stored source
+      * column an earlier load named with that mark (`\uFEFFid`, or
+      * `\uFEFF"id"` for a quoted first cell) when the stored source schema
+      * lists that name and not the plain one, so such a pipeline keeps loading
+      * the first column where it did and evolves nothing. Without a byte order
+      * mark the columns are [[validatedCsvHeader]]'s, unchanged. */
+    def csvHeaderColumns(headerLine: String, rawDelimiter: String, config: PipelineConfig): List[String] = {
+        val columns = validatedCsvHeader(headerLine, rawDelimiter, config.name)
+        if (headerLine == null || !headerLine.startsWith(ByteOrderMark)) columns
+        else {
+            val stored = Option(config.source)
+                .flatMap(s => Option(s.schemaProperties))
+                .flatMap(sp => Option(sp.fields))
+                .map(_.asScala.toList.flatMap(f => Option(f).flatMap(f => Option(f.name))))
+                .getOrElse(Nil)
+            val first = columns.head
+            def unmarked(n: String): String = {
+                val rest = n.stripPrefix(ByteOrderMark)
+                if (rest.length >= 2 && rest.startsWith("\"") && rest.endsWith("\"")) rest.substring(1, rest.length - 1).replace("\"\"", "\"")
+                else rest
+            }
+            if (stored.exists(_.equalsIgnoreCase(first))) columns
+            else
+                stored.find(n => n.startsWith(ByteOrderMark) && unmarked(n).equalsIgnoreCase(first)) match {
+                    case Some(n) => n.toLowerCase :: columns.tail
+                    case None => columns
+                }
+        }
     }
 
     def read(bucket: String, key: String, config: PipelineConfig, metadata: PipelineMetadata, statusUtil: StatusUtil): (Data, PipelineConfig) = {
@@ -347,7 +581,7 @@ object DataUtil {
                     val reader = new BufferedReader(new InputStreamReader(open(files.head), StandardCharsets.UTF_8))
                     try {
                         val headerLine = Option(reader.readLine()).getOrElse("")
-                        validatedCsvHeader(headerLine, delimiter, config.name)
+                        csvHeaderColumns(headerLine, delimiter, config)
                     } finally reader.close()
                 } else
                     config.source.schemaProperties.fields.asScala.map(_.name).toList

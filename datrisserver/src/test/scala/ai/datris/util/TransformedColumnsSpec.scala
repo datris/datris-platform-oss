@@ -343,17 +343,180 @@ class TransformedColumnsSpec extends AnyFunSuite with BeforeAndAfterAll {
         val keepFields = keep.config.destination.schemaProperties.fields.asScala.toList
         SparkObjectStoreLoader.refuseNullFilledRequired(keep.config, keepFields, List("city", "temp_c", "score"), 1L) // not refused
 
-        val lost = TransformedColumns.reconcile(ctx(config(os), List("temp_c", "score"), List("1,2"), new LevelStatusUtil), Nil, (_, _) => ())
-        val lostFields = lost.config.destination.schemaProperties.fields.asScala.toList
-        val e = intercept[DatrisException](SparkObjectStoreLoader.refuseNullFilledRequired(lost.config, lostFields, List("temp_c", "score"), 1L))
+        // Rows that drop the merge key: reconcile now refuses before storing
+        // (plans/stories/missing-required-column-refusal-all-or-nothing.md, Decision 4).
+        val lostErr = intercept[DatrisException](
+            TransformedColumns.reconcile(ctx(config(os), List("temp_c", "score"), List("1,2"), new LevelStatusUtil), Nil, (_, _) => fail("nothing is stored"))
+        )
+        assert(
+            lostErr.getMessage.contains(
+                "the transformation's output lacks key field(s) city, which the object store cannot load as null. Change the instruction so the column keeps its name"
+            ),
+            lostErr.getMessage
+        )
+        // The guard on its own, against the schema reconcile would have stored.
+        val lostConfig = TransformedColumns.withDestFields(config(os), List(SchemaField("score", "string")))
+        val lostFields = lostConfig.destination.schemaProperties.fields.asScala.toList
+        val e = intercept[DatrisException](SparkObjectStoreLoader.refuseNullFilledRequired(lostConfig, lostFields, List("temp_c", "score"), 1L))
         assert(e.getMessage.contains("missing required key field(s): city"), e.getMessage)
 
         val parquet = config(ObjectStore(prefixKey = "weather", fileFormat = "parquet", partitionBy = jl("city")))
-        val p = TransformedColumns.reconcile(ctx(parquet, List("temp_c", "score"), List("1,2"), new LevelStatusUtil), Nil, (_, _) => ())
+        val pErr = intercept[DatrisException](
+            TransformedColumns.reconcile(ctx(parquet, List("temp_c", "score"), List("1,2"), new LevelStatusUtil), Nil, (_, _) => fail("nothing is stored"))
+        )
+        assert(
+            pErr.getMessage.contains(
+                "the transformation's output lacks partition column(s) city, which the object store cannot load as null. Change the instruction so the column keeps its name"
+            ),
+            pErr.getMessage
+        )
+        val pConfig = TransformedColumns.withDestFields(parquet, List(SchemaField("score", "string")))
         val pe = intercept[DatrisException](
-            SparkObjectStoreLoader.refuseNullFilledRequired(p.config, p.config.destination.schemaProperties.fields.asScala.toList, List("temp_c", "score"), 1L)
+            SparkObjectStoreLoader.refuseNullFilledRequired(pConfig, pConfig.destination.schemaProperties.fields.asScala.toList, List("temp_c", "score"), 1L)
         )
         assert(pe.getMessage.contains("missing required partition column(s): city"), pe.getMessage)
+    }
+
+    // ---- plans/stories/missing-required-column-refusal-all-or-nothing.md, Decision 4 ----
+    //  reconcile runs the object-store guard (SparkObjectStoreLoader's
+    //  refuseNullFilledRequired, unchanged in what it refuses) against the
+    //  destination schema it is about to store, and throws before `persist`
+    //  (and before a RunColumns is handed to the loaders). Message:
+    //  "the transformation's output lacks <kind> <cols>, which the object
+    //  store cannot load as null. Change the instruction so the column keeps
+    //  its name". Iceberg partition columns are refused by that guard only
+    //  with deleteBeforeWrite (otherwise IcebergWriter checks the table's own
+    //  spec), so the iceberg case below sets it.
+
+    private val keepName = "Change the instruction so the column keeps its name"
+
+    private def withPostgres(c: PipelineConfig): PipelineConfig =
+        c.copy(destination = c.destination.copy(database = Database(usePostgres = true, table = "weather")))
+
+    test("a transformation that renames an Iceberg merge key fails before anything is stored") {
+        val os = ObjectStore(prefixKey = "weather", fileFormat = "iceberg", writeMode = "merge", keyFields = jl("city"))
+        for (cfg <- Seq(config(os), withPostgres(config(os)))) {
+            val label = if (TransformedColumns.hasSqlTable(cfg)) "postgres + iceberg" else "iceberg"
+            val stored = ListBuffer[(String, List[SchemaField])]()
+            // city renamed to town: the rows carry town, temp_c
+            val in = ctx(cfg, List("town", "temp_c"), List("Shanghai,4.7"), new LevelStatusUtil)
+            val e = intercept[DatrisException](TransformedColumns.reconcile(in, List("city", "temp_c"), (n, f) => stored += ((n, f))))
+            assert(
+                e.getMessage.contains("the transformation's output lacks key field(s) city, which the object store cannot load as null. " + keepName),
+                label + ": " + e.getMessage
+            )
+            assert(stored.isEmpty, label + ": nothing is stored: " + stored)
+            assert(destOf(cfg).map(_._1) == List("city", "temp_c"), label + ": the run's config is unchanged")
+        }
+    }
+
+    test("a transformation that renames a partition column fails before anything is stored, for parquet, orc and iceberg") {
+        val stores = Seq(
+            ObjectStore(prefixKey = "weather", fileFormat = "parquet", partitionBy = jl("city")),
+            ObjectStore(prefixKey = "weather", fileFormat = "orc", partitionBy = jl("city")),
+            ObjectStore(prefixKey = "weather", fileFormat = "iceberg", partitionBy = jl("city"), deleteBeforeWrite = true)
+        )
+        for (os <- stores; cfg <- Seq(config(os), withPostgres(config(os)))) {
+            val label = os.fileFormat + (if (TransformedColumns.hasSqlTable(cfg)) " + postgres" else "")
+            val stored = ListBuffer[(String, List[SchemaField])]()
+            val in = ctx(cfg, List("temp_c", "town"), List("4.7,Shanghai"), new LevelStatusUtil)
+            val e = intercept[DatrisException](TransformedColumns.reconcile(in, List("city", "temp_c"), (n, f) => stored += ((n, f))))
+            assert(
+                e.getMessage.contains("the transformation's output lacks partition column(s) city, which the object store cannot load as null. " + keepName),
+                label + ": " + e.getMessage
+            )
+            assert(stored.isEmpty, label + ": " + stored)
+        }
+    }
+
+    test("a transformation that adds a column and keeps every key and partition column stores it as before") {
+        val stores = Seq(
+            ObjectStore(
+                prefixKey = "weather",
+                fileFormat = "iceberg",
+                writeMode = "merge",
+                keyFields = jl("city"),
+                partitionBy = jl("city"),
+                deleteBeforeWrite = true
+            ),
+            ObjectStore(prefixKey = "weather", fileFormat = "iceberg", writeMode = "merge", keyFields = jl("city")),
+            ObjectStore(prefixKey = "weather", fileFormat = "parquet", partitionBy = jl("city")),
+            ObjectStore(prefixKey = "weather", fileFormat = "orc", partitionBy = jl("city"))
+        )
+        stores.foreach { os =>
+            // rows in the destination's own order and reordered by name
+            for (hdr <- Seq(List("city", "temp_c", "score"), List("score", "temp_c", "city"))) {
+                val status = new LevelStatusUtil
+                val stored = ListBuffer[(String, List[SchemaField])]()
+                val out = TransformedColumns.reconcile(ctx(config(os), hdr, List("x,1,2"), status), List("city", "temp_c"), (n, f) => stored += ((n, f)))
+                assert(destOf(out.config) == source.toList :+ ("score" -> "string"), os + " " + hdr)
+                assert(stored.toList.map(s => s._1 -> typesOf(s._2)) == List("weather" -> List("score" -> "string")), os + " " + hdr)
+                assert(status.errors.isEmpty && status.warns.isEmpty, os + " " + hdr + ": " + status.warns + status.errors)
+            }
+        }
+    }
+
+    // Review round 1, finding 1: the provenance stamp runs after reconcile and
+    // appends its columns to the rows and the destination schema, so a stamp
+    // column a key or partition column names is not lost by the transformation.
+    private def stamped(os: ObjectStore): PipelineConfig = {
+        val c = config(os)
+        c.copy(
+            destination = c.destination.copy(schemaProperties = schema((source :+ (ProvenanceStamper.RunId -> "string")): _*)),
+            provenance = ProvenanceConfig(stamp = true)
+        )
+    }
+
+    test("a key or partition column the provenance stamp adds after the transformation is not refused") {
+        val run = ProvenanceStamper.RunId
+        val stores = Seq(
+            ObjectStore(prefixKey = "weather", fileFormat = "parquet", partitionBy = jl(run)),
+            ObjectStore(prefixKey = "weather", fileFormat = "orc", partitionBy = jl(run)),
+            ObjectStore(prefixKey = "weather", fileFormat = "iceberg", partitionBy = jl(run), deleteBeforeWrite = true),
+            ObjectStore(prefixKey = "weather", fileFormat = "iceberg", writeMode = "merge", keyFields = jl(run))
+        )
+        stores.foreach { os =>
+            val cfg = stamped(os)
+            val stored = ListBuffer[(String, List[SchemaField])]()
+            val in = ctx(cfg, List("city", "temp_c", "score"), List("Shanghai,4.7,9"), new LevelStatusUtil)
+            val out =
+                try TransformedColumns.reconcile(in, List("city", "temp_c"), (n, f) => stored += ((n, f)))
+                catch { case e: DatrisException => fail(os + ": the stamp adds " + run + ", nothing is lost: " + e.getMessage) }
+            assert(stored.toList.map(s => s._1 -> s._2.map(_.name)) == List("weather" -> List("score")), os.toString)
+            assert(destOf(out.config).map(_._1) == List("city", "temp_c", run, "score"), os.toString)
+            // and the loader's own check on the stamped context agrees
+            SparkObjectStoreLoader.refuseBeforeLoaders(ProvenanceStamper.stamp(out, strict = false))
+        }
+    }
+
+    test("with provenance stamping on, a renamed partition column is still refused before anything is stored") {
+        val cfg = stamped(ObjectStore(prefixKey = "weather", fileFormat = "parquet", partitionBy = jl("city")))
+        val stored = ListBuffer[(String, List[SchemaField])]()
+        val in = ctx(cfg, List("town", "temp_c"), List("Shanghai,4.7"), new LevelStatusUtil)
+        val e = intercept[DatrisException](TransformedColumns.reconcile(in, List("city", "temp_c"), (n, f) => stored += ((n, f))))
+        assert(e.getMessage.contains("the transformation's output lacks partition column(s) city"), e.getMessage)
+        assert(stored.isEmpty, stored.toString)
+    }
+
+    test("a pipeline without an object store is never refused by this check") {
+        // A Postgres key renamed, and a destination with no database or object store at all.
+        val keyed = {
+            val c = pgConfig()
+            c.copy(destination = c.destination.copy(database = c.destination.database.copy(keyFields = jl("city"))))
+        }
+        for (cfg <- Seq(keyed, pgConfig(), config())) {
+            val stored = ListBuffer[(String, List[SchemaField])]()
+            val out =
+                try TransformedColumns.reconcile(
+                        ctx(cfg, List("town", "temp_c"), List("Shanghai,4.7"), new LevelStatusUtil),
+                        List("city", "temp_c"),
+                        (n, f) => stored += ((n, f))
+                    )
+                catch { case e: DatrisException => fail("no object store, no refusal: " + e.getMessage) }
+            TransformedColumns.storeAfterLoad(out)
+            assert(destOf(out.config).map(_._1) == List("city", "temp_c", "town"))
+            assert(stored.toList.map(s => s._1 -> s._2.map(_.name)) == List("weather" -> List("town")))
+        }
     }
 
     // ---- A source column the destination schema leaves out stays out ----
@@ -545,5 +708,52 @@ class TransformedColumnsSpec extends AnyFunSuite with BeforeAndAfterAll {
         TransformedColumns.storeAfterLoad(out)
         assert(destOf(db("weather")) == destOf(out.config))
         assert(destOf(db("weather")) == source.toList :+ ("score" -> "string"))
+    }
+
+    // ---- plans/stories/run-time-schema-writes-serialised.md ----
+    //  persistStored goes through PipelineConfigIO.updateStored (per-pipeline
+    //  lock, fresh read, write only when different), so two overlapping runs
+    //  that each add a column both land in the stored destination schema.
+
+    test("two reconciles that overlap store both added columns") {
+        val name = "weather-overlap"
+        val db = new java.util.concurrent.ConcurrentHashMap[String, PipelineConfig]()
+        db.put(name, config().copy(name = name))
+        // Each read waits (up to 750 ms) for the other run's read: two runs
+        // that are not serialised both read the same stored config.
+        val bothRead = new java.util.concurrent.CountDownLatch(2)
+        val read: String => PipelineConfig = n => {
+            bothRead.countDown()
+            bothRead.await(750, java.util.concurrent.TimeUnit.MILLISECONDS)
+            db.get(n)
+        }
+        val write: PipelineConfig => Unit = c => db.put(c.name, c)
+        val persist: (String, List[SchemaField]) => Unit = (n, f) => TransformedColumns.persistStored(n, f, read, write)
+
+        val start = new java.util.concurrent.CountDownLatch(1)
+        val errors = new java.util.concurrent.CopyOnWriteArrayList[Throwable]()
+        def run(added: String): Thread = {
+            val t = new Thread(() =>
+                try {
+                    TenantContext.set(env)
+                    start.await()
+                    val hdr = List("city", "temp_c", added)
+                    val in = ctx(config().copy(name = name), hdr, List("Shanghai,4.7,x"), new LevelStatusUtil)
+                    TransformedColumns.storeAfterLoad(TransformedColumns.reconcile(in, List("city", "temp_c"), persist))
+                } catch { case e: Throwable => errors.add(e) }
+                finally TenantContext.clear()
+            )
+            t.start()
+            t
+        }
+        val threads = List(run("temp_f"), run("label"))
+        start.countDown()
+        threads.foreach(_.join(20000))
+        assert(threads.forall(!_.isAlive), "a run did not finish")
+        assert(errors.isEmpty, errors.toString)
+        val stored = destOf(db.get(name))
+        assert(stored.take(2) == source.toList, stored)
+        assert(stored.drop(2).toSet == Set("temp_f" -> "string", "label" -> "string"), "both added columns are stored: " + stored)
+        assert(stored.size == 4, stored)
     }
 }

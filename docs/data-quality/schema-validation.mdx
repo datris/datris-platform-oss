@@ -8,7 +8,7 @@ Schema validation checks incoming JSON or XML files against a formal schema defi
 ## Requirements
 
 - The source file must be JSON or XML format.
-- The validation schema file must be stored in MinIO in the `{environment}-config` bucket under `validation-schema/{filename}`.
+- The validation schema file must be stored in MinIO in the `{environment}-config` bucket under `validation-schema/{filename}`. Store it with **Upload schema file** (or **Generate schema with AI**) in the pipeline wizard or editor, the `upload_config` MCP tool, or [`POST /api/v1/config/upload`](/api-reference/config-api#upload-config-file). Admins and editors may upload (an API key needs `pipeline:update` or `config:write`). Schema file names are shared by all pipelines: replacing a file that a pipeline you may not update already names is refused, so choose another name. If the upload is refused, the page says why and the pipeline keeps the schema it had.
 
 ## Configuration
 

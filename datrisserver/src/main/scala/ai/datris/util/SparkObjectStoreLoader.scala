@@ -95,16 +95,27 @@ object SparkObjectStoreLoader {
         read.select(columns: _*)
     }
 
-    private def columnKey(n: String): String = if (n == null) "" else n.toLowerCase
+    /** The name a loaded column is matched on: lower-cased, not trimmed. */
+    private[util] def columnKey(n: String): String = if (n == null) "" else n.toLowerCase
+
+    /** True when rows in `header` order can be matched to `destFields` by
+      * name: the header is not empty, no name repeats and every name is a
+      * destination column, compared as the loader compares them (lower-cased,
+      * not trimmed). Rows with such a header are read by name, or by position
+      * when the header is already the destination order, so each value lands
+      * in its own column either way. Schema evolution asks the same question
+      * of the source schema before it lets a declared column arrive in
+      * another position (`DataUtil.evolveSchema`). */
+    private[util] def namesMatchDestination(destFields: List[SchemaField], header: List[String]): Boolean = {
+        val dest = destFields.map(f => columnKey(f.name)).toSet
+        val headerKeys = Option(header).getOrElse(Nil).map(columnKey)
+        headerKeys.nonEmpty && headerKeys.distinct.size == headerKeys.size && headerKeys.forall(dest.contains)
+    }
 
     /** True when [[stagedDataFrameFor]] reads the rows by name (header order)
       * rather than by position. */
-    private def mapsByName(destFields: List[SchemaField], header: List[String]): Boolean = {
-        val destKeys = destFields.map(f => columnKey(f.name))
-        val headerKeys = Option(header).getOrElse(Nil).map(columnKey)
-        val dest = destKeys.toSet
-        headerKeys.nonEmpty && headerKeys != destKeys && headerKeys.distinct.size == headerKeys.size && headerKeys.forall(dest.contains)
-    }
+    private def mapsByName(destFields: List[SchemaField], header: List[String]): Boolean =
+        namesMatchDestination(destFields, header) && Option(header).getOrElse(Nil).map(columnKey) != destFields.map(f => columnKey(f.name))
 
     /** The destination columns [[stagedDataFrameFor]] fills with null because
       * the rows (`header`) do not carry them, in destination order. Empty when
@@ -157,9 +168,22 @@ object SparkObjectStoreLoader {
       * when the path exists, so its null-fill check waits for
       * [[refuseIgnoreWrite]] under the lock (a dropped column fails in Spark
       * in every mode, so it is refused here). */
-    private[util] def refuseNullFilledRequired(config: PipelineConfig, destFields: List[SchemaField], header: List[String], rowCount: Long): Unit = {
+    private[datris] def refuseNullFilledRequired(config: PipelineConfig, destFields: List[SchemaField], header: List[String], rowCount: Long): Unit =
+        requiredColumnProblem(config, destFields, header, rowCount).foreach { case (kind, nulls, absent) =>
+            throw requiredColumnRefusal(kind, nulls, absent, Option(header).getOrElse(Nil), destFields.map(_.name))
+        }
+
+    /** What [[refuseNullFilledRequired]] refuses, without throwing: the kind
+      * of column ("key field(s)" or "partition column(s)"), the ones the load
+      * would fill with null and the ones the destination schema lacks. */
+    private[datris] def requiredColumnProblem(
+        config: PipelineConfig,
+        destFields: List[SchemaField],
+        header: List[String],
+        rowCount: Long
+    ): Option[(String, List[String], List[String])] = {
         val os = Option(config.destination).flatMap(d => Option(d.objectStore))
-        if (os.isEmpty) return
+        if (os.isEmpty) return None
         val o = os.get
         val format = Option(o.fileFormat).map(norm).filter(_.nonEmpty).getOrElse("parquet")
         val mode = Option(o.writeMode).map(norm).filter(_.nonEmpty).getOrElse("append")
@@ -168,14 +192,42 @@ object SparkObjectStoreLoader {
         val deferFill = format != "iceberg" && mode == "ignore" && !o.deleteBeforeWrite
         val dest = destFields.map(f => norm(f.name)).toSet
         val filled = (if (rowCount > 0) nullFilledColumns(destFields, header) else Nil).map(norm).toSet
-        val rowColumns = Option(header).getOrElse(Nil)
-        def check(kind: String, cols: List[String], fill: Boolean): Unit = {
+        def check(kind: String, cols: List[String], fill: Boolean): Option[(String, List[String], List[String])] = {
             val absent = cols.filterNot(c => dest.contains(norm(c)))
             val nulls = if (fill) destFields.map(_.name).filter(n => filled.contains(norm(n)) && cols.exists(c => norm(c) == norm(n))) else Nil
-            if (nulls.nonEmpty || absent.nonEmpty) throw requiredColumnRefusal(kind, nulls, absent, rowColumns, destFields.map(_.name))
+            if (nulls.nonEmpty || absent.nonEmpty) Some((kind, nulls, absent)) else None
         }
-        check("key field(s)", keys, fill = true)
-        check("partition column(s)", partitionsHere, fill = !deferFill)
+        check("key field(s)", keys, fill = true).orElse(check("partition column(s)", partitionsHere, fill = !deferFill))
+    }
+
+    /** The row count [[SparkObjectStoreLoader.process]] passes the guard for
+      * `data`: the staged count for staged delimited rows, 0 when nothing is
+      * staged; None for a payload that is not delimited (the loader refuses
+      * it with its own message). */
+    private[datris] def guardRowCount(data: ai.datris.model.Data): Option[Long] = {
+        val staged = data.staged
+        if (staged == null || staged.isEmpty) Some(0L)
+        else staged.format match {
+            case StagedFormat.Delimited(_) => Some(staged.rowCount)
+            case _ => None
+        }
+    }
+
+    /** [[refuseNullFilledRequired]] on exactly what [[SparkObjectStoreLoader.process]]
+      * passes it for `ctx`: the destination schema of `ctx.config`, the rows'
+      * header and the staged row count (0 without staged rows). JobRunner
+      * calls it before any destination loader starts, so a refusal leaves
+      * every destination untouched; the loader's own call stays. Checks
+      * nothing (the loader then fails or loads as before) when the pipeline
+      * has no object store, the job has no data, the destination schema has
+      * no fields or a null entry, or the payload is not delimited (the loader refuses that
+      * payload with its own message). */
+    private[datris] def refuseBeforeLoaders(ctx: JobContext): Unit = {
+        val config = ctx.config
+        if (config == null || config.destination == null || config.destination.objectStore == null || ctx.data == null) return
+        val fields = Option(config.destination.schemaProperties).flatMap(sp => Option(sp.fields)).map(_.asScala.toList)
+        if (fields.isEmpty || fields.get.contains(null)) return
+        guardRowCount(ctx.data).foreach(rowCount => refuseNullFilledRequired(config, fields.get, ctx.data.header, rowCount))
     }
 
     /** Parquet and ORC writeMode ignore without deleteBeforeWrite, under the write

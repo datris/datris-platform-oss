@@ -125,6 +125,45 @@ object JobRunner {
         }
     }
 
+    /** The run-lineage outputs for `loaders`: per destination kind, SUCCESS,
+      * ERROR (with the failure's message, at most 500 characters) or UNKNOWN
+      * for a loader still running. */
+    private[controller] def lineageOutputs(
+        config: ai.datris.model.PipelineConfig,
+        loaders: List[(String, Future[Unit])],
+        recordCount: Int
+    ): java.util.ArrayList[RunLineageOutput] = {
+        val datasets = LineageService.datasets(config).map(d => d.kind -> d).toMap
+        val outputs = new java.util.ArrayList[RunLineageOutput]()
+        loaders.foreach { case (kind, f) =>
+            val ds = datasets.get(kind)
+            val (st, err) = f.value match {
+                case Some(scala.util.Success(_)) => ("SUCCESS", null)
+                case Some(scala.util.Failure(t)) => ("ERROR", Option(t.getMessage).getOrElse(t.getClass.getName).take(500))
+                case None => ("UNKNOWN", null)
+            }
+            val coords =
+                if (ds.isDefined) ds.get.name.stripPrefix(kind + ":")
+                else if (kind == "rest" && config.destination.restEndpoint != null) config.destination.restEndpoint.endpoint
+                else null
+            outputs.add(RunLineageOutput(
+                kind = kind,
+                coords = coords,
+                datasetId = ds.map(_.id).orNull,
+                status = st,
+                recordCount = if (st == "SUCCESS") recordCount else 0,
+                error = err
+            ))
+        }
+        outputs
+    }
+
+    /** The object-store loader's entry for run lineage when JobRunner's
+      * pre-flight refused the rows before any loader started: a failed
+      * future carrying the text a loader failure carries (runLoader). */
+    private[controller] def refusedObjectStore(e: Throwable): (String, Future[Unit]) =
+        "objectstore" -> Future.failed(new RuntimeException("SparkObjectStoreLoader failed: " + e.getClass.getName + ": " + e.getMessage, e))
+
     /** Derive a per-job record count and data type from the staged payload.
      *  Delimited → row count, "record". Unstructured (rawBytes) → 1, "document".
      *  JSON → record count (array elements, or 1 for a single object), "record".
@@ -196,7 +235,7 @@ class JobRunner(jobContext: JobContext) extends Runnable {
 
             // Preprocessor?
             val jobContextPreprocessed = {
-                if (config.preprocessor != null)
+                if (RestEndpointRunner.preprocessorRuns(config))
                     new RestEndpointRunner(jobContext, config.preprocessor).process()
                 else
                     jobContext
@@ -226,6 +265,27 @@ class JobRunner(jobContext: JobContext) extends Runnable {
             // appended once, after transformation, so every destination loader
             // below sees the same data. No-op when provenance.stamp is off.
             val jobContextStamped = ProvenanceStamper.stamp(jobContextTransform)
+
+            // Rows the object store cannot load (a missing Iceberg merge key or
+            // partition column) end the run here, before any destination loader
+            // starts, so no destination of this pipeline is touched. The same
+            // check the object-store loader makes on the same context; its own
+            // call stays as a second line. Reported as that loader's failure,
+            // as when the loader refused: one error event under its name, then
+            // JobRunner's end event (reportFailure).
+            if (config.destination.objectStore != null)
+                try SparkObjectStoreLoader.refuseBeforeLoaders(jobContextStamped)
+                catch {
+                    case e: DatrisException =>
+                        val loaderName = "SparkObjectStoreLoader"
+                        loaderFailure.compareAndSet(null, (loaderName, e))
+                        // Run lineage records the object store as failed, as
+                        // when the loader itself refused.
+                        loaderFutures = List(JobRunner.refusedObjectStore(e))
+                        try statusUtil.errorAs(loaderName, "end", loaderName + " failed: " + JobRunner.loaderErrorMessage(e))
+                        catch { case se: Exception => logger.warn("could not record " + loaderName + " failure event: " + se.getMessage) }
+                        throw e
+                }
 
             // Run all destinations in parallel on the dedicated thread pool
             implicit val ec: ExecutionContext = JobRunner.destinationEC
@@ -407,28 +467,7 @@ class JobRunner(jobContext: JobContext) extends Runnable {
         try {
             val config = jobContext.config
             val md = jobContext.metadata
-            val datasets = LineageService.datasets(config).map(d => d.kind -> d).toMap
-            val outputs = new java.util.ArrayList[RunLineageOutput]()
-            loaders.foreach { case (kind, f) =>
-                val ds = datasets.get(kind)
-                val (st, err) = f.value match {
-                    case Some(scala.util.Success(_)) => ("SUCCESS", null)
-                    case Some(scala.util.Failure(t)) => ("ERROR", Option(t.getMessage).getOrElse(t.getClass.getName).take(500))
-                    case None => ("UNKNOWN", null)
-                }
-                val coords =
-                    if (ds.isDefined) ds.get.name.stripPrefix(kind + ":")
-                    else if (kind == "rest" && config.destination.restEndpoint != null) config.destination.restEndpoint.endpoint
-                    else null
-                outputs.add(RunLineageOutput(
-                    kind = kind,
-                    coords = coords,
-                    datasetId = ds.map(_.id).orNull,
-                    status = st,
-                    recordCount = if (st == "SUCCESS") recordCount else 0,
-                    error = err
-                ))
-            }
+            val outputs = JobRunner.lineageOutputs(config, loaders, recordCount)
             val input =
                 if (md != null && md.tapName != null)
                     RunLineageInput("tap", md.tapName, md.tapRunTime, md.tapScriptSha, md.tapSource, md.dataFileName)

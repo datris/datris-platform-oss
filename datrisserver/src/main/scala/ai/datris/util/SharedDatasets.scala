@@ -217,6 +217,28 @@ object SharedDatasets {
     def refusalMessage(datasetName: String): String =
         "The destination " + datasetName + " is already in use by another pipeline. Choose another destination."
 
+    /** Save warning for a destination the stored config named and the saved
+      * config no longer does (the data there is not dropped, and a delete
+      * removes only what the pipeline writes to now). Never says "error" or
+      * "exception" (the MCP server reads those words in a save body as a
+      * failure); `label` is the caller's own earlier destination. */
+    def leftOnSaveMessage(label: String): String =
+        "This pipeline no longer writes to " + label +
+            ". The data already there is kept and will not be removed when this pipeline is deleted; remove it yourself if it is no longer needed."
+
+    /** True when the object-store location `outer` equals or contains
+      * `inner` (same bucket; containment on a path-segment boundary). An
+      * empty prefix contains only an empty prefix: a delete never removes an
+      * empty prefix, so it does not cover the files under another one. False
+      * for any other family. */
+    def containsLocation(outer: Key, inner: Key): Boolean =
+        outer != null && inner != null && outer.family == "objectstore" && inner.family == "objectstore" &&
+            outer.parts.head == inner.parts.head && {
+                val po = outer.parts(1)
+                val pi = inner.parts(1)
+                po == pi || (po.nonEmpty && pi.startsWith(po + "/"))
+            }
+
     /** Delete warning for a kept shared table or collection; names the other
       * pipelines only when given. */
     def keptOnDeleteMessage(label: String, visibleNames: Option[Seq[String]]): String =

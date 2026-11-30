@@ -140,8 +140,13 @@ class ScratchLoader(jobContext: JobContext, settings: ScratchLoader.Settings) {
         statusUtil.info("begin", "Writing scratch result to: " + uri)
 
         val path = new Path(uri)
-        val fs = path.getFileSystem(ScratchLoader.hadoopConfiguration(settings.rootUri))
-        fs.setWriteChecksum(false)
+        // No .crc beside the scratch file: write through a checksum file
+        // system's raw one. setWriteChecksum(false) would switch checksums
+        // off on the JVM-wide cached instance, for every later file:// write.
+        val fs = path.getFileSystem(ScratchLoader.hadoopConfiguration(settings.rootUri)) match {
+            case c: org.apache.hadoop.fs.ChecksumFileSystem => c.getRawFileSystem
+            case other => other
+        }
 
         // The preview is always a strict prefix of the file: it closes at the
         // first record that would exceed the byte cap and never resumes, so a

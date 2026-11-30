@@ -92,7 +92,7 @@ GET /api/v1/pipeline/status?pipelinename={name}&page={page}
 **Parameters:**
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `pipelinename` | query | Yes* | Pipeline name |
+| `pipelinename` | query | No | Pipeline name. Omit it (or send it blank) for every pipeline's jobs |
 | `page` | query | No | Page number (default: 1) |
 
 **Example:**
@@ -100,7 +100,11 @@ GET /api/v1/pipeline/status?pipelinename={name}&page={page}
 curl "http://localhost:8080/api/v1/pipeline/status?pipelinename=sales_data&page=1"
 ```
 
-**Response:** `200 OK` - an array of job summaries:
+**Matching.** The name must match the pipeline's name exactly, including letter case: `Orders` and `orders` are two different pipelines. Spaces around the parameter are ignored. Only jobs recorded under that exact name are returned; jobs a renamed pipeline ran under an earlier name are not included (query the earlier name to see them). A name that matches no jobs returns `200` with an empty array. A restricted user or a limited API key that sends the name of a pipeline it cannot see gets the same answer as for an unknown name.
+
+Without `pipelinename` (or with a blank one) the response holds the recent jobs of every pipeline the caller can see.
+
+**Response:** `200 OK` - an array of job summaries, 20 per page, newest first. `status` is `success`, `warning`, `processing` or `error`:
 ```json
 [
   {
@@ -113,7 +117,7 @@ curl "http://localhost:8080/api/v1/pipeline/status?pipelinename=sales_data&page=
     "startTime": "2026-03-15T10:00:00Z",
     "endTime": "2026-03-15T10:00:03Z",
     "totalTime": "3s",
-    "status": "end"
+    "status": "success"
   }
 ]
 ```

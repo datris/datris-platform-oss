@@ -9,6 +9,10 @@ export interface QueryResponse {
    *  decimal string (ids exceed 2^53). Null for other formats. */
   snapshotId?: string | null;
   snapshotTimestamp?: string | null;
+  /** Object-store reads only, present only when files at the location that
+   *  are not of the pipeline's format were left out: how many. The rows then
+   *  do not cover every file at the location. */
+  skippedFiles?: number;
 }
 
 /** Response of POST /api/v1/protect/reveal: one slot per input value, in order;

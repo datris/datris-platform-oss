@@ -19,6 +19,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import zipfile
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -43,13 +44,33 @@ def _props(tool):
     return tool.input_schema["properties"]
 
 
+_FIXED_ZIP_TIME = (1980, 1, 1, 0, 0, 0)
+
+
 def _zip_bytes():
+    """The fixture archive. Entries carry a fixed timestamp so two calls give
+    identical bytes (writestr(name, ...) stamps the current local time)."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:
-        z.writestr("manifest.json", json.dumps({"formatVersion": 1, "catalog": "sales", "taps": ["t"], "pipelines": []}))
-        z.writestr("taps/t.json", "{}")
-        z.writestr("taps/t.py", "print(1)\n")
+        for name, data in (
+            ("manifest.json", json.dumps({"formatVersion": 1, "catalog": "sales", "taps": ["t"], "pipelines": []})),
+            ("taps/t.json", "{}"),
+            ("taps/t.py", "print(1)\n"),
+        ):
+            z.writestr(zipfile.ZipInfo(name, date_time=_FIXED_ZIP_TIME), data)
     return buf.getvalue()
+
+
+def test_the_fixture_archive_does_not_depend_on_the_clock(monkeypatch):
+    real = time.localtime
+    monkeypatch.setattr(time, "localtime", lambda secs=None: real(1_700_000_000))
+    first = _zip_bytes()
+    monkeypatch.setattr(time, "localtime", lambda secs=None: real(1_700_000_003))
+    second = _zip_bytes()
+    assert first == second
+    with zipfile.ZipFile(io.BytesIO(first)) as z:
+        assert z.namelist() == ["manifest.json", "taps/t.json", "taps/t.py"]
+        assert z.read("taps/t.py") == b"print(1)\n"
 
 
 class _Resp:
@@ -187,7 +208,8 @@ def test_export_catalog_quotes_the_name(capture):
 
 def test_restore_catalog_posts_multipart_with_mode_new_by_default(capture):
     c = capture(body=json.dumps({"restored": {"taps": ["t"], "pipelines": []}}))
-    archive = base64.b64encode(_zip_bytes()).decode("ascii")
+    zb = _zip_bytes()
+    archive = base64.b64encode(zb).decode("ascii")
     server._dispatch("restore_catalog", {"catalog": "sales_copy", "archive_base64": archive})
     posts = _restore_posts(c.calls)
     assert len(posts) == 1, c.calls
@@ -200,7 +222,7 @@ def test_restore_catalog_posts_multipart_with_mode_new_by_default(capture):
     sent = part[1] if isinstance(part, tuple) else part
     if hasattr(sent, "read"):
         sent = sent.read()
-    assert sent == _zip_bytes(), "archive bytes must reach the server unchanged"
+    assert sent == zb, "archive bytes must reach the server unchanged"
     assert _modes(path, kwargs) == ["new"], kwargs
 
 

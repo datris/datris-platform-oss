@@ -156,9 +156,13 @@ class CatalogAPIController {
                 }
                 val pipelineResult = CatalogOps.execute(members.pipelines.map(_.name)) { n =>
                     trackDenied(denied, n) {
-                        val live = readPipeline(n, name)
-                        CatalogAPIController.assertMemberMove(request, "pipeline", "update", live.catalog, newName, live.createdByKeyLabel)
-                        PipelineConfigIO.writeVersioned(live.copy(catalog = newName), note, actor)
+                        // Read and write under this pipeline's lock (one pipeline at a
+                        // time), so a run's schema change cannot land in between.
+                        PipelineConfigIO.withPipelineLock(n) {
+                            val live = readPipeline(n, name)
+                            CatalogAPIController.assertMemberMove(request, "pipeline", "update", live.catalog, newName, live.createdByKeyLabel)
+                            PipelineConfigIO.writeVersioned(live.copy(catalog = newName), note, actor)
+                        }
                     }
                 }
 
@@ -295,9 +299,13 @@ class CatalogAPIController {
                         }
                         val p = CatalogOps.execute(members.pipelines.map(_.name)) { n =>
                             trackDenied(denied, n) {
-                                val live = readPipeline(n, name)
-                                CatalogAPIController.assertMemberMove(request, "pipeline", "delete", live.catalog, null, live.createdByKeyLabel)
-                                PipelineConfigIO.writeVersioned(live.copy(catalog = null), note, actor)
+                                // Read and write under this pipeline's lock (one pipeline at a
+                                // time), so a run's schema change cannot land in between.
+                                PipelineConfigIO.withPipelineLock(n) {
+                                    val live = readPipeline(n, name)
+                                    CatalogAPIController.assertMemberMove(request, "pipeline", "delete", live.catalog, null, live.createdByKeyLabel)
+                                    PipelineConfigIO.writeVersioned(live.copy(catalog = null), note, actor)
+                                }
                             }
                         }
                         (t, p)

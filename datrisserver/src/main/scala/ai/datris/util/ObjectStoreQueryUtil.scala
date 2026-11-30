@@ -46,14 +46,19 @@ object ObjectStoreQueryUtil {
 
     /** `snapshotId` / `snapshotTimestamp` (ISO-8601 instant) identify the
       *  Iceberg snapshot the rows were read from. Null for parquet and orc, so
-      *  existing consumers keep seeing the four fields they always had. */
+      *  existing consumers keep seeing the four fields they always had.
+      *  `skippedFiles`: null unless a file that is not of the format made the
+      *  read fall back to the files with the format's ending (see
+      *  [[readPath]]); then the number of non-hidden files at the location
+      *  that read left out, so the rows do not cover every file there. */
     case class QueryResult(
         columns: java.util.List[String],
         rows: java.util.List[java.util.Map[String, Any]],
         path: String,
         format: String,
         snapshotId: java.lang.Long = null,
-        snapshotTimestamp: String = null
+        snapshotTimestamp: String = null,
+        skippedFiles: java.lang.Integer = null
     )
 
     private def emptyResult(path: String, format: String): QueryResult =
@@ -111,7 +116,16 @@ object ObjectStoreQueryUtil {
             spark.sparkContext.setJobGroup(jobGroup, "objectstore query: " + pipelineName, interruptOnCancel = true)
             try {
                 val resolved = if (format == "iceberg") IcebergTableResolver.forPipeline(pipelineConfig, path) else None
-                readPath(spark, path, format, cappedLimit, resolved, bucket, readSchemaFor(pipelineConfig), cancelled = cancelled)
+                readPath(
+                    spark,
+                    path,
+                    format,
+                    cappedLimit,
+                    resolved,
+                    bucket,
+                    readSchemaFor(pipelineConfig),
+                    cancelled = cancelled
+                )
             } finally spark.sparkContext.clearJobGroup()
         }(queryEC)
 
@@ -211,12 +225,24 @@ object ObjectStoreQueryUtil {
         ExecutionContext.fromExecutorService(Executors.newFixedThreadPool(FooterReadThreads, tf))
     }
 
-    /** What one read did, for specs: footers opened, Spark reads issued, and
-      * a hook run after the listing (before any footer or data read). */
-    private[util] final class ReadStats(val afterListing: () => Unit = () => (), val beforeFooter: () => Unit = () => ()) {
+    /** What one read did, for specs: footers opened, Spark reads issued,
+      * whether the read was retried with the format's file ending, whether
+      * the wide read was skipped (see [[WideReadMemo]]), narrow reads issued;
+      * and hooks run after the listing (before any footer or data read),
+      * before each footer read, and before the wide read (on its thread,
+      * inside its failure handling: what it throws is a wide-read failure;
+      * not run when the wide read is skipped). */
+    private[util] final class ReadStats(
+        val afterListing: () => Unit = () => (),
+        val beforeFooter: () => Unit = () => (),
+        val beforeWide: () => Unit = () => ()
+    ) {
         @volatile var footersRead: Int = 0
         @volatile var dataReads: Int = 0
         @volatile var path: String = ""
+        @volatile var retried: Boolean = false
+        @volatile var wideSkipped: Boolean = false
+        @volatile var narrowReads: Int = 0
     }
 
     private def find(schema: StructType, name: String): Option[StructField] = schema.fields.find(_.name.equalsIgnoreCase(name))
@@ -230,6 +256,117 @@ object ObjectStoreQueryUtil {
             m.contains("cannot be converted") || m.contains("PARQUET_COLUMN_DATA_TYPE_MISMATCH") ||
             m.contains("Unable to create Parquet converter") || m.contains("CANNOT_MERGE") || m.contains("Failed to merge")
         }
+
+    /** A read failed because a file at the location is not of the format.
+      * Spark 3.5 (local, file://), as observed:
+      *  - Parquet, a stray file sorts first: `load` fails; the chain ends in
+      *    SparkException "[CANNOT_READ_FILE_FOOTER] Could not read footer for
+      *    file: .../README.md. ..." <- RuntimeException ".../README.md is not
+      *    a Parquet file. Expected magic number at tail, but found [...]".
+      *  - Parquet, the stray file sorts last: `load` succeeds and the row read
+      *    fails: "Job aborted due to stage failure: ... .../zzz.txt is not a
+      *    Parquet file. ..." <- RuntimeException "... is not a Parquet file".
+      *  - ORC, first: "[CANNOT_READ_FILE_FOOTER] Could not read footer ..." <-
+      *    org.apache.orc.FileFormatException "Malformed ORC file .../README.md.
+      *    Invalid postscript."
+      *  - ORC, last: the row read fails with "Malformed ORC file .../zzz.txt.
+      *    Invalid postscript."
+      * A file the failure names that has a data-format ending (see
+      * [[hasDataEnding]]) is not retried: a truncated data file, or a file of
+      * the other format, fails as before. */
+    private[util] def notOfFormat(e: Throwable): Boolean =
+        Iterator.iterate(e)(_.getCause).takeWhile(_ != null).take(20).exists { t =>
+            val m = String.valueOf(t.getMessage)
+            m.contains("is not a Parquet file") || m.contains("Malformed ORC file") || m.contains("CANNOT_READ_FILE_FOOTER") ||
+            m.contains("Could not read footer")
+        }
+
+    private def formatName(format: String): String = if (format == "orc") "an ORC" else "a Parquet"
+
+    private val NotOfFormatFileRes = Seq(
+        """(\S+) is not a Parquet file""".r,
+        """Malformed ORC file (\S+?)\.?(?:\s|$)""".r,
+        """Could not read footer for file: (\S+?)\.?(?:\s|$)""".r
+    )
+
+    /** The names (last path segment only, never the full URI) of the files
+      * a [[notOfFormat]] failure names, innermost cause first. */
+    private def notOfFormatFiles(e: Throwable): List[String] =
+        Iterator.iterate(e)(_.getCause).takeWhile(_ != null).take(20).toList.reverse.flatMap { t =>
+            val m = String.valueOf(t.getMessage)
+            NotOfFormatFileRes.flatMap(_.findAllMatchIn(m).map(_.group(1)))
+        }.map(p => p.substring(p.lastIndexOf('/') + 1)).filter(_.nonEmpty).distinct
+
+    private def notOfFormatFile(e: Throwable): Option[String] = notOfFormatFiles(e).headOption
+
+    /** A name ending `.parquet` or `.orc`, in any letter case: data, even when
+      * it cannot be read, so its failure is never retried past. */
+    private[util] def hasDataEnding(name: String): Boolean = {
+        val n = name.toLowerCase(java.util.Locale.ROOT)
+        n.endsWith(".parquet") || n.endsWith(".orc")
+    }
+
+    /** The `pathGlobFilter` of the retry: names ending `.<format>` in any
+      * letter case (`*.[pP][aA][rR][qQ][uU][eE][tT]`), so a data file of the
+      * pipeline's own format is read whatever the case of its ending. */
+    private[util] def formatGlob(format: String): String =
+        "*." + format.map(c => if (c.isLetter) "[" + c.toLower + c.toUpper + "]" else c.toString).mkString
+
+    /** The files the retry leaves out: of the files Spark's own listing of
+      * `path` gives its read (InMemoryFileIndex.allFiles: hidden names
+      * skipped; the root's own files, or the files of the partition
+      * directories; never other subdirectories), those [[formatGlob]] does
+      * not accept, the test Spark's `pathGlobFilter` applies. One listing. */
+    private def leftOutByEnding(spark: SparkSession, path: String, format: String): Int = {
+        val index = new org.apache.spark.sql.execution.datasources.InMemoryFileIndex(spark, Seq(new Path(path)), Map.empty[String, String], None)
+        val keep = new org.apache.hadoop.fs.GlobFilter(formatGlob(format))
+        index.allFiles().count(f => !keep.accept(f.getPath))
+    }
+
+    /** How long a remembered wide-read failure ([[WideReadMemo]]) holds. */
+    private[util] val WideReadMemoTtlMs: Long = 600000L
+
+    /** The memo's clock (milliseconds); specs move it. */
+    @volatile private[util] var wideReadMemoClock: () => Long = () => System.currentTimeMillis()
+
+    /** Locations whose wide read (the sampled file's columns plus the stored
+      * columns it lacks) failed and was followed by the narrow read, keyed by
+      * format, path, the stored schema (and the stamps being stamped), the
+      * number of data files and the newest modification time: a new or
+      * rewritten file, or a changed stored schema, is a new key and the wide
+      * read is tried again. Each entry holds the smallest limit the wide read
+      * failed at; a read at that limit or above goes straight to the narrow
+      * read, a smaller one tries the wide read as before. An entry holds for
+      * [[WideReadMemoTtlMs]] from its last failure. A hit only skips to the
+      * read the query falls back to anyway. At most
+      * [[WideReadMemo.MaxEntries]] entries, least recently used out;
+      * thread-safe. */
+    private object WideReadMemo {
+        val MaxEntries = 1000
+        type Key = (String, String, String, Int, Long)
+        private final case class Failed(limit: Int, atMs: Long)
+        private val entries = new java.util.LinkedHashMap[Key, Failed](64, 0.75f, true) {
+            override def removeEldestEntry(e: java.util.Map.Entry[Key, Failed]): Boolean = size() > MaxEntries
+        }
+        def key(format: String, path: String, readSchema: Option[ReadSchema], files: Seq[org.apache.hadoop.fs.FileStatus]): Key =
+            (
+                format,
+                path,
+                readSchema.map(r => r.stored.json + "|" + r.stamps.mkString(",")).getOrElse(""),
+                files.size,
+                if (files.isEmpty) 0L else files.map(_.getModificationTime).max
+            )
+        private def live(k: Key, now: Long): Option[Failed] = Option(entries.get(k)).filter(f => now - f.atMs < WideReadMemoTtlMs).orElse {
+            entries.remove(k)
+            None
+        }
+        def skip(k: Key, limit: Int): Boolean = entries.synchronized(live(k, wideReadMemoClock()).exists(limit >= _.limit))
+        def remember(k: Key, limit: Int): Unit = entries.synchronized {
+            val now = wideReadMemoClock()
+            entries.put(k, Failed(live(k, now).map(f => math.min(f.limit, limit)).getOrElse(limit), now))
+            ()
+        }
+    }
 
     /** The listing the location's plain read made (one listing, one file's
       * footer: the read the query always did), as its relation. */
@@ -476,11 +613,17 @@ object ObjectStoreQueryUtil {
         maxScan: Int,
         budgetMs: Long,
         stats: ReadStats,
-        cancelled: AtomicBoolean
+        cancelled: AtomicBoolean,
+        onlyFormatFiles: Boolean
     ): QueryResult = {
         val plain =
-            try spark.read.format(format).load(path)
-            catch {
+            try {
+                val reader = spark.read.format(format)
+                (if (onlyFormatFiles) reader.option("pathGlobFilter", formatGlob(format)) else reader).load(path)
+            } catch {
+                // Read again with the format's file ending and nothing left:
+                // the caller answers the first read's error, not "no data".
+                case e: Exception if onlyFormatFiles => throw e
                 case e: org.apache.hadoop.mapred.InvalidInputException =>
                     logger.info(s"ObjectStoreQuery: no data at $path yet (${e.getMessage}) — returning empty result")
                     return emptyResult(path, format)
@@ -599,22 +742,33 @@ object ObjectStoreQueryUtil {
                     )
                 def narrow(): QueryResult = {
                     val keepOrder = order.filter(n => plain.columns.exists(_.equalsIgnoreCase(n)))
+                    stats.narrowReads += 1
                     try collect(project(plain, keepOrder, stored, nameOf), limit, path, format, stats, cancelled)
                     catch { case e2: Exception if typeConflict(e2) => differentTypes(e2) }
                 }
-                try collect(project(wide, order, stored, nameOf), limit, path, format, stats, cancelled)
-                catch {
-                    // Any failure of the wider read (a type ORC or Parquet cannot
-                    // convert, whatever the error looks like): read exactly as the
-                    // query always did, which fails only where that read fails.
-                    case e: Exception if !e.isInstanceOf[QueryCancelled] && !cancelled.get && missing.nonEmpty =>
-                        logger.warn(
-                            "ObjectStoreQuery: " + path + ": reading the stored columns the sampled file lacks failed (" +
-                                String.valueOf(e.getMessage).split("\n").head.take(200) + "); reading the sampled file's columns only"
-                        )
-                        narrow()
-                    case e: Exception if !e.isInstanceOf[QueryCancelled] && typeConflict(e) => differentTypes(e)
-                }
+                val memoKey = WideReadMemo.key(format, path, readSchema, files)
+                if (missing.nonEmpty && WideReadMemo.skip(memoKey, limit)) {
+                    stats.wideSkipped = true
+                    narrow()
+                } else
+                    try {
+                        if (missing.nonEmpty) stats.beforeWide()
+                        collect(project(wide, order, stored, nameOf), limit, path, format, stats, cancelled)
+                    } catch {
+                        // Any failure of the wider read (a type ORC or Parquet cannot
+                        // convert, whatever the error looks like): read exactly as the
+                        // query always did, which fails only where that read fails.
+                        // Remembered (WideReadMemo) unless a file that is not of the
+                        // format caused it: that fails the narrow read too.
+                        case e: Exception if !e.isInstanceOf[QueryCancelled] && !cancelled.get && missing.nonEmpty =>
+                            if (!notOfFormat(e)) WideReadMemo.remember(memoKey, limit)
+                            logger.warn(
+                                "ObjectStoreQuery: " + path + ": reading the stored columns the sampled file lacks failed (" +
+                                    String.valueOf(e.getMessage).split("\n").head.take(200) + "); reading the sampled file's columns only"
+                            )
+                            narrow()
+                        case e: Exception if !e.isInstanceOf[QueryCancelled] && typeConflict(e) => differentTypes(e)
+                    }
         }
     }
 
@@ -635,8 +789,52 @@ object ObjectStoreQueryUtil {
         // Runs on the objectstore-query pool, which never created the session;
         // the Iceberg source resolves its catalog through the thread-active one.
         SparkSession.setActiveSession(spark)
+        def files(onlyFormatFiles: Boolean): QueryResult =
+            readFiles(spark, path, format, limit, readSchema, schemaScanMaxFiles, scanBudgetMs, stats, cancelled, onlyFormatFiles)
         if (format != "iceberg")
-            try readFiles(spark, path, format, limit, readSchema, schemaScanMaxFiles, scanBudgetMs, stats, cancelled)
+            try
+                try files(onlyFormatFiles = false)
+                catch {
+                    // A file at the location that is not of the format (a README,
+                    // a note): read once more with only the files that have the
+                    // format's ending, and say how many files that leaves out. Not
+                    // when a file the failure names has a data-format ending (a
+                    // damaged data file, a file of the other format): that error
+                    // stands. If the second read fails too, or finds no files, the
+                    // answer is this first error.
+                    case e: Exception
+                        if !e.isInstanceOf[QueryCancelled] && !cancelled.get && notOfFormat(e) && !notOfFormatFiles(e).exists(hasDataEnding) =>
+                        stats.retried = true
+                        // The count is never guessed: if the listing fails, 1 (the
+                        // failure proves at least one file is left out), said so.
+                        val (leftOut, exact) =
+                            try ((leftOutByEnding(spark, path, format), true))
+                            catch {
+                                case le: Exception =>
+                                    logger.warn("ObjectStoreQuery: " + path + ": could not count the files without the ." + format + " ending: " +
+                                        String.valueOf(le.getMessage).split("\n").head.take(200))
+                                    (1, false)
+                            }
+                        logger.warn(
+                            "ObjectStoreQuery: " + path + ": " + notOfFormatFile(e).map("the file " + _).getOrElse("a file") +
+                                " is not " + formatName(format) + " file; reading only the files ending ." + format + " (any letter case), leaving out " +
+                                (if (exact) "" else "at least ") + leftOut + (if (leftOut == 1) " file" else " files")
+                        )
+                        val r =
+                            try files(onlyFormatFiles = true)
+                            catch {
+                                case e2: Exception =>
+                                    e.addSuppressed(e2)
+                                    throw e
+                            }
+                        r.copy(skippedFiles = Integer.valueOf(leftOut))
+                    case e: Exception if !e.isInstanceOf[QueryCancelled] && !cancelled.get && notOfFormat(e) =>
+                        logger.warn(
+                            "ObjectStoreQuery: " + path + ": " + notOfFormatFiles(e).filter(hasDataEnding).mkString(", ") + " cannot be read as " +
+                                formatName(format) + " file and has a data-file ending, so it is not skipped"
+                        )
+                        throw e
+                }
             catch {
                 case e: org.apache.hadoop.fs.UnsupportedFileSystemException =>
                     throw new DatrisException("Object store read failed (unsupported scheme on " + path + "): " + e.getMessage)

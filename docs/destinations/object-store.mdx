@@ -58,7 +58,19 @@ Set the format with the `fileFormat` field. `parquet` and `orc` write loose file
 
 Partition output files by one or more columns using the `partitionBy` array. Spark creates a directory structure based on the distinct values of the specified columns.
 
-Rows that lack one of the `partitionBy` columns, because the file, an [AI transformation](/transformation/ai-transformation) or a REST preprocessor left it out, because it exists only in the destination schema, or because a field protection `drop` removes it, fail the run before anything is written to the object store, with a message naming the column. With `writeMode: ignore` and data already at the prefix nothing is written, so such rows are not refused. Rows that lack any other column of the schema load, and that column is null in the new rows.
+Rows that lack one of the `partitionBy` columns, because the file, an [AI transformation](/transformation/ai-transformation) or a REST preprocessor left it out, because it exists only in the destination schema, or because a field protection `drop` removes it, fail the run before anything is written to the object store, with a message naming the column. On Parquet and ORC, except with `writeMode: ignore`, the run fails before any destination of the pipeline is loaded. When the file itself lacks the column, or a transformation renames it, the pipeline schema is not changed by the run either. With `writeMode: ignore` and data already at the prefix nothing is written, so such rows are not refused. Rows that lack any other column of the schema load, and that column is null in the new rows.
+
+### Changing partitionBy
+
+Adding the `partitionBy` field to an existing pipeline that has none, or removing the field from one that names columns, is refused: delete the pipeline's data first, then re-register it. The refusal says which way the change went (`from no partition to partitioned` or `from partitioned to not partitioned`). An empty `partitionBy` list is the same as none, so changing between no `partitionBy` and `[]` is not a change and is accepted.
+
+Every other change to the list is accepted, and the save's `warnings` says what it does. That includes emptying the list (`[]`), filling an empty list, naming other columns, and naming the same columns in another order. Parquet and ORC apply the list on every write, so new files get the new directory layout while the files already written keep theirs. The warning does not name the earlier list, because the saved list is not always the layout of the files already there (an earlier edit may have changed the list without any run writing files under it):
+
+`Files already at <prefix> keep the partitioning they already have; this edit does not repartition them. New files are written with the new partitionBy, and readers may not read both layouts together.`
+
+With `writeMode: ignore` or `errorifexists`, nothing is written while the prefix holds files (`ignore` skips the write, `errorifexists` fails the run), so the warning says so instead: `Files already at <prefix> keep the partitioning they already have; this edit does not repartition them. With this writeMode nothing is written while the prefix holds files, so the new partitionBy applies only once it is empty.`
+
+Engines that read the prefix as one partitioned dataset may fail on, or misread, a prefix holding both layouts. To keep one layout, set `deleteBeforeWrite: true` in the same save (the next run removes what is already there), use `writeMode: overwrite` (each run replaces every file at the prefix), or move the pipeline to a new prefix that is not above the old one (the old location is no longer written); none of these saves gets this warning, and a move to a new prefix gets the [changed destination](/pipeline-configuration#changing-a-destination) line instead. Moving up to a prefix that contains the old one (from `orders/v2` to `orders`) still gets this warning, since the old files are under the new prefix. A change of letter case only is not a change and gets no warning. The warning is given for any stored pipeline, including one that has never run; if nothing has been written to the prefix yet, there are no old files and the first run uses the new list. For Iceberg, see [Iceberg partitioning](/destinations/iceberg#partitioning).
 
 ## Delete Before Write
 
@@ -81,6 +93,15 @@ Column types from the source schema are mapped to Spark types before writing:
 | `boolean`   | `BooleanType` |
 | `date`      | `DateType`    |
 | `timestamp` | `TimestampType` |
+
+## Column types beside a database
+
+A pipeline that writes a database table (PostgreSQL, Snowflake, Databricks or SQL Server) and an object store has one destination schema, and both destinations use it. Applying destination types after load (the Catalog's **text** badge, `get_dest_types` / `apply_dest_types`, or `POST /api/v1/pipeline/dest-types`) is not available for such a pipeline: it would retype the table while the files already written keep every column as text, and an Iceberg table would then refuse every later run. The proposal answers `eligible: false` with reason `shared-with-object-store`, an apply is refused with `400`, and nothing is changed. The Pipelines list shows no **text** badge for such a pipeline and does not offer **Set types…**.
+
+To get typed columns on such a pipeline:
+
+- set the types in the pipeline's destination schema before the first load, or
+- for Parquet and ORC on a pipeline already loaded as text, rebuild both destinations: edit the types in the destination schema, drop the database table yourself, and run the pipeline once with `deleteBeforeWrite: true` on the object store. Datris creates a missing table with the schema's types, and `deleteBeforeWrite` clears the object store location, so the table and the files come back with one type per column. Datris never retypes an existing table's columns on a load (it only adds missing ones), and `truncateBeforeWrite` keeps the table and its column types, so skipping the drop leaves the table as text. Everything loaded before that run is gone from both destinations, and a value that does not fit its new type fails the run. With `manageTableManually: true`, recreate the table with the new types yourself.
 
 ## Configuration Example
 
@@ -115,7 +136,7 @@ Column types from the source schema are mapped to Spark types before writing:
 
 ## Querying from Datris
 
-The Assistant (and any MCP client) can read an object store destination back with the `query_objectstore` tool. It is pipeline-scoped: pass the pipeline name and the server resolves the bucket, prefix, format (Parquet, ORC or Iceberg) and credentials from the pipeline config, the same path the writer uses. `limit` defaults to 100 (a value of 0 or less also falls back to 100) and is capped at 10,000. A pipeline with no successful run yet returns 0 rows, not an error. On-demand typing (`get_dest_types` / `apply_dest_types`) does not apply to object store destinations.
+The Assistant (and any MCP client) can read an object store destination back with the `query_objectstore` tool. It is pipeline-scoped: pass the pipeline name and the server resolves the bucket, prefix, format (Parquet, ORC or Iceberg) and credentials from the pipeline config, the same path the writer uses. `limit` defaults to 100 (a value of 0 or less also falls back to 100) and is capped at 10,000. A pipeline with no successful run yet returns 0 rows, not an error. Keep other files out of a pipeline's prefix: a file that is not of the pipeline's format (a README, a note) makes the read fall back to the files ending in the pipeline's format (any letter case), and the response then carries `skippedFiles`, the number of files left out, files of the other format included. A failure that names a file ending in `.parquet` or `.orc` is never retried past, so a damaged data file, or a prefix holding files of both formats and nothing else, still fails the query; other engines that read the prefix may fail on a stray file too. On-demand typing (`get_dest_types` / `apply_dest_types`) does not apply to object store destinations.
 
 The REST endpoint is `POST /api/v1/query/objectstore` ([Query API](/api-reference/query-api#query-object-store)); a key needs the `query:objectstore` capability (included in the `read-only` and `reporting` templates).
 

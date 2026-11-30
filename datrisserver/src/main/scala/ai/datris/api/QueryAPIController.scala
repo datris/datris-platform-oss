@@ -150,7 +150,7 @@ class QueryAPIController {
                 ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String](QueryAPIController.jsonError(e.getMessage))
             case e: DatrisException =>
                 logger.warn("query/objectstore: " + e.getMessage)
-                ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String]("{\"error\": " + new Gson().toJson(e.getMessage) + "}")
+                ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String](QueryAPIController.jsonError(e.getMessage))
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))
@@ -193,7 +193,7 @@ class QueryAPIController {
                 ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String](QueryAPIController.jsonError(e.getMessage))
             case e: DatrisException =>
                 logger.warn("query/snowflake: " + e.getMessage)
-                ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String]("{\"error\": " + new Gson().toJson(e.getMessage) + "}")
+                ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String](QueryAPIController.jsonError(e.getMessage))
             case e: Exception if QueryAPIController.isSqlFailure(e) =>
                 // Warehouse driver failures (SQLException) carry the whole
                 // server stack in the message: answer with a short message.
@@ -242,7 +242,7 @@ class QueryAPIController {
                 ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String](QueryAPIController.jsonError(e.getMessage))
             case e: DatrisException =>
                 logger.warn("query/sqlserver: " + e.getMessage)
-                ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String]("{\"error\": " + new Gson().toJson(e.getMessage) + "}")
+                ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String](QueryAPIController.jsonError(e.getMessage))
             case e: Exception if QueryAPIController.isSqlFailure(e) =>
                 logger.error("query/sqlserver: " + Throwables.getStackTraceAsString(e))
                 val (status, body) = QueryAPIController.sqlServerQueryError(e)
@@ -289,7 +289,7 @@ class QueryAPIController {
                 ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String](QueryAPIController.jsonError(e.getMessage))
             case e: DatrisException =>
                 logger.warn("query/databricks: " + e.getMessage)
-                ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String]("{\"error\": " + new Gson().toJson(e.getMessage) + "}")
+                ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String](QueryAPIController.jsonError(e.getMessage))
             case e: Exception if QueryAPIController.isSqlFailure(e) =>
                 // Warehouse driver failures (SQLException) carry the whole
                 // server stack in the message: answer with a short message.
@@ -580,6 +580,7 @@ object QueryAPIController {
                 case (Some(m), Some(p)) =>
                     ai.datris.auth.CapabilityRoutes.lookup(m, p) match {
                         case ai.datris.auth.RouteCheck.Require(r, a) => r + ":" + a
+                        case any: ai.datris.auth.RouteCheck.RequireAny => any.primary._1 + ":" + any.primary._2
                         case _ => "query"
                     }
                 case _ => "query"
@@ -640,7 +641,85 @@ object QueryAPIController {
             }
     }
 
-    private[api] def jsonError(message: String): String = "{\"error\": " + new Gson().toJson(message) + "}"
+    /** Longest error message any body built by [[jsonError]] or [[errorBody]] carries. */
+    private[api] val MaxErrorMessageLength: Int = 2000
+
+    /** How far into a message [[errorCut]] looks for a cut point. A cut past
+      * the cap cannot change the capped output, so a bounded head is enough;
+      * the margin covers whitespace that is stripped before a cut. */
+    private val ErrorCutHead: Int = MaxErrorMessageLength + 512
+
+    private val DriverStacktrace = "Driver stacktrace:"
+
+    private def isNameStart(c: Char): Boolean = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '$'
+    private def isNameChar(c: Char): Boolean = isNameStart(c) || (c >= '0' && c <= '9')
+    private def isSegmentChar(c: Char): Boolean = isNameChar(c) || c == '<' || c == '>' || c == '-'
+
+    /** True when `s` from `i` reads `[ \t]*at <name>(?:[./]<segment>)+\(`, a
+      * stack frame (`at org.apache.Foo.bar(`, `at java.base/java.lang.Thread.run(`).
+      * One forward pass that stops at the first character that does not
+      * fit; it never crosses a newline. */
+    private def frameAt(s: String, from: Int): Boolean = {
+        val n = s.length
+        var i = from
+        while (i < n && (s.charAt(i) == ' ' || s.charAt(i) == '\t')) i += 1
+        if (!s.startsWith("at ", i)) return false
+        i += 3
+        if (i >= n || !isNameStart(s.charAt(i))) return false
+        while (i < n && isNameChar(s.charAt(i))) i += 1
+        var segments = 0
+        while (i < n && (s.charAt(i) == '.' || s.charAt(i) == '/') && i + 1 < n && isSegmentChar(s.charAt(i + 1))) {
+            i += 1
+            while (i < n && isSegmentChar(s.charAt(i))) i += 1
+            segments += 1
+        }
+        segments > 0 && i < n && s.charAt(i) == '('
+    }
+
+    /** Where `s` is cut: the first "Driver stacktrace:" or the newline (its
+      * `\r` when there is one) before the first frame-shaped line, or 0 when
+      * the text starts with a frame; -1 when there is none. Only cut points
+      * in the first [[ErrorCutHead]] characters are looked for: each position
+      * there is checked once against the fixed marker and each line start
+      * there gets one [[frameAt]] pass, so the work is linear in the text
+      * looked at, with no regex and no recursion. */
+    private def errorCut(s: String): Int = {
+        val head = math.min(s.length, ErrorCutHead)
+        if (frameAt(s, 0)) return 0
+        var i = 0
+        while (i < head) {
+            val c = s.charAt(i)
+            if (c == 'D' && s.startsWith(DriverStacktrace, i)) return i
+            if (c == '\n' && frameAt(s, i + 1)) return if (i > 0 && s.charAt(i - 1) == '\r') i - 1 else i
+            i += 1
+        }
+        -1
+    }
+
+    /** `message` cut at the first stack frame (a line `at pkg.Class.method(`
+      * after spaces or tabs) or "Driver stacktrace:", with the whitespace
+      * before the cut removed, then capped at [[MaxErrorMessageLength]]
+      * characters ending "...". A line of prose that starts with "at " is not
+      * a frame. A message with no frame and within the cap is returned
+      * unchanged; null stays null; a message that is nothing but a stack
+      * trace becomes `ifEmpty`. Linear in the message (see [[errorCut]]). */
+    private[api] def trimErrorMessage(message: String, ifEmpty: => String): String =
+        if (message == null) null
+        else {
+            val at = errorCut(message)
+            val cut = if (at < 0) message else message.substring(0, at).stripTrailing()
+            if (at >= 0 && cut.trim.isEmpty) ifEmpty
+            else DatabricksErrorText.cap(cut, MaxErrorMessageLength)
+        }
+
+    /** `{"error": "<message>"}` on one line, `message` trimmed by
+      * [[trimErrorMessage]] (a message that is only a stack trace becomes
+      * "Request failed"). */
+    private[api] def jsonError(message: String): String = rawJsonError(trimErrorMessage(message, "Request failed"))
+
+    /** `{"error": "<message>"}` exactly as given: the warehouse helpers,
+      * whose message [[DatabricksErrorText]] has already cut and capped. */
+    private def rawJsonError(message: String): String = "{\"error\": " + new Gson().toJson(message) + "}"
 
     /** Status and `{"error": ...}` body for a SQLException failure of
       *  `POST /query/databricks`: the Databricks error class and first
@@ -648,7 +727,7 @@ object QueryAPIController {
       *  else 502), never the driver's Thrift dump or stack frames. */
     private[api] def databricksQueryError(e: Throwable): (Int, String) = {
         val (status, message) = DatabricksErrorText.translateWarehouseError(e)
-        (status, jsonError(message))
+        (status, rawJsonError(message))
     }
 
     /** True when `e` or anything in its cause chain is a JDBC
@@ -672,7 +751,7 @@ object QueryAPIController {
         // Compilation/access/missing-object errors are the caller's to fix (400);
         // anything else (transport, suspended warehouse) is upstream (502).
         val status = if (SnowflakeQueryErrorRe.findFirstIn(text).isDefined) 400 else 502
-        (status, jsonError(message))
+        (status, rawJsonError(message))
     }
 
     private val SqlServerQueryErrorRe =
@@ -689,19 +768,21 @@ object QueryAPIController {
         val message = if (joined.nonEmpty) DatabricksErrorText.cap(joined)
         else if (e == null) "SQL Server query failed" else e.getClass.getSimpleName
         val status = if (SqlServerQueryErrorRe.findFirstIn(text).isDefined) 400 else 502
-        (status, jsonError(message))
+        (status, rawJsonError(message))
     }
 
-    /** The body every catch-all 500 in this controller and PipelineAPIController
-      *  returns: `{"error": "<message>"}` on one line. The full stack trace is
-      *  logged by the caller; it never goes in the response, which the MCP
-      *  server hands to agents verbatim. Null-safe: an exception with no
-      *  message yields its simple class name so the value is always a JSON
-      *  string. Gson does the escaping (quotes, backslashes, newlines). */
-    private[api] def errorBody(e: Throwable): String = {
-        val message = Option(e.getMessage).getOrElse(e.getClass.getSimpleName)
-        "{\"error\": " + new Gson().toJson(message) + "}"
-    }
+    /** The body every catch-all 500 in this controller and the other
+      *  controllers returns: `{"error": "<message>"}` on one line. The caller
+      *  logs the full stack trace; the response carries the message only, cut
+      *  at the first stack frame or "Driver stacktrace:" (a Spark job
+      *  failure's message holds both) and capped at
+      *  [[MaxErrorMessageLength]] characters ([[trimErrorMessage]]), since the
+      *  MCP server hands it to agents verbatim. Null-safe: an exception with
+      *  no message, or whose message is only a stack trace, yields its simple
+      *  class name so the value is always a JSON string. Gson does the
+      *  escaping (quotes, backslashes, newlines). */
+    private[api] def errorBody(e: Throwable): String =
+        rawJsonError(Option(trimErrorMessage(e.getMessage, e.getClass.getSimpleName)).getOrElse(e.getClass.getSimpleName))
 
     /** The JSON body `POST /api/v1/query/objectstore` returns for a successful
       *  read: pipeline, path, format, columns, results, count, snapshotId,
@@ -721,6 +802,9 @@ object QueryAPIController {
         response.put("count", result.rows.size())
         response.put("snapshotId", Option(result.snapshotId).map(_.toString).orNull)
         response.put("snapshotTimestamp", result.snapshotTimestamp)
+        // Only after a read that left files out (see QueryResult.skippedFiles):
+        // otherwise the body is exactly the eight fields it always had.
+        if (result.skippedFiles != null) response.put("skippedFiles", result.skippedFiles)
         gson.toJson(response)
     }
 }

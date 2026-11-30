@@ -191,6 +191,9 @@ object MCPToolRoutes {
                 // to what it created on an install-wide route. The same
                 // decision CapabilityInterceptor applies (scopeRefusal).
                 key.matchesResourceAction(resource, action) && CapabilityRoutes.scopeRefusal(key, method, path).isEmpty
+            case RouteCheck.RequireAny(alternatives) =>
+                // The gate grants on any alternative; the same scope refusal applies.
+                alternatives.exists { case (r, a) => key.matchesResourceAction(r, a) } && CapabilityRoutes.scopeRefusal(key, method, path).isEmpty
             case RouteCheck.Skip => true
             case RouteCheck.Unmapped =>
                 // A Mapped row pointing at a route CapabilityRoutes doesn't

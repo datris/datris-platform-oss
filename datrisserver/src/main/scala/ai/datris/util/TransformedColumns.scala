@@ -62,19 +62,17 @@ object TransformedColumns {
 
     /** Add `fields` to the stored pipeline's destination schema. The stored
       * config is read fresh: the run's own copy can differ from it (field
-      * protection, provenance). */
+      * protection, provenance). Through [[PipelineConfigIO.updateStored]], so
+      * two overlapping runs that each add a column both keep theirs. */
     private[util] def persistStored(
         pipelineName: String,
         fields: List[SchemaField],
         read: String => PipelineConfig = name => PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, name),
-        write: PipelineConfig => Unit = PipelineConfigIO.write
-    ): Unit = {
-        val stored = read(pipelineName)
-        if (stored != null && destFieldsOf(stored).isDefined) {
-            val updated = withDestFields(stored, fields)
-            if (updated ne stored) write(updated)
+        write: PipelineConfig => Unit = c => PipelineConfigIO.write(c)
+    ): Unit =
+        PipelineConfigIO.updateStored(pipelineName, read, write) { stored =>
+            if (destFieldsOf(stored).isDefined) withDestFields(stored, fields) else stored
         }
-    }
 
     /** The job context after an AI transformation wrote rows in `ctx.data.header`
       * order: unchanged when the transformation created no column (see
@@ -141,6 +139,40 @@ object TransformedColumns {
                         "'. Change the instruction so each new column has its own name"
                 )
             }
+            // The object-store loader's guard, run here against the schema
+            // about to be stored (every created column, since none was refused
+            // above): rows that lost a merge key or partition column (a
+            // transformation that renamed it) fail before anything is stored.
+            // The provenance stamp (ProvenanceStamper.stampDelimited) runs
+            // after this and before the loaders: it appends its columns to the
+            // rows and to the destination schema, so the guard sees them as the
+            // loader will. Whether the stamp then succeeds is not known here; a
+            // run it leaves unstamped is refused by JobRunner's pre-flight.
+            val toStore = withDestFields(config, names.map(n => SchemaField(n, "string")))
+            val stamps =
+                if (ProvenanceStamper.enabled(config) && !header.exists(h => h != null && h.startsWith(ProvenanceStamper.Prefix)))
+                    ProvenanceStamper.stampValues(ctx, "").map(_._1)
+                else Nil
+            val guardConfig =
+                if (stamps.isEmpty || destFieldsOf(toStore).exists(_.contains(null))) toStore
+                else
+                    toStore.copy(destination =
+                        toStore.destination.copy(schemaProperties = ProvenanceStamper.appendSchemaFields(toStore.destination.schemaProperties, stamps))
+                    )
+            val guardHeader = header ++ stamps
+            val destFields = destFieldsOf(guardConfig).getOrElse(Nil)
+            if (!destFields.contains(null))
+                SparkObjectStoreLoader.guardRowCount(data).foreach { rowCount =>
+                    SparkObjectStoreLoader.requiredColumnProblem(guardConfig, destFields, guardHeader, rowCount).foreach {
+                        case (kind, nulls, _) if nulls.nonEmpty =>
+                            throw new DatrisException(
+                                "Pipeline " + config.name + ": the transformation's output lacks " + kind + " " + nulls.mkString(", ") +
+                                    ", which the object store cannot load as null. Change the instruction so the column keeps its name"
+                            )
+                        case (kind, _, absent) =>
+                            throw SparkObjectStoreLoader.requiredColumnRefusal(kind, Nil, absent, guardHeader, destFields.map(_.name))
+                    }
+                }
         }
 
         unholdable.foreach { case (n, _) =>

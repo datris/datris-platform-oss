@@ -109,4 +109,76 @@ class QueryAPIControllerObjectStoreResponseSpec extends AnyFunSuite {
             "expected exactly pipeline, path, format, columns, results, count, snapshotId, snapshotTimestamp; got " + body.keySet()
         )
     }
+
+    // ------------------------------------------------------------------
+    // Story: object-store-query-stray-files-error-text-fallback, lead ruling
+    // B2 (Decision 2 reversed). A read that was retried with the format's
+    // file ending carries `skippedFiles`, the number of non-hidden files the
+    // filter left out; the body then has an additive `skippedFiles` number.
+    // Without a retry the field is absent (not 0, not null), so the body is
+    // byte-identical to v1.63.0's.
+    //
+    //   case class QueryResult(columns, rows, path, format,
+    //       snapshotId: java.lang.Long = null, snapshotTimestamp: String = null,
+    //       skippedFiles: java.lang.Integer = null)        // NEW, reached by reflection here
+
+    /** v1.63.0's objectStoreResponseJson, verbatim. */
+    private def v163Body(pipeline: String, result: QueryResult): String = {
+        val gson = new com.google.gson.GsonBuilder().serializeNulls().create()
+        val response = new java.util.LinkedHashMap[String, Any]()
+        response.put("pipeline", pipeline)
+        response.put("path", result.path)
+        response.put("format", result.format)
+        response.put("columns", result.columns)
+        response.put("results", result.rows)
+        response.put("count", result.rows.size())
+        response.put("snapshotId", Option(result.snapshotId).map(_.toString).orNull)
+        response.put("snapshotTimestamp", result.snapshotTimestamp)
+        gson.toJson(response)
+    }
+
+    private def withSkipped(columns: JList[String], rs: JList[JMap[String, Any]], path: String, format: String, skipped: Int): QueryResult = {
+        val ctor = classOf[QueryResult].getConstructors.find(_.getParameterCount == 7).getOrElse(
+            fail("QueryResult has no skippedFiles field (added by the story)")
+        )
+        ctor.newInstance(columns, rs, path, format, null, null, Integer.valueOf(skipped)).asInstanceOf[QueryResult]
+    }
+
+    test("no retry: the body has no skippedFiles key and is byte-identical to v1.63.0's") {
+        val results = Seq(
+            QueryResult(cols("id", "name"), rows(2), "s3a://bucket/orders", "parquet"),
+            QueryResult(cols("id"), rows(0), "s3a://b/p", "orc"),
+            QueryResult(cols("id", "name"), rows(1), "s3a://bucket/t", "iceberg", java.lang.Long.valueOf(42L), "2026-09-16T00:00:00Z")
+        )
+        for (r <- results) {
+            val json = QueryAPIController.objectStoreResponseJson("orders", r)
+            assert(!parse(json).has("skippedFiles"), json)
+            assert(json == v163Body("orders", r), json)
+        }
+        // A QueryResult built the new way with no retry (skippedFiles null).
+        val ctor = classOf[QueryResult].getConstructors.find(_.getParameterCount == 7).getOrElse(
+            fail("QueryResult has no skippedFiles field (added by the story)")
+        )
+        val none = ctor.newInstance(cols("id"), rows(1), "s3a://b/p", "parquet", null, null, null).asInstanceOf[QueryResult]
+        val noneJson = QueryAPIController.objectStoreResponseJson("orders", none)
+        assert(noneJson == v163Body("orders", none), noneJson)
+    }
+
+    test("a retried read: skippedFiles is a JSON number, and the other eight fields are unchanged") {
+        val r = withSkipped(cols("id", "name"), rows(2), "s3a://bucket/orders", "parquet", 2)
+        val body = parse(QueryAPIController.objectStoreResponseJson("orders", r))
+        assert(body.has("skippedFiles"), body.toString)
+        val n = body.get("skippedFiles")
+        assert(n.isJsonPrimitive && n.getAsJsonPrimitive.isNumber && n.getAsInt == 2, n.toString)
+        body.remove("skippedFiles")
+        assert(body == parse(v163Body("orders", r)), body.toString)
+    }
+
+    test("a caller limited for taps keeps skippedFiles (restrictedObjectStoreResult copies the result)") {
+        val r = withSkipped(cols("id", "_datris_tap_run"), rows(1), "s3a://bucket/orders", "parquet", 3)
+        val m = r.getClass.getMethods.find(_.getName == "skippedFiles").get
+        val copied = r.copy(columns = cols("id"))
+        assert(m.invoke(copied) == Integer.valueOf(3))
+        assert(parse(QueryAPIController.objectStoreResponseJson("orders", copied)).get("skippedFiles").getAsInt == 3)
+    }
 }

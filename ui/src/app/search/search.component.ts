@@ -28,6 +28,8 @@ export class SearchComponent implements OnInit, OnDestroy {
   /** Iceberg snapshot id carried by the last object-store query, if any. */
   snapshotId: string | null = null;
   snapshotTimestamp: string | null = null;
+  /** Files the object-store read left out (response `skippedFiles`); null when none. */
+  skippedFiles: number | null = null;
 
   // AI answer
   aiAnswer = '';
@@ -373,6 +375,12 @@ export class SearchComponent implements OnInit, OnDestroy {
     return defaults[this.queryType] || '';
   }
 
+  /** "N files at this location were not read" (singular for 1). */
+  skippedFilesNotice(): string {
+    const n = this.skippedFiles ?? 0;
+    return n === 1 ? '1 file at this location was not read' : n + ' files at this location were not read';
+  }
+
   onQueryTypeChange(): void {
     this.results = [];
     this.columns = [];
@@ -381,6 +389,7 @@ export class SearchComponent implements OnInit, OnDestroy {
     this.executed = false;
     this.snapshotId = null;
     this.snapshotTimestamp = null;
+    this.skippedFiles = null;
     this.vectorSecretName = this.getDefaultVectorSecret();
     this.mongoFlat = false;
     this.resetReveal();
@@ -521,6 +530,7 @@ export class SearchComponent implements OnInit, OnDestroy {
         this.executed = true;
         this.snapshotId = response.snapshotId ? String(response.snapshotId) : null;
         this.snapshotTimestamp = response.snapshotTimestamp || null;
+        this.skippedFiles = typeof response.skippedFiles === 'number' ? response.skippedFiles : null;
         if (this.queryType === 'mongodb') {
           this.prepareMongoResults();
         } else if (this.results.length > 0) {

@@ -242,6 +242,7 @@
   <div class="results-section" *ngIf="executed && !loading && !error && results.length === 0">
     <div class="results-header">
       <span class="results-count">0 results</span>
+      <span class="results-skipped" *ngIf="skippedFiles !== null" title="Files at this location that are not of the pipeline's format were left out, so these rows do not cover every file there.">&middot; {{ skippedFilesNotice() }}</span>
     </div>
   </div>
 
@@ -250,6 +251,7 @@
     <div class="results-header">
       <span class="results-count">{{ resultCount }} result{{ resultCount !== 1 ? 's' : '' }}</span>
       <span class="results-snapshot" *ngIf="snapshotId" [title]="snapshotTimestamp || ''">&middot; snapshot {{ snapshotId }}</span>
+      <span class="results-skipped" *ngIf="skippedFiles !== null" title="Files at this location that are not of the pipeline's format were left out, so these rows do not cover every file there.">&middot; {{ skippedFilesNotice() }}</span>
       <span class="reveal-controls" *ngIf="showRevealButton() || showRevealPicker()">
         <select class="form-input reveal-pipeline" *ngIf="showRevealPicker()" [value]="revealPick"
                 (change)="onRevealPick($any($event.target).value)" title="Pipeline that encrypted these values">

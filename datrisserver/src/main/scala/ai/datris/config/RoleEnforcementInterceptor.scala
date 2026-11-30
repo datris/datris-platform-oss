@@ -241,6 +241,12 @@ object RoleEnforcementInterceptor {
         ai.datris.auth.CapabilityRoutes.lookup(method, path) match {
             case ai.datris.auth.RouteCheck.Require(resource, action) =>
                 rk.effectiveCapabilities.exists(c => !c.isScopedWildcard && c.matchesResourceAction(resource, action))
+            // The same grant the gate applied: any one alternative, held by a
+            // capability that is not a scoped wildcard.
+            case ai.datris.auth.RouteCheck.RequireAny(alternatives) =>
+                alternatives.exists { case (resource, action) =>
+                    rk.effectiveCapabilities.exists(c => !c.isScopedWildcard && c.matchesResourceAction(resource, action))
+                }
             case _ => false
         }
     }

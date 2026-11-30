@@ -6,6 +6,7 @@ Copyright (C) 2026 Datris (https://datris.ai)
  */
 
 import ai.datris.auth.{CapabilityRoutes, RouteCheck}
+import ai.datris.model.ResolvedKey
 import org.springframework.util.AntPathMatcher
 
 /** Turns a request into the policy action key it is judged by.
@@ -54,10 +55,35 @@ object PolicyRoutes {
             case None =>
                 CapabilityRoutes.lookup(method, path) match {
                     case RouteCheck.Require(resource, action) => Some(resource + ":" + action)
+                    // The primary alternative, when no caller is in hand.
+                    case any: RouteCheck.RequireAny => Some(any.primary._1 + ":" + any.primary._2)
                     case _ => None
                 }
         }
     }
+
+    /** The action key for a request by `caller`: [[actionKey]] for every
+      * route except a [[RouteCheck.RequireAny]] one, which is judged by the
+      * capability that admits the caller: the primary when the caller holds
+      * it (or there is no caller), otherwise the first other alternative it
+      * holds (POST /config/upload by a `pipeline:update`-only key is
+      * `pipeline:update`, as generate-schema is). A caller holding none is
+      * refused by the capability gate before the policy runs; it gets the
+      * primary. Holding is decided as the gate decides it
+      * ([[ResolvedKey.matchesResourceAction]]). */
+    def actionKey(method: String, path: String, caller: Option[ResolvedKey]): Option[String] =
+        if (subActions.exists { case (m, p, _) => m.equalsIgnoreCase(method) && matcher.`match`(p, path) }) actionKey(method, path)
+        else
+            CapabilityRoutes.lookup(method, path) match {
+                case any: RouteCheck.RequireAny =>
+                    val chosen = caller match {
+                        case Some(rk) if !rk.matchesResourceAction(any.primary._1, any.primary._2) =>
+                            any.alternatives.find { case (r, a) => rk.matchesResourceAction(r, a) }.getOrElse(any.primary)
+                        case _ => any.primary
+                    }
+                    Some(chosen._1 + ":" + chosen._2)
+                case _ => actionKey(method, path)
+            }
 
     def resourceType(actionKey: String): String = actionKey.split(":")(0)
 

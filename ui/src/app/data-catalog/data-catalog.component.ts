@@ -206,6 +206,20 @@ export class DataCatalogComponent implements OnInit, OnDestroy {
         delete rest.deleteWarnings;
         history.replaceState(rest, '');
       } catch { /* history not writable: the banner may show again */ }
+    } else if (state && typeof state.savedPipeline === 'string') {
+      // A save from the pipeline editor, with its `warnings` (for example a
+      // destination the pipeline no longer writes to).
+      const warnings = deleteWarnings({ warnings: state.saveWarnings });
+      if (warnings.length > 0) {
+        const name = state.savedPipeline;
+        this.showOpWarnings(`Saving pipeline '${name}'`, warnings.map(message => ({ pipeline: name, message })));
+      }
+      try {
+        const rest: any = { ...state };
+        delete rest.savedPipeline;
+        delete rest.saveWarnings;
+        history.replaceState(rest, '');
+      } catch { /* history not writable: the banner may show again */ }
     }
     this.loadCatalogs();
     this.refreshInterval = setInterval(() => {

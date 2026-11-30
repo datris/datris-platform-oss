@@ -206,7 +206,7 @@ class StreamNotifier(statusUtilOverride: StatusUtil = null) {
                     // (guard-before-evolve, like the 0-byte guard above): a line 1
                     // that is not CSV must never become pipeline columns.
                     val headerLine = new String(headerBytes, StandardCharsets.UTF_8).stripLineEnd
-                    val columns = DataUtil.validatedCsvHeader(headerLine, delimiter, config.name)
+                    val columns = DataUtil.csvHeaderColumns(headerLine, delimiter, config)
                     (columns, new SequenceInputStream(new ByteArrayInputStream(headerBytes), buffered): InputStream)
                 } else
                     (config.source.schemaProperties.fields.asScala.map(_.name).toList, buffered: InputStream)
@@ -340,8 +340,9 @@ class StreamNotifier(statusUtilOverride: StatusUtil = null) {
 
 object StreamNotifier {
 
-    /** Where schema evolution writes: the stored config, or — for a config
-      * override (the scratch lane) — nowhere. */
+    /** Where schema evolution writes: merged into the stored config
+      * (`DataUtil.persistEvolved`, under the pipeline's lock), or — for a
+      * config override (the scratch lane) — nowhere. */
     private[controller] def schemaPersist(persistSchema: Boolean): PipelineConfig => Unit =
-        if (persistSchema) PipelineConfigIO.write else (_: PipelineConfig) => ()
+        if (persistSchema) (c: PipelineConfig) => DataUtil.persistEvolved(c) else (_: PipelineConfig) => ()
 }

@@ -23,7 +23,12 @@
       <div class="form-row" *ngIf="dqSchemaMode === 'upload'">
         <label class="form-label">Validation Schema File</label>
         <input type="file" (change)="onSchemaFileSelected($event)" class="file-input" accept=".json,.xsd,.xml">
-        <div class="form-hint success" *ngIf="dqValidationSchema">Uploaded: {{ dqValidationSchema }}</div>
+        <div class="form-hint" *ngIf="dqUploading">Uploading...</div>
+        <div class="form-hint success" *ngIf="!dqUploading && dqUploadedName && dqUploadedName === dqValidationSchema">Uploaded: {{ dqValidationSchema }}</div>
+        <div class="form-hint" *ngIf="!dqUploading && dqValidationSchema && dqUploadedName !== dqValidationSchema">Current schema file: {{ dqValidationSchema }}</div>
+        <div class="error-box" *ngIf="dqUploadError">
+          <pre>{{ dqUploadError }}</pre>
+        </div>
       </div>
 
       <ng-container *ngIf="dqSchemaMode === 'generate'">

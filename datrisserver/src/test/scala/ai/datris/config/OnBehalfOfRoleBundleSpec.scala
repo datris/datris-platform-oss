@@ -136,15 +136,15 @@ class OnBehalfOfRoleBundleSpec extends AnyFunSuite with BeforeAndAfterEach {
         }
     }
 
-    test("an editor on behalf-of lists 76 tools without the 14") {
+    test("an editor on behalf-of lists 77 tools without the 13") {
         for (carrier <- carriers :+ uiStored) {
             val tools = MCPToolRoutes.allowedTools(obo(carrier, ed))
             assert(tools == RoleToolSets.Editor, carrier.label)
-            assert(tools.size == 76, carrier.label)
+            assert(tools.size == 77, carrier.label)
             assert(tools == MCPToolRoutes.allToolNames.filterNot(RoleToolSets.EditorLoses.contains), carrier.label)
-            assert(RoleToolSets.EditorLoses.size == 14)
-            Seq("delete_pipeline", "delete_catalog", "delete_tap", "kill_job").foreach(t => assert(tools.contains(t), t))
-            Seq("update_secret", "list_incidents", "upload_config", "get_agent_policy").foreach(t => assert(!tools.contains(t), t))
+            assert(RoleToolSets.EditorLoses.size == 13)
+            Seq("delete_pipeline", "delete_catalog", "delete_tap", "kill_job", "upload_config").foreach(t => assert(tools.contains(t), t))
+            Seq("update_secret", "list_incidents", "get_agent_policy").foreach(t => assert(!tools.contains(t), t))
         }
         assert(MCPToolRoutes.allToolNames.size == 90)
     }
@@ -208,20 +208,22 @@ class OnBehalfOfRoleBundleSpec extends AnyFunSuite with BeforeAndAfterEach {
         }
     }
 
-    test("a viewer loses exactly the editor's 14 plus 20 writes, all mutating; the viewer bundle grants no write") {
+    test("a viewer loses exactly the editor's 13 plus 21 writes, all mutating; the viewer bundle grants no write") {
         val lost = RoleToolSets.Editor.filterNot(RoleToolSets.Viewer.contains)
-        assert(lost.size == 20, lost)
+        assert(lost.size == 21, lost)
         assert(lost.forall(RoleToolSets.mutating), lost.filterNot(RoleToolSets.mutating))
         assert(RoleToolSets.Viewer.forall(RoleToolSets.Editor.contains))
-        // by capability: what each of the 20 needs
+        // by capability: what each of the 21 needs (a RequireAny route by its primary alternative)
         val needs = lost.map { t =>
             val MCPToolRoutes.Mapped(m, p) = MCPToolRoutes.tools.toMap.apply(t)
             CapabilityRoutes.lookup(m, p) match {
                 case RouteCheck.Require(r, a) => r + ":" + a
+                case RouteCheck.RequireAny((r, a) +: _) => r + ":" + a
                 case other => fail(s"$t -> $other")
             }
         }
         assert(needs.groupBy(identity).map { case (k, v) => k -> v.size } == Map(
+            "config:write" -> 1,
             "document:upload" -> 1,
             "job:kill" -> 1,
             "pipeline:create" -> 3,
@@ -417,7 +419,12 @@ class OnBehalfOfRoleBundleSpec extends AnyFunSuite with BeforeAndAfterEach {
         assumeEnforce()
         for ((u, visible) <- Seq(ed -> RoleToolSets.Editor, vic -> RoleToolSets.Viewer); tool <- MCPToolRoutes.allToolNames.filterNot(visible.contains)) {
             val MCPToolRoutes.Mapped(m, p) = MCPToolRoutes.tools.toMap.apply(tool)
-            val RouteCheck.Require(res, act) = CapabilityRoutes.lookup(m, p)
+            // A RequireAny route names its primary (first) alternative in the 403.
+            val (res, act) = CapabilityRoutes.lookup(m, p) match {
+                case RouteCheck.Require(r, a) => (r, a)
+                case RouteCheck.RequireAny((r, a) +: _) => (r, a)
+                case other => fail(s"$tool -> $other")
+            }
             val (ok, c, rk) = callTool(tool, u.username)
             assert(!ok, s"${u.username} called $tool")
             assert(c.status.contains(403), s"${u.username} $tool")
@@ -438,7 +445,7 @@ class OnBehalfOfRoleBundleSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     test("keys off + user auth on: chat tools are held to the editor bundle while the editor's own REST session is not (deliberate asymmetry)") {
         assumeEnforce()
-        val heldBack = Seq("list_incidents", "get_incident", "list_pending_approvals", "get_agent_policy", "upload_config", "list_tap_secrets")
+        val heldBack = Seq("list_incidents", "get_incident", "list_pending_approvals", "get_agent_policy", "list_tap_secrets")
         // chat half: the ui carrier (keys off: anonymous) on behalf of the editor
         for (tool <- heldBack) {
             val (ok, c, _) = callTool(tool, "ed")
@@ -455,6 +462,14 @@ class OnBehalfOfRoleBundleSpec extends AnyFunSuite with BeforeAndAfterEach {
             finally UserContext.clear()
             assert(resolved(attrs).contains(anonymous), tool)
         }
+        // upload_config is no longer held back (editor-schema-file-upload.md, lead ruling D):
+        // an editor's chat may call it (pipeline:update); a viewer's still may not,
+        // refused naming the route's primary capability, config:write.
+        val (edOk, edC, _) = callTool("upload_config", "ed")
+        assert(edOk, s"chat upload_config for the editor: ${edC.body}")
+        val (vicOk, vicC, _) = callTool("upload_config", "vic")
+        assert(!vicOk && vicC.status.contains(403), s"chat upload_config for the viewer: ${vicC.body}")
+        assert(vicC.body.contains("\"required\":\"config:write\""), vicC.body)
     }
 
     // ================================================================ Step 3: approval replay

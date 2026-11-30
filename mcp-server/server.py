@@ -2001,7 +2001,7 @@ def _base_tools():
         ),
         Tool(
             name="create_pipeline",
-            description="Create a pipeline. TAP-FED PIPELINES: when a tap will feed the pipeline, create and test the tap first, call propose_pipeline_schema, confirm the column types with the user, and pass the confirmed list as schema_fields — no sample content is needed and the destination gets typed columns on the first run (not mongodb: it stores documents as-is, so pass a few preview rows as JSON via content_text with a .json filename instead). FOUR destination categories: STRUCTURED (postgres, mongodb, snowflake, databricks, sqlserver) — send schema_fields (tap-fed; not mongodb) or a TINY sample (via content_text) and the schema is auto-detected; snowflake additionally REQUIRES credentialsSecret (a Platform secret with account/user/privateKey or password — discover via list_platform_secrets), warehouse, and database; databricks additionally REQUIRES credentialsSecret (a Platform secret with host plus clientId/clientSecret or token) and database (the Unity Catalog name), plus warehouse (the SQL warehouse ID) unless the Databricks secret has a `warehouse` field — in that case omit warehouse and do NOT ask the human for it (list_platform_secrets / get_platform_secret_fields show the field names); sqlserver additionally REQUIRES credentialsSecret (a Platform secret with host plus the fields its authMethod needs) and database, schema defaults to dbo, and it takes a CSV, JSON or XML sample. OBJECTSTORE (objectstore — writes Parquet files, ORC files, or an Iceberg table to MinIO or AWS S3) — same shape as structured (CSV-only, sample required for schema detection), plus objectStore-specific knobs (bucket, prefix, fileFormat, partitionBy, writeMode; keyFields for iceberg+merge; provider+credentialsSecret for S3). VECTOR (pgvector, qdrant, weaviate, milvus, chroma) — no schema; pass ONLY pipeline + destination (and optionally filename for the file-extension hint), no sample at all; a vector destination's collection, class or table must not already be used by another pipeline; the save is refused. LIVE READ (a Live Read pipeline, destination `scratch`) — same sample-required shape as structured, nothing is landed; the run's rows come back on the status rollup (`resultPreview`) and via get_pipeline_result; results expire — use it when the user wants an answer now, a validation result, or a transformed view with no reason to keep the rows (see the KEEP-OR-READ-LIVE RULE). SAMPLE-SIZE RULE: content_text is the fallback for data without a tap (a file in hand, pasted rows); the sample exists ONLY for schema detection and every column lands as string — send the header row plus 3-5 representative rows, NEVER a full dataset. Composing hundreds of rows here wastes minutes of generation time; the real data arrives later via the tap or upload_data. Prefer content_text (plain text) over content (base64) — the server encodes it for you. FIELD PROTECTION: when the user asks to protect sensitive fields, pass `protect` (field name → {method: hmac|mask|redact|drop|encrypt}) so those fields are protected before any AI stage or destination sees them; confirm the fields with the user, never guess. CODEGEN SCRIPTS: an AI rule or AI transformation is turned into a Python script when the pipeline is saved and every run executes that stored script; the result's `codegenScripts` says per kind whether it is ready or pending (pending: the first run generates it) — relay a pending reason to the user. With a code repository configured the script is committed there; an entry's `warning` means the file was edited in the repository and was not overwritten — relay it as written.",
+            description="Create a pipeline. TAP-FED PIPELINES: when a tap will feed the pipeline, create and test the tap first, call propose_pipeline_schema, confirm the column types with the user, and pass the confirmed list as schema_fields — no sample content is needed and the destination gets typed columns on the first run (not mongodb: it stores documents as-is, so pass a few preview rows as JSON via content_text with a .json filename instead). FOUR destination categories: STRUCTURED (postgres, mongodb, snowflake, databricks, sqlserver) — send schema_fields (tap-fed; not mongodb) or a TINY sample (via content_text) and the schema is auto-detected; snowflake additionally REQUIRES credentialsSecret (a Platform secret with account/user/privateKey or password — discover via list_platform_secrets), warehouse, and database; databricks additionally REQUIRES credentialsSecret (a Platform secret with host plus clientId/clientSecret or token) and database (the Unity Catalog name), plus warehouse (the SQL warehouse ID) unless the Databricks secret has a `warehouse` field — in that case omit warehouse and do NOT ask the human for it (list_platform_secrets / get_platform_secret_fields show the field names); sqlserver additionally REQUIRES credentialsSecret (a Platform secret with host plus the fields its authMethod needs) and database, schema defaults to dbo, and it takes a CSV, JSON or XML sample. OBJECTSTORE (objectstore — writes Parquet files, ORC files, or an Iceberg table to MinIO or AWS S3) — same shape as structured (CSV-only, sample required for schema detection), plus objectStore-specific knobs (bucket, prefix, fileFormat, partitionBy, writeMode; keyFields for iceberg+merge; provider+credentialsSecret for S3). VECTOR (pgvector, qdrant, weaviate, milvus, chroma) — no schema; pass ONLY pipeline + destination (and optionally filename for the file-extension hint), no sample at all; a vector destination's collection, class or table must not already be used by another pipeline; the save is refused. LIVE READ (a Live Read pipeline, destination `scratch`) — same sample-required shape as structured, nothing is landed; the run's rows come back on the status rollup (`resultPreview`) and via get_pipeline_result; results expire — use it when the user wants an answer now, a validation result, or a transformed view with no reason to keep the rows (see the KEEP-OR-READ-LIVE RULE). SAMPLE-SIZE RULE: content_text is the fallback for data without a tap (a file in hand, pasted rows); the sample exists ONLY for schema detection and every column lands as string — send the header row plus 3-5 representative rows, NEVER a full dataset. Composing hundreds of rows here wastes minutes of generation time; the real data arrives later via the tap or upload_data. Prefer content_text (plain text) over content (base64) — the server encodes it for you. FIELD PROTECTION: when the user asks to protect sensitive fields, pass `protect` (field name → {method: hmac|mask|redact|drop|encrypt}) so those fields are protected before any AI stage or destination sees them; confirm the fields with the user, never guess. CODEGEN SCRIPTS: an AI rule or AI transformation is turned into a Python script when the pipeline is saved and every run executes that stored script; the result's `codegenScripts` says per kind whether it is ready or pending (pending: the first run generates it) — relay a pending reason to the user. With a code repository configured the script is committed there; an entry's `warning` means the file was edited in the repository and was not overwritten — relay it as written. CHANGING A DESTINATION: calling this for an existing pipeline saves over it; a changed destination leaves the earlier data in place, and the response says so in `warnings`, one line per table, collection, prefix, topic or vector collection left (kept, no longer written, and not removed when the pipeline is deleted) — relay those lines to the user.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -2381,8 +2381,11 @@ def _base_tools():
             name="delete_pipeline",
             description=(
                 "Delete a pipeline. This is DESTRUCTIVE: by default it removes BOTH the "
-                "pipeline configuration AND all data already written to the destination "
-                "(table rows, collection documents, files, vector-store entries). "
+                "pipeline configuration AND the data at the destinations it writes to now "
+                "(tables, collections, object-store files, vector collections). "
+                "It never removes a Kafka topic, an ActiveMQ queue or a REST endpoint, and data at a "
+                "destination the pipeline wrote to before a save changed it is kept; anything else kept "
+                "is named in `warnings`. "
                 "It also wipes document-tap ledgers and staged files for any tap that "
                 "targets this pipeline, so a recreate gets a clean re-ingest. "
                 "Default (no flags): deletes both config and data. "
@@ -2455,7 +2458,8 @@ def _base_tools():
                 "Per-job detail is in `rollup.jobs[]` with `pipelineToken`, `pipeline`, `filename`, `status`, `startedAt`, `lastEventAt`, `elapsed`, and `lastError` (populated on failure with `processName` and `description`). "
                 "`events[]` is the raw begin/info/end audit trail; the rollup is the source of truth for completion. "
                 "A failed run's `description` gives the error and its causes in plain words; the full stack trace is not included here (it is in the server log under the run's token and in the Ops activity view). "
-                "When queried by `pipeline_name`, the response is a paginated array of summary rows; the most recent job is index 0 and its `status` field is `success` | `processing` | `error`. "
+                "When queried by `pipeline_name`, the response is a paginated array (20 per page, newest first) of that pipeline's summary rows only; the most recent job is index 0 and its `status` field is `success` | `warning` | `processing` | `error`. "
+                "The name must match the pipeline's name exactly, including letter case (surrounding spaces are ignored); runs recorded under an earlier name of a renamed pipeline are not included, and a name that matches no runs you can see returns an empty array. "
                 "Do NOT proceed to query/search until the job is in a terminal state."
             ),
             inputSchema={
@@ -2467,7 +2471,7 @@ def _base_tools():
                     },
                     "pipeline_name": {
                         "type": "string",
-                        "description": "Pipeline name to get a paginated summary of recent jobs"
+                        "description": "Exact pipeline name (case-sensitive) to get a paginated summary of that pipeline's recent jobs"
                     },
                     "page": {
                         "type": "integer",
@@ -2522,7 +2526,7 @@ def _base_tools():
         ),
         Tool(
             name="get_dest_types",
-            description="Propose real column types for a pipeline whose destination columns are all stored as text (the default for agent-created pipelines). Stateless: samples up to 1000 rows that already landed in the destination, infers types deterministically, and returns per-column evidence — a few sample values, plus (for columns kept as string by a dirty value) the offending value and the type it blocked. Only for postgres, snowflake, databricks, and sqlserver destinations (on sqlserver, `_json`/`_xml` document columns are never retyped); `eligible: false` with a `reason` of destination-not-supported, already-typed, or no-landed-rows (run the pipeline once first) otherwise. Nothing is stored or changed by this call.",
+            description="Propose real column types for a pipeline whose destination columns are all stored as text (the default for agent-created pipelines). Stateless: samples up to 1000 rows that already landed in the destination, infers types deterministically, and returns per-column evidence — a few sample values, plus (for columns kept as string by a dirty value) the offending value and the type it blocked. Only for postgres, snowflake, databricks, and sqlserver destinations (on sqlserver, `_json`/`_xml` document columns are never retyped). Not available when the pipeline also writes an object store (its files share the destination field types and cannot be retyped in place). Otherwise `eligible: false` with a `reason` of destination-not-supported, shared-with-object-store, already-typed, or no-landed-rows (run the pipeline once first). Nothing is stored or changed by this call.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -2566,7 +2570,7 @@ def _base_tools():
         ),
         Tool(
             name="apply_dest_types",
-            description="Apply destination column types to an all-string pipeline. REQUIRES explicit user approval first. Landed data is migrated before the config changes (postgres retypes in place; sqlserver validates with TRY_CONVERT then retypes in place with ALTER COLUMN in one transaction, leaving `_json`/`_xml` document columns as they are; snowflake/databricks validate then swap the table) — the migration locks or replaces the table, so do NOT apply while a run is in flight. Any landed value that will not cast fails the whole apply with the column named and NOTHING changed — then either re-apply with that field set back to string, or fix the data. `fields` must list EVERY destination column (same names as get_dest_types returned) with its intended type; keep a column as-is by passing type string.",
+            description="Apply destination column types to an all-string pipeline. Not available when the pipeline also writes an object store (refused with the reason; nothing changes). REQUIRES explicit user approval first. Landed data is migrated before the config changes (postgres retypes in place; sqlserver validates with TRY_CONVERT then retypes in place with ALTER COLUMN in one transaction, leaving `_json`/`_xml` document columns as they are; snowflake/databricks validate then swap the table) — the migration locks or replaces the table, so do NOT apply while a run is in flight. Any landed value that will not cast fails the whole apply with the column named and NOTHING changed — then either re-apply with that field set back to string, or fix the data. `fields` must list EVERY destination column (same names as get_dest_types returned) with its intended type; keep a column as-is by passing type string.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -2726,7 +2730,9 @@ def _base_tools():
                 "Returns up to `limit` rows as JSON objects keyed by column name, plus the resolved s3a:// path "
                 "and format for transparency. For an Iceberg table the response also carries snapshotId (a decimal "
                 "string, not a number) and snapshotTimestamp (ISO-8601) of the snapshot read; both are null for "
-                "other formats. Returns 0 rows (not an error) when the pipeline has no successful "
+                "other formats. When the response has skippedFiles (a number), some files at the location "
+                "could not be read as the pipeline's format and were left out, so the rows do not cover every "
+                "file there; say so when reporting the result. Returns 0 rows (not an error) when the pipeline has no successful "
                 "runs yet. This is the right tool when list_pipelines shows objectStore as the destination — "
                 "query_postgres / query_mongodb / search_* will not work against objectStore data."
             ),
@@ -2990,13 +2996,13 @@ def _base_tools():
         # --- Configuration Tools ---
         Tool(
             name="upload_config",
-            description="Upload a configuration file to the Datris platform. Supports 'validation-schema' (JSON Schema files used in pipeline dataQuality schema validation). Send the file content as base64.",
+            description="Upload a validation schema file (JSON Schema or XSD) that a pipeline names in dataQuality.validationSchema. Send the file content as base64. Needs pipeline:update or config:write. Replacing a schema file that is already named by a pipeline you may not update is refused (409, the pipeline is not named): choose another file name. The response's filename is the name to put on the pipeline.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "content": {"type": "string", "description": "Base64-encoded file content"},
-                    "filename": {"type": "string", "description": "Filename (e.g., schema.json, transform.js)"},
-                    "type": {"type": "string", "enum": ["validation-schema"], "description": "Config file type: 'validation-schema' for JSON Schema"},
+                    "filename": {"type": "string", "description": "Filename (letters, digits, . _ -; e.g. schema.json or schema.xsd). A path is reduced to its last segment."},
+                    "type": {"type": "string", "enum": ["validation-schema"], "description": "Config file type: 'validation-schema' for a JSON Schema or XSD file"},
                 },
                 "required": ["content", "filename", "type"]
             }
@@ -3714,7 +3720,9 @@ def _base_tools():
                 "today is refused with the reason and nothing is written; the pipeline keeps its current name, "
                 "catalog and owner. "
                 "Only call this when the operator has explicitly asked to restore/roll back this specific pipeline to "
-                "a specific version. Report the new version and stop."
+                "a specific version. Report the new version and stop. "
+                "A version that names another table, collection, prefix, topic or vector collection than the current "
+                "definition leaves the data at the current one in place: it is kept and not removed when the pipeline is deleted."
             ),
             inputSchema={
                 "type": "object",

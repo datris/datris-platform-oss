@@ -289,6 +289,18 @@ class MongoDBUtil(database: MongoDatabase) extends NoSQLDbUtility with SessionDa
         collection.createIndex(new Document(fieldName, 1), options)
     }
 
+    /** Create a plain (non-unique) compound index on `keys`, in order, each
+      * field ascending (1) or descending (-1). Idempotent: Mongo accepts
+      * re-creation of an identical index. Blocks until the build finishes
+      * (MongoDB 4.2+ builds hold an exclusive lock only at the start and the
+      * end, so reads and writes on the collection go on during the build). */
+    def ensureCompoundIndex(tableName: String, keys: Seq[(String, Int)]): Unit = {
+        val collection = database.getCollection(tableName)
+        val doc = new Document()
+        keys.foreach { case (field, dir) => doc.append(field, dir) }
+        collection.createIndex(doc)
+    }
+
     private def buildKeyFilter(keyName: String, key: String, sortKeyName: String, sortKeyValue: Number): org.bson.conversions.Bson = {
         if (sortKeyName != null) {
             val concreteValue: java.lang.Long = sortKeyValue.longValue()

@@ -514,11 +514,33 @@ class PipelineAPIController {
                 SecretsUtil.getSecretMap(DatrisEnvironment.current.environment + "/" + s)
                     .exists(f => UnityCatalogAPIController.canRead(request, f))
             ).getOrElse(false)
+        // Advisory too: an edited partitionBy on a stored object-store
+        // pipeline does not re-partition what is already there; say what it
+        // will and will not do. None for a save that leaves the list alone.
         val warnings = UnityCatalogSaveHints.forConfig(
             preserved,
             PipelineAPIController.hintHostOf(canReadSecret, UnityCatalogSaveHints.resolveHost)
-        )
+        ) ++ PipelineAPIController.partitionChangeNoteSafely(preserved.name, PipelineAPIController.partitionChangeNote(existing, preserved))
         warnings.foreach(w => logger.warn("POST /pipeline " + preserved.name + ": " + w))
+        // Advisory too: a destination the stored config named and this save
+        // drops is not removed (now or at delete); one line per destination
+        // left, none when another pipeline still writes it. A failed read of
+        // the other configs reached here as Nil: the line is given. A version
+        // or catalog restore discards the body; the log line is its record.
+        // Never fails the save (it is already written). Skipped when the
+        // destination is unchanged: Destination and every block in it are
+        // case classes (java collections compare by content), so equality
+        // holds only when every field is the same.
+        val left =
+            if (existing == null || existing.destination == preserved.destination) Nil
+            else
+                try PipelineAPIController.destinationsLeft(preserved, existing, others, PipelineAPIController.datasetEnv())
+                catch {
+                    case e: Exception =>
+                        logger.warn("POST /pipeline " + preserved.name + ": destination-left check failed: " + e.getMessage)
+                        Nil
+                }
+        left.foreach(l => logger.info("POST /pipeline " + preserved.name + ": " + l))
         // CodeGen scripts: generate (or keep) the AI rule / AI
         // transformation script now. Never fails the save: a script that
         // could not be generated is pending and the first run generates it.
@@ -531,7 +553,7 @@ class PipelineAPIController {
                     logger.warn("POST /pipeline " + preserved.name + ": CodeGen script save hook failed: " + e.getMessage)
                     PipelineScripts.SaveResult(Nil, Nil)
             }
-        val out = PipelineAPIController.saveResponseBody(warnings.toList ++ result.warnings, result.outcomes)
+        val out = PipelineAPIController.saveResponseBody(warnings.toList ++ left ++ result.warnings, result.outcomes)
         Right((saved, out.toString))
     }
 
@@ -905,7 +927,10 @@ class PipelineAPIController {
                 catch { case e: Exception => logger.warn("Rename " + name + " -> " + newName + ": old version cleanup failed: " + e.getMessage) }
                 try warnings ++= PipelineScripts.deleteAll(name, keepHistory = historyWarnings.nonEmpty)
                 catch { case e: Exception => logger.warn("Rename " + name + " -> " + newName + ": old CodeGen script cleanup failed: " + e.getMessage) }
-                NoSQLDbUtil.deleteItemJSON(table, "name", name)
+                // Under the old name's lock (the new name's lock is not held
+                // here): a run's schema change of the old name cannot write the
+                // row back after it is deleted.
+                PipelineConfigIO.withPipelineLock(name)(NoSQLDbUtil.deleteItemJSON(table, "name", name))
 
                 logger.info("Pipeline renamed " + name + " -> " + newName + " (version " + renamed.version + ") by " + actor)
                 val out = PipelineAPIController.renameResponseBody(request, renamed, name, moved, visibleFailed, warnings.result())
@@ -1091,7 +1116,9 @@ class PipelineAPIController {
             // A failure here is a 500; after the data was removed it says so.
             PipelineAPIController.deleteConfigRow(
                 dataRemoved = dataRemoved,
-                () => NoSQLDbUtil.deleteItemJSON(DatrisEnvironment.current.pipelineTableName, "name", pipeline)
+                // Under the pipeline's lock: a run's schema change cannot write
+                // the row back after it is deleted.
+                () => PipelineConfigIO.withPipelineLock(pipeline)(NoSQLDbUtil.deleteItemJSON(DatrisEnvironment.current.pipelineTableName, "name", pipeline))
             )
             // Hard-delete all definition-version snapshots for this pipeline
             // (snapshots pin no scripts; the stored CodeGen scripts are removed below).
@@ -1796,6 +1823,56 @@ object PipelineAPIController {
             Some("The pgvector table was not dropped because this pipeline has no table name; drop it in PostgreSQL if it is no longer needed.")
         else None
 
+    /** POST /pipeline: one [[SharedDatasets.leftOnSaveMessage]] line per
+      * destination the stored config names that the candidate no longer
+      * does and that no other pipeline still writes. Pure.
+      *
+      * Same destination: a table, collection, topic or queue is the same when
+      * [[SharedDatasets.overlaps]] says so; an object-store location is kept
+      * when the candidate's (or another pipeline's) location equals or
+      * contains the stored one ([[SharedDatasets.containsLocation]]: a
+      * delete of the containing prefix removes the old files too), so moving
+      * down into a sub-prefix or sideways gives a line and moving up does
+      * not. Vector containers (pgvector included, listed once) compare as
+      * [[VectorContainers.keysOf]]. `others` entries that are null or carry
+      * this pipeline's name are skipped; `Nil` (the other configs could not
+      * be read) hides nothing. A create (`stored` null) and a REST endpoint
+      * or scratch destination (no identity key) give no line. Order: the
+      * structured destinations (database, object store, kafka, activemq),
+      * then the vector containers. */
+    def destinationsLeft(
+        candidate: PipelineConfig,
+        stored: PipelineConfig,
+        others: Seq[PipelineConfig],
+        env: SharedDatasets.Env
+    ): Seq[String] = {
+        if (stored == null || stored.destination == null) return Nil
+        val self = Set(Option(stored.name), Option(candidate).flatMap(c => Option(c.name))).flatten
+        val rest = Option(others).getOrElse(Nil).filter(o => o != null && !self.contains(o.name))
+        def covers(by: SharedDatasets.Key, k: SharedDatasets.Key): Boolean =
+            if (k.family == "objectstore") SharedDatasets.containsLocation(by, k)
+            else SharedDatasets.overlaps(by, k)
+        val candidateKeys = SharedDatasets.keysOf(candidate, env)
+        val otherKeys = rest.flatMap(o => SharedDatasets.keysOf(o, env, withScratch = true))
+        val structured = SharedDatasets
+            .keysOf(stored, env)
+            .filter(_.kind != "pgvector")
+            .filterNot(k => candidateKeys.exists(covers(_, k)) || otherKeys.exists(covers(_, k)))
+            .map(SharedDatasets.label)
+        val candidateVectors = VectorContainers.keysOf(candidate).toSet
+        // A pgvector table is also a Postgres table: a Postgres destination
+        // (the candidate's or another pipeline's) on the same table still
+        // writes it.
+        val storedPgvector = SharedDatasets.keysOf(stored, env).filter(_.kind == "pgvector")
+        def pgTableStillWritten(k: VectorContainers.Key): Boolean =
+            k.store == "pgvector" && storedPgvector.exists(sk => (candidateKeys ++ otherKeys).exists(SharedDatasets.overlaps(_, sk)))
+        val vectors = VectorContainers
+            .keysOf(stored)
+            .filterNot(k => candidateVectors.contains(k) || VectorContainers.namers(k, rest).nonEmpty || pgTableStillWritten(k))
+            .map(k => VectorContainers.label(VectorContainers.displayKey(k, stored)))
+        (structured ++ vectors).distinct.map(SharedDatasets.leftOnSaveMessage)
+    }
+
     /** POST /pipeline: the other configs for the authority and vector
       * container checks. A failed read is `Nil` (fail-open, as before)
       * unless the candidate adds a vector container its stored config does
@@ -2050,9 +2127,14 @@ object PipelineAPIController {
       * database. Never throws: an unreadable environment or pgvector secret
       * leaves that value unknown (an unknown pgvector database matches any
       * Postgres database, the safe direction). */
+    /** This environment's default bucket (`<environment>-data`); "" when the
+      * environment cannot be read. Never throws. */
+    def defaultBucketName(): String =
+        scala.util.Try(DatrisEnvironment.current).toOption.flatMap(Option(_)).flatMap(e => scala.util.Try(e.environment + "-data").toOption).getOrElse("")
+
     def datasetEnv(): SharedDatasets.Env = {
         val env = scala.util.Try(DatrisEnvironment.current).toOption.flatMap(Option(_))
-        val defaultBucket = env.flatMap(e => scala.util.Try(e.environment + "-data").toOption).getOrElse("")
+        val defaultBucket = defaultBucketName()
         val multiTenant = env.exists(e => scala.util.Try(e.multiTenant).getOrElse(false))
         val tenantDatabase = if (multiTenant) env.flatMap(e => Option(e.environment)) else None
         val pgvectorDatabase =
@@ -2940,6 +3022,106 @@ object PipelineAPIController {
         ResponseEntity
             .status(HttpStatus.NOT_FOUND)
             .body[String](QueryAPIController.errorBody(new DatrisException("Pipeline: " + name + " is not configured in the NoSQL database")))
+
+    /** `note` (the [[partitionChangeNote]] of a save that is already
+      * written), or None with a warn log line when working it out fails: the
+      * advisory never fails the save. */
+    private[api] def partitionChangeNoteSafely(pipelineName: String, note: => Option[String]): Option[String] =
+        try note
+        catch {
+            case e: Exception =>
+                LoggerFactory.getLogger(classOf[PipelineAPIController]).warn(
+                    "POST /pipeline " + pipelineName + ": partitionBy change check failed: " + e.getMessage
+                )
+                None
+        }
+
+    /** Save warning for an edit of `partitionBy` on a stored object-store
+      * pipeline (advisory: the save goes ahead). An empty list is no
+      * partitioning, the same as none; a list to or from [] gets a line
+      * (adding or removing the field itself is refused by the validator,
+      * which runs first). An existing Iceberg table keeps the spec it already
+      * has, so a reorder is no change there; Parquet and ORC apply
+      * the list on every write, so a reorder changes the directory nesting.
+      * Case is ignored. `<prefix>` is the stored prefixKey, where the
+      * existing data is. A null fileFormat is parquet.
+      *
+      * None also when nothing at the stored location is kept: a flip to or
+      * from Iceberg (refused unless deleteBeforeWrite clears the prefix), a
+      * candidate whose location does not equal or contain the stored one
+      * (a move down, sideways or to another bucket: the save's
+      * destination-left line says the old location is kept; a move up still
+      * gets this line, the old files being under the new prefix; the
+      * locations resolve the default bucket as [[destinationsLeft]] does,
+      * `defaultBucket` None = this environment's), a candidate with deleteBeforeWrite (the
+      * loader deletes the whole prefix, an Iceberg table's metadata included,
+      * before every write, and an Iceberg table is created again from the
+      * config's list), and a non-Iceberg candidate with writeMode overwrite:
+      * SaveMode.Overwrite replaces every file at the prefix (an Iceberg
+      * overwrite keeps the table and its spec).
+      *
+      * The deleteBeforeWrite exception: an Iceberg table committed through
+      * Unity Catalog (catalogMode rest) refuses deleteBeforeWrite at run time
+      * (IcebergRestSession.guardFailure, which holds after the block is
+      * switched off or removed, and `open`), so the table is not rebuilt and
+      * the line says so without offering deleteBeforeWrite. Decided from a
+      * rest block on the candidate or the stored config; register mode and a
+      * disabled block delete and recreate the table (no line); managed with
+      * deleteBeforeWrite is refused by the validator.
+      *
+      * Parquet and ORC writeMode ignore and errorifexists write nothing while
+      * the prefix holds files (ignore skips the write, errorifexists fails
+      * the run), so their line says the new layout appears only once the
+      * prefix is empty.
+      *
+      * The text never says "error" or "exception" (the MCP server reads
+      * those words in a save body as a failure). */
+    def partitionChangeNote(stored: PipelineConfig, candidate: PipelineConfig, defaultBucket: Option[String] = None): Option[String] = {
+        def objectStoreOf(c: PipelineConfig) = Option(c).flatMap(c => Option(c.destination)).flatMap(d => Option(d.objectStore))
+        def isIceberg(o: ai.datris.model.ObjectStore) = o.fileFormat != null && o.fileFormat.trim.toLowerCase == "iceberg"
+        def names(o: ai.datris.model.ObjectStore): Seq[String] = Option(o.partitionBy).map(_.asScala.toList).getOrElse(Nil).filter(_ != null)
+        def location(o: ai.datris.model.ObjectStore) =
+            (Option(o.destinationBucketOverride).map(_.trim).getOrElse(""), ObjectStoreSpark.normalizePrefix(o.prefixKey))
+        lazy val locEnv = SharedDatasets.Env(defaultBucket.getOrElse(defaultBucketName()), None, None)
+        def locationKey(o: ai.datris.model.ObjectStore) =
+            SharedDatasets.keysOf(PipelineConfig(name = "", destination = ai.datris.model.Destination(objectStore = o)), locEnv).headOption.orNull
+        def moved(before: ai.datris.model.ObjectStore, after: ai.datris.model.ObjectStore) =
+            !SharedDatasets.containsLocation(locationKey(after), locationKey(before))
+        def mode(o: ai.datris.model.ObjectStore) = Option(o.writeMode).map(_.trim.toLowerCase).filter(_.nonEmpty).getOrElse("append")
+        def throughCatalog(uc: ai.datris.model.UnityCatalogSync) = uc != null && uc.enabled && uc.registerOn && uc.throughCatalog
+        (objectStoreOf(stored), objectStoreOf(candidate)) match {
+            case (Some(before), Some(after)) =>
+                val was = names(before)
+                val now = names(after)
+                val iceberg = isIceberg(before)
+                val catalogKeepsTable = iceberg && (throughCatalog(candidate.unityCatalog) || throughCatalog(stored.unityCatalog))
+                val rebuilt = (after.deleteBeforeWrite && !catalogKeepsTable) || (!iceberg && mode(after) == "overwrite")
+                val unchanged =
+                    if (iceberg) was.map(_.toLowerCase).toSet == now.map(_.toLowerCase).toSet
+                    else was.map(_.toLowerCase) == now.map(_.toLowerCase)
+                if (unchanged || iceberg != isIceberg(after) || moved(before, after) || rebuilt) None
+                else {
+                    // No partition list is named: the stored config's previous list
+                    // need not be what the table or the files really have (an
+                    // earlier edit changed only the config), so the line says
+                    // only what is true whatever they have.
+                    val prefix = location(before)._2
+                    val rebuild =
+                        if (after.deleteBeforeWrite)
+                            "deleteBeforeWrite does not rebuild a table held by Unity Catalog, so the new partitionBy takes effect only if the table is dropped there and re-registered."
+                        else "the new partitionBy takes effect only if the table is rebuilt (deleteBeforeWrite, or delete the data and re-register)."
+                    val existing = "Files already at " + prefix + " keep the partitioning they already have; this edit does not repartition them. "
+                    if (iceberg)
+                        Some("The Iceberg table at " + prefix + " keeps the partitioning it already has; this edit does not repartition it, and " + rebuild)
+                    else if (mode(after) == "ignore" || mode(after) == "errorifexists")
+                        Some(
+                            existing + "With this writeMode nothing is written while the prefix holds files, so the new partitionBy applies only once it is empty."
+                        )
+                    else Some(existing + "New files are written with the new partitionBy, and readers may not read both layouts together.")
+                }
+            case _ => None
+        }
+    }
 
     /** POST /api/v1/pipeline body: `warnings` (the given ones plus one per
       * pending CodeGen script, naming its reason) and `codegenScripts`

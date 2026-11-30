@@ -29,6 +29,14 @@ export class PipelineDqTxEditorComponent implements OnChanges {
   dqSampleData = '';
   dqGenerating = false;
   dqGenerateError = '';
+  // Schema file upload: the name the server stored in this session (the
+  // "Uploaded:" hint shows only for it), the server's refusal, and whether
+  // a request is in flight.
+  dqUploadedName = '';
+  dqUploadError = '';
+  dqUploading = false;
+  /** Counts upload requests; only the latest one's answer is applied. */
+  private uploadSeq = 0;
   dqUseAiRule = false;
   dqAiInstruction = '';
   dqAiOnFailureIsError = false;
@@ -55,6 +63,10 @@ export class PipelineDqTxEditorComponent implements OnChanges {
     this.dqSchemaName = this.schemaNameDefault || '';
     this.dqSampleData = '';
     this.dqGenerateError = '';
+    this.dqUploadedName = '';
+    this.dqUploadError = '';
+    this.dqUploading = false;
+    this.uploadSeq++;
     this.dqUseAiRule = false;
     this.dqAiInstruction = '';
     this.dqAiOnFailureIsError = false;
@@ -107,13 +119,33 @@ export class PipelineDqTxEditorComponent implements OnChanges {
     const input = event.target as HTMLInputElement;
     if (!input.files || input.files.length === 0) return;
     const file = input.files[0];
-    this.dqValidationSchema = file.name;
+    // The pipeline keeps the schema name it had until the server has stored
+    // the file; a refused file is never named on the pipeline.
+    // A later choice supersedes this one: an answer to an earlier request is
+    // ignored, so it can neither undo nor overwrite the later result.
+    const previous = this.dqValidationSchema;
+    const seq = ++this.uploadSeq;
+    this.dqUploading = true;
+    this.dqUploadedName = '';
+    this.dqUploadError = '';
     this.pipelineService.uploadConfigFile(file, 'validation-schema').subscribe({
       next: (resp: any) => {
-        this.dqValidationSchema = resp.filename || file.name;
+        if (seq !== this.uploadSeq) return;
+        this.dqUploading = false;
+        this.dqUploadError = '';
+        this.dqValidationSchema = resp?.filename || file.name;
+        this.dqUploadedName = this.dqValidationSchema;
         this.emit();
       },
-      error: () => { this.emit(); }
+      error: (err: any) => {
+        if (seq !== this.uploadSeq) return;
+        this.dqUploading = false;
+        this.dqValidationSchema = previous;
+        this.dqUploadedName = '';
+        this.dqUploadError = 'Failed to upload validation schema: ' + httpErrorExplanation(err, 'the server did not store the file');
+        input.value = '';
+        this.emit();
+      }
     });
   }
 

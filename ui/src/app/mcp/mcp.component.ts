@@ -475,11 +475,11 @@ export class McpComponent implements OnInit {
     },
     {
       name: 'get_job_status',
-      description: 'Get job status. Pass pipeline_token for a {rollup, events} response — poll rollup.allDone, then read rollup.status (success / warning / error). Pass pipeline_name for a paginated summary across recent jobs.',
+      description: 'Get job status. Pass pipeline_token for a {rollup, events} response — poll rollup.allDone, then read rollup.status (success / warning / error). Pass pipeline_name for a paginated summary of that pipeline\'s recent jobs (exact name, case-sensitive; newest first).',
       category: 'Pipeline Management',
       parameters: [
         { name: 'pipeline_token', type: 'string', description: 'Pipeline token from upload_data — returns rollup + events for a single job', required: false, inputType: 'text' },
-        { name: 'pipeline_name', type: 'string', description: 'Pipeline name — returns a paginated summary array of recent jobs', required: false, inputType: 'text' },
+        { name: 'pipeline_name', type: 'string', description: 'Exact pipeline name (case-sensitive) — returns a paginated summary array of that pipeline\'s recent jobs', required: false, inputType: 'text' },
         { name: 'page', type: 'integer', description: 'Page number (default: 1)', required: false, inputType: 'number' }
       ],
       playgroundEnabled: true
@@ -495,7 +495,7 @@ export class McpComponent implements OnInit {
     },
     {
       name: 'get_dest_types',
-      description: 'Propose real destination column types for a pipeline whose columns landed as text. Types are inferred from the data already loaded, with sample values per column and the offending value named when a column must stay text. Postgres, Snowflake, and Databricks destinations only.',
+      description: 'Propose real destination column types for a pipeline whose columns landed as text. Types are inferred from the data already loaded, with sample values per column and the offending value named when a column must stay text. Postgres, Snowflake, Databricks, and SQL Server destinations only (SQL Server `_json` / `_xml` document columns are never retyped). Not available when the pipeline also writes an object store: its files share the destination field types and cannot be retyped in place.',
       category: 'Pipeline Management',
       parameters: [
         { name: 'pipeline', type: 'string', description: 'Pipeline name', required: true, inputType: 'text' }
@@ -515,7 +515,7 @@ export class McpComponent implements OnInit {
     },
     {
       name: 'apply_dest_types',
-      description: 'Apply destination column types to an all-string pipeline. REQUIRES explicit user approval first. Landed data is migrated before the config changes; any value that will not cast fails the whole apply with the column named and nothing changed. `fields` must list EVERY destination column with its intended type.',
+      description: 'Apply destination column types to an all-string pipeline (Postgres, Snowflake, Databricks, or SQL Server). Not available when the pipeline also writes an object store (refused with the reason; nothing changes). REQUIRES explicit user approval first. Landed data is migrated before the config changes; any value that will not cast fails the whole apply with the column named and nothing changed. `fields` must list EVERY destination column with its intended type.',
       category: 'Pipeline Management',
       parameters: [
         { name: 'pipeline', type: 'string', description: 'Pipeline name', required: true, inputType: 'text' },
@@ -702,7 +702,7 @@ export class McpComponent implements OnInit {
     },
     {
       name: 'query_objectstore',
-      description: 'Read rows from a pipeline\'s objectStore destination (Parquet files, ORC files, or an Iceberg table in MinIO or AWS S3). Pass the pipeline name; the server resolves the bucket, prefix, format, and credentials from the pipeline config. Returns up to `limit` rows as JSON, plus snapshotId (a decimal string) and snapshotTimestamp for Iceberg tables. Use when list_pipelines shows objectStore as the destination — query_postgres / query_mongodb / search_* will not work against objectStore data.',
+      description: 'Read rows from a pipeline\'s objectStore destination (Parquet files, ORC files, or an Iceberg table in MinIO or AWS S3). Pass the pipeline name; the server resolves the bucket, prefix, format, and credentials from the pipeline config. Returns up to `limit` rows as JSON, plus snapshotId (a decimal string) and snapshotTimestamp for Iceberg tables. When the response has skippedFiles (a number), files at the location that are not of the pipeline\'s format were left out, so the rows do not cover every file there. Use when list_pipelines shows objectStore as the destination — query_postgres / query_mongodb / search_* will not work against objectStore data.',
       category: 'Database Query',
       parameters: [
         { name: 'pipeline', type: 'string', description: 'Pipeline name (from list_pipelines)', required: true, inputType: 'text' },
@@ -861,12 +861,12 @@ export class McpComponent implements OnInit {
     // --- Configuration ---
     {
       name: 'upload_config',
-      description: 'Upload a JSON Schema or JavaScript config file to the platform. Send content as base64.',
+      description: 'Upload a validation schema file (JSON Schema or XSD) that a pipeline names in dataQuality.validationSchema. Send content as base64. Needs pipeline:update or config:write; replacing a file named by a pipeline you may not update is refused.',
       category: 'Configuration',
       parameters: [
         { name: 'content', type: 'string', description: 'Base64-encoded file content', required: true, inputType: 'textarea' },
-        { name: 'filename', type: 'string', description: 'Filename (e.g., schema.json, transform.js)', required: true, inputType: 'text' },
-        { name: 'type', type: 'string', description: 'Config type: validation-schema or javascript', required: true, inputType: 'text' }
+        { name: 'filename', type: 'string', description: 'Filename (e.g., schema.json or schema.xsd)', required: true, inputType: 'text' },
+        { name: 'type', type: 'string', description: 'Config type: validation-schema', required: true, inputType: 'text' }
       ],
       playgroundEnabled: true
     },

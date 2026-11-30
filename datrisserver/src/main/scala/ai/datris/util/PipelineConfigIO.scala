@@ -8,7 +8,53 @@ Copyright (C) 2026 Datris (https://datris.ai)
 import com.google.gson.Gson
 import ai.datris.model.{PipelineConfig, DatrisEnvironment, DatrisException, EntityVersion}
 
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.ReentrantLock
+
 object PipelineConfigIO {
+
+    /** One lock per pipeline name, for writes of that pipeline's stored config
+      * within this JVM (runs of one pipeline can overlap). As with
+      * `SparkObjectStoreLoader.writeLocks`, entries are never removed: one
+      * small lock per distinct pipeline name this process has written, which
+      * stays small; removing an entry another thread may be about to lock is
+      * not safe without more bookkeeping. Keyed by name only, so same-named
+      * pipelines of two tenants share a lock (they only wait on each other). */
+    private val pipelineLocks = new ConcurrentHashMap[String, ReentrantLock]()
+
+    /** Run `body` holding the lock of pipeline `pipelineName`. Reentrant. Hold
+      * it only around a config read, an in-memory change and the config write:
+      * never around a destination load, a table migration or another network
+      * call. Never take a second pipeline's lock inside it. */
+    def withPipelineLock[T](pipelineName: String)(body: => T): T = {
+        val lock = pipelineLocks.computeIfAbsent(String.valueOf(pipelineName), _ => new ReentrantLock())
+        lock.lock()
+        try body
+        finally lock.unlock()
+    }
+
+    /** Read-modify-write of one stored pipeline config, serialised per
+      * pipeline name (plans/stories/run-time-schema-writes-serialised.md):
+      * under [[withPipelineLock]] the stored config is read fresh, `f` is
+      * applied to it and the result is written only when its content (the
+      * serialised JSON) differs. A missing stored config (`read` returns null)
+      * is left missing and `f` is not called; a null result writes nothing.
+      * `read` and `write` default to the real store. */
+    def updateStored(
+        pipelineName: String,
+        read: String => PipelineConfig = n => PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, n),
+        write: PipelineConfig => Unit = c => PipelineConfigIO.write(c)
+    )(f: PipelineConfig => PipelineConfig): Unit =
+        withPipelineLock(pipelineName) {
+            val stored = read(pipelineName)
+            if (stored != null) {
+                val updated = f(stored)
+                if (updated != null && (updated ne stored)) {
+                    val gson = new Gson
+                    if (gson.toJson(updated) != gson.toJson(stored)) write(updated)
+                }
+            }
+        }
     def readAll(tableName: String): List[PipelineConfig] = {
         val pipelineNames = NoSQLDbUtil.getItemsKeysByKeyName(tableName, "name")
         pipelineNames.map(name => {
@@ -36,18 +82,27 @@ object PipelineConfigIO {
             null
     }
 
-    def write(datasetConfig: PipelineConfig): Unit = {
-        val gson = new Gson
-        val json = gson.toJson(datasetConfig)
-        NoSQLDbUtil.putItemJSON(DatrisEnvironment.current.pipelineTableName, "name", datasetConfig.name, "value", json)
-    }
+    /** Blind replace of the stored document, under the pipeline's lock so it
+      * never lands in the middle of an [[updateStored]]. */
+    def write(datasetConfig: PipelineConfig): Unit =
+        withPipelineLock(datasetConfig.name) {
+            val gson = new Gson
+            val json = gson.toJson(datasetConfig)
+            NoSQLDbUtil.putItemJSON(DatrisEnvironment.current.pipelineTableName, "name", datasetConfig.name, "value", json)
+        }
 
     /** Definition-edit write: persists the live config AND appends an immutable
       * snapshot to `<env>-pipeline-version`. Pipelines have no script to pin, so
       * `scriptPath` is null on every snapshot. Lazily seeds the pre-edit config
       * as version 1 on first versioned write. Returns the config with its new
-      * `version`. See [[TapConfigIO.writeVersioned]] for the tap analogue. */
-    def writeVersioned(config: PipelineConfig, changeNote: String, actor: String): PipelineConfig = {
+      * `version`. See [[TapConfigIO.writeVersioned]] for the tap analogue.
+      * Held under the pipeline's lock ([[withPipelineLock]]): a run's schema
+      * change ([[updateStored]]) never interleaves with a save. Only config-DB
+      * reads and writes happen inside. */
+    def writeVersioned(config: PipelineConfig, changeNote: String, actor: String): PipelineConfig =
+        withPipelineLock(config.name)(writeVersionedLocked(config, changeNote, actor))
+
+    private def writeVersionedLocked(config: PipelineConfig, changeNote: String, actor: String): PipelineConfig = {
         val env = DatrisEnvironment.current
         val versionTable = env.pipelineVersionTableName
         val gson = new Gson

@@ -104,15 +104,20 @@ object AuditClassifier {
         if (m == "HEAD" || m == "OPTIONS") return None
         if (isNeverAudited(m, path)) return None
 
+        def required(resource: String, action: String): Option[AuditRoute] =
+            if (isRead(resource, action) && !logReads && resource != "secret") None
+            else {
+                val audited = actionOverrides.collectFirst { case (om, p, a) if om == m && matcher.`match`(p, path) => a }.getOrElse(action)
+                val resourceType =
+                    resourceTypeOverrides.collectFirst { case (om, p, t) if om == m && matcher.`match`(p, path) => t }.getOrElse(resource)
+                Some(AuditRoute(resource, audited, resourceType))
+            }
+
         CapabilityRoutes.lookup(m, path) match {
-            case RouteCheck.Require(resource, action) =>
-                if (isRead(resource, action) && !logReads && resource != "secret") None
-                else {
-                    val audited = actionOverrides.collectFirst { case (om, p, a) if om == m && matcher.`match`(p, path) => a }.getOrElse(action)
-                    val resourceType =
-                        resourceTypeOverrides.collectFirst { case (om, p, t) if om == m && matcher.`match`(p, path) => t }.getOrElse(resource)
-                    Some(AuditRoute(resource, audited, resourceType))
-                }
+            case RouteCheck.Require(resource, action) => required(resource, action)
+
+            // Classified by its primary alternative, the capability a refusal names.
+            case any: RouteCheck.RequireAny => required(any.primary._1, any.primary._2)
 
             case RouteCheck.Skip =>
                 supplemental
