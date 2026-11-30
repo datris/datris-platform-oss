@@ -520,7 +520,7 @@ class PipelineAPIController {
         val warnings = UnityCatalogSaveHints.forConfig(
             preserved,
             PipelineAPIController.hintHostOf(canReadSecret, UnityCatalogSaveHints.resolveHost)
-        ) ++ PipelineAPIController.partitionChangeNote(existing, preserved)
+        ) ++ PipelineAPIController.partitionChangeNoteSafely(preserved.name, PipelineAPIController.partitionChangeNote(existing, preserved))
         warnings.foreach(w => logger.warn("POST /pipeline " + preserved.name + ": " + w))
         // Advisory too: a destination the stored config named and this save
         // drops is not removed (now or at delete); one line per destination
@@ -3063,6 +3063,19 @@ object PipelineAPIController {
       *
       * The text never says "error" or "exception" (the MCP server reads
       * those words in a save body as a failure). */
+    /** `note` (the [[partitionChangeNote]] of a save that is already
+      * written), or None with a warn log line when working it out fails: the
+      * advisory never fails the save. */
+    private[api] def partitionChangeNoteSafely(pipelineName: String, note: => Option[String]): Option[String] =
+        try note
+        catch {
+            case e: Exception =>
+                LoggerFactory.getLogger(classOf[PipelineAPIController]).warn(
+                    "POST /pipeline " + pipelineName + ": partitionBy change check failed: " + e.getMessage
+                )
+                None
+        }
+
     def partitionChangeNote(stored: PipelineConfig, candidate: PipelineConfig, defaultBucket: Option[String] = None): Option[String] = {
         def objectStoreOf(c: PipelineConfig) = Option(c).flatMap(c => Option(c.destination)).flatMap(d => Option(d.objectStore))
         def isIceberg(o: ai.datris.model.ObjectStore) = o.fileFormat != null && o.fileFormat.trim.toLowerCase == "iceberg"

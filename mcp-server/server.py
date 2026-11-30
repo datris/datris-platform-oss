@@ -2381,8 +2381,11 @@ def _base_tools():
             name="delete_pipeline",
             description=(
                 "Delete a pipeline. This is DESTRUCTIVE: by default it removes BOTH the "
-                "pipeline configuration AND all data already written to the destination "
-                "(table rows, collection documents, files, vector-store entries). "
+                "pipeline configuration AND the data at the destinations it writes to now "
+                "(tables, collections, object-store files, vector collections). "
+                "It never removes a Kafka topic, an ActiveMQ queue or a REST endpoint, and data at a "
+                "destination the pipeline wrote to before a save changed it is kept; anything else kept "
+                "is named in `warnings`. "
                 "It also wipes document-tap ledgers and staged files for any tap that "
                 "targets this pipeline, so a recreate gets a clean re-ingest. "
                 "Default (no flags): deletes both config and data. "

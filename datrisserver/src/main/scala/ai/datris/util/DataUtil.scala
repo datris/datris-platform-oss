@@ -87,25 +87,31 @@ object DataUtil {
       * pipeline has no later stage that can rewrite the rows or replace their
       * header ([[Transformation.laterStagesChangingRows]]: a REST preprocessor,
       * a row function, an AI transformation). Otherwise it throws, naming the
-      * cause. Returns true when the run proceeds with the shared columns in a
-      * different relative order (the caller reports
-      * [[ObjectStoreMatchedByNameLine]]); a file v1.63.0 loaded returns false. */
-    private def objectStoreDeclaredColumns(config: PipelineConfig, newColumns: List[String]): Boolean = {
+      * cause. Returns None when the file is not on this path (v1.63.0 loaded
+      * it, or no declared column arrives), else Some((orderDiffers,
+      * destOnly)): `orderDiffers` when the shared columns are in a different
+      * relative order (the caller reports [[ObjectStoreMatchedByNameLine]]),
+      * `destOnly` the merged destination columns the source schema does not
+      * list, which the by-name read fills with null. */
+    private def objectStoreDeclaredColumns(config: PipelineConfig, newColumns: List[String]): Option[(Boolean, List[String])] = {
         if (newColumns.isEmpty || config.destination == null || config.destination.schemaProperties == null || config.destination.objectStore == null)
-            return false
+            return None
         val existingDest = Option(config.destination.schemaProperties.fields).map(_.asScala.toList).getOrElse(Nil)
         val declaredNew = newColumns.filter(n => existingDest.exists(d => d.name != null && d.name.trim.equalsIgnoreCase(n.trim)))
-        if (declaredNew.isEmpty) return false
+        if (declaredNew.isEmpty) return None
         val mergedDest = mergeDestFields(existingDest, newColumns.map(col => SchemaField(col, "string")))
         val sourceOrder = config.source.schemaProperties.fields.asScala.map(_.name).toList ++ newColumns
         val destOrder = mergedDest.map(_.name)
         def keys(ns: List[String]): List[String] = ns.map(n => Option(n).map(_.trim.toLowerCase).getOrElse(""))
         val orderDiffers = objectStoreOrderMismatch(sourceOrder, destOrder).isDefined
         // What v1.63.0 loaded is unchanged, with no line.
-        if (!orderDiffers && keys(sourceOrder) == keys(destOrder)) return false
+        if (!orderDiffers && keys(sourceOrder) == keys(destOrder)) return None
 
         val laterStages = Transformation.laterStagesChangingRows(config)
-        if (SparkObjectStoreLoader.namesMatchDestination(mergedDest, sourceOrder) && laterStages.isEmpty) return orderDiffers
+        if (SparkObjectStoreLoader.namesMatchDestination(mergedDest, sourceOrder) && laterStages.isEmpty) {
+            val sourceKeys = keys(sourceOrder).toSet
+            return Some((orderDiffers, destOrder.filterNot(n => sourceKeys.contains(keys(List(n)).head))))
+        }
 
         def shown(ns: List[String]): String = ns.map(IngestColumnNames.display).mkString(", ")
         def quoted(ns: List[String]): String = ns.map(n => "'" + IngestColumnNames.display(n) + "'").mkString(", ")
@@ -276,7 +282,22 @@ object DataUtil {
         // A declared column arriving on an object store pipeline is refused
         // here too, with the other refusals, before anything is reported or
         // persisted.
-        val matchedByName = objectStoreDeclaredColumns(config, newColumns)
+        val lifted = objectStoreDeclaredColumns(config, newColumns)
+        // A lifted file loads the destination columns the source schema does
+        // not list as null: one that is an Iceberg merge key or a partition
+        // column refuses the file here, as a source column the file lacks does
+        // (same exemptions). v1.63.0 refused every such file by its order check.
+        lifted.foreach { case (_, destOnly) =>
+            objectStoreMissingRequired(config, destOnly).foreach {
+                case (kind, cols) =>
+                    throw new DatrisException(
+                        "CSV is missing required " + kind + ": " + cols.mkString(", ") +
+                            ". CSV columns: " + sourceColumns.mkString(", ") +
+                            ". Expected columns: " + expectedColumns.mkString(", ")
+                    )
+            }
+        }
+        val matchedByName = lifted.exists(_._1)
 
         if (newColumns.nonEmpty) {
             logger.info("Schema evolved: added fields [" + newColumns.mkString(", ") + "] to pipeline " + config.name)

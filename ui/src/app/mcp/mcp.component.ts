@@ -495,7 +495,7 @@ export class McpComponent implements OnInit {
     },
     {
       name: 'get_dest_types',
-      description: 'Propose real destination column types for a pipeline whose columns landed as text. Types are inferred from the data already loaded, with sample values per column and the offending value named when a column must stay text. Postgres, Snowflake, and Databricks destinations only.',
+      description: 'Propose real destination column types for a pipeline whose columns landed as text. Types are inferred from the data already loaded, with sample values per column and the offending value named when a column must stay text. Postgres, Snowflake, Databricks, and SQL Server destinations only (SQL Server `_json` / `_xml` document columns are never retyped). Not available when the pipeline also writes an object store: its files share the destination field types and cannot be retyped in place.',
       category: 'Pipeline Management',
       parameters: [
         { name: 'pipeline', type: 'string', description: 'Pipeline name', required: true, inputType: 'text' }
@@ -515,7 +515,7 @@ export class McpComponent implements OnInit {
     },
     {
       name: 'apply_dest_types',
-      description: 'Apply destination column types to an all-string pipeline. REQUIRES explicit user approval first. Landed data is migrated before the config changes; any value that will not cast fails the whole apply with the column named and nothing changed. `fields` must list EVERY destination column with its intended type.',
+      description: 'Apply destination column types to an all-string pipeline (Postgres, Snowflake, Databricks, or SQL Server). Not available when the pipeline also writes an object store (refused with the reason; nothing changes). REQUIRES explicit user approval first. Landed data is migrated before the config changes; any value that will not cast fails the whole apply with the column named and nothing changed. `fields` must list EVERY destination column with its intended type.',
       category: 'Pipeline Management',
       parameters: [
         { name: 'pipeline', type: 'string', description: 'Pipeline name', required: true, inputType: 'text' },
