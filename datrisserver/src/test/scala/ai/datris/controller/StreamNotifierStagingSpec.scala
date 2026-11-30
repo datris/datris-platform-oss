@@ -1015,9 +1015,19 @@ class StreamNotifierStagingSpec extends AnyFunSuite with BeforeAndAfterAll {
                 )
             )
         )
+        // A refused run: declared columns out of order on a row function
+        // pipeline (reordered columns alone now load by name).
+        val dupOsRowFunction = dupOs.copy(transformation =
+            Transformation(rowFunctions =
+                new java.util.ArrayList[RowFunction](java.util.Arrays.asList(RowFunction(
+                    "restEndpoint",
+                    java.util.Arrays.asList("http://127.0.0.1:9/rowfn", "row")
+                )))
+            )
+        )
         val su = new LevelStatusUtil
         intercept[DatrisException](
-            ai.datris.util.DataUtil.evolveSchema(List("id", "name", "discharge_date", "admit_date"), dupOs, su, _ => ())
+            ai.datris.util.DataUtil.evolveSchema(List("id", "name", "discharge_date", "admit_date"), dupOsRowFunction, su, _ => ())
         )
         assert(!su.events.exists(_._2.contains("removed duplicate destination column")), s"lines: ${su.events}")
 

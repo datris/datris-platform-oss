@@ -6,7 +6,7 @@ Copyright (C) 2026 Datris (https://datris.ai)
  */
 
 import com.google.gson.Gson
-import ai.datris.model.{CsvAttributes, DatrisEnvironment, DatrisException}
+import ai.datris.model.{CsvAttributes, DatrisEnvironment, DatrisException, PipelineConfig}
 import ai.datris.model.JobContext
 
 import java.text.SimpleDateFormat
@@ -400,4 +400,22 @@ class Transformation(jobContext: JobContext) {
 
         engine.eval(script, bindings).asInstanceOf[java.util.HashMap[String, Any]]
     }
+}
+
+object Transformation {
+
+    /** The row function types [[Transformation]]'s row function stage runs
+      * (its dispatch lower-cases `function`, untrimmed); any other type is
+      * skipped there. */
+    private[util] val RowFunctionTypes: Set[String] = Set("javascript", "restendpoint")
+
+    /** True when the row function stage of this pipeline rewrites rows: the
+      * pipeline has a transformation whose `rowFunctions` list holds at least
+      * one entry of a type the stage runs. An empty list, or one holding only
+      * types the stage skips, leaves the rows and their header as ingest wrote
+      * them. Schema evolution asks this before it lets an object store match
+      * columns by name (`DataUtil.evolveSchema`). */
+    def rowFunctionsRewriteRows(config: PipelineConfig): Boolean =
+        config != null && config.transformation != null && config.transformation.rowFunctions != null &&
+            config.transformation.rowFunctions.asScala.exists(rf => rf != null && rf.function != null && RowFunctionTypes.contains(rf.function.toLowerCase))
 }

@@ -95,16 +95,27 @@ object SparkObjectStoreLoader {
         read.select(columns: _*)
     }
 
-    private def columnKey(n: String): String = if (n == null) "" else n.toLowerCase
+    /** The name a loaded column is matched on: lower-cased, not trimmed. */
+    private[util] def columnKey(n: String): String = if (n == null) "" else n.toLowerCase
+
+    /** True when rows in `header` order can be matched to `destFields` by
+      * name: the header is not empty, no name repeats and every name is a
+      * destination column, compared as the loader compares them (lower-cased,
+      * not trimmed). Rows with such a header are read by name, or by position
+      * when the header is already the destination order, so each value lands
+      * in its own column either way. Schema evolution asks the same question
+      * of the source schema before it lets a declared column arrive in
+      * another position (`DataUtil.evolveSchema`). */
+    private[util] def namesMatchDestination(destFields: List[SchemaField], header: List[String]): Boolean = {
+        val dest = destFields.map(f => columnKey(f.name)).toSet
+        val headerKeys = Option(header).getOrElse(Nil).map(columnKey)
+        headerKeys.nonEmpty && headerKeys.distinct.size == headerKeys.size && headerKeys.forall(dest.contains)
+    }
 
     /** True when [[stagedDataFrameFor]] reads the rows by name (header order)
       * rather than by position. */
-    private def mapsByName(destFields: List[SchemaField], header: List[String]): Boolean = {
-        val destKeys = destFields.map(f => columnKey(f.name))
-        val headerKeys = Option(header).getOrElse(Nil).map(columnKey)
-        val dest = destKeys.toSet
-        headerKeys.nonEmpty && headerKeys != destKeys && headerKeys.distinct.size == headerKeys.size && headerKeys.forall(dest.contains)
-    }
+    private def mapsByName(destFields: List[SchemaField], header: List[String]): Boolean =
+        namesMatchDestination(destFields, header) && Option(header).getOrElse(Nil).map(columnKey) != destFields.map(f => columnKey(f.name))
 
     /** The destination columns [[stagedDataFrameFor]] fills with null because
       * the rows (`header`) do not carry them, in destination order. Empty when

@@ -67,6 +67,74 @@ object DataUtil {
         if (src.map(key) == dest.map(key)) None else Some((src, dest))
     }
 
+    /** The status line of a run whose new declared column is matched by name
+      * while the source and destination schemas list the shared columns in a
+      * different order. */
+    private[datris] val ObjectStoreMatchedByNameLine =
+        "Source and destination schemas list columns in a different order; values are matched by name."
+
+    /** A new source column the destination schema already declares, on a
+      * pipeline with an object store
+      * (plans/stories/object-store-column-order-refusal-text.md).
+      *
+      * Where v1.63.0 refused the file (the shared columns in a different
+      * relative order, or the source and merged destination schemas listing
+      * different columns), the file now loads when the object store loader
+      * matches the rows' columns by name for certain: every source column is a
+      * destination column and no name repeats, by the loader's own rule
+      * ([[SparkObjectStoreLoader.namesMatchDestination]]; the rows' header is
+      * always a subset of the source schema, so it meets the rule too), and the
+      * pipeline has no row function ([[Transformation.rowFunctionsRewriteRows]]),
+      * whose rows cannot be matched by name. Otherwise it throws, naming the
+      * cause. Returns true when the run proceeds with the shared columns in a
+      * different relative order (the caller reports
+      * [[ObjectStoreMatchedByNameLine]]); a file v1.63.0 loaded returns false. */
+    private def objectStoreDeclaredColumns(config: PipelineConfig, newColumns: List[String]): Boolean = {
+        if (newColumns.isEmpty || config.destination == null || config.destination.schemaProperties == null || config.destination.objectStore == null)
+            return false
+        val existingDest = Option(config.destination.schemaProperties.fields).map(_.asScala.toList).getOrElse(Nil)
+        val declaredNew = newColumns.filter(n => existingDest.exists(d => d.name != null && d.name.trim.equalsIgnoreCase(n.trim)))
+        if (declaredNew.isEmpty) return false
+        val mergedDest = mergeDestFields(existingDest, newColumns.map(col => SchemaField(col, "string")))
+        val sourceOrder = config.source.schemaProperties.fields.asScala.map(_.name).toList ++ newColumns
+        val destOrder = mergedDest.map(_.name)
+        def keys(ns: List[String]): List[String] = ns.map(n => Option(n).map(_.trim.toLowerCase).getOrElse(""))
+        val orderDiffers = objectStoreOrderMismatch(sourceOrder, destOrder).isDefined
+        // What v1.63.0 loaded is unchanged, with no line.
+        if (!orderDiffers && keys(sourceOrder) == keys(destOrder)) return false
+
+        val rowFunctions = Transformation.rowFunctionsRewriteRows(config)
+        if (SparkObjectStoreLoader.namesMatchDestination(mergedDest, sourceOrder) && !rowFunctions) return orderDiffers
+
+        def quoted(ns: List[String]): String = ns.map(n => "'" + n + "'").mkString(", ")
+        val destKeys = mergedDest.map(f => SparkObjectStoreLoader.columnKey(f.name)).toSet
+        val notInDest = sourceOrder.filterNot(n => destKeys.contains(SparkObjectStoreLoader.columnKey(n)))
+        val repeated = sourceOrder.groupBy(SparkObjectStoreLoader.columnKey).filter(_._2.size > 1)
+        val repeatedInOrder = sourceOrder.map(SparkObjectStoreLoader.columnKey).distinct.filter(repeated.contains).map(repeated)
+        val reasons = List(
+            if (notInDest.isEmpty) None
+            else if (notInDest.size == 1) Some("source column " + quoted(notInDest) + " is not in the destination schema")
+            else Some("source columns " + quoted(notInDest) + " are not in the destination schema"),
+            repeatedInOrder.map(ns => "the source schema lists the name " + quoted(List(ns.head)) + " more than once (" + quoted(ns) + ")") match {
+                case Nil => None
+                case rs => Some(rs.mkString("; "))
+            },
+            if (!rowFunctions) None
+            else
+                Some(
+                    "the pipeline has a row function, whose rows cannot be matched by name, so the source schema (" + sourceOrder.mkString(", ") +
+                        ") must list the destination schema's columns (" + destOrder.mkString(", ") + ") in the same order"
+                )
+        ).flatten
+        val reason =
+            if (reasons.nonEmpty) reasons.mkString("; ")
+            else "the source schema (" + sourceOrder.mkString(", ") + ") cannot be matched to the destination schema (" + destOrder.mkString(", ") + ")"
+        throw new DatrisException(
+            "Object store pipelines match columns by name only when every source column is a destination column and no name repeats. Here " +
+                reason + ". Make the source and destination schemas list the same columns, or remove the repeated name."
+        )
+    }
+
     /** Store what schema evolution changed (`evolved`, the config a run built
       * from its own copy) into the pipeline config stored NOW, under the
       * pipeline's lock ([[PipelineConfigIO.updateStored]]), instead of writing
@@ -197,6 +265,11 @@ object DataUtil {
                 )
         }
 
+        // A declared column arriving on an object store pipeline is refused
+        // here too, with the other refusals, before anything is reported or
+        // persisted.
+        val matchedByName = objectStoreDeclaredColumns(config, newColumns)
+
         if (newColumns.nonEmpty) {
             logger.info("Schema evolved: added fields [" + newColumns.mkString(", ") + "] to pipeline " + config.name)
             statusUtil.info("processing", "Schema evolution: new columns detected [" + newColumns.mkString(", ") + "], adding to pipeline schema")
@@ -262,28 +335,9 @@ object DataUtil {
                         )
                     }
                 }
-                // Object store loads read the staged file by position against the
-                // destination schema, so a declared column joining the source in a
-                // different relative order would land in the wrong column.
-                val declaredNew = newFields.filter(f => existingDest.exists(d => d.name != null && d.name.trim.equalsIgnoreCase(f.name.trim)))
+                // Checked before anything was reported (objectStoreDeclaredColumns).
+                if (matchedByName) statusUtil.info("processing", ObjectStoreMatchedByNameLine)
                 val mergedDest = mergeDestFields(existingDest, newFields)
-                if (declaredNew.nonEmpty && config.destination.objectStore != null) {
-                    val sourceOrder = updatedSourceSchema.fields.asScala.map(_.name).toList
-                    objectStoreOrderMismatch(sourceOrder, existingDest.map(_.name)).foreach {
-                        case (src, dest) =>
-                            throw new DatrisException(
-                                "Object store pipelines map columns by position: the source schema's column order (" + src.mkString(", ") +
-                                    ") differs from the destination schema (" + dest.mkString(", ") + "). Reorder the source or destination schema"
-                            )
-                    }
-                    val destOrder = mergedDest.map(_.name)
-                    def keys(ns: List[String]): List[String] = ns.map(n => Option(n).map(_.trim.toLowerCase).getOrElse(""))
-                    if (keys(sourceOrder) != keys(destOrder))
-                        throw new DatrisException(
-                            "Object store pipelines map columns by position: the source schema (" + sourceOrder.mkString(", ") +
-                                ") and the destination schema (" + destOrder.mkString(", ") + ") must list the same columns in the same order"
-                        )
-                }
                 val destFields = new java.util.ArrayList[SchemaField](mergedDest.asJava)
                 val updatedDestSchema = config.destination.schemaProperties.copy(fields = destFields, schemaVersion = newVersion)
                 config.destination.copy(schemaProperties = updatedDestSchema)
