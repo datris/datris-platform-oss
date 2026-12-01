@@ -5567,7 +5567,10 @@ paths:
         pipeline 404, and an API key whose loads are checked gets 403 when it
         may not load into the stored target (a target that does not exist is
         left to the save); nothing is stored and the refusal is recorded
-        (`tap/script-target-refused`). To repoint such a
+        (`tap/script-target-refused`). That answer's JSON body carries
+        `"code": "tap_script_target_refused"` beside `error`, so a client can
+        tell it from the upload's other 403 / 404 answers without reading the
+        message. To repoint such a
         tap, save it with a target in scope first (`POST /api/v1/tap`), then
         upload the script.
       requestBody:

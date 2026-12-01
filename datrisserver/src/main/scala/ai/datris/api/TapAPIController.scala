@@ -296,6 +296,26 @@ object TapAPIController {
       * tap, and a key's target that does not exist (left to the save, rule 5)
       * are not refused here. To repoint such a tap, save it with a target in
       * scope first, then upload. */
+    /** The machine field of the rule-6 answer (`"code"` in the error body):
+      * the tap editor saves a changed target first only on this answer
+      * (review round 1, finding 3). */
+    val ScriptTargetRefusedCode = "tap_script_target_refused"
+
+    /** `r` with `"code": ScriptTargetRefusedCode` added to its JSON body
+      * (status, headers and every other field kept). */
+    private def withScriptTargetCode(r: ResponseEntity[String]): ResponseEntity[String] =
+        try {
+            val o = com.google.gson.JsonParser.parseString(r.getBody).getAsJsonObject
+            o.addProperty("code", ScriptTargetRefusedCode)
+            ResponseEntity.status(r.getStatusCode).headers(r.getHeaders).body[String](o.toString)
+        } catch {
+            case _: Exception =>
+                val o = new com.google.gson.JsonObject()
+                o.addProperty("error", String.valueOf(r.getBody))
+                o.addProperty("code", ScriptTargetRefusedCode)
+                ResponseEntity.status(r.getStatusCode).headers(r.getHeaders).body[String](o.toString)
+        }
+
     def scriptTargetRefusal(request: HttpServletRequest, tap: TapConfig, readPipeline: String => PipelineConfig): Option[ResponseEntity[String]] =
         if (tap == null || tap.targetPipeline == null || tap.targetPipeline.trim.isEmpty || TapOwnerScopeScan.placeholder(tap)) None
         else {
@@ -305,7 +325,7 @@ object TapAPIController {
                 val read = readOnce(readPipeline)
                 if (!TapOwnerScopeScan.scriptTargetRefused(caller, tap, read(tap.targetPipeline))) None
                 else {
-                    val r = targetRefusal(request, tap, read, recordMissing = false)
+                    val r = targetRefusal(request, tap, read, recordMissing = false).map(withScriptTargetCode)
                     if (r.isDefined) TapOwnerScopeReport.scriptTargetRefused(request, tap)
                     r
                 }
@@ -1331,7 +1351,8 @@ object TapAPIController {
         previewTruncated: Boolean,
         testLimit: Int,
         paramsSent: Boolean,
-        scriptId: Option[String]
+        scriptId: Option[String],
+        tester: Option[ai.datris.model.ResolvedKey] = None
     ): Unit =
         preview match {
             case arr: com.google.gson.JsonArray if result.error == null && !paramsSent && arr.size() > 0 && scriptId.isDefined =>
@@ -1343,7 +1364,9 @@ object TapAPIController {
                     recordsTruncated = previewTruncated,
                     testLimit = testLimit,
                     dataType = result.dataType,
-                    scriptId = scriptId
+                    scriptId = scriptId,
+                    tester = tester,
+                    usedCallback = result.usedCallback
                 )
             case _ => cache.drop(tap.name)
         }
@@ -3366,7 +3389,9 @@ class TapAPIController {
             // TapRunner.run, no lastTestRun* re-stamp. On a miss, fall through.
             val reuseHit: Option[TapTestPreviewCache.Held] =
                 if (TapAPIController.reuseCandidate(mode, body.get("reuseLastTest"), params))
-                    TapTestPreviewCache.get(tapConfig, effectiveTestLimit)
+                    // Reused only for the identity that ran the held test when its
+                    // script read through the callback; otherwise a fresh test runs.
+                    TapTestPreviewCache.getFor(tapConfig, effectiveTestLimit, CapabilityCheck.resolvedKey(request))
                 else None
 
             if (reuseHit.isDefined) {
@@ -3443,7 +3468,8 @@ class TapAPIController {
                         recordsTruncated,
                         effectiveTestLimit,
                         paramsSent = params.nonEmpty,
-                        scriptId = testedScriptId
+                        scriptId = testedScriptId,
+                        tester = CapabilityCheck.resolvedKey(request)
                     )
 
                 val hasTargetPipeline = tapConfig.targetPipeline != null && tapConfig.targetPipeline.nonEmpty

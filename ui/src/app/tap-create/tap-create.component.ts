@@ -10,6 +10,7 @@ import { CodeRepoService } from '../configuration/code-repo/code-repo.service';
 import { editableCatalogsOf, isCatalogRefusal, isRestrictedUser } from '../shared/catalog-access';
 import { caseTwinMessage, findCaseTwin, sanitizeCatalogName, tapCatalogName } from '../shared/sanitize';
 import { httpErrorText } from '../shared/http-error';
+import { HALF_SAVED_PREFIX, storeOrRepairTarget } from './tap-script-target-repair';
 
 @Component({
     selector: 'app-tap-create',
@@ -1326,39 +1327,42 @@ export class TapCreateComponent implements OnInit, OnDestroy {
       err.error.error.indexOf('cannot be scheduled') >= 0;
 
     // The server checks a script upload against the stored tap's target
-    // pipeline: when the caller may not load into it (403 / 404) and this edit
-    // points the tap somewhere else, save the new target first (with the
-    // stored script reference), then store the script and save again. One
-    // retry only.
-    const isStoredTargetRefusal = (err: any) =>
-      this.isEditMode && err && (err.status === 403 || err.status === 404) &&
-      (this.targetPipeline || '') !== (this.storedTargetPipeline || '');
-
-    const storeThenWrite = (retryAfterClearingCron: boolean, retryAfterSavingTarget = true) => {
-      this.tapService.storeScript(this.tapName.trim(), this.script, this.scriptPath, this.storageParam(), this.scriptCommitSha).subscribe({
-        next: (result) => {
-          this.applyStoredScript(result);
+    // pipeline (rule 6, answered with `code: tap_script_target_refused`): when
+    // this edit points the tap somewhere else, save the new target first,
+    // unscheduled and with the stored script reference, then store the script;
+    // the final save below re-applies the schedule. One retry only
+    // (tap-script-target-repair.ts).
+    const storeThenWrite = (retryAfterClearingCron: boolean) => {
+      const targetChanged = this.isEditMode && (this.targetPipeline || '') !== (this.storedTargetPipeline || '');
+      storeOrRepairTarget(
+        () => this.tapService.storeScript(this.tapName.trim(), this.script, this.scriptPath, this.storageParam(), this.scriptCommitSha),
+        (c) => this.tapService.createOrUpdateTap(c),
+        buildConfig(this.scriptPath),
+        targetChanged
+      ).subscribe({
+        next: (r) => {
+          if (r.repaired) this.storedTargetPipeline = this.targetPipeline;
+          this.applyStoredScript(r.stored);
           this.scriptDirty = false;
           writeTapConfig(this.scriptPath);
         },
         error: (err) => {
-          if (retryAfterSavingTarget && isStoredTargetRefusal(err)) {
-            this.tapService.createOrUpdateTap(buildConfig(this.scriptPath)).subscribe({
-              next: () => {
-                this.storedTargetPipeline = this.targetPipeline;
-                storeThenWrite(retryAfterClearingCron, false);
-              },
-              error: (e2) => {
-                this.error = 'Save failed: ' + ((e2 && e2.error && e2.error.error) || (e2 && e2.error) || (e2 && e2.message));
-                this.saving = false;
-              }
-            });
+          if (err && err.halfSaved) {
+            this.storedTargetPipeline = this.targetPipeline;
+            this.error = HALF_SAVED_PREFIX + httpErrorText(err.cause);
+            this.saving = false;
+            return;
+          }
+          if (err && err.saveFailed) {
+            const e2 = err.cause;
+            this.error = 'Save failed: ' + ((e2 && e2.error && e2.error.error) || (e2 && e2.error) || (e2 && e2.message));
+            this.saving = false;
             return;
           }
           if (isCronGate(err) && retryAfterClearingCron) {
             const unscheduled = { ...buildConfig(this.scriptPath), cronExpression: null };
             this.tapService.createOrUpdateTap(unscheduled).subscribe({
-              next: () => storeThenWrite(false, retryAfterSavingTarget),
+              next: () => storeThenWrite(false),
               error: (e2) => {
                 this.error = 'Save failed: ' + ((e2 && e2.error && e2.error.error) || (e2 && e2.error) || (e2 && e2.message));
                 this.saving = false;

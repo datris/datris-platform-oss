@@ -227,7 +227,22 @@ object TapRunTokens {
                     }
             byLimits.map(scope => capability(resource, action, scope))
         }
-        ResolvedKey(tenant, label, caps, isLegacyFullAccess = false, restrictedSession = (held ++ limits).exists(_.restrictedSession))
+        // The token is limited wherever a source is (review round 1, finding 1):
+        // a source limited through a scope on another capability (`tap:create:catalog=`,
+        // `tap:run:owner=self`, an inert scope) keeps no scoped read of its own
+        // in `caps`, so the token would read as not limited and the
+        // install-wide refusal, the container and tap-stamp rules and every
+        // limited-caller filter would pass it by. A read scoped to a catalog no
+        // item can have marks it limited for that resource and grants nothing.
+        // It never widens: the source holds no unscoped read there, so neither
+        // does the token.
+        val sources = held ++ limits
+        val marks = Seq("pipeline", "tap").filter { r =>
+            sources.exists(CallerVisibility.limitedFor(_, r)) &&
+            !CallerVisibility.limitedFor(ResolvedKey(tenant, label, caps, isLegacyFullAccess = false), r)
+        }
+        val all = caps ++ marks.map(r => capability(r, "read", Map("catalog" -> NoCatalog)))
+        ResolvedKey(tenant, label, all, isLegacyFullAccess = false, restrictedSession = sources.exists(_.restrictedSession))
     }
 
     // ------------------------------------------------------------ refused callback answers
@@ -245,7 +260,12 @@ object TapRunTokens {
             if (t == null || !t.heldTo.narrows || t.refusals.size >= MaxRefusals) return
             val hidden = status == 404 && t.identity.restrictedSession
             if (status != 403 && !hidden) return
-            val why = refusalWhy(t.heldTo, required, hidden)
+            // Only a refused callback READ is described by who the run is held
+            // to; anything else (a write, a chat endpoint, an unmapped route) is
+            // something no run token allows (review round 1, finding 7).
+            val routeText = String.valueOf(method) + " " + Option(route).filter(_.nonEmpty).getOrElse("(route)")
+            val isRead = required.exists(reads.contains)
+            val why = if (isRead) refusalWhy(t.heldTo, required, hidden) else "the run token does not allow " + routeText
             val r = Refusal(String.valueOf(method), Option(route).filter(_.nonEmpty).getOrElse("(route)"), status, why)
             if (!t.refusals.contains(r)) t.refusals.add(r)
         } catch { case e: Throwable if scala.util.control.NonFatal(e) => () }

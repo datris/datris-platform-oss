@@ -311,11 +311,26 @@ class TapFeedOwnerScopeSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(r.error == null && fx.submits.toList == List("rag-docs"))
     }
 
-    test("pin (E5): a catalog placeholder tap is never refused, whatever its owner") {
+    // Lead ruling on review round 1, finding 4: only a GENUINE catalog placeholder
+    // (TapReferenceRules.genuinePlaceholder: no script, no repository path, no secret,
+    // not HTTP) is exempt; a tap merely named like one is judged like any tap.
+    // Was: "pin (E5): a catalog placeholder tap is never refused, whatever its owner"
+    // (any tap with the placeholder name).
+    test("pin (E5): a genuine catalog placeholder tap is never refused, whatever its owner") {
+        for (owner <- Seq("session:rita", "gone-agent")) {
+            val t = tapNamed(CatalogOps.Placeholder.name("Sales"), owner).copy(scriptPath = null)
+            val (fx, r) = runWith(t)
+            assert(r.error == null && fx.submits.toList == List("finance-ledger"), owner + ": " + r.error)
+        }
+    }
+
+    test(
+        "a tap named like a catalog placeholder that has a script is judged like any tap: refused when its owner may not load into the target or no longer exists"
+    ) {
         for (owner <- Seq("session:rita", "gone-agent")) {
             val t = tapNamed(CatalogOps.Placeholder.name("Sales"), owner)
             val (fx, r) = runWith(t)
-            assert(r.error == null && fx.submits.toList == List("finance-ledger"), owner + ": " + r.error)
+            assertRefusedFeed(t, fx, r, owner)
         }
     }
 

@@ -149,6 +149,38 @@ class TapOwnerScopeReportSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(ritaLines.size == 1 && ritaLines.head.contains("not found, or outside what the tap's caller may read"), ritaLines.toString)
     }
 
+    test("a refused write, chat or unmapped request on a held token says the run token does not allow it; only refused reads get the held-to wording") {
+        val held = ai.datris.auth.TapRunTokens.HeldTo(reads = Seq(monitorKey), kinds = Map(monitorKey.label -> "owner"))
+        val t = ai.datris.auth.TapRunTokens.issue("write-attempt", None, 60, held)
+        ai.datris.auth.TapRunTokens.noteAnswer(t, "POST", "/api/v1/pipeline", 403, Some("pipeline" -> "create"))
+        ai.datris.auth.TapRunTokens.noteAnswer(t, "POST", "/api/v1/chat", 403, None)
+        ai.datris.auth.TapRunTokens.noteAnswer(t, "POST", "/api/v1/query/postgres", 403, Some("query" -> "postgres"))
+        val lines = ai.datris.auth.TapRunTokens.revokeWithRefusals(t)._2.map(_.line)
+        assert(
+            lines == List(
+                "POST /api/v1/pipeline answered 403: the run token does not allow POST /api/v1/pipeline",
+                "POST /api/v1/chat answered 403: the run token does not allow POST /api/v1/chat",
+                "POST /api/v1/query/postgres answered 403: the tap's owner does not hold query:postgres"
+            ),
+            lines.toString
+        )
+    }
+
+    test("the once-a-day bound is per environment: two tenants with the same tap and owner each get their row") {
+        val t = tap("tenant-twin-" + System.nanoTime(), "finance-ledger", "sales-agent")
+        val lines = List("POST /api/v1/query/postgres answered 403: the tap's owner does not hold query:postgres")
+        def rows(action: String) = audit.synchronized(audit.toList).filter(e => e.resourceName.contains(t.name) && e.action == action)
+        for (envName <- Seq("tenant-a", "tenant-b")) {
+            TenantContext.set(env.copy(environment = envName))
+            try {
+                TapOwnerScopeReport.feedRefused(t, TapOwnerScopeReport.FeedOutsideOwnerAction, "cron", "Tap '" + t.name + "' was not run: x")
+                TapOwnerScopeReport.callbackRefused(t, "run", "cron", None, lines)
+            } finally TenantContext.clear()
+        }
+        assert(rows(TapOwnerScopeReport.FeedOutsideOwnerAction).size == 2, rows(TapOwnerScopeReport.FeedOutsideOwnerAction).toString)
+        assert(rows(TapOwnerScopeReport.ReadsNarrowedAction).size == 2, rows(TapOwnerScopeReport.ReadsNarrowedAction).toString)
+    }
+
     test("scheduled runs record a refused read once per tap and read a UTC day; manual runs every time") {
         val saved = TapOwnerScopeReport.today
         val day = new AtomicLong(42000L)

@@ -422,6 +422,17 @@ class TapOwnerScopeScanSpec extends AnyFunSuite {
         ))
     }
 
+    test("a tap named like a catalog placeholder that has a script, a secret or is an HTTP tap is listed like any tap") {
+        val named = CatalogOps.Placeholder.name("Sales")
+        for (
+            t <- Seq(
+                tap(named, "gone-agent", "sales-orders").copy(scriptPath = "tap-scripts/x_1a2b3c4d.py"),
+                tap(named, "gone-agent", "sales-orders").copy(secretName = "weather-api"),
+                tap(named, "gone-agent", "sales-orders").copy(scriptKind = "http", endpointUrl = "https://source.example/feed")
+            )
+        ) assert(scanOf(List(t)).findings.map(_.group) == List(OwnerUnresolved), t.toString)
+    }
+
     test("a catalog placeholder tap is not listed, even when its creator was deleted") {
         val placeholder = tap(CatalogOps.Placeholder.name("Sales"), "session:departed", null, usedCallback = true)
         val keyPlaceholder = tap(CatalogOps.Placeholder.name("Finance"), "gone-agent", "finance-ledger", usedCallback = true)

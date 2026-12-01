@@ -434,13 +434,21 @@ class TapFeedOwnerReportSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(r3.error == null && fx3.submits.size == 1, "once the store answers, a tap in scope feeds")
     }
 
-    test("a tap named like a catalog placeholder is never refused or recorded at the feed; its callback reads are held like any tap's") {
-        val t = tapNamed(CatalogOps.Placeholder.name("Sales"), "gone-agent")
+    // Lead ruling on review round 1, finding 4. Was: "a tap named like a catalog placeholder
+    // is never refused or recorded at the feed; its callback reads are held like any tap's".
+    test("a genuine catalog placeholder is never refused or recorded at the feed, and nothing is read for it") {
+        val t = tapNamed(CatalogOps.Placeholder.name("Sales"), "gone-agent").copy(scriptPath = null, secretName = null)
         val (fx, r, warns) = runWith(t, _ => Unresolved)
         assert(r.error == null && fx.submits.size == 1)
-        // Named like a placeholder but carrying a script, so its callback reads are held like any
-        // tap's (TapReferenceRules.genuinePlaceholder): the owner is read once (was: never read).
-        assert(fx.ownerReads.get == 1, "one owner lookup, for the callback reads")
+        assert(fx.ownerReads.get == 0, "no owner lookup for a genuine placeholder")
         assert(ownerRows(t.name).isEmpty && !warns.exists(_.contains(t.name)))
+    }
+
+    test("a tap named like a catalog placeholder that has a script is refused and recorded like any tap") {
+        // A manual run is recorded every time (a scheduled one once a day, which another spec may already have used).
+        val t = tapNamed(CatalogOps.Placeholder.name("Sales"), "gone-agent")
+        val (fx, r, _) = runWith(t, _ => Unresolved, trigger = "manual")
+        assertRefused(fx, r, t)
+        assert(ownerRows(t.name).map(_.action) == List("owner-unresolved"), ownerRows(t.name).toString)
     }
 }

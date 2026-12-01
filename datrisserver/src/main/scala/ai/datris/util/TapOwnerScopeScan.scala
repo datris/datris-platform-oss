@@ -182,8 +182,13 @@ object TapOwnerScopeScan {
 
     private def contextOf(p: PipelineConfig): Map[String, String] = CatalogOps.scopeContext(p.catalog, p.createdByKeyLabel)
 
-    /** True for a catalog placeholder tap, which is never reported. */
-    def placeholder(t: TapConfig): Boolean = t != null && CatalogOps.Placeholder.is(t.name)
+    /** True for a GENUINE catalog placeholder tap
+      * ([[ai.datris.api.TapReferenceRules.genuinePlaceholder]]: the placeholder
+      * name, no script, no repository path, no secret, not HTTP), which is
+      * never refused or reported. A tap merely named like one is judged like
+      * any tap (review round 1, finding 4). Used by the feed rule, the script
+      * upload rule, the scan and the refusal records. */
+    def placeholder(t: TapConfig): Boolean = ai.datris.api.TapReferenceRules.genuinePlaceholder(t)
 
     /** Rule 1 (test and manual run): the caller narrows reads
       * ([[narrowsReads]]) and the script read platform data through the

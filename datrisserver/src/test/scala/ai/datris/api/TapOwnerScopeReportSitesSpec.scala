@@ -266,7 +266,14 @@ class TapOwnerScopeReportSitesSpec extends AnyFunSuite with BeforeAndAfterEach {
             assert(out.isDefined, name)
             assert(warns.count(w => w.contains(name) && w.contains("finance-ledger")) == 1, warns.mkString("\n"))
             assert(rowsFor(name).map(r => (r.action, r.outcome)) == List(("script-target-refused", "denied")), rowsFor(name).toString)
+            // review round 1, finding 3: a stable machine field the tap editor keys its repair on
+            val body = JsonParser.parseString(out.get.getBody).getAsJsonObject
+            assert(body.has("code") && body.get("code").getAsString == TapAPIController.ScriptTargetRefusedCode, out.get.getBody)
+            assert(body.has("error"), "the error text is kept: " + out.get.getBody)
         }
+        // the save-time answer for the same target carries no such field
+        val save = TapAPIController.targetPipelineRefusal(req(salesKey)._1, tapOwnedBy("key-finance-save", "sales-agent", "finance-ledger"), readPipeline).get
+        assert(!JsonParser.parseString(save.getBody).getAsJsonObject.has("code"), save.getBody)
     }
 
     test("rule 6: not refused when the target is in the caller's scope, for full access, or with no target; a key's missing target is left to the save") {
@@ -291,6 +298,14 @@ class TapOwnerScopeReportSitesSpec extends AnyFunSuite with BeforeAndAfterEach {
             )
         )
         assert(early.isEmpty && !earlyWarns.exists(_.contains("key-early-script")) && rowsFor("key-early-script").isEmpty, earlyWarns.toString)
+    }
+
+    test("rule 6: a tap named like a catalog placeholder that has a script is judged like any tap; a genuine placeholder is not") {
+        val named = ai.datris.util.CatalogOps.Placeholder.name("Sales")
+        val scripted = tapOwnedBy(named, "sales-agent", "finance-ledger").copy(secretName = null, scriptPath = "tap-scripts/x_1a2b3c4d.py")
+        assert(TapAPIController.scriptTargetRefusal(req(salesKey, "/api/v1/tap/script")._1, scripted, readPipeline).isDefined)
+        val genuine = scripted.copy(scriptPath = null)
+        assert(TapAPIController.scriptTargetRefusal(req(salesKey, "/api/v1/tap/script")._1, genuine, readPipeline).isEmpty)
     }
 
     test("rule 6: a null tap is not refused, and a failing pipeline read is an error, never a pass") {

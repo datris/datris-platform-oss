@@ -94,6 +94,9 @@ object TapOwnerScopeReport {
 
     private def q(s: String): String = "'" + s + "'"
 
+    /** The current environment, so two tenants' once-a-day entries never share a key. */
+    private def envKey: String = Option(ai.datris.model.DatrisEnvironment.current).map(e => String.valueOf(e.environment)).getOrElse("null")
+
     private val OwnerChange = "(Catalog, the tap's Change owner action, or POST /api/v1/tap/owner)"
 
     // ------------------------------------------------------------ rules 3 and 4: the feed rule
@@ -143,7 +146,7 @@ object TapOwnerScopeReport {
         safe("feed refused") {
             if (tap == null) return
             val scheduled = trigger == "cron"
-            if (scheduled && !firstToday(action + "|refused|" + tap.name + "|" + tap.createdByKeyLabel)) return
+            if (scheduled && !firstToday(action + "|refused|" + envKey + "|" + tap.name + "|" + tap.createdByKeyLabel)) return
             logger.warn(
                 LogSafe.text(message) + " (owner " + q(LogSafe.text(String.valueOf(tap.createdByKeyLabel))) + "; " +
                     (if (scheduled) "scheduled run, recorded once a day for this tap and owner" else String.valueOf(trigger) + " run") + ")"
@@ -182,7 +185,7 @@ object TapOwnerScopeReport {
         safe("callback refused") {
             if (tap == null || refusals == null || refusals.isEmpty || TapOwnerScopeScan.placeholder(tap)) return
             val scheduled = trigger == "cron" && mode != "test"
-            val lines = if (scheduled) refusals.filter(r => firstToday(ReadsNarrowedAction + "|" + tap.name + "|" + r)) else refusals
+            val lines = if (scheduled) refusals.filter(r => firstToday(ReadsNarrowedAction + "|" + envKey + "|" + tap.name + "|" + r)) else refusals
             if (lines.isEmpty) return
             logger.warn(
                 "Tap " + q(LogSafe.text(tap.name)) + ": platform reads refused on a " + (if (mode == "test") "test" else String.valueOf(trigger) + " run") +
