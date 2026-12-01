@@ -196,6 +196,14 @@ trait TapCodeStore {
     /** The script source, or None if missing from the backend. */
     def readScript(tap: TapConfig): Option[String] = underlying.readScript(ScriptRef.of(tap))
 
+    /** The script source for display only (`GET /api/v1/tap`): on built-in
+      * storage also a script outside the tap script area
+      * ([[MinioScriptStore.readForDisplay]]); otherwise as [[readScript]]. */
+    def readScriptForDisplay(tap: TapConfig): Option[String] = underlying match {
+        case m: MinioScriptStore => m.readForDisplay(ScriptRef.of(tap))
+        case other => other.readScript(ScriptRef.of(tap))
+    }
+
     /** Store the script and return the fields to stamp on the tap. `prior` is
       * the existing config (may be null for a not-yet-saved tap). */
     def storeScript(tapName: String, script: String, prior: TapConfig, actor: String): StoredScript =
@@ -283,9 +291,23 @@ class MinioScriptStore(keyPrefix: String, objects: ObjectStoreUtility = null, gu
     override def readScript(ref: ScriptRef): Option[String] =
         if (ref == null || ref.scriptPath == null || ref.scriptPath.isEmpty) None
         else if (!readable(ref.scriptPath)) {
-            logger.warn("Script of '" + LogSafe.text(ref.name) + "' not read: its stored reference is outside this store's folder (" + readsUnder + ")")
+            if (MinioScriptStore.firstToday(readsUnder + "|" + ref.name + "|" + ref.scriptPath))
+                logger.warn("Script of '" + LogSafe.text(ref.name) + "' not read: its stored reference is outside this store's folder (" + readsUnder + ")")
             None
         } else store.readBucketObject(DatrisEnvironment.current.environment + "-config", ref.scriptPath)
+
+    /** The script for DISPLAY only (`GET /api/v1/tap`, which the tap editor
+      * loads, for a caller that may read the tap): also a stored reference
+      * outside this store's folder, so the script of a tap refused by the
+      * tap script area rule can be shown and stored again. Never used to
+      * run, test, diagnose or version a script: those read through
+      * [[readScript]], which refuses such a key. A key with an empty, `.` or
+      * `..` segment is still not read. */
+    def readForDisplay(ref: ScriptRef): Option[String] =
+        if (ref == null || ref.scriptPath == null || ref.scriptPath.isEmpty) None
+        else if (readable(ref.scriptPath)) readScript(ref)
+        else if (ScriptPaths.plainSegments(ref.scriptPath)) store.readBucketObject(DatrisEnvironment.current.environment + "-config", ref.scriptPath)
+        else None
 
     override def storeScript(name: String, script: String, prior: ScriptRef, actor: String): StoredScript = {
         ScriptPaths.tapNameRefusal(name).foreach(m => throw new ValidationException(m))
@@ -301,6 +323,19 @@ class MinioScriptStore(keyPrefix: String, objects: ObjectStoreUtility = null, gu
         }
 
     override def scriptExists(ref: ScriptRef): Boolean = readScript(ref).isDefined
+}
+
+object MinioScriptStore {
+    private val warned = new java.util.concurrent.ConcurrentHashMap[String, java.lang.Long]()
+
+    /** True the first time `key` is seen on a UTC day (bounds the WARN line
+      * of a refused read to once per tap and day). */
+    private[util] def firstToday(key: String): Boolean = {
+        val day = java.time.LocalDate.now(java.time.ZoneOffset.UTC).toEpochDay
+        if (warned.size > 10000) warned.clear()
+        val prev = warned.put(key, java.lang.Long.valueOf(day))
+        prev == null || prev.longValue != day
+    }
 }
 
 /** Built-in backend for taps (`tap-scripts/`), and the factory for a

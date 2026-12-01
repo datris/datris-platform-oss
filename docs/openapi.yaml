@@ -5141,8 +5141,7 @@ paths:
         written. Otherwise nothing is saved: 404
         `{"error":"Tap: <name> not found"}` for such a user, 403 naming
         `tap:read` for a key. A reference left as stored, or left out, is never
-        refused by this rule. A later release applies the tap script area to
-        every caller's references.
+        refused by this rule.
       parameters:
         - name: changeNote
           in: query
@@ -5173,8 +5172,9 @@ paths:
             folder): `{"error": "The script of tap '<name>' is outside the tap
             script area (tap-scripts/). ..."}`, the repository form also naming
             the path prefix. The area answer is for a caller that holds
-            `tap:read` and is not limited to a catalog or to what it created,
-            or with API keys off. Nothing is written.
+            `tap:read` and may see the tap (a limited caller's new reference
+            outside the area is the 403 / 404 below), or with API keys off.
+            Nothing is written.
         '403':
           description: >-
             An API key's scope refuses the tap or its target pipeline; or, for a
@@ -5370,6 +5370,15 @@ paths:
                   enum: [structured, document]
                   default: structured
                   description: Selects the system prompt for the generated script.
+                catalog:
+                  type: string
+                  description: >-
+                    Optional. The catalog the tap will be saved in. The
+                    `secretName` is judged there, as the save would judge it;
+                    a catalog the caller may not create or update taps in is
+                    ignored. With none, a stored tap's catalog is used, else
+                    a restricted user's default catalog; an API key with
+                    neither is judged on the secret's creator alone.
       responses:
         '200':
           description: Generated script
@@ -5990,8 +5999,8 @@ paths:
         '400':
           description: >-
             The script reference is outside the tap script area, for a caller
-            that holds `tap:read` and is not limited to a catalog or to what it
-            created, or with API keys off: `{"error": "The script of tap '<name>'
+            that holds `tap:read` and may see the tap, or with API keys off
+            (a limited caller's new reference outside the area is the 403 / 404): `{"error": "The script of tap '<name>'
             is outside the tap script area (tap-scripts/). ..."}`. Nothing runs.
         '403':
           description: >-
@@ -6074,7 +6083,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/TapRunResult'
         '400':
-          description: "A `mode` other than run or test: `{\"error\":\"Unknown mode '<mode>'. Valid values: run, test (default).\"}`; or the stored tap's script sits outside the tap script area (for a caller that holds `tap:read` and is not limited, or with API keys off): `{\"error\":\"The script of tap '<name>' is outside the tap script area (tap-scripts/). ...\"}`. Nothing runs."
+          description: "A `mode` other than run or test: `{\"error\":\"Unknown mode '<mode>'. Valid values: run, test (default).\"}`; or the stored tap's script sits outside the tap script area (for a caller that holds `tap:read` and may run the tap, or with API keys off): `{\"error\":\"The script of tap '<name>' is outside the tap script area (tap-scripts/). ...\"}`. Nothing runs."
           content:
             application/json:
               schema:
@@ -6086,8 +6095,7 @@ paths:
           description: >-
             Capability denied: the caller's scope refuses running the tap or
             loading into its target pipeline; or, for a key limited to a
-            catalog or to what it created, the stored tap's script sits outside
-            the tap script area or its secret is one the key's tap read does
+            catalog or to what it created, the stored tap's secret is one the key's tap read does
             not cover (shared body naming `tap:read`). Nothing runs.
         '404':
           description: 'No such tap: `{"error":"Tap: <name> not found"}`. A restricted user gets the same 404 for a tap outside its grants, and for the 403 cases above.'
@@ -6520,7 +6528,7 @@ paths:
         '400':
           description: 'The snapshot''s `secretName` may not be used by a tap (server-managed or unsafe name, or not tagged `_type=tap` while tap-secret scoping is enforced), or its `cronExpression` is invalid, or the version fails another check `POST /api/v1/tap` makes, with the same message (for example an unknown `scriptKind`, an HTTP tap without a valid `endpointUrl` or with script fields, `endpointUrl` on a script tap, a document tap whose target pipeline cannot take documents, a script that is no longer in its storage backend, or a changed `dependsOn` that names a tap that is not in the tap''s catalog). Nothing is restored. Body: `{"error": ...}`'
         '403':
-          description: Capability denied. A scoped key needs `tap:update` (or `tap:create`) and `tap:read` in scope for the tap (its live catalog and owner, or the newest stored version's when the tap was deleted), and, when it is checked on loads, the right to load into the tap's target pipeline with `pipeline:read` in scope. Restoring a version of a deleted tap re-creates it with the caller as owner, so every key also needs `tap:create` in scope on the tap as re-created (the version's catalog, the caller as owner), as `POST /api/v1/tap` requires for a new tap; a key without it, including one holding `tap:update` and no `tap:create` at all, gets the 403 naming `tap:create`. Restoring over a live tap needs no `tap:create`. A key limited to a catalog or to what it created is also refused (403 naming `tap:read`) a version whose script reference is outside the tap script area, is the current script of a tap it cannot see, or (on built-in storage) names neither this tap, the name the version was stored under, nor a tap it may read.
+          description: Capability denied. A scoped key needs `tap:update` (or `tap:create`) and `tap:read` in scope for the tap (its live catalog and owner, or the newest stored version's when the tap was deleted), and, when it is checked on loads, the right to load into the tap's target pipeline with `pipeline:read` in scope. Restoring a version of a deleted tap re-creates it with the caller as owner, so every key also needs `tap:create` in scope on the tap as re-created (the version's catalog, the caller as owner), as `POST /api/v1/tap` requires for a new tap; a key without it, including one holding `tap:update` and no `tap:create` at all, gets the 403 naming `tap:create`. Restoring over a live tap needs no `tap:create`. A key limited to a catalog or to what it created is also refused (403 naming `tap:read`) a version whose script reference is outside the tap script area, is the current script of a tap it cannot see, or (on built-in storage) is neither this tap's own script (`tap-scripts/<tap>_<8 hex>.py`) nor that of a tap it may read.
         '404':
           description: No such version for this tap. A restricted user gets the same 404 when the tap is outside its catalog grants or has been deleted, and the tap's 404 for the script reference cases of the 403.
         '409':

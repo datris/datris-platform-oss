@@ -480,7 +480,7 @@ export class TapCreateComponent implements OnInit, OnDestroy {
     this.generating = true;
     this.error = '';
     this.startGenPolling();
-    this.activeSub = this.tapService.generateScript(this.description, this.tapName.trim(), this.scriptPath, this.secretName, this.tapType).subscribe({
+    this.activeSub = this.tapService.generateScript(this.description, this.tapName.trim(), this.scriptPath, this.secretName, this.tapType, this.catalog || undefined).subscribe({
       next: (result) => {
         this.script = result.script || '';
         this.scriptPath = result.scriptPath || '';
@@ -673,7 +673,8 @@ export class TapCreateComponent implements OnInit, OnDestroy {
           description: this.description,
           scriptKind: 'http',
           endpointUrl: this.endpointUrl.trim(),
-          secretName: this.secretName || null
+          secretName: this.secretName || null,
+          catalog: this.catalog || null
         }
       : {
           name: this.tapName.trim(),
@@ -683,7 +684,9 @@ export class TapCreateComponent implements OnInit, OnDestroy {
           scriptRepoPath: this.scriptRepoPath || null,
           scriptCommitSha: this.scriptCommitSha || null,
           packages: this.packages.length > 0 ? this.packages : null,
-          secretName: this.secretName || null
+          secretName: this.secretName || null,
+          // the server judges the secret in the catalog the tap will be saved in
+          catalog: this.catalog || null
         };
     // HTTP taps get no sample cap: whether an endpoint honors testLimit is up
     // to its author, so the platform doesn't promise one from the wizard.

@@ -1487,7 +1487,7 @@ class DoctorServiceSpec extends AnyFunSuite {
         val shared = referencesRow(List(TapReferenceScan.Finding(TapReferenceScan.SharedScript, "copy-tap")))
         assert(shared.status == "warn", shared.toString)
         assert(
-            shared.detail == "1 finding(s) that the next release refuses or changes: " + TapReferencesCheck.Groups.toMap.apply(
+            shared.detail == "1 finding(s) to look at: " + TapReferencesCheck.Groups.toMap.apply(
                 TapReferenceScan.SharedScript
             ) + " (1): copy-tap",
             shared.detail

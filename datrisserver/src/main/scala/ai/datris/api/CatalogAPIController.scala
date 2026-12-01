@@ -525,6 +525,19 @@ class CatalogAPIController {
             val warnings = mutable.ArrayBuffer.empty[String]
             val catalogTaps = withBackfill(members.taps, taps, pipelines, warnings)
             CatalogAPIController.enableOrderedRefusal(request, catalogTaps).foreach(r => return r)
+            // The script reference and secret rules a manual run applies
+            // (rules 6 and 8): nothing is started when any member is refused.
+            CatalogAPIController
+                .enableOrderedReferenceRefusal(
+                    request,
+                    catalogTaps,
+                    TapReferenceRules.Lookups(
+                        () => Nil,
+                        TapAPIController.liveSecretOwner,
+                        TapAPIController.once(() => TapAPIController.liveRepoPathPrefix())
+                    )
+                )
+                .foreach(r => return r)
             val plan = TapDependencies.order(catalogTaps)
             val actor = VersionActor.resolve(request)
             CatalogEnableJob.start(name, actor, plan, CatalogAPIController.EnableDeps) match {
@@ -1829,6 +1842,18 @@ object CatalogAPIController {
         }
         ScriptReport(imported.toList, regenerated.toList, kept.toList)
     }
+
+    /** Enable in order tests, runs and schedules every member tap as the
+      * caller, so each member is held to the script reference and secret
+      * rules `POST /tap/run` applies (plans/stories/tap-save-references-in-scope-enforced.md,
+      * rules 6 and 8): the first member refused gives the answer the run
+      * would give, and nothing is started. */
+    def enableOrderedReferenceRefusal(
+        request: HttpServletRequest,
+        taps: Seq[TapConfig],
+        lookups: TapReferenceRules.Lookups
+    ): Option[ResponseEntity[String]] =
+        taps.iterator.map(t => TapAPIController.referenceRefusal(request, TapReferenceRules.Run, t, t, lookups)).collectFirst { case Some(r) => r }
 
     /** The refusal `POST /catalog/{name}/enable-ordered` returns before a job
       * starts, or None. `taps` = the catalog's member taps (no placeholders).

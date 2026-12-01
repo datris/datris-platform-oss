@@ -155,14 +155,14 @@ class TapVersionRestoreSaveChecksSpec extends AnyFunSuite with BeforeAndAfterEac
         createdAt = "2026-01-01 00:00:00",
         scriptKind = "python",
         scriptStorage = "minio",
-        scriptPath = "tap-scripts/t.py",
+        scriptPath = "tap-scripts/t_1a2b3c4d.py",
         dependsOn = jl(),
         // As a save stamps it: the script was read and reads no other tap.
         inferredDependsOn = jl(),
         enabled = true,
         version = 3
     )
-    private val scripts = Map("tap-scripts/t.py" -> "print('live')", "tap-scripts/v1.py" -> "print('v1')")
+    private val scripts = Map("tap-scripts/t_1a2b3c4d.py" -> "print('live')", "tap-scripts/v1.py" -> "print('v1')")
 
     // ------------------------------------------------------------ secret type
 

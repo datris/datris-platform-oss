@@ -411,7 +411,7 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
         for (rk <- limited) {
             val literal = judge(rk, TapReferenceRules.Save, newTap("new-tap", "tap-scripts/%2e%2e%2fnew-tap_1.py"), null)
             assert(!literal.exists(_.rule == 3), rk.label + ": " + literal)
-            assert(enforced(judge(rk, TapReferenceRules.Save, newTap("%2e%2e%2fnew-tap", "tap-scripts/%2e%2e%2fnew-tap_1.py"), null)).isEmpty, rk.label)
+            assert(enforced(judge(rk, TapReferenceRules.Save, newTap("%2e%2e%2fnew-tap", "tap-scripts/%2e%2e%2fnew-tap_1a2b3c4d.py"), null)).isEmpty, rk.label)
             val hiddenLiteral = financeTap.copy(name = "finance-pct", scriptPath = "tap-scripts/finance%2dpct_1.py")
             val lk = Lookups(() => allTaps :+ hiddenLiteral, n => secretOwners.get(n), () => RepoPrefix)
             val fs = TapReferenceRules.judge(Some(rk), TapReferenceRules.Save, newTap("new-tap", hiddenLiteral.scriptPath), null, lk)
@@ -503,31 +503,6 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
         }
         for (rk <- unrestricted)
             assert(!refusedBy(judge(rk, TapReferenceRules.Save, newTap("new-tap", "tap-scripts/unrelated-name_1a2b3c4d.py"), null), 5))
-    }
-
-    test("rule 5 at version restore: a script named after the name the version was stored under (an earlier name of this tap) is its own") {
-        val earlier = "tap-scripts/old-sales-name_1a2b3c4d.py"
-        for (rk <- Seq(rita, salesKey)) {
-            val c = salesTap.copy(scriptPath = earlier)
-            assert(
-                enforced(TapReferenceRules.judge(Some(rk), TapReferenceRules.Restore, c, salesTap, new Counted().lookups, "old-sales-name")).isEmpty,
-                rk.label
-            )
-            // without that name, or at a save, the same reference names no tap the caller may read
-            assert(refusedBy(TapReferenceRules.judge(Some(rk), TapReferenceRules.Restore, c, salesTap, new Counted().lookups), 5), rk.label)
-            assert(refusedBy(TapReferenceRules.judge(Some(rk), TapReferenceRules.Save, c, salesTap, new Counted().lookups, "old-sales-name"), 5), rk.label)
-            val s = new Store()
-            val out = new TapAPIController().restoreTapInternal(
-                EntityVersionAPIController.tapRestoreCandidate("sales-tap", salesTap.copy(name = "old-sales-name", scriptPath = earlier), salesTap),
-                salesTap,
-                3,
-                hiddenVersion,
-                req(rk, "/api/v1/tap/version/restore")._1,
-                s.io,
-                versionName = "old-sales-name"
-            )
-            assert(out.isRight && s.writes.size == 1 && s.writes.head.scriptPath == earlier, rk.label + ": " + out)
-        }
     }
 
     test("rule 6: a reference outside the tap script area is refused for every caller (was: reported), and on a run") {
@@ -688,7 +663,7 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
     }
 
     test(
-        "rule 3 at POST /tap: inside the area and a readable tap's script save as before; an unchanged stored reference outside the area is refused (rule 6)"
+        "rule 3 at POST /tap: inside the area and a readable tap's script save as before; an unchanged stored reference outside the area is refused 400 (rule 6)"
     ) {
         for (rk <- limited) {
             val s1 = new Store()
@@ -704,7 +679,8 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
             val s = new Store()
             val out = save(rk, s, body)
             assert(out.isLeft, rk.label + ": " + out)
-            assertRefusal(rk, legacyTap.name, out.left.get, hiddenNamesFor(rk))
+            // the caller may read the tap, so it gets the 400 naming the area (review round 1, finding 5)
+            assert(out.left.get.getStatusCode.value == 400 && out.left.get.getBody.contains("tap-scripts/"), rk.label + ": " + out.left.get.getBody)
             assert(s.writes.isEmpty, rk.label + ": " + s.writes)
         }
     }

@@ -32,8 +32,10 @@ export class TapService {
     return this.http.post<any>('/api/v1/tap/brainstorm', { messages, currentDescription, tapType: tapType || 'structured' });
   }
 
-  generateScript(description: string, tapName: string, oldScriptPath?: string, secretName?: string, tapType?: string): Observable<any> {
-    return this.http.post<any>('/api/v1/tap/generate', { description, tapName, oldScriptPath: oldScriptPath || null, secretName: secretName || null, tapType: tapType || 'structured' });
+  /** `catalog`: the catalog the tap will be saved in; the server judges the
+   *  secret there (null: the catalog a save would assign). */
+  generateScript(description: string, tapName: string, oldScriptPath?: string, secretName?: string, tapType?: string, catalog?: string): Observable<any> {
+    return this.http.post<any>('/api/v1/tap/generate', { description, tapName, oldScriptPath: oldScriptPath || null, secretName: secretName || null, tapType: tapType || 'structured', catalog: catalog || null });
   }
 
   /** Live phase of an in-flight generateScript call for this tap — polled

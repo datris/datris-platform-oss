@@ -46,10 +46,9 @@ import ai.datris.util.{CatalogOps, MinioCodeStore}
   *  - 3: a limited caller's new or changed reference must be in the tap
   *    script area and must not be the current script of a tap the caller may
   *    not read (save, test, version restore).
-  *  - 5: a limited caller's new or changed built-in reference must name this
-  *    tap (`tap-scripts/<tap>_...` or `tap-scripts/<tap>.py`; at a version
-  *    restore also the name the version was stored under) or a tap it may
-  *    read, or be the current
+  *  - 5: a limited caller's new or changed built-in reference must be this
+  *    tap's own script as the store writes it (`tap-scripts/<tap>_<8 hex>.py`)
+  *    or that of a tap it may read, or be the current
   *    script of a tap it may read (cloning) (save, test, version restore).
   *  - 6: any caller: the reference used (the candidate's, or the stored one
   *    it keeps) must be inside the tap script area (save, test, version
@@ -172,26 +171,36 @@ object TapReferenceRules {
     private def mayRead(rk: ResolvedKey, t: TapConfig): Boolean =
         CallerVisibility.mayReadStored(Option(rk), "tap", t.catalog, t.createdByKeyLabel)
 
-    /** True when the built-in reference `p` names the tap `name`: the form
-      * the tap script store writes (`tap-scripts/<name>_...`), or a file
-      * named exactly for the tap (`tap-scripts/<name>.py`). */
+    /** True when the built-in reference `p` is the tap `name`'s own script
+      * as the tap script store writes it: exactly `tap-scripts/<name>_` +
+      * eight hexadecimal characters + `.py`
+      * ([[ai.datris.util.TapScriptOwnership.ownBuiltIn]]), so neither a tap
+      * whose name extends `name` nor a file merely named after it matches. */
     private def namesTap(p: String, name: String): Boolean =
-        name != null && name.nonEmpty && (p.startsWith(TapArea + name + "_") || p == TapArea + name + ".py")
+        name != null && name.nonEmpty && ai.datris.util.TapScriptOwnership.ownBuiltIn(name, p)
+
+    /** Whether `rk`'s tap read covers a secret created by `owner` for a tap
+      * in `catalog`. With no catalog (a tap not saved yet, none given) an API
+      * key is judged on the owner alone: covered when some catalog its tap
+      * read names, or none, grants it. A restricted session always gets a
+      * catalog from the caller (the one its save would assign). */
+    private def readCoversSecret(rk: ResolvedKey, catalog: String, owner: String): Boolean =
+        if (catalog != null || rk.restrictedSession) rk.grants("tap", "read", CatalogOps.scopeContext(catalog, owner))
+        else {
+            val catalogs = rk.effectiveCapabilities.filter(_.matchesResourceAction("tap", "read")).flatMap(_.scope.get("catalog")).distinct
+            (null +: catalogs).exists(c => rk.grants("tap", "read", CatalogOps.scopeContext(c, owner)))
+        }
 
     /** The finding for `candidate` (the tap as sent, after the save's catalog
       * rules) over `stored` (the stored tap of that name, or null) at `site`:
       * at most one, the first rule that refuses. Placeholder taps have none.
-      * `versionName`, at a version restore only: the name the restored
-      * version was stored under, so a script stored for this tap under that
-      * earlier name is its own (rule 5). A lookup a rule needs that fails is
-      * thrown. */
+      * A lookup a rule needs that fails is thrown. */
     def judge(
         caller: Option[ResolvedKey],
         site: String,
         candidate: TapConfig,
         stored: TapConfig,
-        lookups: Lookups,
-        versionName: String = null
+        lookups: Lookups
     ): Seq[Finding] = {
         if (candidate == null || CatalogOps.Placeholder.is(candidate.name)) return Nil
         val rk = caller.orNull
@@ -221,7 +230,7 @@ object TapReferenceRules {
                 }
                 if (hidden) return Seq(Finding(3, Enforced, "a new script reference to the current script of a tap the caller may not read"))
                 val unknown = changedPath.exists { p =>
-                    !(namesTap(p, candidate.name) || (site == Restore && namesTap(p, versionName)) ||
+                    !(namesTap(p, candidate.name) ||
                         taps.exists(t => mayRead(rk, t) && (namesTap(p, t.name) || nonEmpty(t.scriptPath).contains(p))))
                 }
                 if (unknown) return Seq(Finding(5, Enforced, "a new script reference that names neither this tap nor a tap the caller may read"))
@@ -243,7 +252,7 @@ object TapReferenceRules {
         if (secret.isDefined && secretSite && scopedTapRead(rk)) {
             val catalog = nonEmpty(candidate.catalog).orElse(Option(stored).flatMap(s => nonEmpty(s.catalog))).orNull
             lookups.secretOwner(secret.get).foreach { owner =>
-                if (!rk.grants("tap", "read", CatalogOps.scopeContext(catalog, owner.orNull)))
+                if (!readCoversSecret(rk, catalog, owner.orNull))
                     return Seq(
                         if (site == Run) Finding(8, Enforced, "a run with a secret the caller's tap access does not cover")
                         else Finding(7, Enforced, "a secret the caller's tap access does not cover")

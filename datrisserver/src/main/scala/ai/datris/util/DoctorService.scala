@@ -690,17 +690,20 @@ object DoctorService {
                 val refusedPart =
                     if (refused.isEmpty) Nil
                     else Seq(refused.size + " tap(s) refused on their next save, test or run: " + groupsOf(refused, names).mkString("; "))
-                val otherPart =
-                    if (other.isEmpty) Nil
-                    else {
-                        val now =
-                            if (other.exists(_.group == TapReferenceScan.NotOwnScript))
-                                " (in this release only a script upload by a user or key limited to a catalog or to what it created, for a tap whose script file is not its own, is refused)"
-                            else ""
-                        Seq(other.size + " finding(s) that the next release refuses or changes" + now + ": " + groupsOf(other, names).mkString("; "))
-                    }
+                val (notOwn, shared) = other.partition(_.group == TapReferenceScan.NotOwnScript)
+                val notOwnPart =
+                    if (notOwn.isEmpty) Nil
+                    else
+                        Seq(
+                            notOwn.size + " finding(s) that the next release refuses or changes (in this release only a script upload by a user or key limited to a catalog or to what it created, for a tap whose script file is not its own, is refused): " +
+                                groupsOf(notOwn, names).mkString("; ")
+                        )
+                val sharedPart =
+                    if (shared.isEmpty) Nil
+                    else Seq(shared.size + " finding(s) to look at: " + groupsOf(shared, names).mkString("; "))
                 val also = unreadableText(names)
-                (refusedPart ++ otherPart).mkString("; ") + (if (also.isEmpty) "" else "; also " + also) + (if (names) "" else TapReferencesCheck.NamesHidden)
+                (refusedPart ++ notOwnPart ++ sharedPart).mkString("; ") + (if (also.isEmpty) "" else "; also " + also) + (if (names) ""
+                                                                                                                           else TapReferencesCheck.NamesHidden)
             }
             val fix =
                 "Script outside the tap script area: on built-in storage, store the script again from the tap editor or through the script upload, " +
@@ -731,11 +734,11 @@ object DoctorService {
         /** Report order, with what each group means. */
         val Groups: Seq[(String, String)] = Seq(
             TapReferenceScan.OutsideArea ->
-                "taps whose script sits outside the tap script area; their next save, test or run is refused and the built-in script store no longer reads such a script, so they do not run until the script is stored again",
+                "taps whose script sits outside the tap script area; their next save, test, version restore and manual run are refused; on built-in storage the script store no longer reads such a script, so a scheduled run fails too until the script is stored again; in a code repository a schedule keeps running until the script is moved",
             TapReferenceScan.NotOwnScript ->
                 "taps stored in a code repository whose script file is not their own (<path prefix><tap name>.py under the current or a recorded earlier path prefix); deleting such a tap now leaves the file in place, a script upload for it by a user or key limited to a catalog or to what it created is now refused, and in the next release the tap's next script upload is stored at its own path and the earlier file is left",
             TapReferenceScan.SharedScript ->
-                "taps sharing one script across catalogs or owners; in the next release a user or key limited to a catalog or to what it created may point a tap only at its own script or the script of a tap it may read",
+                "taps sharing one script across catalogs or owners; a user or key limited to a catalog or to what it created may point a tap only at its own script or the script of a tap it may read",
             TapReferenceScan.SecretOutsideOwner ->
                 "taps whose owner is limited and whose secret the owner's tap access does not cover; a save, generate, test or run of such a tap by a limited user or key whose tap access does not cover that secret is refused"
         )

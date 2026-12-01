@@ -429,13 +429,13 @@ class TapReviewRepointSpec extends AnyFunSuite with BeforeAndAfterEach {
     }
 
     test(
-        "rule 1, review: a review that does not rewrite answers exactly as on v1.61.0, with no message, for a caller who may update; one who may not is refused"
+        "rule 1, review: a review that does not rewrite answers exactly as on v1.61.0, with no message, for every caller that may still review (holds tap update); one who may not is refused"
     ) {
-        for (rk <- Seq(editor, admin)) {
+        for (rk <- Seq(admin, editor, rita, fullKey, legacyKey, fullTemplateKey, salesKey, null)) {
             val w = new World(rewritten = false)
             val r = call("review", rk, w)
             val o = json(r)
-            assert(!o.has("error"), rk.label + ": " + r.getBody)
+            assert(!o.has("error"), who(rk) + ": " + r.getBody)
             assert(o.get("rewritten").getAsBoolean == false && o.get("scriptPath").getAsString == OldPath, r.getBody)
             w.untouched("sales-tap", salesTap)
         }

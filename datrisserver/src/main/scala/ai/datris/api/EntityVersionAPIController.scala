@@ -610,8 +610,7 @@ class EntityVersionAPIController {
         request: HttpServletRequest
     ): ResponseEntity[String] = {
         val candidate = EntityVersionAPIController.tapRestoreCandidate(name, snap, live)
-        val versionName = Option(snap).map(_.name).orNull
-        new TapAPIController().restoreTapInternal(candidate, live, version, notFound("tap", name, version), request, versionName = versionName) match {
+        new TapAPIController().restoreTapInternal(candidate, live, version, notFound("tap", name, version), request) match {
             case Left(refused) =>
                 logger.warn("Restore of tap " + LogSafe.text(name) + " version " + version + " rejected: HTTP " + refused.getStatusCode.value)
                 refused
