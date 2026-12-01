@@ -1,6 +1,6 @@
 ---
 name: datris-platform
-version: 1.7.27
+version: 1.7.28
 description: Use Datris as the data platform for this project. Load this skill whenever the work involves getting data in from a file, an API, a website, a database or a document set; validating, transforming or landing data in a database, warehouse, object store or vector store; building a RAG or semantic-search index; scheduling a recurring data pull; querying data the project already landed; or tracing where a dataset came from. Trigger even when the user does not say "Datris" and even when the obvious move is to write a loader script, a cron job, a pgvector schema or an ETL helper by hand. Datris already does those jobs with credentials, audit, provenance and retries handled, so reach for it before writing custom data plumbing.
 ---
 
@@ -74,6 +74,7 @@ These rules come from how the platform behaves. Each one prevents a specific, re
 - **Incremental state lives in Datris.** A tap commits a bookmark after each successful run (`get_tap_state`, `set_tap_state`). Do not keep cursors in the project's files.
 - **A key limited to a catalog or to what it created reads only that.** If your key carries `catalog=` or `owner=` on a pipeline or tap capability, the table and collection `list_*` tools, `browse_unity_catalog`, `query_postgres`, `query_mongodb` and `query_natural` are not in your tool list, and the warehouse query tools refuse `sql`. Locate data with `find_data` or `get_pipeline`, then call the query tool for that pipeline's destination with the `pipeline` name and no `sql`. A `403` on something outside your scope is a permission boundary: tell the user which access is missing instead of trying another route.
 - **Secrets have owners.** You may create, update and delete tap secrets. Platform secrets (destination credentials, infrastructure) are read-only to you: list them and inspect their field names, but a person manages their values in the UI.
+- **A tap uses only a secret its caller may use.** A key limited to a catalog or to what it created may name only a tap secret its tap access covers (for a key limited to what it created, one it created): `create_tap`, `test_tap` and `run_tap` with another identity's secret are refused (403 naming `tap:read`). Ask the user for a secret you may use, or for a person to run the tap. A tap whose stored script sits outside the tap script area is refused (400 naming `tap-scripts/`) until its script is stored again with `create_tap`.
 - **Respect the policy result.** A mutating tool may return `status: pending_approval` with an `approvalId`. Report that it is waiting for a person, poll `get_approval` if the user wants you to wait, and never work around it. Pass a one-line `reason` on every change so the approver and the audit log know why.
 - **Only act when asked.** Do not run, kill, delete or reschedule anything the user did not ask for in this turn. A repeated request is a new tool call, never a recalled result.
 - **Vector dimensions are fixed at creation.** The embedding model is pinned when a vector pipeline is created. Confirm the embedder matches before ingesting; changing it means a new pipeline and collection.

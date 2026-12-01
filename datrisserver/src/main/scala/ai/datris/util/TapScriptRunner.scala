@@ -954,10 +954,18 @@ object TapScriptRunner {
         // and cap either way.
         val scriptContent = Option(scriptOverride).orElse(TapCodeStore.forTap(tapConfig).readScript(tapConfig)).getOrElse(
             throw new DatrisException(
-                "Tap script is missing from " +
-                    (if (tapConfig.scriptStorage == "github") "the code repository (path: " + tapConfig.scriptRepoPath + ")"
-                     else "object storage (path: " + tapConfig.scriptPath + ")") +
-                    ". Open Edit Tap and regenerate the script, or paste a new one."
+                if (
+                    tapConfig.scriptStorage != "github" && tapConfig.scriptPath != null && tapConfig.scriptPath.nonEmpty &&
+                    !ai.datris.api.TapReferenceRules.builtInInArea(tapConfig.scriptPath)
+                )
+                    // The built-in store reads only the tap script area (rule 6).
+                    "Tap script is outside the tap script area (" + ai.datris.api.TapReferenceRules.TapArea + "; path: " + tapConfig.scriptPath +
+                        "), so it is not read. Open Edit Tap and store the script again, then save the tap."
+                else
+                    "Tap script is missing from " +
+                        (if (tapConfig.scriptStorage == "github") "the code repository (path: " + tapConfig.scriptRepoPath + ")"
+                         else "object storage (path: " + tapConfig.scriptPath + ")") +
+                        ". Open Edit Tap and regenerate the script, or paste a new one."
             )
         )
         runScript(tapConfig, scriptContent, testLimit, params, previousState, mode)

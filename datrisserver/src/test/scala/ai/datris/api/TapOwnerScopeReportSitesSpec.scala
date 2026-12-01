@@ -118,7 +118,7 @@ class TapOwnerScopeReportSitesSpec extends AnyFunSuite with BeforeAndAfterEach {
             readTap = n => taps.get(n).orNull,
             readPipeline = readPipeline,
             secretType = _ => None,
-            scriptExists = t => t.scriptPath == "tap-scripts/early.py",
+            scriptExists = t => t.scriptPath == "tap-scripts/" + t.name + "_1a2b3c4d.py",
             readScript = _ => Some("print('hello')"),
             loadAll = () => (taps.values.toSeq, pipelineMap.values.toSeq),
             writeVersioned = (t, _, _) => {
@@ -129,8 +129,11 @@ class TapOwnerScopeReportSitesSpec extends AnyFunSuite with BeforeAndAfterEach {
         )
     }
 
+    // Each tap's script is stored under its own name, as the tap script store writes it: since
+    // plans/stories/tap-save-references-in-scope-enforced.md a limited key's new reference must
+    // name the tap (rule 5), and these cases are about the target pipeline, not the reference.
     private def body(name: String, target: String) =
-        TapConfig(name = name, description = "d", targetPipeline = target, catalog = "Sales", scriptPath = "tap-scripts/early.py")
+        TapConfig(name = name, description = "d", targetPipeline = target, catalog = "Sales", scriptPath = "tap-scripts/" + name + "_1a2b3c4d.py")
 
     private def withWarns[T](f: => T): (T, List[String]) = {
         val rootLogger = LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME).asInstanceOf[ch.qos.logback.classic.Logger]

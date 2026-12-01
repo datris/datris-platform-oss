@@ -1395,16 +1395,17 @@ class DoctorServiceSpec extends AnyFunSuite {
         assert(all.status == "warn")
     }
 
-    test("tap.references: the fix names the owner change, not recreating the tap; id, status and detail unchanged") {
+    test("tap.references: the fix names the owner change, not recreating the tap; the secret group is an error row (enforced)") {
         val p = new FakeProbes() {
             override def tapReferenceScan(): TapReferenceScan.Result =
                 TapReferenceScan.Result(List(TapReferenceScan.Finding(TapReferenceScan.SecretOutsideOwner, "builder-weather")), Nil)
         }
         val all = DoctorService.checks(p, slots, "1.62.0", Map.empty)
         val r = all.find(_.id == "tap.references").getOrElse(fail("no tap.references check in " + all.map(_.id))).run()
-        assert(r.id == "tap.references" && r.status == "warn" && r.severity == "warn", r.toString)
+        // since tap-save-references-in-scope-enforced: the secret group is refused, so the row is an error
+        assert(r.id == "tap.references" && r.status == "error" && r.severity == "error", r.toString)
         assert(
-            r.detail == "1 finding(s) that the next release refuses or changes (nothing is refused in this release): " +
+            r.detail == "1 tap(s) refused on their next save, test or run: " +
                 TapReferencesCheck.Groups.toMap.apply(TapReferenceScan.SecretOutsideOwner) + " (1): builder-weather",
             r.detail
         )
@@ -1442,7 +1443,7 @@ class DoctorServiceSpec extends AnyFunSuite {
         }
         val all = DoctorService.checks(p, slots, "1.62.0", Map.empty)
         val r = all.find(_.id == "tap.references").getOrElse(fail("no tap.references check in " + all.map(_.id))).run()
-        assert(r.id == "tap.references" && r.status == "warn", r.toString)
+        assert(r.id == "tap.references" && r.status == "error", r.toString)
         assertNamesUiAndRoute(r.remediation)
     }
     // Story: A tap's script upload and delete act only on that tap's own
@@ -1477,9 +1478,20 @@ class DoctorServiceSpec extends AnyFunSuite {
         assert(!r.namelessDetail.contains("hand-placed-tap"), r.namelessDetail)
     }
 
-    test("tap.references: without a not-own finding the detail still says nothing is refused in this release") {
+    test("tap.references: a tap outside the tap script area is listed as refused on its next save, test or run, never as 'nothing is refused'") {
         val r = referencesRow(List(TapReferenceScan.Finding(TapReferenceScan.OutsideArea, "outside-tap")))
-        assert(r.detail.startsWith("1 finding(s) that the next release refuses or changes (nothing is refused in this release): "), r.detail)
+        assert(r.status == "error", r.toString)
+        assert(r.detail.startsWith("1 tap(s) refused on their next save, test or run: "), r.detail)
+        assert(!r.detail.contains("nothing is refused in this release"), r.detail)
+        // a shared script alone is not refused: the row stays a warn, with the group's wording unchanged
+        val shared = referencesRow(List(TapReferenceScan.Finding(TapReferenceScan.SharedScript, "copy-tap")))
+        assert(shared.status == "warn", shared.toString)
+        assert(
+            shared.detail == "1 finding(s) that the next release refuses or changes: " + TapReferencesCheck.Groups.toMap.apply(
+                TapReferenceScan.SharedScript
+            ) + " (1): copy-tap",
+            shared.detail
+        )
     }
 
     test("tap.references: the not-own remedy records the earlier prefix or moves the script to built-in storage and back") {

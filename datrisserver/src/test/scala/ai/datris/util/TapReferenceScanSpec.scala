@@ -25,8 +25,10 @@ import scala.collection.mutable
 
 /** Story: Tap script, script reference and secret rules, first release
   * (plans/stories/tap-save-references-in-scope.md): the `tap.references`
-  * doctor row, the scan behind it, and the once-a-day bound on the report
-  * lines (rules 5-8).
+  * doctor row and the scan behind it. Since the enforcement story
+  * (plans/stories/tap-save-references-in-scope-enforced.md) the row is an
+  * error for taps now refused, the review group is gone, and each refusal
+  * is logged and audited (no once-a-day bound).
   *
   * Names the implementation must provide (modelled on TapOwnerScopeScan and
   * the `tap.owner_scope` row):
@@ -35,24 +37,22 @@ import scala.collection.mutable
   *   val OutsideArea = "outsideArea"                 // a built-in script outside tap-scripts/ (rule 6)
   *   val SharedScript = "sharedScript"               // one script shared by taps of different catalogs or owners (rule 5)
   *   val SecretOutsideOwner = "secretOutsideOwner"   // owner (TapPrincipal) has scoped tap read not covering the secret (rules 7, 8)
-  *   val ReviewWithoutUpdate = "reviewWithoutUpdate" // a key that used review without tap update since the server started (rule 4)
-  *   case class Finding(group: String, name: String, detail: String = null)   // name: the tap, or the key label for ReviewWithoutUpdate
+  *   case class Finding(group: String, name: String, detail: String = null)   // name: the tap
   *   case class Result(findings: List[Finding], unreadable: List[String])
   *   object Result { val empty: Result }
   *   // pure; each distinct owner label and secret looked up at most once; a failed lookup lists the tap under `unreadable`;
   *   // catalog placeholder taps skipped
   *   def scan(taps: List[TapConfig], resolveOwner: String => TapPrincipal.Resolution,
-  *            secretOwner: String => Option[Option[String]], reviewKeys: List[String]): Result
+  *            secretOwner: String => Option[Option[String]]): Result
   *   def liveScan(): Result
   * }
   * object DoctorService {
   *   trait Probes { def tapReferenceScan(): TapReferenceScan.Result = TapReferenceScan.Result.empty }   // LiveProbes overrides
-  *   class TapReferencesCheck(probes: Probes) extends Check   // id "tap.references", startupSafe, warn at most,
+  *   class TapReferencesCheck(probes: Probes) extends Check   // id "tap.references", startupSafe, error for refused taps,
   *                                                            // registered right after tap.owner_scope
   * }
   * }}}
-  * The report lines are bounded by the same once-per-UTC-day de-duplication
-  * as the previous story's (`TapOwnerScopeReport.today` is the clock).
+  * A refusal's log and audit rows are written for every refusal.
   */
 class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
 
@@ -88,8 +88,8 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
     private def resolve(label: String): TapPrincipal.Resolution = owners.getOrElse(label, TapPrincipal.Full)
     private val secretOwners: Map[String, Option[String]] = Map("ada-weather" -> Some("session:ada"), "builder-secret" -> Some("builder"))
 
-    private def scan(taps: List[TapConfig], reviewKeys: List[String] = Nil): TapReferenceScan.Result =
-        TapReferenceScan.scan(taps, resolve, n => secretOwners.get(n), reviewKeys)
+    private def scan(taps: List[TapConfig]): TapReferenceScan.Result =
+        TapReferenceScan.scan(taps, resolve, n => secretOwners.get(n))
 
     private def names(r: TapReferenceScan.Result, group: String): List[String] = r.findings.filter(_.group == group).map(_.name)
 
@@ -146,7 +146,7 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
             repoTap("repo-doubled", "datris-taps//repo-doubled.py"),
             tap("builtin-in", "Sales", "session:ada", "tap-scripts/b_1.py")
         )
-        val r = TapReferenceScan.scan(taps, resolve, n => secretOwners.get(n), Nil, () => { reads.incrementAndGet(); "datris-taps/" })
+        val r = TapReferenceScan.scan(taps, resolve, n => secretOwners.get(n), () => { reads.incrementAndGet(); "datris-taps/" })
         assert(names(r, TapReferenceScan.OutsideArea) == List("repo-old-prefix", "repo-pipelines", "repo-doubled"), r.toString)
         assert(reads.get == 1, reads.get.toString)
         assert(r.unreadable.isEmpty, r.toString)
@@ -161,7 +161,7 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
                 repoTap("repo-pipelines", pre + "pipelines/p/transformation.py"),
                 repoTap("pipelines_p_transformation", pre + "pipelines_p_transformation.py")
             )
-            val r = TapReferenceScan.scan(taps, resolve, n => secretOwners.get(n), Nil, () => pre)
+            val r = TapReferenceScan.scan(taps, resolve, n => secretOwners.get(n), () => pre)
             assert(names(r, TapReferenceScan.OutsideArea) == List("repo-doubled", "repo-pipelines"), prefix + ": " + r)
         }
     }
@@ -178,7 +178,6 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
             ),
             resolve,
             n => secretOwners.get(n),
-            Nil,
             () => "datris-taps/"
         )
         assert(names(r, TapReferenceScan.SharedScript).toSet == Set("n-sales", "n-finance"), r.toString)
@@ -186,14 +185,13 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     test("scan: a repository tap whose name starts with the pipelines word, at the path the store writes, is not listed") {
         for (n <- Seq("pipelines_sales-orders_transformation", "pipelines", "pipelines-tap", "pipelinesx")) {
-            val r = TapReferenceScan.scan(List(repoTap(n, "datris-taps/" + n + ".py")), resolve, x => secretOwners.get(x), Nil, () => "datris-taps/")
+            val r = TapReferenceScan.scan(List(repoTap(n, "datris-taps/" + n + ".py")), resolve, x => secretOwners.get(x), () => "datris-taps/")
             assert(names(r, TapReferenceScan.OutsideArea).isEmpty && r.unreadable.isEmpty, n + ": " + r)
         }
         val r = TapReferenceScan.scan(
             List(repoTap("in-folder", "datris-taps/pipelines/p/transformation.py")),
             resolve,
             x => secretOwners.get(x),
-            Nil,
             () => "datris-taps/"
         )
         assert(names(r, TapReferenceScan.OutsideArea) == List("in-folder"), r.toString)
@@ -205,7 +203,6 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
             List(tap("b", "Sales", "session:ada", "tap-scripts/b_1.py")),
             resolve,
             n => secretOwners.get(n),
-            Nil,
             () => {
                 reads.incrementAndGet(); "datris-taps/"
             }
@@ -215,7 +212,6 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
             List(repoTap("repo-a", "datris-taps/repo-a.py"), tap("out", "Sales", "session:ada", "uploads/x.py")),
             resolve,
             n => secretOwners.get(n),
-            Nil,
             () => throw new IllegalStateException("mongo down")
         )
         assert(r.unreadable == List("repo-a"), r.toString)
@@ -251,11 +247,6 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(names(r, TapReferenceScan.SecretOutsideOwner) == List("b-ada"), r.toString)
     }
 
-    test("scan: each key that used review without tap update is listed") {
-        val r = scan(Nil, List("ro-agent", "rag-agent"))
-        assert(names(r, TapReferenceScan.ReviewWithoutUpdate).toSet == Set("ro-agent", "rag-agent"), r.toString)
-    }
-
     test("scan: a failed owner or secret lookup lists the tap as unreadable, never as nothing to report; each lookup is made at most once") {
         val secretReads = new AtomicInteger(0)
         val ownerReads = new AtomicInteger(0)
@@ -267,8 +258,7 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
         val r = TapReferenceScan.scan(
             taps,
             l => { ownerReads.incrementAndGet(); if (l == "key-store-down") throw new IllegalStateException("keys down") else resolve(l) },
-            n => { secretReads.incrementAndGet(); if (n == "vault-down") throw new IllegalStateException("vault down") else secretOwners.get(n) },
-            Nil
+            n => { secretReads.incrementAndGet(); if (n == "vault-down") throw new IllegalStateException("vault down") else secretOwners.get(n) }
         )
         assert(r.unreadable.toSet == Set("flaky-1", "flaky-2", "lost-owner"), r.toString)
         assert(secretReads.get <= 2, "one read per distinct secret: " + secretReads.get)
@@ -299,12 +289,11 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
         List(
             TapReferenceScan.Finding(TapReferenceScan.OutsideArea, "hand-saved-tap"),
             TapReferenceScan.Finding(TapReferenceScan.SharedScript, "finance-copy"),
-            TapReferenceScan.Finding(TapReferenceScan.SecretOutsideOwner, "builder-weather"),
-            TapReferenceScan.Finding(TapReferenceScan.ReviewWithoutUpdate, "ro-agent")
+            TapReferenceScan.Finding(TapReferenceScan.SecretOutsideOwner, "builder-weather")
         ),
         Nil
     )
-    private val sampleNames = Seq("hand-saved-tap", "finance-copy", "builder-weather", "ro-agent")
+    private val sampleNames = Seq("hand-saved-tap", "finance-copy", "builder-weather")
 
     test("tap.references is ok with nothing to report") {
         val byDefault = referencesCheck(new doctorSpec.FakeProbes()).run()
@@ -313,25 +302,32 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(empty.status == "ok" && empty.remediation.isEmpty, empty.toString)
     }
 
-    test("tap.references warns naming each tap, and each key that used review without update, with what will stop") {
+    test("tap.references is an error naming each tap, saying which taps are refused on their next save, test or run (no review group)") {
         val r = referencesCheck(probes(sample)).run()
-        assert(r.status == "warn" && r.severity == "warn", r.toString)
+        assert(r.status == "error" && r.severity == "error", r.toString)
         sampleNames.foreach(n => assert(r.detail.contains(n), n + " in " + r.detail))
-        val text = r.detail + " " + r.remediation
-        assert(text.contains("next release"), "says what stops in the next release: " + text)
-        assert(r.detail.contains("since"), "the review group says since when it was recorded: " + r.detail)
+        assert(r.detail.contains("refused on their next save, test or run"), "says what is refused: " + r.detail)
+        assert(!r.detail.contains("since"), "no review group: " + r.detail)
         assert(r.remediation.nonEmpty)
     }
 
-    test("tap.references never reports error") {
-        val inputs = Seq(
-            TapReferenceScan.Result(Nil, Nil),
+    test("tap.references is an error only when a refused group (outside the area, secret outside the owner's access) has a finding") {
+        val errors = Seq(
             sample,
-            TapReferenceScan.Result(Nil, List("t-flaky")),
             TapReferenceScan.Result(sample.findings, List("t-flaky")),
-            TapReferenceScan.Result((1 to 300).toList.map(i => TapReferenceScan.Finding(TapReferenceScan.OutsideArea, "t" + i)), Nil)
+            TapReferenceScan.Result((1 to 300).toList.map(i => TapReferenceScan.Finding(TapReferenceScan.OutsideArea, "t" + i)), Nil),
+            TapReferenceScan.Result(List(TapReferenceScan.Finding(TapReferenceScan.SecretOutsideOwner, "s")), Nil)
         )
-        for (in <- inputs) {
+        for (in <- errors) {
+            val r = DoctorService.runOne(referencesCheck(probes(in)))
+            assert(r.status == "error" && r.severity == "error", in.toString + " -> " + r)
+        }
+        val notErrors = Seq(
+            TapReferenceScan.Result(Nil, Nil),
+            TapReferenceScan.Result(Nil, List("t-flaky")),
+            TapReferenceScan.Result(List(TapReferenceScan.Finding(TapReferenceScan.SharedScript, "finance-copy")), Nil)
+        )
+        for (in <- notErrors) {
             val r = DoctorService.runOne(referencesCheck(probes(in)))
             assert(r.status != "error" && r.severity != "error", in.toString + " -> " + r)
         }
@@ -355,7 +351,7 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
         val quickIds = DoctorService.run("quick", Set.empty, Map.empty, p, slots, "1.62.0").checks.map(_.id)
         assert(quickIds.contains("tap.references"), quickIds.toString)
         val startup = DoctorService.runStartup(p, slots, "1.62.0")
-        assert(startup.find(_.id == "tap.references").exists(_.status == "warn"), startup.toString)
+        assert(startup.find(_.id == "tap.references").exists(_.status == "error"), startup.toString)
         val v1610Order = Seq(
             "vault.token_ttl",
             "vault.ai_slots",
@@ -387,7 +383,7 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
     test("tap.references: many listed taps give a bounded detail that still states how many") {
         val many = (1 to 500).toList.map(i => TapReferenceScan.Finding(TapReferenceScan.OutsideArea, "tap-number-" + i))
         val r = referencesCheck(probes(TapReferenceScan.Result(many, Nil))).run()
-        assert(r.status == "warn")
+        assert(r.status == "error")
         assert(r.detail.length < 4000, "detail is " + r.detail.length + " chars")
         assert(r.detail.contains("500") && r.detail.contains("tap-number-1"), r.detail.take(300))
     }
@@ -396,7 +392,7 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
         val r = referencesCheck(probes(TapReferenceScan.Result(sample.findings, List("t-flaky")))).run()
         assert(r.namelessDetail != null, r.toString)
         (sampleNames :+ "t-flaky").foreach(n => assert(!r.namelessDetail.contains(n), n + " in " + r.namelessDetail))
-        assert(r.namelessDetail.contains("next release"), r.namelessDetail)
+        assert(r.namelessDetail.contains("refused on their next save, test or run"), r.namelessDetail)
         val nameless = Report("full", Map.empty, Seq(r)).withoutNames
         assert(nameless.checks.head.detail == r.namelessDetail && nameless.checks.head.status == r.status)
     }
@@ -414,7 +410,7 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
         } finally rootLogger.detachAppender(appender)
     }
 
-    test("a reported finding is logged and audited at most once per tap and rule a UTC day, and again the next day") {
+    test("a refusal is logged and audited every time, as denied (no once-a-day bound: the report lines became the refusal's rows)") {
         val admin = ResolvedKey(None, "root", Seq(Capability.FullAccess), isLegacyFullAccess = true)
         val n = "daily-" + System.nanoTime()
         val candidate = TapConfig(name = n, description = "d", targetPipeline = "p", catalog = "Sales", scriptPath = "uploads/x.py")
@@ -432,10 +428,9 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
         try {
             TapOwnerScopeReport.today = () => 30000L
             assert(once().size == 1)
-            assert(once().isEmpty && once().isEmpty)
-            TapOwnerScopeReport.today = () => 30001L
-            assert(once().size == 1, "the next UTC day reports again")
-            assert(audit.synchronized(audit.toList).count(_.resourceName.contains(n)) == 2)
+            assert(once().size == 1 && once().size == 1, "every refusal is logged, the same day too")
+            val rows = audit.synchronized(audit.toList).filter(_.resourceName.contains(n))
+            assert(rows.size == 3 && rows.forall(_.outcome == "denied"), rows.toString)
         } finally TapOwnerScopeReport.today = savedToday
     }
 
@@ -447,7 +442,7 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
     //   /** A tap stored in a code repository whose stored path is not its own file
     //     * (<prefix><tap>.py for the current or a recorded earlier prefix). */
     //   val NotOwnScript = "notOwnScript"
-    //   def scan(taps, resolveOwner, secretOwner, reviewKeys,
+    //   def scan(taps, resolveOwner, secretOwner,
     //            repoPathPrefix: () => String = () => "",
     //            repoEarlierPrefixes: () => Seq[String] = () => Nil): Result
     // }
@@ -455,7 +450,7 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
     // }}}
 
     private def scanRepo(taps: List[TapConfig], earlier: Seq[String] = Nil): TapReferenceScan.Result =
-        TapReferenceScan.scan(taps, resolve, n => secretOwners.get(n), Nil, () => "datris-taps/", () => earlier)
+        TapReferenceScan.scan(taps, resolve, n => secretOwners.get(n), () => "datris-taps/", () => earlier)
 
     test("scan: a repository tap whose stored path is not its own file is listed under notOwnScript; one at its own path is not") {
         val r = scanRepo(
@@ -489,7 +484,6 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
             List(repoTap("hand-placed", "datris-taps/lib/shared.py")),
             resolve,
             n => secretOwners.get(n),
-            Nil,
             () => "datris-taps/",
             () => throw new IllegalStateException("mongo down")
         )
@@ -498,7 +492,6 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
             List(repoTap("hand-placed", "datris-taps/lib/shared.py")),
             resolve,
             n => secretOwners.get(n),
-            Nil,
             () => throw new IllegalStateException("mongo down"),
             () => Nil
         )
@@ -531,7 +524,6 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
             taps,
             resolve,
             n => secretOwners.get(n),
-            Nil,
             () => "", // no enabled repository
             () => Nil,
             () => TapReferenceScan.storedOwnPrefixes(stored)
@@ -566,7 +558,6 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
             List(repoTap("hand-placed", "datris-taps/lib/shared.py")),
             resolve,
             n => secretOwners.get(n),
-            Nil,
             () => "",
             () => Nil,
             () => throw new IllegalStateException("mongo down")

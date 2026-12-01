@@ -3196,7 +3196,7 @@ def _base_tools():
                     },
                     "secret_name": {
                         "type": "string",
-                        "description": "Vault secret name containing API keys/credentials the script needs for the EXTERNAL source. Never for the platform's own databases — scripts reach platform data credential-free via the auto-injected DATRIS_PLATFORM_* env vars and the /api/v1/query/* callback. Must be a tap secret (see list_tap_secrets / create_tap_secret); a platform secret is refused by the server."
+                        "description": "Vault secret name containing API keys/credentials the script needs for the EXTERNAL source. Never for the platform's own databases — scripts reach platform data credential-free via the auto-injected DATRIS_PLATFORM_* env vars and the /api/v1/query/* callback. Must be a tap secret (see list_tap_secrets / create_tap_secret); a platform secret is refused by the server. A key limited to a catalog or to what it created may name only a tap secret its tap access covers (for a key limited to what it created, one it created): another identity's secret is refused with 403 naming `tap:read` on create, generate, test and run, and nothing is written."
                     },
                     "tap_type": {
                         "type": "string",
@@ -3244,6 +3244,7 @@ def _base_tools():
                 "Manually trigger a tap. Executes the script; when a target pipeline is configured, hands records to the pipeline async. "
                 "The response carries `recordCount`, `publisherToken`, `pipelineTokens`, `persisted`, `persistedReason`, and the script's `logs` — but NOT the records themselves. "
                 "If you need to preview what the script produces, call `test_tap` instead. "
+                "A tap whose stored script sits outside the tap script area is refused (400 naming `tap-scripts/`): store its script again with `create_tap` (same name) and retry. A key limited to a catalog or to what it created is refused (403 naming `tap:read`) a run of a tap whose secret its tap access does not cover. "
                 "BEFORE the first run of a newly-created or newly-updated tap, you MUST have called `test_tap` and seen it succeed. See the VALIDATION RULE in the server instructions. Skipping the test on a fresh script pushes potentially-broken data into the destination — and `run_tap` doesn't return records, so you won't see the breakage from the response. "
                 "\n\n"
                 "PER-RUN PARAMS — pass a `params` object to drive this run with caller-supplied values (date range, id list, page cursor, etc.). "
@@ -3485,7 +3486,8 @@ def _base_tools():
                 "For a large columnar or tabular source, `yield` each batch (a pyarrow `RecordBatch`, a pandas `DataFrame`, or a list of dicts) instead of each row — the platform serialises a batch natively, several times faster — and read only the columns the pipeline needs (`columns=[...]`). Yielding one row at a time remains correct for small or API-paged sources. "
                 "A test is bounded by `TAP_SCRIPT_TIMEOUT_SECONDS` (default 300 s), which is deliberately shorter than the ceiling a real run gets — a test that times out on a large source does not mean `run_tap` will. "
                 "A run that timed out returns the script's logs, its `[wrapper] streamed N records` progress lines and a partial record count. Read them first: a script that reached the source and was still streaming records when the timeout hit is healthy and too long, not wrong — do not rewrite it; tell the user how far it got and offer a smaller window via `params` or the operator's timeout setting. "
-                "After two consecutive failed tests, stop and report the exact error text to the user instead of iterating further; never probe the runner environment or read the wrapper to diagnose."
+                "After two consecutive failed tests, stop and report the exact error text to the user instead of iterating further; never probe the runner environment or read the wrapper to diagnose. "
+                "A 400 naming `tap-scripts/` means the tap's stored script sits outside the tap script area: store it again with `create_tap` (same name), then test. A 403 naming `tap:read` can also mean the tap's secret is one your key may not use: ask the user for a tap secret your key may read."
             ),
             inputSchema={
                 "type": "object",
@@ -3544,7 +3546,8 @@ def _base_tools():
                 "The platform's scheduler runs the tap on the cadence you set — no external cron, Airflow DAG, or shell loop is needed (or wanted). See the SCHEDULING RULE in the server instructions. "
                 "VALIDATION RULE: if you're enabling a `cron_expression` on a tap whose script has NEVER been validated, call `test_tap` FIRST and confirm it succeeds. The cadence-change path is safe for taps that have already run successfully; it is not safe to set a cron on a never-tested script. "
                 "The platform enforces this: setting `cron_expression` on an untested script returns HTTP 409 with the remedy — save the tap without the cron, call `test_tap` until it succeeds, then call `update_tap` again with the cron. Cadence-only changes on a tap whose current script has passed `test_tap` are accepted. "
-                "To change the SCRIPT itself, call `create_tap` again with the same `name` and the new `script` or `instruction` — create_tap upserts by name and replaces the existing script. There is no separate script-only update tool."
+                "To change the SCRIPT itself, call `create_tap` again with the same `name` and the new `script` or `instruction` — create_tap upserts by name and replaces the existing script. There is no separate script-only update tool. "
+                "A tap whose stored script sits outside the tap script area cannot be updated (400 naming `tap-scripts/`) until its script is stored again with `create_tap`; a key limited to a catalog or to what it created cannot update a tap whose secret its tap access does not cover (403 naming `tap:read`)."
             ),
             inputSchema={
                 "type": "object",
@@ -3648,6 +3651,7 @@ def _base_tools():
                 "The restore is checked like a save of that version: a version that would not be accepted on save "
                 "today is refused with the reason and nothing is written; the tap keeps its current catalog, owner, "
                 "enabled state and run and test state. "
+                "The version's script must be in the tap script area (a version whose script sits elsewhere is refused with 400 naming `tap-scripts/`), and for a key limited to a catalog or to what it created it must be this tap's own script or that of a tap the key may read. "
                 "Only call this when the operator has explicitly asked to restore/roll back this specific tap to a "
                 "specific version. It does NOT run the tap — after restoring, report the new version and stop; do not "
                 "chain into `run_tap` unless separately and explicitly asked."

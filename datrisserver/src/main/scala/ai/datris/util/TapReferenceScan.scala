@@ -13,10 +13,13 @@ import ai.datris.model.{DatrisEnvironment, TapConfig, User}
 import scala.collection.mutable
 import scala.util.{Failure, Success, Try}
 
-/** The stored taps and keys a later release holds to the script reference,
-  * secret and review rules (plans/stories/tap-save-references-in-scope.md,
-  * rules 4-8). Report only: nothing here refuses or changes anything. Backs
-  * the `tap.references` doctor row. Catalog placeholder taps are skipped. */
+/** The stored taps the script reference and secret rules refuse
+  * (plans/stories/tap-save-references-in-scope.md rules 5-8, enforced by
+  * plans/stories/tap-save-references-in-scope-enforced.md), and the stored
+  * taps those rules leave as they are but an operator should look at (a
+  * shared script, a repository script file that is not the tap's own). Read
+  * only: nothing here refuses or changes anything. Backs the `tap.references`
+  * doctor row. Catalog placeholder taps are skipped. */
 object TapReferenceScan {
 
     /** A tap whose script sits outside the tap script area (rule 6): a
@@ -36,10 +39,7 @@ object TapReferenceScan {
     /** The tap's owner has a scoped tap read that does not cover its secret (rules 7 and 8). */
     val SecretOutsideOwner = "secretOutsideOwner"
 
-    /** An identity that used review without tap update since the server started (rule 4). */
-    val ReviewWithoutUpdate = "reviewWithoutUpdate"
-
-    /** `name`: the tap, or the key or user label for [[ReviewWithoutUpdate]]. */
+    /** `name`: the tap. */
     case class Finding(group: String, name: String, detail: String = null)
 
     /** `unreadable`: taps that could not be checked (an owner or secret
@@ -80,8 +80,7 @@ object TapReferenceScan {
 
     /** Pure. `resolveOwner`: an owner label to its [[TapPrincipal.Resolution]]
       * (may throw); `secretOwner`: a secret's owner (outer None: no such
-      * secret; may throw); `reviewKeys`: labels from [[TapReviewAccessLog]];
-      * `repoPathPrefix`: the enabled code repository's path prefix ("" for
+      * secret; may throw); `repoPathPrefix`: the enabled code repository's path prefix ("" for
       * none; may throw) and `repoEarlierPrefixes`: its recorded earlier path
       * prefixes (may throw), each read at most once and only when a tap
       * stores its script in a repository. `ownPrefixes`, when given, is what
@@ -96,7 +95,6 @@ object TapReferenceScan {
         taps: List[TapConfig],
         resolveOwner: String => TapPrincipal.Resolution,
         secretOwner: String => Option[Option[String]],
-        reviewKeys: List[String],
         repoPathPrefix: () => String = () => "",
         repoEarlierPrefixes: () => Seq[String] = () => Nil,
         ownPrefixes: () => Option[Seq[String]] = null
@@ -173,8 +171,7 @@ object TapReferenceScan {
             }
         }
 
-        val review = Option(reviewKeys).getOrElse(Nil).filter(l => l != null && l.nonEmpty).distinct.map(l => Finding(ReviewWithoutUpdate, l))
-        Result(outside ++ notOwn ++ shared ++ secretFindings ++ review, unreadable.toList)
+        Result(outside ++ notOwn ++ shared ++ secretFindings, unreadable.toList)
     }
 
     /** The [[SecretOutsideOwner]] rule for one tap in `catalog` owned by
@@ -207,7 +204,6 @@ object TapReferenceScan {
             taps,
             label => TapPrincipal.resolveWith(label, n => users.get.get(UserStore.normalize(n)), l => keys.byLabel(l)),
             n => TapAPIController.liveSecretOwner(n),
-            TapReviewAccessLog.labels(),
             () => repo.get.map(c => TapReferenceRules.normalizePrefix(c.pathPrefix)).getOrElse(""),
             () => repo.get.map(TapScriptOwnership.earlierOf).getOrElse(Nil),
             () => storedOwnPrefixes(CodeRepoConfigIO.read())

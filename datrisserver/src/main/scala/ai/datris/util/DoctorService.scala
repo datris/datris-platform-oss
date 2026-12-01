@@ -178,9 +178,9 @@ object DoctorService {
           * Throws when it cannot run. The default has nothing to report. */
         def tapOwnerScopeScan(): TapOwnerScopeScan.Result = TapOwnerScopeScan.Result.empty
 
-        /** The tap script reference, secret and review scan
-          * ([[TapReferenceScan.liveScan]]): taps and keys a later release
-          * holds to those rules. Throws when it cannot run. The default has
+        /** The tap script reference and secret scan
+          * ([[TapReferenceScan.liveScan]]): stored taps those rules refuse,
+          * and taps to look at. Throws when it cannot run. The default has
           * nothing to report. */
         def tapReferenceScan(): TapReferenceScan.Result = TapReferenceScan.Result.empty
 
@@ -642,13 +642,17 @@ object DoctorService {
             items.take(PerGroup).mkString(", ") + (if (items.size > PerGroup) " and " + (items.size - PerGroup) + " more" else "")
     }
 
-    /** Taps and keys a later release holds to the tap script reference,
-      * secret and review rules (plans/stories/tap-save-references-in-scope.md,
-      * rules 4-8), and repository taps whose script file is not their own
-      * (plans/stories/tap-script-store-writes-and-deletes-in-scope.md). Report-only release: `warn` at most, never `error`; a
-      * scan that throws is a warn saying the check could not run. The detail
-      * names up to [[TapReferencesCheck.PerGroup]] items per group and states
-      * each group's total; the counts-only detail names none. */
+    /** Stored taps the tap script reference and secret rules refuse on
+      * their next save, test or run (plans/stories/tap-save-references-in-scope-enforced.md:
+      * a script outside the tap script area, a secret outside the limited
+      * owner's tap access), and taps to look at: one script shared across
+      * catalogs or owners, and repository taps whose script file is not their
+      * own (plans/stories/tap-script-store-writes-and-deletes-in-scope.md).
+      * `error` when a refused group has a finding; otherwise `warn` for the
+      * other groups and for taps it could not check; a scan that throws is a
+      * warn saying the check could not run. The detail names up to
+      * [[TapReferencesCheck.PerGroup]] items per group and states each
+      * group's total; the counts-only detail names none. */
     class TapReferencesCheck(probes: Probes) extends Check {
         val id = "tap.references"
         val startupSafe = true
@@ -661,12 +665,12 @@ object DoctorService {
                 try probes.tapReferenceScan()
                 catch {
                     case e: Exception =>
-                        return warn("could not check tap script references, secrets and review use: " + e.getMessage, unreadableFix)
+                        return warn("could not check tap script references and secrets: " + e.getMessage, unreadableFix)
                 }
             val findings = Option(result).map(_.findings).getOrElse(Nil)
             val unreadable = Option(result).map(_.unreadable).getOrElse(Nil)
             if (findings.isEmpty && unreadable.isEmpty)
-                return ok("no tap script reference, tap secret or review use that a later release refuses")
+                return ok("no tap whose script reference or secret is refused, and no shared or misplaced tap script")
             def unreadableText(names: Boolean) =
                 if (unreadable.isEmpty) ""
                 else
@@ -674,22 +678,29 @@ object DoctorService {
                         (if (names) ": " + TapOwnerScopeCheck.named(unreadable) else "")
             if (findings.isEmpty)
                 return warn(unreadableText(names = true), unreadableFix).copy(namelessDetail = unreadableText(names = false) + TapReferencesCheck.NamesHidden)
-            def detail(names: Boolean): String = {
-                val groups = TapReferencesCheck.Groups.flatMap { case (group, what) =>
-                    val in = findings.filter(_.group == group)
-                    val label =
-                        if (group == TapReferenceScan.ReviewWithoutUpdate) what + " (recorded since " + TapReviewAccessLog.since + ")" else what
-                    if (in.isEmpty) None
-                    else if (!names) Some(label + " (" + in.size + ")")
-                    else Some(label + " (" + in.size + "): " + TapOwnerScopeCheck.named(in.map(_.name)))
+            val (refused, other) = findings.partition(f => TapReferencesCheck.Refused.contains(f.group))
+            def groupsOf(in: List[TapReferenceScan.Finding], names: Boolean): Seq[String] =
+                TapReferencesCheck.Groups.flatMap { case (group, what) =>
+                    val g = in.filter(_.group == group)
+                    if (g.isEmpty) None
+                    else if (!names) Some(what + " (" + g.size + ")")
+                    else Some(what + " (" + g.size + "): " + TapOwnerScopeCheck.named(g.map(_.name)))
                 }
+            def detail(names: Boolean): String = {
+                val refusedPart =
+                    if (refused.isEmpty) Nil
+                    else Seq(refused.size + " tap(s) refused on their next save, test or run: " + groupsOf(refused, names).mkString("; "))
+                val otherPart =
+                    if (other.isEmpty) Nil
+                    else {
+                        val now =
+                            if (other.exists(_.group == TapReferenceScan.NotOwnScript))
+                                " (in this release only a script upload by a user or key limited to a catalog or to what it created, for a tap whose script file is not its own, is refused)"
+                            else ""
+                        Seq(other.size + " finding(s) that the next release refuses or changes" + now + ": " + groupsOf(other, names).mkString("; "))
+                    }
                 val also = unreadableText(names)
-                val now =
-                    if (findings.exists(_.group == TapReferenceScan.NotOwnScript))
-                        " (in this release only a script upload by a user or key limited to a catalog or to what it created, for a tap whose script file is not its own, is refused)"
-                    else " (nothing is refused in this release)"
-                findings.size + " finding(s) that the next release refuses or changes" + now + ": " +
-                    groups.mkString("; ") + (if (also.isEmpty) "" else "; also " + also) + (if (names) "" else TapReferencesCheck.NamesHidden)
+                (refusedPart ++ otherPart).mkString("; ") + (if (also.isEmpty) "" else "; also " + also) + (if (names) "" else TapReferencesCheck.NamesHidden)
             }
             val fix =
                 "Script outside the tap script area: on built-in storage, store the script again from the tap editor or through the script upload, " +
@@ -699,10 +710,10 @@ object DoctorService {
                     "otherwise move the tap's script to built-in storage and back. Script shared across catalogs or owners: give each tap its own copy, " +
                     "on built-in storage by storing the script again under that tap's name, in a code repository by moving the tap's script to built-in " +
                     "storage and back. Secret outside the owner's access: use a tap secret the owner may read, or have an administrator change the " +
-                    "tap's owner (Catalog, the tap's Change owner action, or POST /api/v1/tap/owner) to a user or key whose tap access covers the secret. Review without tap update: use a user or key that holds tap update " +
-                    "on the tap (API keys cannot be edited; issue a new key)." +
+                    "tap's owner (Catalog, the tap's Change owner action, or POST /api/v1/tap/owner) to a user or key whose tap access covers the secret." +
                     (if (unreadable.isEmpty) "" else " " + unreadableFix)
-            warn(detail(names = true), fix).copy(namelessDetail = detail(names = false))
+            val row = if (refused.nonEmpty) error(detail(names = true), fix) else warn(detail(names = true), fix)
+            row.copy(namelessDetail = detail(names = false))
         }
     }
 
@@ -714,18 +725,19 @@ object DoctorService {
         /** Ends the counts-only detail shown to a caller that does not see the whole installation. */
         val NamesHidden = " (tap and key names are shown only to a caller with access to the whole installation)"
 
-        /** Report order, with what stops for each group in the next release. */
+        /** The groups whose taps are refused on their next save, test or run (the row is an error). */
+        val Refused: Set[String] = Set(TapReferenceScan.OutsideArea, TapReferenceScan.SecretOutsideOwner)
+
+        /** Report order, with what each group means. */
         val Groups: Seq[(String, String)] = Seq(
             TapReferenceScan.OutsideArea ->
-                "taps whose script sits outside the tap script area; in the next release the script store reads only scripts in that area, so they will not run, test or save until the script is stored again",
+                "taps whose script sits outside the tap script area; their next save, test or run is refused and the built-in script store no longer reads such a script, so they do not run until the script is stored again",
             TapReferenceScan.NotOwnScript ->
                 "taps stored in a code repository whose script file is not their own (<path prefix><tap name>.py under the current or a recorded earlier path prefix); deleting such a tap now leaves the file in place, a script upload for it by a user or key limited to a catalog or to what it created is now refused, and in the next release the tap's next script upload is stored at its own path and the earlier file is left",
             TapReferenceScan.SharedScript ->
                 "taps sharing one script across catalogs or owners; in the next release a user or key limited to a catalog or to what it created may point a tap only at its own script or the script of a tap it may read",
             TapReferenceScan.SecretOutsideOwner ->
-                "taps whose owner is limited and whose secret the owner's tap access does not cover; in the next release a save, generate or run of such a tap by a limited user or key with that secret is refused",
-            TapReferenceScan.ReviewWithoutUpdate ->
-                "users and keys that used tap review without tap update; in the next release review needs tap update"
+                "taps whose owner is limited and whose secret the owner's tap access does not cover; a save, generate, test or run of such a tap by a limited user or key whose tap access does not cover that secret is refused"
         )
     }
 

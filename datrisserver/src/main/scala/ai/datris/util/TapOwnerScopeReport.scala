@@ -285,30 +285,29 @@ object TapOwnerScopeReport {
                 )
         }
 
-    // ------------------------------------------------------------ script references, secrets and review
-    // plans/stories/tap-save-references-in-scope.md, rules 3 (at version restore) and 4-8.
+    // ------------------------------------------------------------ script references and secrets
+    // plans/stories/tap-save-references-in-scope.md rules 3 and 5-8, refused since
+    // plans/stories/tap-save-references-in-scope-enforced.md.
 
     val ReferenceWouldBeRefusedAction = "reference-would-be-refused"
 
-    private val ReferencesDoctor =
-        " Nothing is refused in this release; `datris doctor` lists such taps and keys under tap.references (reported once a day)."
-
-    /** A script reference or secret rule that a later release enforces would
-      * refuse this `site` (save, test, restore, run, generate) of `tapName`
-      * for the request's caller: one WARN line and one
-      * `tap/reference-would-be-refused` audit row (outcome `warning`,
-      * metadata `rule`, `site`, `enforced: false`), at most once per
-      * environment, tap and rule a UTC day. `reason` names nothing of
-      * another tap. Never marks the request as audited; never throws. */
-    def referenceWouldBeRefused(request: HttpServletRequest, tapName: String, rule: Int, site: String, reason: String): Unit =
-        safe("reference") {
+    /** A script reference or secret rule refused this `site` (save, test,
+      * restore, run, generate) of `tapName` for the request's caller
+      * (plans/stories/tap-save-references-in-scope-enforced.md): one WARN
+      * line and one `tap/reference-would-be-refused` audit row (outcome
+      * `denied`, metadata `rule`, `site`, `enforced: true`) for every
+      * refusal. `reason` names nothing of another tap. Never marks the
+      * request as audited; never throws. */
+    def referenceRefused(request: HttpServletRequest, tapName: String, rule: Int, site: String, reason: String): Unit =
+        safe("reference refused") {
             reportReference(
                 request,
                 tapName,
                 rule.toString,
                 site,
                 reason,
-                "A later release refuses this (script reference and secret rule " + rule + ")." + ReferencesDoctor
+                "The request was refused (script reference and secret rule " + rule + ").",
+                enforced = true
             )
         }
 
@@ -381,48 +380,6 @@ object TapOwnerScopeReport {
             )
         }
     }
-
-    /** `POST /tap/review` by an identity holding no `tap:update` (rule 4):
-      * the label is recorded in [[TapReviewAccessLog]] for the current
-      * environment; one WARN line is written at most once per label and tap
-      * a UTC day; and one `tap/reference-would-be-refused` audit row (rule
-      * `4`, site `review`, `enforced: false`, outcome `warning`) at most once
-      * per label and environment a UTC day, through [[AuditLog.submit]] so
-      * the request's own audit entry is kept. `tapName` may be null (a review
-      * naming no tap). Never throws. */
-    def reviewWithoutUpdate(request: HttpServletRequest, tapName: String): Unit =
-        safe("review") {
-            val label = CapabilityCheck.resolvedKey(request).map(_.label).orNull
-            if (label == null) return
-            val env = Option(ai.datris.model.DatrisEnvironment.current).map(e => String.valueOf(e.environment)).getOrElse("null")
-            TapReviewAccessLog.record(label, env)
-            val named = Option(tapName).filter(_.trim.nonEmpty)
-            val tap = named.getOrElse("(no tap named)")
-            if (firstToday("review-without-update|" + env + "|" + label + "|" + tap))
-                logger.warn(
-                    "Tap review of " + q(LogSafe.text(tap)) + " by " + q(LogSafe.text(label)) + ", which holds no tap update. " +
-                        "A later release requires tap update for review; use a user or key that may update the tap." + ReferencesDoctor
-                )
-            if (AuditLog.enabled && firstToday("review-without-update-audit|" + env + "|" + label)) {
-                val md = new JsonObject()
-                md.addProperty("rule", "4")
-                md.addProperty("site", "review")
-                md.addProperty("enforced", false)
-                AuditLog.submit(
-                    AuditEntry(
-                        ts = Instant.now(),
-                        actor = AuditActor.resolve(request),
-                        category = "tap",
-                        action = ReferenceWouldBeRefusedAction,
-                        resourceType = Some("tap"),
-                        resourceName = named,
-                        outcome = "warning",
-                        request = Option(request).map(AuditLog.requestInfo),
-                        metadata = Some(md)
-                    )
-                )
-            }
-        }
 
     // ------------------------------------------------------------ rule 6: script upload
 

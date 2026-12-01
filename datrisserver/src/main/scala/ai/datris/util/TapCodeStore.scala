@@ -258,16 +258,34 @@ object ScriptPaths {
   * Delegates to the TapScriptGenerator helpers so tap behavior (including
   * keep-old-script-for-revert) is unchanged. A name whose key would have an
   * empty, `.` or `..` segment after `keyPrefix` is refused before anything
-  * is written. `guardDeletes` leaves a path outside `keyPrefix` in place. */
-class MinioScriptStore(keyPrefix: String, objects: ObjectStoreUtility = null, guardDeletes: Boolean = false) extends CodeStore {
+  * is written. `guardDeletes` leaves a path outside `keyPrefix` in place.
+  * Reads (and so `scriptExists`) answer nothing for a key outside
+  * `readPrefix` (default `keyPrefix`) or with an empty, `.` or `..` segment,
+  * without asking the object store
+  * (plans/stories/tap-save-references-in-scope-enforced.md, rule 6): the tap
+  * store reads only `tap-scripts/`. A pipeline's store reads the whole
+  * pipeline script area (`pipeline-scripts/`), since script versions copied
+  * by a pipeline rename keep their earlier key. */
+class MinioScriptStore(keyPrefix: String, objects: ObjectStoreUtility = null, guardDeletes: Boolean = false, readPrefix: String = null)
+    extends CodeStore {
     private val logger: Logger = LoggerFactory.getLogger(getClass)
     val storage = "minio"
 
     private def store: ObjectStoreUtility = Option(objects).getOrElse(ObjectStoreUtil)
 
+    private val readsUnder: String = Option(readPrefix).getOrElse(keyPrefix)
+
+    /** True when this store may read `key`: under [[readsUnder]], not the
+      * prefix itself, with plain segments. */
+    private[util] def readable(key: String): Boolean =
+        key != null && key.startsWith(readsUnder) && key.length > readsUnder.length && ScriptPaths.plainSegments(key)
+
     override def readScript(ref: ScriptRef): Option[String] =
         if (ref == null || ref.scriptPath == null || ref.scriptPath.isEmpty) None
-        else store.readBucketObject(DatrisEnvironment.current.environment + "-config", ref.scriptPath)
+        else if (!readable(ref.scriptPath)) {
+            logger.warn("Script of '" + LogSafe.text(ref.name) + "' not read: its stored reference is outside this store's folder (" + readsUnder + ")")
+            None
+        } else store.readBucketObject(DatrisEnvironment.current.environment + "-config", ref.scriptPath)
 
     override def storeScript(name: String, script: String, prior: ScriptRef, actor: String): StoredScript = {
         ScriptPaths.tapNameRefusal(name).foreach(m => throw new ValidationException(m))
@@ -301,7 +319,7 @@ object MinioCodeStore extends TapCodeStore {
     def forPipeline(pipeline: String, objects: ObjectStoreUtility = null): CodeStore = {
         if (pipeline == null || pipeline.trim.isEmpty || pipeline.contains("/") || pipeline.contains(".."))
             throw new DatrisException("Invalid pipeline name for script storage: " + pipeline)
-        new MinioScriptStore(PipelinePrefix + pipeline + "/", objects, guardDeletes = true)
+        new MinioScriptStore(PipelinePrefix + pipeline + "/", objects, guardDeletes = true, readPrefix = PipelinePrefix)
     }
 }
 
