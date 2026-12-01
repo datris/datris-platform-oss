@@ -166,6 +166,9 @@ class SqlServerLoader(initialContext: JobContext) {
             val format = CSVFormat.DEFAULT.builder()
                 .setDelimiter(DestSchemaProjector.delimiter(jobContext))
                 .setNullString("")
+                // An empty line is a row of one empty (null) value, not
+                // nothing: a one-column body writes an empty value that way.
+                .setIgnoreEmptyLines(false)
                 .build()
             val parser = format.parse(reader)
             var pending = 0

@@ -747,7 +747,11 @@ class RowFunctionHeaderSpec extends AnyFunSuite with BeforeAndAfterAll {
         // removes the second row
         "drop" -> (r => if (str(r, "id") == "id#2") com.google.gson.JsonNull.INSTANCE else r),
         // derives a destination-only column from a source column
-        "derive" -> (r => { val o = r.deepCopy(); o.addProperty("derived", "D-" + str(r, "raw")); o })
+        "derive" -> (r => { val o = r.deepCopy(); o.addProperty("derived", "D-" + str(r, "raw")); o.addProperty("k", "K-" + str(r, "raw")); o }),
+        // derives the destination-only column only for raw = c (the last row)
+        "derive-last" -> (r => { val o = r.deepCopy(); if (str(r, "raw") == "c") o.addProperty("derived", "D-c"); o }),
+        // returns the destination-only columns, empty or null
+        "derive-blank" -> (r => { val o = r.deepCopy(); o.addProperty("derived", ""); o.add("k", com.google.gson.JsonNull.INSTANCE); o })
     )
 
     private val jsPrelude = "var HashMap = Java.type('java.util.HashMap'); var m = new HashMap(); "
@@ -757,7 +761,9 @@ class RowFunctionHeaderSpec extends AnyFunSuite with BeforeAndAfterAll {
         "case" -> (jsPrelude + "m.put('NAME', 'X'); m;"),
         "nullvalue" -> (jsPrelude + "m.put('name', null); m;"),
         "drop" -> (jsPrelude + "id == 'id#2' ? null : m;"),
-        "derive" -> (jsPrelude + "m.put('derived', 'D-' + raw); m;")
+        "derive" -> (jsPrelude + "m.put('derived', 'D-' + raw); m.put('k', 'K-' + raw); m;"),
+        "derive-last" -> (jsPrelude + "if (raw == 'c') m.put('derived', 'D-c'); m;"),
+        "derive-blank" -> (jsPrelude + "m.put('derived', ''); m.put('k', null); m;")
     )
 
     private def functionAt(kind: Kind, path: String): RowFunction = {
@@ -845,70 +851,210 @@ class RowFunctionHeaderSpec extends AnyFunSuite with BeforeAndAfterAll {
 
     // ---- review round 1, finding 2: one kept column, empty values ---------------
 
-    test("one kept column holding empty values: every row reaches the object store, the SQL body and scratch") {
+    /** The SQL body text exactly as the loaders stream it. */
+    private def sqlBodyText(c: JobContext, emptyRow: String = ""): String = {
+        val body = DestSchemaProjector.csvBody(c, emptyRow)
+        try body.mkString
+        finally body.close()
+    }
+
+    test("one kept column holding empty values: every row reaches the staged reader, object store, SQL body and scratch, as an unquoted empty value") {
         // source name, id; destination name, created_at: kept is (name). The
-        // empty value is written as a quoted empty cell, so the row is not a
-        // zero-length line (which the staged reader drops when last and the
-        // Spark CSV read always skips).
+        // empty value stays an empty line (as v1.64.0's projected SQL body and
+        // scratch values had it); the stage ends the file with a line break
+        // when the last row is empty so the staged reader keeps it, the object
+        // store read keeps empty records of a one-column file, and the SQL body
+        // ends with a line break when its last row is empty.
         val csv = "name,id\n,1\nbob,2\n,3\n"
         forEveryKind { kind =>
             val problems = ListBuffer[String]()
             val os = ObjectStore(prefixKey = "rowfn", fileFormat = "parquet")
             val out = afterRowFunction(kind, config(kind, Seq("name", "id"), Seq(sf("name"), sf("created_at")), os), csv)
             if (out.data.header != List("name")) problems += kind.label + ": header " + out.data.header
-            if (out.data.rowCount != 3L || stagedRows(out).size != 3) problems += kind.label + ": rowCount " + out.data.rowCount + ", staged " + stagedRows(out)
+            if (out.data.rowCount != 3L || stagedRows(out) != List("", "bob", ""))
+                problems += kind.label + ": rowCount " + out.data.rowCount + ", staged " + stagedRows(out)
             val loaded = records(writeAndReadBack(loaderFrame(out), "parquet")).map(r => (r("name"), r("created_at")))
             if (loaded.size != 3 || loaded.count(_ == (("bob", null))) != 1 || loaded.count(_ == ((null, null))) != 2)
                 problems += kind.label + ": object store rows " + loaded
-            val (columns, body) = sqlRecords(out)
-            if (columns != List("name") || body.size != 3 || body(1) != Map("name" -> "bob")) problems += kind.label + ": SQL " + columns + " " + body
+            // Postgres COPY, Snowflake PUT and SQL Server read this body: three
+            // lines, the empty ones unquoted (NULL).
+            val text = sqlBodyText(out)
+            if (text != "\nbob\n\n") problems += kind.label + ": SQL body " + text.replace("\n", "\\n")
+            // SQL Server's parse of that body (the loader's format): null, bob, null.
+            val parsed = org.apache.commons.csv.CSVFormat.DEFAULT.builder().setDelimiter(",").setNullString("").setIgnoreEmptyLines(false).build()
+                .parse(new java.io.StringReader(text)).getRecords.asScala.toList.map(r => Option(r.get(0)))
+            if (parsed != List(None, Some("bob"), None)) problems += kind.label + ": SQL Server records " + parsed
+            // Databricks (read_files skips empty lines) gets a quoted empty value, null under nullValue ''.
+            val databricks = sqlBodyText(out, "\"\"")
+            if (databricks != "\"\"\nbob\n\"\"") problems += kind.label + ": Databricks body " + databricks
             val recs = scratchRecords(out)
-            if (recs.size != 3 || recs.map(_.keySet) != List.fill(3)(Set("name")) || recs(1)("name") != "bob") problems += kind.label + ": scratch " + recs
-            // The shape the header-keyed and SQL readers see for the empty rows:
-            // the quoted empty cell itself (SQL CSV loads read it as an empty
-            // quoted value; scratch, Kafka and ActiveMQ split without quotes).
-            if (body.headOption.flatMap(_.get("name")).orNull != "\"\"") problems += kind.label + ": SQL cell for an empty value " + body.headOption
-            if (recs.headOption.flatMap(_.get("name")).orNull != "\"\"") problems += kind.label + ": scratch value for an empty value " + recs.headOption
+            if (recs.size != 3 || recs.map(_.keySet) != List.fill(3)(Set("name")) || recs.map(_("name")) != List("", "bob", ""))
+                problems += kind.label + ": scratch " + recs
+            restDestinationRows(out).map(_._2) match {
+                case rows if rows == List(List(""), List("bob"), List("")) => ()
+                case rows => problems += kind.label + ": REST destination rows " + rows
+            }
             problems.toList
         }
     }
 
-    test("no destination column in the incoming header: the stage fails, naming both column lists") {
+    test("one kept typed column holding empty values: every row loads on the object store as null") {
+        val csv = "n,id\n,1\n5,2\n,3\n"
+        forEveryKind { kind =>
+            val os = ObjectStore(prefixKey = "rowfn", fileFormat = "orc")
+            val out = afterRowFunction(kind, config(kind, Seq("n", "id"), Seq(sf("n", "int"), sf("created_at", "date")), os), csv)
+            val loaded = records(writeAndReadBack(loaderFrame(out), "orc")).map(_("n"))
+            if (loaded.size != 3 || loaded.count(_ == 5) != 1 || loaded.count(_ == null) != 2) List(kind.label + ": object store " + loaded) else Nil
+        }
+    }
+
+    test("no destination column kept (none in the incoming header, none returned by the function): the stage fails, naming both column lists") {
         // v1.64.0 wrote one all-empty row per input row under the incoming
         // header; on the object store that loaded all-null rows.
         forEveryKind { kind =>
             Try(afterRowFunction(kind, config(kind, Seq("a", "b"), Seq(sf("x"), sf("y"))), taggedCsv(Seq("a", "b"), 1))) match {
                 case scala.util.Failure(e: DatrisException)
-                    if e.getMessage.contains("no destination column is in the incoming header") && e.getMessage.contains("a, b") && e.getMessage.contains(
-                        "x, y"
-                    ) =>
+                    if e.getMessage.contains("no destination column is in the incoming header and the row function returned a value for none of them") &&
+                        e.getMessage.contains("a, b") && e.getMessage.contains("x, y") =>
                     Nil
                 case other => List(kind.label + ": " + other)
             }
         }
     }
 
-    // ---- review round 1, finding 1: AWAITING OWNER RULING ------------------------
-    // These record what this revision does with a value the function computes
-    // for a destination-only column: it is not written. The owner's ruling on
-    // finding 1 decides whether these flip (derived kept) or turn into a refusal.
+    // ---- owner ruling on finding 1 (2026-12-01): "load it everywhere" -----------
+    // A destination column is kept when the incoming header has it OR the
+    // function supplies a value for it (a non-null, non-empty value under a
+    // key matching it without regard to case) in at least one row of the stage.
 
-    test("FINDING-1 AWAITING OWNER RULING (records current behaviour): a value the function derives for a destination-only column is not written") {
+    test("a value the function derives for a destination-only column is written (source id, raw; destination id, derived), and loads on the object store") {
         forEveryKind { kind =>
             val problems = ListBuffer[String]()
             val os = ObjectStore(prefixKey = "rowfn", fileFormat = "parquet")
             val out = afterResultFunction(kind, "derive", Seq("id", "raw"), Seq(sf("id"), sf("derived")), "id,raw\n1,a\n2,b\n", os)
-            problems ++= expectStage(kind.label, out, List("id"), List("1", "2"))
+            problems ++= expectStage(kind.label, out, List("id", "derived"), List("1,D-a", "2,D-b"))
+            if (Option(out.data.headerWithSchema).map(_.map(_.name)).orNull != List("id", "derived"))
+                problems += kind.label + ": headerWithSchema " + out.data.headerWithSchema
             val loaded = records(writeAndReadBack(loaderFrame(out), "parquet")).sortBy(_("id").toString)
-            if (loaded != List(Map("id" -> "1", "derived" -> null), Map("id" -> "2", "derived" -> null))) problems += kind.label + ": object store " + loaded
+            if (loaded != List(Map("id" -> "1", "derived" -> "D-a"), Map("id" -> "2", "derived" -> "D-b"))) problems += kind.label + ": object store " + loaded
             problems.toList
         }
     }
 
-    test("FINDING-1 AWAITING OWNER RULING (records current behaviour): a derived destination-only column after kept columns is not written") {
+    test("a derived destination-only column after kept columns is written; a source column the destination lacks is not (source id, raw, note)") {
         forEveryKind { kind =>
             val out = afterResultFunction(kind, "derive", Seq("id", "raw", "note"), Seq(sf("id"), sf("raw"), sf("derived")), "id,raw,note\n1,a,n\n")
-            expectStage(kind.label, out, List("id", "raw"), List("1,a"))
+            expectStage(kind.label, out, List("id", "raw", "derived"), List("1,a,D-a"))
+        }
+    }
+
+    test(
+        "source id, raw; destination id, raw, derived (failed on v1.64.0): the derived value loads on the object store, SQL, scratch and the REST destination"
+    ) {
+        forEveryKind { kind =>
+            val problems = ListBuffer[String]()
+            val os = ObjectStore(prefixKey = "rowfn", fileFormat = "orc")
+            val out = afterResultFunction(kind, "derive", Seq("id", "raw"), Seq(sf("id"), sf("raw"), sf("derived")), "id,raw\n1,a\n2,b\n", os)
+            problems ++= expectStage(kind.label, out, List("id", "raw", "derived"), List("1,a,D-a", "2,b,D-b"))
+            val loaded = records(writeAndReadBack(loaderFrame(out), "orc")).sortBy(_("id").toString)
+            if (loaded != List(Map("id" -> "1", "raw" -> "a", "derived" -> "D-a"), Map("id" -> "2", "raw" -> "b", "derived" -> "D-b")))
+                problems += kind.label + ": object store " + loaded
+            val (columns, rows) = sqlRecords(out)
+            if (columns != List("id", "raw", "derived")) problems += kind.label + ": SQL column list " + columns
+            if (rows != List(Map("id" -> "1", "raw" -> "a", "derived" -> "D-a"), Map("id" -> "2", "raw" -> "b", "derived" -> "D-b")))
+                problems += kind.label + ": SQL body " + rows
+            val recs = scratchRecords(out).sortBy(_("id").toString)
+            if (recs != List(Map("id" -> "1", "raw" -> "a", "derived" -> "D-a"), Map("id" -> "2", "raw" -> "b", "derived" -> "D-b")))
+                problems += kind.label + ": scratch " + recs
+            val rest = restDestinationRows(out).map { case (h, vs) => h.zip(vs).toMap }
+            if (rest != List(Map("id" -> "1", "raw" -> "a", "derived" -> "D-a"), Map("id" -> "2", "raw" -> "b", "derived" -> "D-b")))
+                problems += kind.label + ": REST destination " + rest
+            problems.toList
+        }
+    }
+
+    test("a derived column between source columns is written in destination order") {
+        forEveryKind { kind =>
+            val out = afterResultFunction(kind, "derive", Seq("id", "name", "raw"), Seq(sf("id"), sf("derived"), sf("name")), "id,name,raw\n1,n1,a\n")
+            val problems = expectStage(kind.label, out, List("id", "derived", "name"), List("1,D-a,n1"))
+            val (columns, rows) = sqlRecords(out)
+            problems ++ (if (columns != List("id", "derived", "name") || rows != List(Map("id" -> "1", "derived" -> "D-a", "name" -> "n1")))
+                             List(kind.label + ": SQL " + columns + " " + rows)
+                         else Nil)
+        }
+    }
+
+    test("a column the function supplies only in the last row (another batch call when batched) is kept for every row, empty where not supplied") {
+        // Three rows; batch size 2 makes two calls, and only the second call's
+        // row supplies derived. One header for the whole stage.
+        forEveryKind { kind =>
+            val out = afterResultFunction(kind, "derive-last", Seq("id", "raw"), Seq(sf("id"), sf("derived")), "id,raw\n1,a\n2,b\n3,c\n")
+            expectStage(kind.label, out, List("id", "derived"), List("1,", "2,", "3,D-c"))
+        }
+    }
+
+    test("a destination-only column the function returns only as empty or null is not kept: it stays out of the SQL column list (table default)") {
+        forEveryKind { kind =>
+            val out = afterResultFunction(kind, "derive-blank", Seq("id", "raw"), Seq(sf("id"), sf("raw"), sf("derived"), sf("k")), "id,raw\n1,a\n")
+            val problems = expectStage(kind.label, out, List("id", "raw"), List("1,a"))
+            val (columns, _) = sqlRecords(out)
+            problems ++ (if (columns != List("id", "raw")) List(kind.label + ": SQL column list " + columns) else Nil)
+        }
+    }
+
+    test("a function that echoes only the incoming columns names exactly what the pins name (no supplied-only column)") {
+        forEveryKind { kind =>
+            val out = afterRowFunction(kind, config(kind, Seq("id", "name"), Seq(sf("id"), sf("name"), sf("created_at"))), taggedCsv(Seq("id", "name"), 2))
+            expectStage(kind.label, out, List("id", "name"), List("id#1,name#1", "id#2,name#2"))
+        }
+    }
+
+    test("pre-flight: a merge key or partition column the function supplies is not refused; a partition column it does not supply still is") {
+        forEveryKind { kind =>
+            val problems = ListBuffer[String]()
+            def preflight(os: ObjectStore, dest: Seq[SchemaField]): Try[Unit] = {
+                val out = afterResultFunction(kind, "derive", Seq("id", "raw"), dest, "id,raw\n1,a\n", os)
+                Try(SparkObjectStoreLoader.refuseBeforeLoaders(out))
+            }
+            val merge = ObjectStore(prefixKey = "rowfn", fileFormat = "iceberg", writeMode = "merge", keyFields = jl("k"))
+            preflight(merge, Seq(sf("id"), sf("raw"), sf("k"))) match {
+                case scala.util.Failure(e) if String.valueOf(e.getMessage).contains("key field(s): k") =>
+                    problems += kind.label + ": supplied merge key refused: " + e.getMessage
+                case _ => ()
+            }
+            val partitionK = ObjectStore(prefixKey = "rowfn", fileFormat = "parquet", partitionBy = jl("k"))
+            preflight(partitionK, Seq(sf("id"), sf("raw"), sf("k"))) match {
+                case scala.util.Failure(e) if String.valueOf(e.getMessage).contains("partition column(s): k") =>
+                    problems += kind.label + ": supplied partition column refused: " + e.getMessage
+                case _ => ()
+            }
+            val partitionP = ObjectStore(prefixKey = "rowfn", fileFormat = "parquet", partitionBy = jl("p"))
+            preflight(partitionP, Seq(sf("id"), sf("raw"), sf("p"))) match {
+                case scala.util.Failure(e: DatrisException) if e.getMessage.contains("partition column(s): p") => ()
+                case other => problems += kind.label + ": partition column the function does not supply not refused: " + other
+            }
+            problems.toList
+        }
+    }
+
+    test("a function that derives every destination column loads (no destination column in the incoming header)") {
+        forEveryKind { kind =>
+            val out = afterResultFunction(kind, "derive", Seq("id", "raw"), Seq(sf("derived")), "id,raw\n1,a\n")
+            expectStage(kind.label, out, List("derived"), List("D-a"))
+        }
+    }
+
+    test("pin: same columns, same order: SQL body text exact, and the object store reads the staged file itself (no copy)") {
+        forEveryKind { kind =>
+            val out = afterRowFunction(kind, config(kind, Seq("id", "name"), Seq(sf("id"), sf("name"))), taggedCsv(Seq("id", "name"), 2))
+            val problems = ListBuffer[String]()
+            if (sqlBodyText(out) != "id#1,name#1\nid#2,name#2") problems += kind.label + ": SQL body " + sqlBodyText(out)
+            if (sqlBodyText(out, "\"\"") != "id#1,name#1\nid#2,name#2") problems += kind.label + ": Databricks body " + sqlBodyText(out, "\"\"")
+            if (SparkObjectStoreLoader.withoutBlankRecords(out.data.staged.path, ",") != out.data.staged.path)
+                problems += kind.label + ": object store read a copy"
+            val bytes = new String(Files.readAllBytes(java.nio.file.Paths.get(out.data.staged.path)), StandardCharsets.UTF_8)
+            if (bytes != "id#1,name#1\nid#2,name#2") problems += kind.label + ": staged bytes " + bytes
+            problems.toList
         }
     }
 }

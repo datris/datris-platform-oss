@@ -120,7 +120,14 @@ object DestSchemaProjector {
     def requireCsvBody(jobContext: JobContext): Unit =
         if (!hasCsvBody(jobContext)) throw new DatrisException("No data to load — both rows and rawData are empty")
 
-    def csvBody(jobContext: JobContext): CloseableIterator[String] = {
+    def csvBody(jobContext: JobContext): CloseableIterator[String] = csvBody(jobContext, "")
+
+    /** [[csvBody]], writing a projected row that is empty (one column, empty
+      * value) as `emptyRow`. With the default `""` such a row stays an empty
+      * line, and when the last row is one, the body ends with a line break so
+      * a CSV reader that loads an empty line as a row of one empty value sees
+      * that last row too. */
+    def csvBody(jobContext: JobContext, emptyRow: String): CloseableIterator[String] = {
         val data = jobContext.data
         val staged = data.staged
         requireCsvBody(jobContext)
@@ -135,13 +142,19 @@ object DestSchemaProjector {
                             throw e
                     }
                 var first = true
-                CloseableIterator(
-                    projected.map { row =>
-                        if (first) { first = false; row }
-                        else "\n" + row
-                    },
-                    () => source.close()
-                )
+                var lastEmpty = false
+                val pieces = projected.map { projectedRow =>
+                    val row = if (projectedRow.isEmpty) emptyRow else projectedRow
+                    lastEmpty = row.isEmpty
+                    if (first) { first = false; row }
+                    else "\n" + row
+                }
+                val terminator = new Iterator[String] {
+                    private var done = false
+                    override def hasNext: Boolean = !done && lastEmpty
+                    override def next(): String = { done = true; "\n" }
+                }
+                CloseableIterator(pieces ++ terminator, () => source.close())
             case StagedFormat.NdJson =>
                 // The deprecated rawData shape: NDJSON lines joined by "\n", or
                 // re-wrapped as a JSON array when the payload arrived as one.

@@ -113,24 +113,24 @@ class Transformation(
             )
         }
 
-        val kept = RowFunctionColumns.of(config, ctx.data.header, ctx.data.rowCount)
-        val delimiter = CsvAttributes.delimiterOf(config)
+        val output = RowFunctionColumns(config, ctx.data.header)
         var removed: Long = 0
-        val transformed = ctx.data.rows.flatMap(row => {
+        val transformed = ctx.data.rows.iterator.flatMap(row => {
             val columnMap = RowUtil.getRowAsMap(row, config, ctx.data.header)
             val changedValues = runScript(columnMap, javascript)
             if (changedValues != null) {
-                Some(kept.row(changedValues, columnMap, delimiter, _.toString))
+                Some(output.cells(changedValues, columnMap, _.toString))
             } else {
                 removed = removed + 1
                 None
             }
         })
+        val results = output.stageResults("js-row-function", transformed)
 
         if (removed > 0)
             statusUtil.info("processing", removed.toString + " rows were removed during the javascript transformation")
 
-        ctx.copy(data = kept.describe(ctx.data.withRows(transformed)))
+        ctx.copy(data = output.finish(ctx.data, results, "js-row-function"))
     }
 
     private def runRestEndpointFunction(ctx: JobContext, rowFunction: ai.datris.model.RowFunction): JobContext = {
@@ -150,11 +150,10 @@ class Transformation(
             if (rowFunction.parameters.size() > 5)
                 Option(rowFunction.parameters.get(5)).map(_.trim).filter(_.nonEmpty).flatMap(s => Try(s.toInt).toOption).map(math.max(0, _)).getOrElse(0)
             else 0
-        val delimiter = CsvAttributes.delimiterOf(config)
         val pipelineName = config.name
         val pipelineToken = jobContext.pipelineToken
 
-        val kept = RowFunctionColumns.of(config, ctx.data.header, ctx.data.rowCount)
+        val output = RowFunctionColumns(config, ctx.data.header)
 
         statusUtil.info("processing", "Running transformation row function: restEndpoint, mode: " + mode + ", URL: " + endpointUrl)
 
@@ -168,24 +167,25 @@ class Transformation(
                     try {
                         val transformed = rows.grouped(batchSize).flatMap { batch =>
                             val rowMaps = batch.toList.map(row => RowUtil.getRowAsMap(row, config, ctx.data.header).asJava)
-                            callRestTransformBatch(endpointUrl, pipelineName, pipelineToken, rowMaps, timeoutMs, bearerToken, apiKey, delimiter, kept)
+                            callRestTransformBatch(endpointUrl, pipelineName, pipelineToken, rowMaps, timeoutMs, bearerToken, apiKey, output)
                         }
-                        PayloadStager.stageRowIterator("rest-batch", transformed, delimiter)
+                        output.stageResults("rest-batch", transformed)
                     } finally rows.close()
                 statusUtil.info(
                     "processing",
                     "REST batch transformation returned " + newStaged.rowCount + " rows (from " + ctx.data.rowCount + ", " + batchSize + " per call)"
                 )
-                ctx.copy(data = kept.describe(ctx.data.withStaged(newStaged)))
+                ctx.copy(data = output.finish(ctx.data, newStaged, "rest-batch"))
 
             case "batch" =>
                 // No batch size: today's exact single call with every row, in heap
                 // and gated by name above PIPELINE_MATERIALIZE_MAX_MB.
                 ctx.data.materializeFor("REST endpoint row function in batch mode without a batch size (parameters[5])")
                 val rowMaps = ctx.data.rows.map(row => RowUtil.getRowAsMap(row, config, ctx.data.header).asJava)
-                val transformedRows = callRestTransformBatch(endpointUrl, pipelineName, pipelineToken, rowMaps, timeoutMs, bearerToken, apiKey, delimiter, kept)
+                val transformedRows = callRestTransformBatch(endpointUrl, pipelineName, pipelineToken, rowMaps, timeoutMs, bearerToken, apiKey, output)
                 statusUtil.info("processing", "REST batch transformation returned " + transformedRows.size + " rows (from " + ctx.data.rowCount + ")")
-                ctx.copy(data = kept.describe(ctx.data.withRows(transformedRows)))
+                val results = output.stageResults("rest-batch", transformedRows.iterator)
+                ctx.copy(data = output.finish(ctx.data, results, "rest-batch"))
 
             case _ => // "row" mode: one call per row, streamed straight into a new staged file
                 var removed: Long = 0
@@ -195,7 +195,7 @@ class Transformation(
                         val transformed = rows.flatMap(row => {
                             val columnMap = RowUtil.getRowAsMap(row, config, ctx.data.header)
                             val result =
-                                callRestTransformRow(endpointUrl, pipelineName, pipelineToken, columnMap, timeoutMs, bearerToken, apiKey, delimiter, kept)
+                                callRestTransformRow(endpointUrl, pipelineName, pipelineToken, columnMap, timeoutMs, bearerToken, apiKey, output)
                             if (result != null) {
                                 Some(result)
                             } else {
@@ -203,13 +203,13 @@ class Transformation(
                                 None
                             }
                         })
-                        PayloadStager.stageRowIterator("rest-row", transformed, delimiter)
+                        output.stageResults("rest-row", transformed)
                     } finally rows.close()
 
                 if (removed > 0)
                     statusUtil.info("processing", removed.toString + " rows were removed during the REST endpoint transformation")
 
-                ctx.copy(data = kept.describe(ctx.data.withStaged(newStaged)))
+                ctx.copy(data = output.finish(ctx.data, newStaged, "rest-row"))
         }
     }
 
@@ -221,9 +221,8 @@ class Transformation(
         timeoutMs: Int,
         bearerToken: String,
         apiKey: String,
-        delimiter: String,
-        kept: RowFunctionColumns
-    ): String = {
+        output: RowFunctionColumns
+    ): Array[String] = {
         val gson = new Gson()
         val payload = mutable.ListMap[String, Any](
             "pipelineName" -> pipelineName,
@@ -254,7 +253,7 @@ class Transformation(
         val rowData = responseMap.get("row")
         if (rowData == null) return null // null row = remove
 
-        kept.row(rowData.asInstanceOf[java.util.Map[String, Any]], columnMap, delimiter, valueToString)
+        output.cells(rowData.asInstanceOf[java.util.Map[String, Any]], columnMap, valueToString)
     }
 
     private def callRestTransformBatch(
@@ -265,9 +264,8 @@ class Transformation(
         timeoutMs: Int,
         bearerToken: String,
         apiKey: String,
-        delimiter: String,
-        kept: RowFunctionColumns
-    ): List[String] = {
+        output: RowFunctionColumns
+    ): List[Array[String]] = {
         val gson = new Gson()
         val wrapper = mutable.ListMap[String, Any](
             "pipelineName" -> pipelineName,
@@ -304,7 +302,7 @@ class Transformation(
             else {
                 // Batch mode has no fallback to the incoming value: a column
                 // the endpoint leaves out is written "".
-                Some(kept.row(entry.asInstanceOf[java.util.Map[String, Any]], Map.empty[String, Any], delimiter, valueToString))
+                Some(output.cells(entry.asInstanceOf[java.util.Map[String, Any]], Map.empty[String, Any], valueToString))
             }
         }.toList
     }
@@ -398,25 +396,54 @@ class Transformation(
     }
 }
 
-/** The columns a row function writes and names ("kept"): the destination
-  * fields whose names the incoming header carries, compared without regard to
-  * case, in destination order. A destination field the incoming header does
-  * not carry is neither written nor named, so the SQL loaders leave it to the
+/** What a row function stage writes and names ("kept"), decided over the
+  * whole stage. A destination field is kept when the incoming header carries
+  * it (compared without regard to case), or when the function supplies a
+  * value for it in at least one row: a key of its result that matches the
+  * field without regard to case, whose value is not null and not empty. A
+  * null or empty value does not supply: in the staged CSV it is the same
+  * unquoted empty cell as no value at all, and naming the column would only
+  * make the SQL loaders write an explicit null over the table default. Kept
+  * fields are written in destination order; a destination field nothing
+  * supplies is neither written nor named, so the SQL loaders leave it to the
   * table default and the object-store pre-flight still sees it as
-  * null-filled; a source column the destination leaves out is dropped.
-  * `header` keeps the incoming header's spelling of each kept name (message
-  * keys and payload headers stay as they were where they were right);
-  * `fields` are the destination fields themselves (`headerWithSchema`).
-  * With no incoming header every destination field is written, as before. */
-private[util] final case class RowFunctionColumns(fields: List[ai.datris.model.SchemaField], header: List[String]) {
+  * null-filled. A source column the destination lacks is dropped.
+  *
+  * Because a later row (or a later batch call) can supply a column an earlier
+  * one did not, the stage runs in two passes: [[stageResults]] stages every
+  * result row with a cell for every destination field (one JSON array per
+  * line) while noting which fields were supplied, then [[finish]] writes the
+  * kept cells of each row to the stage's output and sets one header for all
+  * of them. In a row without a value for a kept field, a field the incoming
+  * header carries keeps the incoming value (row and javascript modes) and any
+  * other is empty.
+  *
+  * `data.header` spells each kept field the way the incoming header does, and
+  * a supplied-only field as the destination does; `headerWithSchema` is the
+  * kept destination fields. With no incoming header every destination field
+  * is written and the header is left as it was. */
+private[util] final class RowFunctionColumns private (destination: List[ai.datris.model.SchemaField], incomingHeader: List[String], delimiter: String) {
+    private val gson = new Gson()
+    private val fields: Array[ai.datris.model.SchemaField] = destination.toArray
 
-    /** One output row: each kept field's value from the function's result,
-      * else from the row it was given (`incoming`), else "", looked up by the
-      * destination name and, failing that, without regard to case. */
-    def row(result: java.util.Map[String, Any], incoming: scala.collection.Map[String, Any], delimiter: String, render: Any => String): String = {
-        val cells = fields.map { field =>
-            RowFunctionColumns.lookup(result, field.name) match {
-                case Some(value) => render(value)
+    /** Destination index -> the incoming header's spelling of it. */
+    private val inHeader: Map[Int, String] =
+        if (incomingHeader == null) Map.empty
+        else destination.zipWithIndex.flatMap { case (f, i) => incomingHeader.find(_.equalsIgnoreCase(f.name)).map(i -> _) }.toMap
+
+    private val supplied = new Array[Boolean](fields.length)
+
+    /** One result row: a cell for every destination field, in destination
+      * order. Each value comes from the function's result, else from the row
+      * it was given (`incoming`), else "", looked up by the destination name
+      * and, failing that, without regard to case. Notes the fields the result
+      * supplies. */
+    def cells(result: java.util.Map[String, Any], incoming: scala.collection.Map[String, Any], render: Any => String): Array[String] =
+        fields.zipWithIndex.map { case (field, i) =>
+            RowFunctionColumns.lookup(result, field.name).map(render) match {
+                case Some(value) =>
+                    if (value.nonEmpty) supplied(i) = true
+                    value
                 case None =>
                     RowFunctionColumns.lookup(incoming, field.name) match {
                         case Some(value) => String.valueOf(value)
@@ -424,42 +451,69 @@ private[util] final case class RowFunctionColumns(fields: List[ai.datris.model.S
                     }
             }
         }
-        // One column holding an empty value would be a zero-length line, which
-        // the staged reader drops when it is last and the Spark CSV read always
-        // skips: the row would be lost. It is written as a quoted empty value
-        // instead (what a CSV writer emits for a one-field empty record).
-        if (cells.size == 1 && cells.head.isEmpty) RowFunctionColumns.EmptySingleCell
-        else cells.mkString(delimiter)
-    }
 
-    /** `data` with its header and schema naming the rows this stage wrote. */
-    def describe(data: ai.datris.model.Data): ai.datris.model.Data =
-        if (header == null) data.copy(headerWithSchema = fields)
-        else data.copy(header = header, headerWithSchema = fields)
+    /** First pass: stage `results` (consumed) as one JSON array of cells per line. */
+    def stageResults(stage: String, results: Iterator[Array[String]]): ai.datris.model.StagedPayload =
+        PayloadStager.stageRowIterator(stage + "-results", results.map(r => gson.toJson(r)), delimiter)
+
+    /** The kept destination indexes, once every result has been seen. */
+    private def keptIndexes: List[Int] =
+        fields.indices.toList.filter(i => incomingHeader == null || inHeader.contains(i) || supplied(i))
+
+    /** Second pass: `data` with the kept cells of each staged result as its
+      * rows, and its header and schema naming them. Fails when the stage has
+      * rows and no destination field is kept. */
+    def finish(data: ai.datris.model.Data, results: ai.datris.model.StagedPayload, stage: String): ai.datris.model.Data = {
+        val kept = keptIndexes
+        if (kept.isEmpty && fields.nonEmpty && results.rowCount > 0)
+            throw new DatrisException(
+                "Row function: no destination column is in the incoming header and the row function returned a value for none of them, so the rows would carry no values. Incoming header: " +
+                    incomingHeader.mkString(", ") + ". Destination columns: " + destination.map(_.name).mkString(", ") +
+                    ". Make the destination schema list the columns the row function receives or returns."
+            )
+        val lines = StagedRows.lines(results.path)
+        val staged =
+            try
+                RowFunctionColumns.stageRows(
+                    stage,
+                    lines.map { line =>
+                        val cells = gson.fromJson(line, classOf[Array[String]])
+                        kept.map(cells(_)).mkString(delimiter)
+                    },
+                    delimiter
+                )
+            finally lines.close()
+        Try(java.nio.file.Files.deleteIfExists(java.nio.file.Paths.get(results.path)))
+        val header = if (incomingHeader == null) data.header else kept.map(i => inHeader.getOrElse(i, fields(i).name))
+        data.withStaged(staged).copy(header = header, headerWithSchema = kept.map(fields(_)))
+    }
 }
 
 private[util] object RowFunctionColumns {
 
-    /** A single empty cell, quoted so the row is not a zero-length line. */
-    val EmptySingleCell: String = "\"\""
+    def apply(config: PipelineConfig, incomingHeader: List[String]): RowFunctionColumns =
+        new RowFunctionColumns(config.destination.schemaProperties.fields.asScala.toList, incomingHeader, CsvAttributes.delimiterOf(config))
 
-    /** "kept" for a stage whose incoming rows are `incomingHeader`. When the
-      * stage has rows and no destination column is in the incoming header,
-      * there is nothing to write: the stage fails, naming both lists, rather
-      * than writing rows no reader keeps. */
-    def of(config: PipelineConfig, incomingHeader: List[String], rowCount: Long): RowFunctionColumns = {
-        val destination = config.destination.schemaProperties.fields.asScala.toList
-        if (incomingHeader == null) RowFunctionColumns(destination, null)
-        else {
-            val spelled = destination.flatMap(f => incomingHeader.find(_.equalsIgnoreCase(f.name)).map(f -> _))
-            if (spelled.isEmpty && destination.nonEmpty && rowCount > 0)
-                throw new DatrisException(
-                    "Row function: no destination column is in the incoming header, so the rows would carry no values. Incoming header: " +
-                        incomingHeader.mkString(", ") + ". Destination columns: " + destination.map(_.name).mkString(", ") +
-                        ". Make the destination schema list the columns the row function receives."
-                )
-            RowFunctionColumns(spelled.map(_._1), spelled.map(_._2))
-        }
+    /** [[PayloadStager.stageRowIterator]]'s layout (rows joined by "\n"), plus
+      * one "\n" after the last row when that row is empty. A row is empty only
+      * when one column is kept and its value is empty; without the newline the
+      * staged reader would see no last record and the row would be lost. */
+    private[util] def stageRows(stage: String, rows: Iterator[String], delimiter: String): ai.datris.model.StagedPayload = {
+        val format = ai.datris.model.StagedFormat.Delimited(delimiter)
+        val (path, writer) = StagingArea.newWriter(stage, format)
+        var count = 0L
+        var lastEmpty = false
+        try {
+            while (rows.hasNext) {
+                val row = rows.next()
+                if (count > 0) writer.write("\n")
+                writer.write(row)
+                lastEmpty = row.isEmpty
+                count += 1
+            }
+            if (lastEmpty) writer.write("\n")
+        } finally writer.close()
+        ai.datris.model.StagedPayload(path.toString, format, count, java.nio.file.Files.size(path))
     }
 
     private def lookup(m: java.util.Map[String, Any], name: String): Option[Any] =

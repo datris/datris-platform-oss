@@ -51,7 +51,8 @@ object SparkObjectStoreLoader {
         val schema = buildSchema(schemaFields)
         if (stagedPath == null)
             return spark.createDataFrame(spark.sparkContext.emptyRDD[Row], schema)
-        val uri = java.nio.file.Paths.get(stagedPath).toAbsolutePath.toUri.toString // file:///...
+        val readPath = if (schemaFields.size == 1) withoutBlankRecords(stagedPath, delimiter) else stagedPath
+        val uri = java.nio.file.Paths.get(readPath).toAbsolutePath.toUri.toString // file:///...
         spark.read
             .schema(schema)
             .option("header", "false")
@@ -65,6 +66,40 @@ object SparkObjectStoreLoader {
             .option("emptyValue", "")
             .option("mode", "FAILFAST")
             .csv(uri)
+    }
+
+    /** Spark's CSV reader skips blank lines, so in a one-column file an empty
+      * value (an empty record, e.g. a row function's row whose one kept
+      * column is empty) would be lost. When the file has such a record, a copy
+      * next to it with each empty record written as a quoted empty value is
+      * read instead: `""` reads as null here, as an unquoted empty cell does.
+      * Every other record is copied as the staged reader returns it. A file
+      * without an empty record is read as it is. */
+    private[util] def withoutBlankRecords(stagedPath: String, delimiter: String): String = {
+        val hasEmpty = {
+            val records = StagedRows.delimited(stagedPath, delimiter)
+            try records.exists(_.isEmpty)
+            finally records.close()
+        }
+        if (!hasEmpty) stagedPath
+        else {
+            val source = java.nio.file.Paths.get(stagedPath)
+            val copy = source.resolveSibling(source.getFileName.toString + "-nonblank-" + java.util.UUID.randomUUID().toString + ".csv")
+            val writer = java.nio.file.Files.newBufferedWriter(copy, java.nio.charset.StandardCharsets.UTF_8)
+            val records = StagedRows.delimited(stagedPath, delimiter)
+            try {
+                var first = true
+                records.foreach { r =>
+                    if (!first) writer.write("\n")
+                    writer.write(if (r.isEmpty) "\"\"" else r)
+                    first = false
+                }
+            } finally {
+                records.close()
+                writer.close()
+            }
+            copy.toString
+        }
     }
 
     /** The staged file as a DataFrame laid out as the destination schema.
