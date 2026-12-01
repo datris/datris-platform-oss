@@ -101,7 +101,6 @@ class TapHttpEndpointSpec extends AnyFunSuite with BeforeAndAfterAll {
         milvusSecretName = null,
         chromaSecretName = null,
         pgvectorSecretName = null,
-        multiTenant = false,
         tapScriptTimeoutSeconds = 2,
         // Two ceilings (plans/stories/tap-run-timeout.md): a test is bounded by
         // tapScriptTimeoutSeconds, a real run by tapRunTimeoutSeconds.

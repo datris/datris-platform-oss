@@ -134,7 +134,6 @@ class MongoDBQueryBoundsSpec extends AnyFunSuite with BeforeAndAfterEach {
                     environment = "oss",
                     useApiKeys = false,
                     useAuditLog = false,
-                    multiTenant = false,
                     mongoDbConfig = MongoDBConfig("mongodb://unused", "datris", "oss")
                 )
             )

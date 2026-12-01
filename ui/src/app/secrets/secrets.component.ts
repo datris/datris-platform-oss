@@ -2,7 +2,6 @@ import { Component, OnDestroy, OnInit } from '@angular/core';
 import { Subscription } from 'rxjs';
 import { filter } from 'rxjs/operators';
 import { ConfigAssistantStateService } from '../config-chat/config-assistant-state.service';
-import { HttpClient } from '@angular/common/http';
 import { SecretsService } from '../secrets.service';
 import { httpErrorText } from '../shared/http-error';
 
@@ -60,18 +59,13 @@ export class SecretsComponent implements OnInit, OnDestroy {
   confirmDelete = false;
   deleteLoading = false;
 
-  isTrial = false;
-
-  constructor(private secretsService: SecretsService, private http: HttpClient, private chatState: ConfigAssistantStateService) { }
+  constructor(private secretsService: SecretsService, private chatState: ConfigAssistantStateService) { }
 
   ngOnInit(): void {
     // Reload when the configuration chat changes this sub-tab's setting.
     this.chatSub = this.chatState.changed$
       .pipe(filter(e => e.tab === 'secrets'))
       .subscribe(() => this.loadSecrets());
-    this.http.get<any>('/api/v1/version').subscribe({
-      next: (data) => { this.isTrial = data.multiTenant === 'true'; }
-    });
     this.loadSecrets();
   }
 

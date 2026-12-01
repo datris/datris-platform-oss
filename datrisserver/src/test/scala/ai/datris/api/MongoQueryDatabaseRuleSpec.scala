@@ -35,13 +35,12 @@ class MongoQueryDatabaseRuleSpec extends AnyFunSuite with BeforeAndAfterEach {
     private var lastDatabase: String = _
     private var closed = 0
 
-    private def env(multiTenant: Boolean, environment: String = "oss"): DatrisEnvironment =
+    private def env(environment: String = "oss"): DatrisEnvironment =
         ai.datris.util.PlatformCollectionFixtures.named(
             ScopeDenialFixtures.auditEnv().copy(
                 environment = environment,
                 useApiKeys = false,
                 useAuditLog = false,
-                multiTenant = multiTenant,
                 mongoDbConfig = MongoDBConfig("mongodb://unused", UserDefault, Internal)
             )
         )
@@ -71,7 +70,7 @@ class MongoQueryDatabaseRuleSpec extends AnyFunSuite with BeforeAndAfterEach {
         lastDatabase = null
         closed = 0
         MongoDBQueryUtil.clientFactoryOverride = () => fakeClient()
-        ScopeDenialFixtures.install(env(multiTenant = false))
+        ScopeDenialFixtures.install(env())
     }
 
     override def afterEach(): Unit = {
@@ -157,7 +156,7 @@ class MongoQueryDatabaseRuleSpec extends AnyFunSuite with BeforeAndAfterEach {
     }
 
     test("the internal database name comes from the platform's configuration, not a fixed name") {
-        ScopeDenialFixtures.install(env(multiTenant = false).copy(mongoDbConfig = MongoDBConfig("mongodb://unused", UserDefault, "platformstate")))
+        ScopeDenialFixtures.install(env().copy(mongoDbConfig = MongoDBConfig("mongodb://unused", UserDefault, "platformstate")))
         val c = new QueryAPIController()
         assertRefused(c.queryMongoDB(null, body(database = "PlatformState", collection = "oss-user")), "configured internal name")
         assert(c.queryMongoDB(null, body(database = "oss", collection = "oss-user")).getStatusCode.value == 200)
@@ -180,7 +179,7 @@ class MongoQueryDatabaseRuleSpec extends AnyFunSuite with BeforeAndAfterEach {
     }
 
     test("resolveQueryDatabase and queryRefused agree with the handler") {
-        val single = env(multiTenant = false)
+        val single = env()
         assert(MongoDBQueryUtil.resolveQueryDatabase(null, single) == UserDefault)
         assert(MongoDBQueryUtil.resolveQueryDatabase("", single) == UserDefault)
         assert(MongoDBQueryUtil.resolveQueryDatabase("x", single) == "x")
@@ -271,7 +270,7 @@ class MongoQueryDatabaseRuleSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     test("a platform collection or system. collection of the internal database is refused with the same answer, before any client") {
         val c = new QueryAPIController()
-        val single = env(multiTenant = false)
+        val single = env()
         val protectedOnes = platformNames(single) ++ single.legacyPlatformCollectionNames ++ Seq("system.js", "System.Views")
         val answers = for ((who, _) <- callers; variant <- caseVariants(Internal); coll <- protectedOnes) yield {
             val r = c.queryMongoDB(null, body(database = variant, collection = coll))
@@ -293,7 +292,7 @@ class MongoQueryDatabaseRuleSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     test("single-tenant: internal-database collections named like another prefix's platform names are data collections") {
         val c = new QueryAPIController()
-        val other = ai.datris.util.PlatformCollectionFixtures.named(env(multiTenant = false, environment = "tenant-b"))
+        val other = ai.datris.util.PlatformCollectionFixtures.named(env(environment = "tenant-b"))
         for (coll <- suffixLike ++ platformNames(other) :+ "anything-user-session" :+ "oss-foo")
             assert(c.queryMongoDB(null, body(database = Internal, collection = coll)).getStatusCode.value == 200, coll)
     }

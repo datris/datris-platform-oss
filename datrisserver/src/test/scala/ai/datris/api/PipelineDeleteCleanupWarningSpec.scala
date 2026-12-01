@@ -89,7 +89,6 @@ class PipelineDeleteCleanupWarningSpec extends AnyFunSuite with BeforeAndAfterEa
                 environment = "oss",
                 useApiKeys = false,
                 useAuditLog = false,
-                multiTenant = false,
                 postgresDatabase = "datris",
                 mongoDbConfig = MongoDBConfig("mongodb://unused", "datris", "oss")
             )

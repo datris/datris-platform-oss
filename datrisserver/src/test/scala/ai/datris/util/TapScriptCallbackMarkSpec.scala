@@ -70,7 +70,6 @@ class TapScriptCallbackMarkSpec extends AnyFunSuite {
         milvusSecretName = null,
         chromaSecretName = null,
         pgvectorSecretName = null,
-        multiTenant = false,
         tapScriptTimeoutSeconds = 60,
         tempDir = root.toString
     )

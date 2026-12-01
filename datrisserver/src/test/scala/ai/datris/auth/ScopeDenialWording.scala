@@ -133,7 +133,6 @@ object ScopeDenialFixtures {
         milvusSecretName = null,
         chromaSecretName = null,
         pgvectorSecretName = null,
-        multiTenant = false,
         useAuditLog = true,
         auditLogTableName = "test-audit-log",
         auditLogEmitLogLine = false,

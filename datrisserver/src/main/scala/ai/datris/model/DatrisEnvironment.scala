@@ -150,7 +150,6 @@ case class DatrisEnvironment(
     milvusSecretName: String,
     chromaSecretName: String,
     pgvectorSecretName: String,
-    multiTenant: Boolean,
     tapTableName: String = null,
     tapLogTableName: String = null,
     tapLedgerTableName: String = null,

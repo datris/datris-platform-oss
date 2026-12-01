@@ -81,7 +81,6 @@ class RowFunctionHeaderSpec extends AnyFunSuite with BeforeAndAfterAll {
         milvusSecretName = null,
         chromaSecretName = null,
         pgvectorSecretName = null,
-        multiTenant = false,
         tempDir = root.toString
     )
 

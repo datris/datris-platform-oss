@@ -102,8 +102,7 @@ class IncidentRevertThroughSaveSpec extends AnyFunSuite with BeforeAndAfterEach 
         weaviateSecretName = null,
         milvusSecretName = null,
         chromaSecretName = null,
-        pgvectorSecretName = null,
-        multiTenant = false
+        pgvectorSecretName = null
     )
 
     private var savedValues: DatrisEnvironment = _

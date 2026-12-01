@@ -385,7 +385,6 @@ class DoctorServiceSpec extends AnyFunSuite {
         milvusSecretName = null,
         chromaSecretName = null,
         pgvectorSecretName = null,
-        multiTenant = false,
         tempDir = root.toString
     )
 

@@ -89,7 +89,6 @@ class TapCronValidationSpec extends AnyFunSuite with BeforeAndAfterAll {
         milvusSecretName = null,
         chromaSecretName = null,
         pgvectorSecretName = null,
-        multiTenant = false,
         tapTableName = "test-tap",
         tempDir = root.toString
     )

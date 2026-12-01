@@ -80,7 +80,6 @@ trait AiSampleValuesMarkers extends Assertions {
         milvusSecretName = null,
         chromaSecretName = null,
         pgvectorSecretName = null,
-        multiTenant = false,
         tempDir = stagingRoot.toString
     )
 

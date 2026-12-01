@@ -82,7 +82,6 @@ class TapWrapperStreamingSpec extends AnyFunSuite with BeforeAndAfterAll {
         milvusSecretName = null,
         chromaSecretName = null,
         pgvectorSecretName = null,
-        multiTenant = false,
         tapScriptTimeoutSeconds = 300,
         tempDir = root.toString
     )

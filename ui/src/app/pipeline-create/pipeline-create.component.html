@@ -618,7 +618,7 @@
 
       <!-- PostgreSQL -->
       <ng-container *ngIf="destType === 'postgres'">
-        <div class="form-row" *ngIf="!isTrial">
+        <div class="form-row">
           <label class="form-label">Database</label>
           <div class="form-value-readonly">{{ pgDbName }}</div>
         </div>
@@ -785,7 +785,7 @@
 
       <!-- MongoDB -->
       <ng-container *ngIf="destType === 'mongodb'">
-        <div class="form-row" *ngIf="!isTrial">
+        <div class="form-row">
           <label class="form-label">Database</label>
           <div class="form-value-readonly">{{ mongoDbName }}</div>
         </div>

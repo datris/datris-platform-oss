@@ -541,7 +541,6 @@ class StartupRunner extends ApplicationRunner {
             milvusSecretName,
             chromaSecretName,
             pgvectorSecretName,
-            multiTenant,
             tapTableName = environment + "-tap",
             tapLogTableName = environment + "-tap-log",
             tapLedgerTableName = environment + "-tap-ledger",

@@ -143,7 +143,6 @@ class AuthAPIControllerAuditSpec extends AnyFunSuite with BeforeAndAfterEach {
         milvusSecretName = null,
         chromaSecretName = null,
         pgvectorSecretName = null,
-        multiTenant = false,
         useUserAuth = true,
         userTableName = "test-user",
         useAuditLog = auditOn,

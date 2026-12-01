@@ -257,7 +257,6 @@ object TapRunnerBusyChild {
             milvusSecretName = null,
             chromaSecretName = null,
             pgvectorSecretName = null,
-            multiTenant = false,
             tapScriptTimeoutSeconds = 60,
             tapRunTimeoutSeconds = 60,
             tempDir = tempDir

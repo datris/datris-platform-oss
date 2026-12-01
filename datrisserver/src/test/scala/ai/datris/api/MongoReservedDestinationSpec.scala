@@ -40,14 +40,13 @@ class MongoReservedDestinationSpec extends AnyFunSuite with BeforeAndAfterEach {
     // collections each database lists (default: one data collection)
     private var collectionsOf: String => Seq[String] = (_: String) => Seq("orders")
 
-    private def env(multiTenant: Boolean = false, environment: String = "oss"): DatrisEnvironment =
+    private def env(environment: String = "oss"): DatrisEnvironment =
         ai.datris.util.PlatformCollectionFixtures.named(
             ScopeDenialFixtures.auditEnv().copy(
                 environment = environment,
                 useApiKeys = false,
                 useAuditLog = false,
-                multiTenant = multiTenant,
-                postgresDatabase = if (multiTenant) environment else "datris",
+                postgresDatabase = "datris",
                 mongoDbConfig = MongoDBConfig("mongodb://unused", "datris", Internal)
             )
         )

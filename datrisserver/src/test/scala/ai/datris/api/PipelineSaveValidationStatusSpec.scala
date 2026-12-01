@@ -50,8 +50,7 @@ class PipelineSaveValidationStatusSpec extends AnyFunSuite with BeforeAndAfterEa
         weaviateSecretName = null,
         milvusSecretName = null,
         chromaSecretName = null,
-        pgvectorSecretName = null,
-        multiTenant = false
+        pgvectorSecretName = null
     )
 
     private var savedValues: DatrisEnvironment = _
