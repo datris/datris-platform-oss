@@ -122,11 +122,12 @@ object DestSchemaProjector {
 
     def csvBody(jobContext: JobContext): CloseableIterator[String] = csvBody(jobContext, "")
 
-    /** [[csvBody]], writing a projected row that is empty (one column, empty
-      * value) as `emptyRow`. With the default `""` such a row stays an empty
-      * line, and when the last row is one, the body ends with a line break so
-      * a CSV reader that loads an empty line as a row of one empty value sees
-      * that last row too. */
+    /** [[csvBody]]. For a payload marked `emptyRecordsAreRows` (a row
+      * function's one-column output) a projected row that is empty is written
+      * as `emptyRow`; with the default `""` it stays an empty line, and when
+      * the last row is one the body ends with a line break, so a CSV reader
+      * that loads an empty line as a row of one empty value sees that last
+      * row too. Any other payload's body is exactly as before. */
     def csvBody(jobContext: JobContext, emptyRow: String): CloseableIterator[String] = {
         val data = jobContext.data
         val staged = data.staged
@@ -141,11 +142,12 @@ object DestSchemaProjector {
                             source.close()
                             throw e
                     }
+                val keepEmpty = staged.emptyRecordsAreRows
                 var first = true
                 var lastEmpty = false
                 val pieces = projected.map { projectedRow =>
-                    val row = if (projectedRow.isEmpty) emptyRow else projectedRow
-                    lastEmpty = row.isEmpty
+                    val row = if (keepEmpty && projectedRow.isEmpty) emptyRow else projectedRow
+                    lastEmpty = keepEmpty && row.isEmpty
                     if (first) { first = false; row }
                     else "\n" + row
                 }

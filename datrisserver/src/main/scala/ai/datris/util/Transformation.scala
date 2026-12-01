@@ -339,7 +339,9 @@ class Transformation(
                 )
             } else if (!result.headerFromScript)
                 statusUtil.info("processing", "CodeGen transformation output carried no header; keeping the source columns")
-            val newData = data.withStaged(result.staged).copy(
+            // A row function's one-column output keeps its empty rows through here.
+            val newStaged = result.staged.copy(emptyRecordsAreRows = data.staged != null && data.staged.emptyRecordsAreRows)
+            val newData = data.withStaged(newStaged).copy(
                 header = newHeader,
                 headerWithSchema = rebuildHeaderSchema(newHeader, data.headerWithSchema)
             )
@@ -400,14 +402,16 @@ class Transformation(
   * whole stage. A destination field is kept when the incoming header carries
   * it (compared without regard to case), or when the function supplies a
   * value for it in at least one row: a key of its result that matches the
-  * field without regard to case, whose value is not null and not empty. A
-  * null or empty value does not supply: in the staged CSV it is the same
-  * unquoted empty cell as no value at all, and naming the column would only
-  * make the SQL loaders write an explicit null over the table default. Kept
-  * fields are written in destination order; a destination field nothing
-  * supplies is neither written nor named, so the SQL loaders leave it to the
-  * table default and the object-store pre-flight still sees it as
-  * null-filled. A source column the destination lacks is dropped.
+  * field without regard to case, whose value is not null and not blank
+  * (empty or only whitespace). A null or blank value does not supply: in the
+  * staged CSV it reads as no value at all (the object-store read trims), and
+  * naming the column would only make the SQL loaders write an explicit null
+  * over the table default. A `_datris_` field is never kept by being
+  * supplied (the provenance stamp owns those names). Kept fields are written
+  * in destination order; a destination field nothing supplies is neither
+  * written nor named, so the SQL loaders leave it to the table default and
+  * the object-store pre-flight still sees it as null-filled. A source column
+  * the destination lacks is dropped.
   *
   * Because a later row (or a later batch call) can supply a column an earlier
   * one did not, the stage runs in two passes: [[stageResults]] stages every
@@ -416,13 +420,21 @@ class Transformation(
   * kept cells of each row to the stage's output and sets one header for all
   * of them. In a row without a value for a kept field, a field the incoming
   * header carries keeps the incoming value (row and javascript modes) and any
-  * other is empty.
+  * other is empty, which a SQL destination loads as NULL. A supplied-only
+  * field the config names as a key field, merge key, Kafka key or partition
+  * column must have a value in every row, or the stage fails.
   *
   * `data.header` spells each kept field the way the incoming header does, and
   * a supplied-only field as the destination does; `headerWithSchema` is the
   * kept destination fields. With no incoming header every destination field
-  * is written and the header is left as it was. */
-private[util] final class RowFunctionColumns private (destination: List[ai.datris.model.SchemaField], incomingHeader: List[String], delimiter: String) {
+  * is written and the header is left as it was; with no rows the header is
+  * left as it was too. */
+private[util] final class RowFunctionColumns private (
+    destination: List[ai.datris.model.SchemaField],
+    incomingHeader: List[String],
+    delimiter: String,
+    requiredNames: Set[String]
+) {
     private val gson = new Gson()
     private val fields: Array[ai.datris.model.SchemaField] = destination.toArray
 
@@ -430,6 +442,10 @@ private[util] final class RowFunctionColumns private (destination: List[ai.datri
     private val inHeader: Map[Int, String] =
         if (incomingHeader == null) Map.empty
         else destination.zipWithIndex.flatMap { case (f, i) => incomingHeader.find(_.equalsIgnoreCase(f.name)).map(i -> _) }.toMap
+
+    /** Fields a result may make kept: not a provenance (`_datris_`) name. */
+    private val suppliable: Array[Boolean] =
+        fields.map(f => f.name == null || !f.name.toLowerCase.startsWith(ProvenanceStamper.Prefix))
 
     private val supplied = new Array[Boolean](fields.length)
 
@@ -442,7 +458,7 @@ private[util] final class RowFunctionColumns private (destination: List[ai.datri
         fields.zipWithIndex.map { case (field, i) =>
             RowFunctionColumns.lookup(result, field.name).map(render) match {
                 case Some(value) =>
-                    if (value.nonEmpty) supplied(i) = true
+                    if (suppliable(i) && value.trim.nonEmpty) supplied(i) = true
                     value
                 case None =>
                     RowFunctionColumns.lookup(incoming, field.name) match {
@@ -462,7 +478,8 @@ private[util] final class RowFunctionColumns private (destination: List[ai.datri
 
     /** Second pass: `data` with the kept cells of each staged result as its
       * rows, and its header and schema naming them. Fails when the stage has
-      * rows and no destination field is kept. */
+      * rows and no destination field is kept, or when a supplied-only key or
+      * partition column has no value in some row. */
     def finish(data: ai.datris.model.Data, results: ai.datris.model.StagedPayload, stage: String): ai.datris.model.Data = {
         val kept = keptIndexes
         if (kept.isEmpty && fields.nonEmpty && results.rowCount > 0)
@@ -471,6 +488,9 @@ private[util] final class RowFunctionColumns private (destination: List[ai.datri
                     incomingHeader.mkString(", ") + ". Destination columns: " + destination.map(_.name).mkString(", ") +
                     ". Make the destination schema list the columns the row function receives or returns."
             )
+        // Supplied-only fields the config needs a value in every row for.
+        val required = kept.filter(i => !inHeader.contains(i) && incomingHeader != null && requiredNames.contains(String.valueOf(fields(i).name).toLowerCase))
+        var rowNumber = 0L
         val lines = StagedRows.lines(results.path)
         val staged =
             try
@@ -478,27 +498,54 @@ private[util] final class RowFunctionColumns private (destination: List[ai.datri
                     stage,
                     lines.map { line =>
                         val cells = gson.fromJson(line, classOf[Array[String]])
+                        rowNumber += 1
+                        required.find(i => cells(i).trim.isEmpty).foreach { i =>
+                            throw new DatrisException(
+                                "Row function: destination column '" + fields(i).name +
+                                    "' is a key field or partition column that only the row function provides, and it returned no value for it in output row " +
+                                    rowNumber + ". Every row needs a value for it: return one in every row, or add the column to the source."
+                            )
+                        }
                         kept.map(cells(_)).mkString(delimiter)
                     },
-                    delimiter
+                    delimiter,
+                    oneColumn = kept.size == 1
                 )
             finally lines.close()
         Try(java.nio.file.Files.deleteIfExists(java.nio.file.Paths.get(results.path)))
-        val header = if (incomingHeader == null) data.header else kept.map(i => inHeader.getOrElse(i, fields(i).name))
-        data.withStaged(staged).copy(header = header, headerWithSchema = kept.map(fields(_)))
+        if (incomingHeader == null || results.rowCount == 0) data.withStaged(staged)
+        else data.withStaged(staged).copy(header = kept.map(i => inHeader.getOrElse(i, fields(i).name)), headerWithSchema = kept.map(fields(_)))
     }
 }
 
 private[util] object RowFunctionColumns {
 
     def apply(config: PipelineConfig, incomingHeader: List[String]): RowFunctionColumns =
-        new RowFunctionColumns(config.destination.schemaProperties.fields.asScala.toList, incomingHeader, CsvAttributes.delimiterOf(config))
+        new RowFunctionColumns(
+            config.destination.schemaProperties.fields.asScala.toList,
+            incomingHeader,
+            CsvAttributes.delimiterOf(config),
+            requiredNames(config)
+        )
+
+    /** Lower-cased names the config needs a value in every row for: database
+      * and object-store key fields, object-store partition columns, the Kafka key. */
+    private[util] def requiredNames(config: PipelineConfig): Set[String] = {
+        val d = config.destination
+        def names(l: java.util.List[String]): List[String] = Option(l).map(_.asScala.toList).getOrElse(Nil)
+        val all =
+            Option(d.database).toList.flatMap(db => names(db.keyFields)) ++
+                Option(d.objectStore).toList.flatMap(os => names(os.keyFields) ++ names(os.partitionBy)) ++
+                Option(d.kafka).toList.flatMap(k => Option(k.keyField).toList)
+        all.filter(_ != null).map(_.trim.toLowerCase).filter(_.nonEmpty).toSet
+    }
 
     /** [[PayloadStager.stageRowIterator]]'s layout (rows joined by "\n"), plus
       * one "\n" after the last row when that row is empty. A row is empty only
       * when one column is kept and its value is empty; without the newline the
-      * staged reader would see no last record and the row would be lost. */
-    private[util] def stageRows(stage: String, rows: Iterator[String], delimiter: String): ai.datris.model.StagedPayload = {
+      * staged reader would see no last record and the row would be lost. A
+      * one-column output is marked `emptyRecordsAreRows`. */
+    private[util] def stageRows(stage: String, rows: Iterator[String], delimiter: String, oneColumn: Boolean): ai.datris.model.StagedPayload = {
         val format = ai.datris.model.StagedFormat.Delimited(delimiter)
         val (path, writer) = StagingArea.newWriter(stage, format)
         var count = 0L
@@ -513,7 +560,7 @@ private[util] object RowFunctionColumns {
             }
             if (lastEmpty) writer.write("\n")
         } finally writer.close()
-        ai.datris.model.StagedPayload(path.toString, format, count, java.nio.file.Files.size(path))
+        ai.datris.model.StagedPayload(path.toString, format, count, java.nio.file.Files.size(path), emptyRecordsAreRows = oneColumn)
     }
 
     private def lookup(m: java.util.Map[String, Any], name: String): Option[Any] =

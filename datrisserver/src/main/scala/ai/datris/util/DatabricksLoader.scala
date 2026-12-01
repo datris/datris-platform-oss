@@ -117,9 +117,10 @@ class DatabricksLoader(initialContext: JobContext) {
         val file = Files.createTempFile("databricks-load-", ".csv")
         file.toFile.deleteOnExit()
         try {
-            // read_files (Spark CSV) skips empty lines, so a one-column row
-            // holding an empty value is written as a quoted empty value, which
-            // reads as null under nullValue ''.
+            // read_files (Spark CSV) skips empty lines, so a row function's
+            // one-column row holding an empty value is written as a quoted
+            // empty value, which reads as null under nullValue ''. Any other
+            // body is unchanged (csvBody applies it only to such payloads).
             val body = DestSchemaProjector.csvBody(jobContext, "\"\"")
             try {
                 val writer = Files.newBufferedWriter(file, StandardCharsets.UTF_8)

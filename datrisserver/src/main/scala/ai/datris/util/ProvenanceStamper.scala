@@ -216,7 +216,10 @@ object ProvenanceStamper {
         // never lives in heap, whatever its size.
         val rows = data.rowIterator()
         val newStaged =
-            try PayloadStager.stageRowIterator("stamp", rows.map(row => row + delimiter + suffix), delimiter)
+            try
+                PayloadStager
+                    .stageRowIterator("stamp", rows.map(row => row + delimiter + suffix), delimiter)
+                    .copy(emptyRecordsAreRows = data.staged != null && data.staged.emptyRecordsAreRows)
             finally rows.close()
         val newHeaderWithSchema =
             if (data.headerWithSchema != null) data.headerWithSchema ++ names.map(n => SchemaField(n, "string"))

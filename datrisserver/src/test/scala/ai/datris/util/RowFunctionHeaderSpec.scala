@@ -233,8 +233,11 @@ class RowFunctionHeaderSpec extends AnyFunSuite with BeforeAndAfterAll {
     private def loaderFrame(c: JobContext): DataFrame = {
         val fields = destFieldsOf(c.config)
         SparkObjectStoreLoader.refuseNullFilledRequired(c.config, fields, c.data.header, c.data.rowCount)
-        val df = SparkObjectStoreLoader.stagedDataFrameFor(spark, c.data.staged.path, fields, c.data.header, ",")
-        spark.createDataFrame(java.util.Arrays.asList(df.collect(): _*), df.schema)
+        // As the loader reads it (with the staged payload's marker), and with
+        // the loader's clean-up of any read copy once the rows are read.
+        val df = SparkObjectStoreLoader.stagedDataFrameFor(spark, c.data.staged.path, fields, c.data.header, ",", c.data.staged.emptyRecordsAreRows)
+        try spark.createDataFrame(java.util.Arrays.asList(df.collect(): _*), df.schema)
+        finally SparkObjectStoreLoader.deleteReadCopies(c.data.staged.path)
     }
 
     private def writeAndReadBack(df: DataFrame, fmt: String): DataFrame = {
@@ -751,7 +754,17 @@ class RowFunctionHeaderSpec extends AnyFunSuite with BeforeAndAfterAll {
         // derives the destination-only column only for raw = c (the last row)
         "derive-last" -> (r => { val o = r.deepCopy(); if (str(r, "raw") == "c") o.addProperty("derived", "D-c"); o }),
         // returns the destination-only columns, empty or null
-        "derive-blank" -> (r => { val o = r.deepCopy(); o.addProperty("derived", ""); o.add("k", com.google.gson.JsonNull.INSTANCE); o })
+        "derive-blank" -> (r => { val o = r.deepCopy(); o.addProperty("derived", ""); o.add("k", com.google.gson.JsonNull.INSTANCE); o }),
+        // supplies the key column k only for id 2
+        "k-some" -> (r => { val o = r.deepCopy(); if (str(r, "id") == "2") o.addProperty("k", "K2"); o }),
+        // whitespace, a zero, a false, and d only for id 2
+        "mixed" -> (r => {
+            val o = r.deepCopy(); o.addProperty("w", " "); o.addProperty("z", 0); o.addProperty("f", false)
+            if (str(r, "id") == "2") o.addProperty("d", "D")
+            o
+        }),
+        // returns a provenance column name
+        "datris" -> (r => { val o = r.deepCopy(); o.addProperty("_datris_run_id", "planted"); o })
     )
 
     private val jsPrelude = "var HashMap = Java.type('java.util.HashMap'); var m = new HashMap(); "
@@ -763,7 +776,10 @@ class RowFunctionHeaderSpec extends AnyFunSuite with BeforeAndAfterAll {
         "drop" -> (jsPrelude + "id == 'id#2' ? null : m;"),
         "derive" -> (jsPrelude + "m.put('derived', 'D-' + raw); m.put('k', 'K-' + raw); m;"),
         "derive-last" -> (jsPrelude + "if (raw == 'c') m.put('derived', 'D-c'); m;"),
-        "derive-blank" -> (jsPrelude + "m.put('derived', ''); m.put('k', null); m;")
+        "derive-blank" -> (jsPrelude + "m.put('derived', ''); m.put('k', null); m;"),
+        "k-some" -> (jsPrelude + "if (id == '2') m.put('k', 'K2'); m;"),
+        "mixed" -> (jsPrelude + "m.put('w', ' '); m.put('z', 0); m.put('f', false); if (id == '2') m.put('d', 'D'); m;"),
+        "datris" -> (jsPrelude + "m.put('_datris_run_id', 'planted'); m;")
     )
 
     private def functionAt(kind: Kind, path: String): RowFunction = {
@@ -881,8 +897,7 @@ class RowFunctionHeaderSpec extends AnyFunSuite with BeforeAndAfterAll {
             val text = sqlBodyText(out)
             if (text != "\nbob\n\n") problems += kind.label + ": SQL body " + text.replace("\n", "\\n")
             // SQL Server's parse of that body (the loader's format): null, bob, null.
-            val parsed = org.apache.commons.csv.CSVFormat.DEFAULT.builder().setDelimiter(",").setNullString("").setIgnoreEmptyLines(false).build()
-                .parse(new java.io.StringReader(text)).getRecords.asScala.toList.map(r => Option(r.get(0)))
+            val parsed = SqlServerLoader.csvFormat(out).parse(new java.io.StringReader(text)).getRecords.asScala.toList.map(r => Option(r.get(0)))
             if (parsed != List(None, Some("bob"), None)) problems += kind.label + ": SQL Server records " + parsed
             // Databricks (read_files skips empty lines) gets a quoted empty value, null under nullValue ''.
             val databricks = sqlBodyText(out, "\"\"")
@@ -1055,6 +1070,154 @@ class RowFunctionHeaderSpec extends AnyFunSuite with BeforeAndAfterAll {
             val bytes = new String(Files.readAllBytes(java.nio.file.Paths.get(out.data.staged.path)), StandardCharsets.UTF_8)
             if (bytes != "id#1,name#1\nid#2,name#2") problems += kind.label + ": staged bytes " + bytes
             problems.toList
+        }
+    }
+
+    // ---- review round 2 ---------------------------------------------------------
+
+    test("round 2 finding 2: a merge key only the function supplies, missing in some rows, fails the stage naming the column and the first row without it") {
+        forEveryKind { kind =>
+            val os = ObjectStore(prefixKey = "rowfn", fileFormat = "iceberg", writeMode = "merge", keyFields = jl("k"))
+            Try(afterResultFunction(kind, "k-some", Seq("id"), Seq(sf("id"), sf("k")), "id\n1\n2\n3\n", os)) match {
+                case scala.util.Failure(e: DatrisException)
+                    if e.getMessage.contains("destination column 'k' is a key field or partition column") && e.getMessage.contains("output row 1.") =>
+                    Nil
+                case other => List(kind.label + ": " + other)
+            }
+        }
+    }
+
+    test("round 2 finding 2: a partition column or SQL key field only the function supplies, missing in some rows, fails the stage too") {
+        forEveryKind { kind =>
+            val partition = ObjectStore(prefixKey = "rowfn", fileFormat = "parquet", partitionBy = jl("k"))
+            val viaPartition = Try(afterResultFunction(kind, "k-some", Seq("id"), Seq(sf("id"), sf("k")), "id\n1\n2\n", partition))
+            val base = config(kind, Seq("id"), Seq(sf("id"), sf("k")), os = null)
+            val withKey = base.copy(destination = base.destination.copy(database = Database(table = "t", keyFields = jl("k"), usePostgres = true)))
+            val viaKey = Try {
+                val cfg = withKey.copy(transformation =
+                    ai.datris.model.Transformation(rowFunctions = new java.util.ArrayList[RowFunction](List(functionAt(kind, "k-some")).asJava))
+                )
+                val (data, evolved) = UploadLaneProbe.stage("id\n1\n2\n", cfg, new Status)
+                val c = ctx(evolved, data)
+                (kind match {
+                    case Js => new Transformation(c, (_: String) => Some(resultScripts("k-some")))
+                    case _ => new Transformation(c)
+                }).process()
+            }
+            List("partition" -> viaPartition, "SQL key" -> viaKey).collect {
+                case (label, r) if !r.failed.toOption.exists(e => String.valueOf(e.getMessage).contains("'k' is a key field or partition column")) =>
+                    kind.label + " / " + label + ": " + r
+            }
+        }
+    }
+
+    test("round 2 finding 2: a key column supplied in every row loads; a key column the incoming header carries is not checked (parity with plain files)") {
+        forEveryKind { kind =>
+            val os = ObjectStore(prefixKey = "rowfn", fileFormat = "iceberg", writeMode = "merge", keyFields = jl("k"))
+            val supplied = afterResultFunction(kind, "k-some", Seq("id"), Seq(sf("id"), sf("k")), "id\n2\n", os)
+            val inHeader = afterResultFunction(kind, "drop", Seq("k", "id"), Seq(sf("id"), sf("k")), "k,id\n,1\n", os)
+            expectStage(kind.label + " supplied", supplied, List("id", "k"), List("2,K2")) ++
+                expectStage(kind.label + " in header", inHeader, List("id", "k"), List("1,"))
+        }
+    }
+
+    test("round 2 finding 3: whitespace does not supply; a zero or false does; a column supplied in some rows is an explicit empty elsewhere") {
+        forEveryKind { kind =>
+            val dest = Seq(sf("id"), sf("w"), sf("z"), sf("f"), sf("d"), sf("never"))
+            val out = afterResultFunction(kind, "mixed", Seq("id"), dest, "id\n1\n2\n")
+            val problems = expectStage(kind.label, out, List("id", "z", "f", "d"), List("1,0,false,", "2,0,false,D"))
+            val (columns, _) = sqlRecords(out)
+            problems ++ (if (columns != List("id", "z", "f", "d")) List(kind.label + ": SQL column list " + columns) else Nil)
+        }
+    }
+
+    test("round 2 finding 5: no rows: the header is left as it was") {
+        forEveryKind { kind =>
+            // Ingest refuses a file with no rows, so the stage gets an empty payload directly.
+            val cfg = config(kind, Seq("a", "b"), Seq(sf("x"), sf("y")))
+            val empty = PayloadStager.stageRows("plain", Nil, ",")
+            val out = transformation(kind, ctx(cfg, Data(0L, List("a", "b"), null, empty, null))).process()
+            if (out.data.header != List("a", "b") || out.data.rowCount != 0L) List(kind.label + ": header " + out.data.header + ", rows " + out.data.rowCount)
+            else Nil
+        }
+    }
+
+    test("round 2 finding 7: a _datris_ column the function returns is never kept by being supplied") {
+        forEveryKind { kind =>
+            val out = afterResultFunction(kind, "datris", Seq("id"), Seq(sf("id"), sf("_datris_run_id")), "id\n1\n")
+            expectStage(kind.label, out, List("id"), List("1"))
+        }
+    }
+
+    test("the one-column marker: set on a row function's one-column output only, and carried by the provenance stamp") {
+        forEveryKind { kind =>
+            val problems = ListBuffer[String]()
+            val one = afterRowFunction(kind, config(kind, Seq("name", "id"), Seq(sf("name"), sf("created_at"))), "name,id\n,1\nbob,2\n")
+            val two = afterRowFunction(kind, config(kind, Seq("id", "name"), Seq(sf("id"), sf("name"))), taggedCsv(Seq("id", "name"), 1))
+            if (!one.data.staged.emptyRecordsAreRows) problems += kind.label + ": one-column output not marked"
+            if (two.data.staged.emptyRecordsAreRows) problems += kind.label + ": two-column output marked"
+            val stamped = ProvenanceStamper.stamp(one.copy(config = one.config.copy(provenance = ProvenanceConfig(stamp = true))), strict = false)
+            if (stamped.data.staged eq one.data.staged) problems += kind.label + ": not stamped"
+            else if (!stamped.data.staged.emptyRecordsAreRows) problems += kind.label + ": marker lost by the provenance stamp"
+            problems.toList
+        }
+    }
+
+    // ---- plain (no row function) inputs: every reader exactly as v1.64.0 ---------
+
+    /** A plain run's staged payload: the upload lane's ingest read, no stage after it. */
+    private def plain(source: Seq[String], dest: Seq[SchemaField], csv: String): JobContext = {
+        val cfg = config(RestRow, source, dest, ObjectStore(prefixKey = "rowfn", fileFormat = "parquet")).copy(transformation = null)
+        val (data, evolved) = UploadLaneProbe.stage(csv, cfg, new Status)
+        ctx(evolved, data)
+    }
+
+    private def sqlServerRecords(c: JobContext): List[List[String]] =
+        SqlServerLoader.csvFormat(c).parse(new java.io.StringReader(sqlBodyText(c))).getRecords.asScala.toList.map(_.asScala.toList)
+
+    test("plain pin (a): one-column file with quoted empty values: object store, SQL body, SQL Server and Databricks as v1.64.0") {
+        inRun {
+            val c = plain(Seq("name"), Seq(sf("name")), "name\nalice\n\"\"\nbob\n\"\"\n")
+            assert(!c.data.staged.emptyRecordsAreRows)
+            assert(stagedRows(c) == List("alice", "", "bob"), stagedRows(c))
+            assert(records(loaderFrame(c)).map(_("name")) == List("alice", "bob"))
+            assert(sqlBodyText(c) == "alice\n\nbob")
+            assert(sqlServerRecords(c) == List(List("alice"), List("bob")))
+            assert(sqlBodyText(c, "\"\"") == "alice\n\nbob")
+        }
+    }
+
+    test("plain pin (b): an empty value in the only column the destination keeps: SQL body, SQL Server and Databricks as v1.64.0") {
+        inRun {
+            val c = plain(Seq("id", "name"), Seq(sf("name")), "id,name\n1,bob\n2,\n3,\n")
+            assert(!c.data.staged.emptyRecordsAreRows)
+            assert(sqlBodyText(c) == "bob\n\n")
+            assert(sqlServerRecords(c) == List(List("bob")))
+            assert(sqlBodyText(c, "\"\"") == "bob\n\n")
+        }
+    }
+
+    test("plain pin (c): SQL Server, a multi-column body with an empty record parses as on v1.64.0 (the empty record skipped)") {
+        inRun {
+            val cfg = config(RestRow, Seq("id", "v"), Seq(sf("id"), sf("v"))).copy(transformation = null)
+            val staged = PayloadStager.stageRows("plain", List("1,a", "", "2,b"), ",")
+            val c = ctx(cfg, Data(3L, List("id", "v"), null, staged, null))
+            assert(sqlBodyText(c) == "1,a\n\n2,b")
+            assert(sqlServerRecords(c) == List(List("1", "a"), List("2", "b")))
+        }
+    }
+
+    test("the object store read copy of a one-column row function output is deleted once the rows are read") {
+        forEveryKind { kind =>
+            val out = afterRowFunction(kind, config(kind, Seq("name", "id"), Seq(sf("name"), sf("created_at"))), "name,id\n,1\nbob,2\n")
+            val rows = records(loaderFrame(out)).size
+            val dir = java.nio.file.Paths.get(out.data.staged.path).getParent
+            val listing = Files.list(dir)
+            val copies =
+                try listing.iterator().asScala.count(_.getFileName.toString.contains("-nonblank-"))
+                finally listing.close()
+            (if (rows != 2) List(kind.label + ": " + rows + " rows") else Nil) ++ (if (copies != 0) List(kind.label + ": " + copies + " read copies left")
+                                                                                   else Nil)
         }
     }
 }

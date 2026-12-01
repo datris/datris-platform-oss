@@ -163,13 +163,7 @@ class SqlServerLoader(initialContext: JobContext) {
         var rows = 0L
         try {
             ps = conn.prepareStatement(sql)
-            val format = CSVFormat.DEFAULT.builder()
-                .setDelimiter(DestSchemaProjector.delimiter(jobContext))
-                .setNullString("")
-                // An empty line is a row of one empty (null) value, not
-                // nothing: a one-column body writes an empty value that way.
-                .setIgnoreEmptyLines(false)
-                .build()
+            val format = SqlServerLoader.csvFormat(jobContext)
             val parser = format.parse(reader)
             var pending = 0
             try {
@@ -378,6 +372,22 @@ object SqlServerLoader {
     import SqlServerConnectionUtil.{ident, nLiteral}
 
     val BatchSize = 5000
+
+    /** How [[batchInsert]] parses the CSV body. A row function's one-column
+      * output writes an empty value as an empty line: for it (only) an empty
+      * line is a row of one null value. Any other body skips empty lines as
+      * before. */
+    private[util] def csvFormat(jobContext: ai.datris.model.JobContext): CSVFormat =
+        CSVFormat.DEFAULT.builder()
+            .setDelimiter(DestSchemaProjector.delimiter(jobContext))
+            .setNullString("")
+            .setIgnoreEmptyLines(!emptyRecordsAreRows(jobContext))
+            .build()
+
+    /** True when the run's payload is a row function's one-column output,
+      * whose empty records are rows ([[ai.datris.model.StagedPayload.emptyRecordsAreRows]]). */
+    private[util] def emptyRecordsAreRows(jobContext: ai.datris.model.JobContext): Boolean =
+        jobContext.data != null && jobContext.data.staged != null && jobContext.data.staged.emptyRecordsAreRows
 
     /** Platform type -> SQL Server DDL type. Mirrors the inline mapping in
      *  PostgresLoader.createTableIfUndefined: `_json` -> NVARCHAR(MAX) (with an

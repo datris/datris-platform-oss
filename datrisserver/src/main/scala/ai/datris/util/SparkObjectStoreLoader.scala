@@ -47,11 +47,17 @@ object SparkObjectStoreLoader {
       *  `castValue`'s exception did). RFC 4180 quoting (`""` escapes a quote,
       *  multi-line quoted values) is honoured, which the old `split` was not:
       *  a quoted value containing the delimiter now parses as one column. */
-    private[util] def stagedDataFrame(spark: SparkSession, stagedPath: String, schemaFields: List[SchemaField], delimiter: String): DataFrame = {
+    private[util] def stagedDataFrame(
+        spark: SparkSession,
+        stagedPath: String,
+        schemaFields: List[SchemaField],
+        delimiter: String,
+        emptyRecordsAreRows: Boolean = false
+    ): DataFrame = {
         val schema = buildSchema(schemaFields)
         if (stagedPath == null)
             return spark.createDataFrame(spark.sparkContext.emptyRDD[Row], schema)
-        val readPath = if (schemaFields.size == 1) withoutBlankRecords(stagedPath, delimiter) else stagedPath
+        val readPath = if (emptyRecordsAreRows && schemaFields.size == 1) withoutBlankRecords(stagedPath, delimiter) else stagedPath
         val uri = java.nio.file.Paths.get(readPath).toAbsolutePath.toUri.toString // file:///...
         spark.read
             .schema(schema)
@@ -68,13 +74,14 @@ object SparkObjectStoreLoader {
             .csv(uri)
     }
 
-    /** Spark's CSV reader skips blank lines, so in a one-column file an empty
-      * value (an empty record, e.g. a row function's row whose one kept
-      * column is empty) would be lost. When the file has such a record, a copy
-      * next to it with each empty record written as a quoted empty value is
-      * read instead: `""` reads as null here, as an unquoted empty cell does.
-      * Every other record is copied as the staged reader returns it. A file
-      * without an empty record is read as it is. */
+    /** Spark's CSV reader skips blank lines, so in a row function's
+      * one-column output (`StagedPayload.emptyRecordsAreRows`) an empty value
+      * would be lost. When the file has such a record, a copy next to it
+      * (`<file>-nonblank-<uuid>.csv`) with each empty record written as a
+      * quoted empty value is read instead: `""` reads as null here, as an
+      * unquoted empty cell does. Every other record is copied as the staged
+      * reader returns it. A file without an empty record is read as it is.
+      * The loader deletes the copy when the write is done ([[deleteReadCopies]]). */
     private[util] def withoutBlankRecords(stagedPath: String, delimiter: String): String = {
         val hasEmpty = {
             val records = StagedRows.delimited(stagedPath, delimiter)
@@ -102,6 +109,19 @@ object SparkObjectStoreLoader {
         }
     }
 
+    /** Delete the copies [[withoutBlankRecords]] made of `stagedPath`. */
+    private[util] def deleteReadCopies(stagedPath: String): Unit =
+        if (stagedPath != null) Try {
+            val source = java.nio.file.Paths.get(stagedPath)
+            val prefix = source.getFileName.toString + "-nonblank-"
+            val dir = source.getParent
+            if (dir != null) {
+                val listing = java.nio.file.Files.list(dir)
+                try listing.iterator().asScala.filter(_.getFileName.toString.startsWith(prefix)).foreach(p => java.nio.file.Files.deleteIfExists(p))
+                finally listing.close()
+            }
+        }
+
     /** The staged file as a DataFrame laid out as the destination schema.
       *
       *  The staged rows are in `header` order. When that is the destination
@@ -116,12 +136,13 @@ object SparkObjectStoreLoader {
         stagedPath: String,
         destFields: List[SchemaField],
         header: List[String],
-        delimiter: String
+        delimiter: String,
+        emptyRecordsAreRows: Boolean = false
     ): DataFrame = {
-        if (!mapsByName(destFields, header)) return stagedDataFrame(spark, stagedPath, destFields, delimiter)
+        if (!mapsByName(destFields, header)) return stagedDataFrame(spark, stagedPath, destFields, delimiter, emptyRecordsAreRows)
         val headerKeys = header.map(columnKey)
         val byName = destFields.map(f => columnKey(f.name) -> f).toMap
-        val read = stagedDataFrame(spark, stagedPath, headerKeys.map(byName), delimiter)
+        val read = stagedDataFrame(spark, stagedPath, headerKeys.map(byName), delimiter, emptyRecordsAreRows)
         val present = headerKeys.toSet
         val columns = buildSchema(destFields).fields.map { f =>
             if (present.contains(columnKey(f.name))) read.col(IcebergWriter.quote(f.name))
@@ -319,7 +340,15 @@ class SparkObjectStoreLoader(jobContext: JobContext) {
     private val config = jobContext.config
     private val statusUtil = jobContext.statusUtil
 
-    def process(): Unit = {
+    def process(): Unit =
+        try write()
+        finally {
+            // The read copy a one-column row function output may need.
+            val staged = jobContext.data.staged
+            if (staged != null && staged.emptyRecordsAreRows) SparkObjectStoreLoader.deleteReadCopies(staged.path)
+        }
+
+    private def write(): Unit = {
         statusUtil.overrideProcessName(this.getClass.getSimpleName)
         statusUtil.info("begin", "Writing data to object store")
 
@@ -357,7 +386,7 @@ class SparkObjectStoreLoader(jobContext: JobContext) {
 
         val delimiter = CsvAttributes.delimiterOf(config)
 
-        val df = SparkObjectStoreLoader.stagedDataFrameFor(spark, stagedPath, schemaFields, jobContext.data.header, delimiter)
+        val df = SparkObjectStoreLoader.stagedDataFrameFor(spark, stagedPath, schemaFields, jobContext.data.header, delimiter, staged.emptyRecordsAreRows)
 
         // Determine file format (default parquet)
         val fileFormat = {
