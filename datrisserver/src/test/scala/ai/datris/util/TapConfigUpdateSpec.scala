@@ -726,4 +726,171 @@ class TapConfigUpdateSpec extends AnyFunSuite with BeforeAndAfterEach {
         TapConfigIO.writeRunStateWith(finished(held), store.read, store.write)
         assert(store.writes.asScala.toList == List(finished(held)), store.writes.toString)
     }
+
+    // ================================================================ review follow-ups (deferral, identity retry, updateVersioned, preview drop, drift pull)
+
+    test("a versioned write inside an outer tap lock runs its cleanup once, after the outer lock is released") {
+        val name = "upd-nested-cleanup"
+        val store = new Store(tap(name))
+        val runs = new AtomicInteger(0)
+        @volatile var outerDone = false
+        @volatile var lockFree: Option[Boolean] = None
+        val cleanup: String => Unit = _ => {
+            runs.incrementAndGet()
+            assert(outerDone, "the cleanup ran inside the outer lock")
+            val acquired = new CountDownLatch(1)
+            daemon(withTapLock(name) { acquired.countDown() })
+            lockFree = Some(acquired.await(2, TimeUnit.SECONDS))
+        }
+        TapConfigIO.withTapLock(name) {
+            val saved = TapConfigIO.writeVersionedWith(tap(name).copy(description = "x"), "x", "ada", store.read, store.write, _ => 4, _ => (), cleanup)
+            assert(saved.version == 5)
+            assert(runs.get == 0, "the cleanup waits for the outer lock")
+            outerDone = true
+        }
+        assert(runs.get == 1, "the cleanup runs exactly once: " + runs.get)
+        assert(lockFree.contains(true), "the tap's lock was free during the cleanup")
+    }
+
+    test("a deferred cleanup still runs once when the outer body throws; its own failure is then logged, not thrown") {
+        val name = "upd-nested-cleanup-throws"
+        val store = new Store(tap(name))
+        val runs = new AtomicInteger(0)
+        val boom = new IllegalStateException("outer body failed")
+        val thrown = intercept[IllegalStateException] {
+            TapConfigIO.withTapLock(name) {
+                TapConfigIO.writeVersionedWith(
+                    tap(name),
+                    "x",
+                    "ada",
+                    store.read,
+                    store.write,
+                    _ => 4,
+                    _ => (),
+                    _ => {
+                        runs.incrementAndGet()
+                        throw new RuntimeException("prune failed")
+                    }
+                )
+                throw boom
+            }
+        }
+        assert(thrown eq boom, "the body's failure is what the caller sees: " + thrown)
+        assert(runs.get == 1, runs.get.toString)
+        // with a body that succeeded, the cleanup's failure reaches the caller (as on v1.64.0)
+        val e = intercept[RuntimeException] {
+            TapConfigIO.withTapLock(name) {
+                TapConfigIO.writeVersionedWith(tap(name), "x", "ada", store.read, store.write, _ => 4, _ => (), _ => throw new RuntimeException("prune failed"))
+            }
+        }
+        assert(e.getMessage == "prune failed")
+        // nothing is left queued for the next lock holder
+        val later = new AtomicInteger(0)
+        TapConfigIO.withTapLock(name) { later.incrementAndGet() }
+        assert(later.get == 1 && runs.get == 1)
+    }
+
+    test("underTapLock computes an unknown identity outside the lock and retries; it gives up after three attempts") {
+        val name = "upd-identity-retry"
+        val computed = new CopyOnWriteArrayList[String]()
+        val ids = new TapScriptIdentities(t => { computed.add(t.endpointUrl); Some("http:" + t.endpointUrl) })
+        val http = TapConfig(name = name, description = "d", targetPipeline = null, scriptKind = "http", endpointUrl = "https://a.example/x")
+        val attempts = new AtomicInteger(0)
+        @volatile var computedUnderLock = false
+        val once = TapScriptIdentities.underTapLock(name) {
+            attempts.incrementAndGet()
+            ids.known(http)
+        }
+        assert(once.contains(Some("http:https://a.example/x")), once.toString)
+        assert(attempts.get == 2 && computed.size == 1, attempts.get + " attempts, computed " + computed)
+        // the identity is computed while the tap's lock is free
+        val ids2 = new TapScriptIdentities(t => {
+            val acquired = new CountDownLatch(1)
+            daemon(withTapLock(name) { acquired.countDown() })
+            computedUnderLock = !acquired.await(2, TimeUnit.SECONDS)
+            None
+        })
+        TapScriptIdentities.underTapLock(name)(ids2.known(http))
+        assert(!computedUnderLock, "the identity was computed while the tap's lock was held")
+        // a tap whose script keeps changing under the lock: None after three attempts
+        val n = new AtomicInteger(0)
+        val always = TapScriptIdentities.underTapLock(name) {
+            ids.known(http.copy(endpointUrl = "https://a.example/v" + n.incrementAndGet()))
+        }
+        assert(always.isEmpty, always.toString)
+        assert(n.get == TapScriptIdentities.Attempts && TapScriptIdentities.Attempts == 3, n.get.toString)
+    }
+
+    test("updateVersioned applies its change to the tap read under the lock and writes a version only when it changes something") {
+        val name = "upd-versioned-delta"
+        val store = new Store(tap(name).copy(description = "edited meanwhile"))
+        val versioned = new CopyOnWriteArrayList[(TapConfig, String, String)]()
+        val wv: (TapConfig, String, String) => TapConfig = (t, note, actor) => { versioned.add((t, note, actor)); store.write(t); t }
+        val out = TapConfigIO.updateVersioned(name, "note", "ada", store.read, wv)(_.copy(catalog = "Ops"))
+        assert(out.isDefined && versioned.size == 1, versioned.toString)
+        val s = store.stored(name)
+        assert(s.catalog == "Ops" && s.description == "edited meanwhile", s.toString)
+        assert(versioned.get(0)._2 == "note" && versioned.get(0)._3 == "ada")
+        // no change: no version
+        assert(TapConfigIO.updateVersioned(name, "note", "ada", store.read, wv)(identity).isEmpty)
+        assert(TapConfigIO.updateVersioned(name, "note", "ada", store.read, wv)(_.copy()).isEmpty)
+        assert(versioned.size == 1)
+        // a missing tap is not created
+        assert(TapConfigIO.updateVersioned("upd-versioned-missing", "n", "a", store.read, wv)(_ => tap("upd-versioned-missing")).isEmpty)
+        assert(!store.docs.containsKey("upd-versioned-missing") && versioned.size == 1)
+    }
+
+    test("a versioned write whose version append fails still drops the held test preview") {
+        val name = "upd-preview-drop"
+        val http = TapConfig(name = name, description = "d", targetPipeline = null, scriptKind = "http", endpointUrl = "https://feed.example.org/x")
+        val rows = new com.google.gson.JsonArray()
+        val row = new com.google.gson.JsonObject()
+        row.addProperty("id", "1")
+        rows.add(row)
+        TapTestPreviewCache.put(http, rows, jl("id"), 1, recordsTruncated = false, testLimit = 20, scriptId = Some("http:" + http.endpointUrl))
+        assert(TapTestPreviewCache.get(http, 20).isDefined, "the preview is held")
+        val store = new Store(http)
+        intercept[RuntimeException] {
+            TapConfigIO.writeVersionedWith(
+                http.copy(secretName = "other"),
+                "x",
+                "ada",
+                store.read,
+                store.write,
+                _ => 1,
+                _ => throw new RuntimeException("append failed"),
+                _ => ()
+            )
+        }
+        assert(store.stored(name).secretName == "other", "the definition was written")
+        assert(TapTestPreviewCache.get(http, 20).isEmpty, "rows of the old definition are no longer held")
+    }
+
+    test("a drift pull never moves the pin back over a script stored while it read the repository") {
+        val name = "upd-drift"
+        val pulled = tap(name).copy(scriptPath = null, scriptStorage = "github", scriptRepoPath = "datris-taps/" + name + ".py", scriptCommitSha = "aaa")
+        val versioned = new CopyOnWriteArrayList[TapConfig]()
+        def wv(store: Store): (TapConfig, String, String) => TapConfig = (t, _, _) => { versioned.add(t); store.write(t); t }
+        // a script store repointed the tap at a newer commit meanwhile
+        val newer = new Store(pulled.copy(scriptCommitSha = "ccc", description = "fixed"))
+        val moved = TapConfigIO.updateVersioned(name, "pull", "ada", newer.read, wv(newer))(ai.datris.api.CodeRepoAPIController.driftPullDelta(pulled, "bbb"))
+        assert(moved.isEmpty && versioned.isEmpty, "the pin was moved back: " + versioned)
+        assert(newer.stored(name).scriptCommitSha == "ccc")
+        // a moved repository path, a move to built-in storage, a recreated tap: not written either
+        for (
+            now <- Seq(
+                pulled.copy(scriptRepoPath = "datris-taps/other.py"),
+                pulled.copy(scriptStorage = "minio", scriptPath = "tap-scripts/" + name + "_1a2b3c4d.py"),
+                pulled.copy(createdAt = "2026-11-30 09:00:00")
+            )
+        ) {
+            val s = new Store(now)
+            assert(TapConfigIO.updateVersioned(name, "pull", "ada", s.read, wv(s))(ai.datris.api.CodeRepoAPIController.driftPullDelta(pulled, "bbb")).isEmpty)
+        }
+        assert(versioned.isEmpty, versioned.toString)
+        // an edit that left the reference alone: the pin moves and the edit is kept
+        val edited = new Store(pulled.copy(description = "edited", enabled = false))
+        val out = TapConfigIO.updateVersioned(name, "pull", "ada", edited.read, wv(edited))(ai.datris.api.CodeRepoAPIController.driftPullDelta(pulled, "bbb"))
+        assert(out.isDefined && edited.stored(name).scriptCommitSha == "bbb" && edited.stored(name).description == "edited" && !edited.stored(name).enabled)
+    }
 }

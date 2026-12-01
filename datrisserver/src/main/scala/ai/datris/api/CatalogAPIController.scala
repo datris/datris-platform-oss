@@ -2024,9 +2024,13 @@ object CatalogAPIController {
           * are computed outside the tap's lock). A tap deleted, replaced or
           * moved out of the catalog meanwhile, or now refused by the gate, is
           * not written: the tap fails with the reason. */
-        override def enable(tap: TapConfig, note: String, actor: String): Unit =
+        override def enable(tap: TapConfig, note: String, actor: String): Unit = {
+            // The script identity the gate needs, computed before any lock: a
+            // scheduled tap's script is not read under the catalog or tap lock
+            // (the tap read there has the same reference unless it changed).
+            val ids = new ai.datris.util.TapScriptIdentities(t => ai.datris.util.TapScriptIdentity.of(t))
+            if (tap.cronExpression != null && tap.cronExpression.trim.nonEmpty) ids(tap)
             CatalogOps.withCatalogLock {
-                val ids = new ai.datris.util.TapScriptIdentities(t => ai.datris.util.TapScriptIdentity.of(t))
                 ai.datris.util.TapScriptIdentities.underTapLock[Option[String]](tap.name) {
                     val fresh = read(tap.name)
                     if (fresh == null || !TapConfigIO.sameTap(tap, fresh)) Some("tap no longer exists")
@@ -2051,6 +2055,7 @@ object CatalogAPIController {
                     case None => throw new DatrisException("tap kept changing while it was enabled")
                 }
             }
+        }
 
         override def run(tap: TapConfig): TapScriptResult = TapRunner.run(tap, mode = "run", trigger = "manual", actingAs = startedBy)
 

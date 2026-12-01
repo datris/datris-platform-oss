@@ -177,7 +177,10 @@ class TapRunReuseResponseSpec extends AnyFunSuite {
 
     test("a definition save (writeVersioned) drops the held preview; a plain write does not") {
         val src = source("src/main/scala/ai/datris/util/TapConfigIO.scala")
-        assert(body(src, "def writeVersioned(").contains("TapTestPreviewCache.drop(tapConfig.name)"))
+        // writeVersioned delegates to writeVersionedWith, which drops right after
+        // the document write (plans/stories/tap-writes-serialised.md).
+        assert(body(src, "def writeVersioned(").contains("writeVersionedWith("))
+        assert(body(src, "def writeVersionedWith(").contains("TapTestPreviewCache.drop(tapConfig.name)"))
         assert(
             !body(src, "def write(tapConfig: TapConfig)").contains("TapTestPreviewCache"),
             "plain write carries test stamps: dropping there would defeat test-then-propose reuse"

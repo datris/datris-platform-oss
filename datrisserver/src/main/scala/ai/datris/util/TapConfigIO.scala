@@ -135,9 +135,15 @@ object TapConfigIO {
       * cleanup run after the lock is released). A missing tap is left missing
       * and `f` is not called; a null or unchanged result writes nothing.
       * Some(the written tap) when written. */
-    def updateVersioned(tapName: String, changeNote: String, actor: String)(f: TapConfig => TapConfig): Option[TapConfig] =
+    def updateVersioned(
+        tapName: String,
+        changeNote: String,
+        actor: String,
+        read: String => TapConfig = realRead,
+        writeVersioned: (TapConfig, String, String) => TapConfig = (t, n, a) => TapConfigIO.writeVersioned(t, n, a)
+    )(f: TapConfig => TapConfig): Option[TapConfig] =
         withTapLock(tapName) {
-            val stored = read(DatrisEnvironment.current.tapTableName, tapName)
+            val stored = read(tapName)
             if (stored == null) None
             else {
                 val updated = f(stored)
@@ -299,11 +305,6 @@ object TapConfigIO {
             // listing is read only when such an object is pruned).
             afterWrite = n => TapScriptGenerator.deleteTapScripts(n, EntityVersionIO.prune(versionTable, n, env.versionCap), allTaps = () => listing())
         )
-        // A definition save (secret, packages, type, script, ...) may change what
-        // the tap produces: rows held from an earlier test no longer vouch for it.
-        // Plain `write` (test stamps, status churn) must NOT drop, or a test
-        // followed by propose_pipeline_schema would never reuse.
-        TapTestPreviewCache.drop(tapConfig.name)
         versioned
     }
 
@@ -352,6 +353,13 @@ object TapConfigIO {
             val nextVersion = baseVersion + 1
             val v = tapConfig.copy(version = nextVersion)
             write(v)
+            // A definition save (secret, packages, type, script, ...) may change what
+            // the tap produces: rows held from an earlier test no longer vouch for it.
+            // Dropped at once after the document write, so a failing append, prune
+            // or script cleanup still drops it. Plain `write` (test stamps, status
+            // churn) must NOT drop, or a test followed by propose_pipeline_schema
+            // would never reuse.
+            TapTestPreviewCache.drop(tapConfig.name)
             append(
                 EntityVersion(
                     key = EntityVersionIO.docKey(tapConfig.name, nextVersion),

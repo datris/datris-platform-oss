@@ -167,9 +167,9 @@ class CodeRepoAPIController {
                         // edit made during the repository reads is kept, and a
                         // tap deleted (or replaced) meanwhile is not written.
                         val applied = TapConfigIO
-                            .updateVersioned(tapName, "pulled external repo edits (" + headSha.take(9) + ")", VersionActor.resolve(request)) { fresh =>
-                                if (TapConfigIO.sameTap(tap, fresh) && fresh.scriptStorage == "github") fresh.copy(scriptCommitSha = headSha) else fresh
-                            }
+                            .updateVersioned(tapName, "pulled external repo edits (" + headSha.take(9) + ")", VersionActor.resolve(request))(
+                                CodeRepoAPIController.driftPullDelta(tap, headSha)
+                            )
                             .isDefined
                         if (applied) result.addProperty("applied", true)
                         else {
@@ -290,6 +290,20 @@ class CodeRepoAPIController {
 }
 
 object CodeRepoAPIController {
+
+    /** The drift pull's change, applied to the tap read under its lock: the
+      * pin moves to `headSha` only while the stored tap is the same tap
+      * (`TapConfigIO.sameTap`) still on the repository reference the pull
+      * compared (`scriptStorage`, `scriptRepoPath`, `scriptCommitSha` of
+      * `read`). A script stored meanwhile (a newer commit) is never moved
+      * back; the tap is then returned unchanged and nothing is written. */
+    private[datris] def driftPullDelta(read: ai.datris.model.TapConfig, headSha: String): ai.datris.model.TapConfig => ai.datris.model.TapConfig =
+        fresh =>
+            if (
+                TapConfigIO.sameTap(read, fresh) && fresh.scriptStorage == "github" && fresh.scriptRepoPath == read.scriptRepoPath &&
+                fresh.scriptCommitSha == read.scriptCommitSha
+            ) fresh.copy(scriptCommitSha = headSha)
+            else fresh
 
     /** The `GET /code-repo` body for the `stored` configuration (the defaults
       * when none is stored). `earlierPathPrefixes` is always present: an

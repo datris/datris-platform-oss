@@ -5751,6 +5751,12 @@ paths:
             from `{pathPrefix}{tapName}.py`; nothing is written. A user or key
             limited to catalogs or to what it created gets the answer a refused
             script reference gives on save (403 for a key, 404 for a user).
+            Also 409 when, while the script was being copied, the tap was
+            deleted or deleted and created again (`{"error": "Tap '<name>' was
+            deleted or replaced while the save was in progress; ..."}`) or its
+            script was replaced (`{"error": "Tap '<name>' kept changing while it
+            was being saved; ..."}`): the tap is not changed, and the copied
+            script is left in the target store.
         '500':
           description: Error
 
