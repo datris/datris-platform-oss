@@ -137,10 +137,15 @@ object LineageAPIController {
         CapabilityCheck.resolvedKey(request).filter(ai.datris.auth.CallerVisibility.limited) match {
             case None => g
             case Some(rk) =>
+                // A tap run token takes the key branch even when it answers as a
+                // restricted session: it may mix a user's catalog grants with a
+                // key's owner scope, and the session branch keeps whole granted
+                // catalogs (review round 2, finding 2).
+                val session = rk.restrictedSession && !ai.datris.auth.TapRunTokens.isTapLabel(rk.label)
                 def itemKept(n: LineageService.Node): Boolean =
                     ai.datris.auth.CallerVisibility.mayReadStored(Some(rk), n.nodeType, n.catalog.orNull, n.owner.orNull)
                 val catalogs: Set[String] =
-                    if (rk.restrictedSession) CatalogGrants.visibleCatalogs(rk).toSet
+                    if (session) CatalogGrants.visibleCatalogs(rk).toSet
                     else g.nodes.filter(n => (n.nodeType == "pipeline" || n.nodeType == "tap") && itemKept(n)).flatMap(_.catalog).filter(_.nonEmpty).toSet
                 LineageService.visibleTo(
                     g,
@@ -153,7 +158,7 @@ object LineageAPIController {
                     // A key's catalog node (the catalog of an item it keeps) also links
                     // datasets of pipelines it cannot read: only its pipelines and taps
                     // hold a dataset or source in its graph.
-                    if (rk.restrictedSession) Set("pipeline", "tap", "catalog") else Set("pipeline", "tap")
+                    if (session) Set("pipeline", "tap", "catalog") else Set("pipeline", "tap")
                 )
         }
 

@@ -5,7 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
-import ai.datris.auth.{CallerVisibility, CapabilityRoutes, CapabilityScopes, TapRunTokens}
+import ai.datris.auth.{CallerVisibility, CapabilityRoutes, CapabilityScopes, CatalogGrants, TapRunTokens}
 import ai.datris.model.{Capability, ResolvedKey, User}
 import ai.datris.util.{APIKeyValidator, CatalogOps}
 import ai.datris.util.InMemoryUserDb.grants
@@ -56,7 +56,11 @@ class TapRunTokenRestrictivenessSpec extends AnyFunSuite {
         session("vi", User.RoleViewer),
         session("rita", User.RoleEditor, "Sales" -> "edit"),
         session("vera", User.RoleViewer, "Sales" -> "view", "Finance" -> "view"),
-        session("owen", User.RoleEditor, "Sales" -> "own")
+        session("owen", User.RoleEditor, "Sales" -> "own"),
+        // a restricted user with no grants at all (review round 2)
+        APIKeyValidator.resolveFromSession(
+            User("nora", "h", User.RoleEditor, null, null, null, restricted = true, catalogGrants = new java.util.HashMap[String, String]())
+        )
     )
 
     private val keys: Seq[ResolvedKey] = Seq(
@@ -78,6 +82,11 @@ class TapRunTokenRestrictivenessSpec extends AnyFunSuite {
         key("docs-search", "pipeline:read", "tap:read", "search:vector:collection=docs", "query:*", "metadata:read"),
         key("tap-only-scoped", "tap:read:catalog=Sales", "tap:update:catalog=Sales", "pipeline:read", "query:*"),
         key("full", "*:*"),
+        // review round 2: shapes that hold no read on a resource they are limited for, and the
+        // owner-scoped key that mixes with a restricted session
+        key("own-runner", "tap:run:owner=self", "tap:create"),
+        key("pipelines-and-sales-runs", "pipeline:*", "tap:run:catalog=Sales", "query:*"),
+        key("agent", "pipeline:read:owner=self", "tap:read", "tap:update", "tap:run", "metadata:read"),
         ResolvedKey(None, "legacy", Seq(Capability.FullAccess), isLegacyFullAccess = true)
     )
 
@@ -97,7 +106,8 @@ class TapRunTokenRestrictivenessSpec extends AnyFunSuite {
 
     private def contexts(sources: Seq[ResolvedKey]): Seq[Map[String, String]] = {
         val owners = Seq(null, "session:ada", "tap:t") ++ sources.map(_.label)
-        for (c <- Seq(null, "Sales", "Finance", "Docs"); o <- owners) yield CatalogOps.scopeContext(c, o)
+        // "__none__" and "*" are legal catalog names: no marker may grant there (review round 2)
+        for (c <- Seq(null, "Sales", "Finance", "Docs", "__none__", "*"); o <- owners) yield CatalogOps.scopeContext(c, o)
     }
 
     private def token(h: TapRunTokens.HeldTo): ResolvedKey = {
@@ -130,8 +140,19 @@ class TapRunTokenRestrictivenessSpec extends AnyFunSuite {
                 for (src <- limits if CallerVisibility.limitedFor(src, r) && !src.grants(r, "read", ctx))
                     out += "grants " + r + ":read " + ctx + " beyond the limits of " + who(src)
         }
+        // the route gate (CapabilityInterceptor asks matchesResourceAction, which ignores scope):
+        // the token passes a route's capability only when every `reads` source does
+        for ((r, a) <- gateKeys if tok.matchesResourceAction(r, a); src <- reads if !src.matchesResourceAction(r, a))
+            out += "passes the " + r + ":" + a + " gate beyond " + who(src)
         out.result().distinct
     }
+
+    /** Every (resource, action) a route of the table requires, and the wildcards. */
+    private val gateKeys: Seq[(String, String)] =
+        (CapabilityRoutes.allActionKeys.toSeq.map { k =>
+            val i = k.indexOf(':'); k.substring(0, i) -> k.substring(i + 1)
+        } ++
+            Seq("pipeline" -> "*", "tap" -> "*", "*" -> "*")).distinct
 
     private def check(cases: Seq[(String, TapRunTokens.HeldTo)]): Unit = {
         val bad = cases.flatMap { case (name, h) => violations(h).map(name + ": " + _) }
@@ -166,5 +187,136 @@ class TapRunTokenRestrictivenessSpec extends AnyFunSuite {
     test("property: an owner that no longer exists (own catalog) with each shape as last editor and caller") {
         val gone = TapRunTokens.ownCatalog("Sales")
         check(for (s <- shapes) yield s.label -> TapRunTokens.HeldTo(reads = Seq(s), limits = Seq(gone, s)))
+    }
+
+    test("an owner that no longer exists, on a tap with no catalog: the token reads no pipeline or tap anywhere and is limited") {
+        for (blank <- Seq(null, "", "  ")) {
+            val gone = TapRunTokens.ownCatalog(blank)
+            assert(CallerVisibility.limitedFor(gone, "pipeline") && CallerVisibility.limitedFor(gone, "tap"))
+            val tok = token(TapRunTokens.HeldTo(reads = Seq(sessions.head), limits = Seq(gone)))
+            assert(CallerVisibility.limitedFor(tok, "pipeline") && CallerVisibility.limitedFor(tok, "tap"), tok.capabilities.map(_.raw).toString)
+            for (ctx <- contexts(Nil); r <- Seq("pipeline", "tap")) assert(!tok.grants(r, "read", ctx), r + " " + ctx)
+            for (r <- Seq("pipeline", "tap")) assert(!tok.matchesResourceAction(r, "read"), "no " + r + ":read gate passes")
+        }
+    }
+
+    test("the limit marker satisfies no required capability and no grant, for any resource, action or context") {
+        val tok = token(TapRunTokens.HeldTo(reads = Seq(keys(3)))) // tap:run:catalog=Sales: limited, holds no read
+        val marks = tok.capabilities.filter(TapRunTokens.isLimitMarker)
+        assert(marks.nonEmpty, tok.capabilities.map(_.raw).toString)
+        assert(tok.capabilities.forall(c => TapRunTokens.isLimitMarker(c) || c.action != "*"), "everything else is a concrete read")
+        val actions = (gateKeys.map(_._2) ++ CapabilityScopes.Vocabulary.flatMap(_._2) ++ Seq("read", "*")).distinct
+        val resources = (gateKeys.map(_._1) ++ CapabilityScopes.Vocabulary.map(_._1) ++ Seq("*")).distinct
+        for (m <- marks; r <- resources; a <- actions) {
+            assert(!m.matchesResourceAction(r, a), m.raw + " matches " + r + ":" + a)
+            for (ctx <- contexts(Seq(tok))) assert(!m.grants(r, a, ctx, tok.label), m.raw + " grants " + r + ":" + a + " " + ctx)
+        }
+        assert(CatalogGrants.visibleCatalogs(tok).isEmpty && CatalogGrants.editableCatalogs(tok).isEmpty)
+    }
+
+    /** The gate-only routes of review round 2: no per-item check behind the gate. */
+    private val gateOnly: Seq[(String, String)] = Seq(
+        "GET" -> "/api/v1/tap-prompts",
+        "GET" -> "/api/v1/tap-prompts/some-key",
+        "POST" -> "/api/v1/tap/brainstorm",
+        "POST" -> "/api/v1/tap-prompts/suggest",
+        "POST" -> "/api/v1/pipeline/propose-schema",
+        "POST" -> "/api/v1/pipeline/protect/suggest",
+        "POST" -> "/api/v1/pipeline/protect/preset",
+        "GET" -> "/api/v1/pipelines",
+        "GET" -> "/api/v1/taps"
+    )
+
+    test("the gate-only routes answer a single-source token exactly as they answer its source") {
+        for (src <- shapes; (m, p) <- gateOnly) {
+            val tok = token(TapRunTokens.HeldTo(reads = Seq(src)))
+            CapabilityRoutes.lookup(m, p) match {
+                case ai.datris.auth.RouteCheck.Require(r, a) =>
+                    assert(tok.matchesResourceAction(r, a) == src.matchesResourceAction(r, a), src.label + " " + m + " " + p)
+                    assert(CapabilityRoutes.scopeRefusal(tok, m, p).isDefined == CapabilityRoutes.scopeRefusal(src, m, p).isDefined, src.label + " " + p)
+                case other => fail(m + " " + p + " is not a plain capability route: " + other)
+            }
+        }
+    }
+
+    test("a restricted user mixed with an owner-scoped key sees in lineage only what the key sees") {
+        val rita = sessions.find(_.label == "session:rita").get
+        val agent = keys.find(_.label == "agent").get
+        import ai.datris.util.LineageService.{Edge, Graph, Node}
+        val g = Graph(
+            List(
+                Node("catalog:Sales", "catalog", "Sales"),
+                Node("pipeline:mine", "pipeline", "mine", Some("Sales"), owner = Some("agent")),
+                Node("pipeline:payroll", "pipeline", "payroll", Some("Sales"), owner = Some("session:ada")),
+                Node("dataset:mine_tbl", "dataset", "mine_tbl", Some("Sales")),
+                Node("dataset:payroll_tbl", "dataset", "payroll_tbl", Some("Sales"))
+            ),
+            List(
+                Edge("pipeline:mine", "dataset:mine_tbl"),
+                Edge("pipeline:payroll", "dataset:payroll_tbl"),
+                Edge("dataset:mine_tbl", "catalog:Sales"),
+                Edge("dataset:payroll_tbl", "catalog:Sales")
+            )
+        )
+        def seen(rk: ResolvedKey): Set[String] =
+            LineageAPIController.visibleGraph(ai.datris.auth.ScopeDenialFixtures.request(rk, "GET", "/api/v1/lineage")._1, g).nodes.map(_.id).toSet
+        for (h <- Seq(TapRunTokens.HeldTo(reads = Seq(rita, agent)), TapRunTokens.HeldTo(reads = Seq(agent), limits = Seq(rita)))) {
+            val tok = token(h)
+            val byToken = seen(tok)
+            assert(
+                byToken.subsetOf(seen(agent)) && byToken.subsetOf(seen(rita)),
+                byToken.toString + " vs key " + seen(agent).toString + " / user " + seen(rita).toString
+            )
+            assert(!byToken.contains("dataset:payroll_tbl"), byToken.toString)
+        }
+    }
+
+    test("a restricted user mixed with an owner-scoped key: every restricted-session read branch refuses the token wherever the user or the key is refused") {
+        val rita = sessions.find(_.label == "session:rita").get
+        val agent = keys.find(_.label == "agent").get
+        val pipelines = for (c <- Seq("Sales", "Finance", null); o <- Seq("agent", "session:ada", null))
+            yield ai.datris.model.PipelineConfig(name = "p-" + c + "-" + o, catalog = c, createdByKeyLabel = o)
+        val taps = for (c <- Seq("Sales", "Finance", null); o <- Seq("agent", "session:ada", null))
+            yield ai.datris.model.TapConfig(name = "t-" + c + "-" + o, description = "d", targetPipeline = null, catalog = c, createdByKeyLabel = o)
+        def req(rk: ResolvedKey, uri: String) = ai.datris.auth.ScopeDenialFixtures.request(rk, "GET", uri)._1
+        for (h <- Seq(TapRunTokens.HeldTo(reads = Seq(rita, agent)), TapRunTokens.HeldTo(reads = Seq(agent), limits = Seq(rita)))) {
+            val tok = token(h)
+            assert(tok.restrictedSession, "answers as the user's own session")
+            for (who <- Seq(rita, agent)) {
+                for (p <- pipelines) {
+                    val read: String => ai.datris.model.PipelineConfig = _ => p
+                    if (PipelineAPIController.refusalFor(req(who, "/api/v1/pipeline"), p.name, p, "read").isDefined)
+                        assert(
+                            PipelineAPIController.refusalFor(req(tok, "/api/v1/pipeline"), p.name, p, "read").isDefined,
+                            "pipeline GET " + p + " / " + who.label
+                        )
+                    if (!PipelineAPIController.mayRead(req(who, "/api/v1/pipelines"), p))
+                        assert(!PipelineAPIController.mayRead(req(tok, "/api/v1/pipelines"), p), "pipeline list " + p + " / " + who.label)
+                    if (QueryAPIController.restrictedPipelineRefusal(req(who, "/api/v1/query/snowflake"), p.name, read).isDefined)
+                        assert(
+                            QueryAPIController.restrictedPipelineRefusal(req(tok, "/api/v1/query/snowflake"), p.name, read).isDefined,
+                            "query " + p + " / " + who.label
+                        )
+                    if (LineageAPIController.columnsRefusal(req(who, "/api/v1/lineage/columns"), p.name, read).isDefined)
+                        assert(
+                            LineageAPIController.columnsRefusal(req(tok, "/api/v1/lineage/columns"), p.name, read).isDefined,
+                            "lineage columns " + p + " / " + who.label
+                        )
+                    if (!CallerVisibility.mayReadStored(Some(who), "pipeline", p.catalog, p.createdByKeyLabel))
+                        assert(!CallerVisibility.mayReadStored(Some(tok), "pipeline", p.catalog, p.createdByKeyLabel), "stored read " + p + " / " + who.label)
+                }
+                for (t <- taps)
+                    if (!TapAPIController.mayRead(req(who, "/api/v1/taps"), t))
+                        assert(!TapAPIController.mayRead(req(tok, "/api/v1/taps"), t), "tap list " + t.name + " / " + who.label)
+                for (c <- Seq("Sales", "Finance", "__none__"))
+                    if (RestrictedCatalogRules.catalogRefusal(req(who, "/api/v1/catalog/" + c), c, "read").isDefined || !who.restrictedSession)
+                        if (!who.grants("pipeline", "read", Map("catalog" -> c)))
+                            assert(
+                                RestrictedCatalogRules.catalogRefusal(req(tok, "/api/v1/catalog/" + c), c, "read").isDefined,
+                                "catalog " + c + " / " + who.label
+                            )
+            }
+            assert(CatalogGrants.visibleCatalogs(tok).toSet.subsetOf(CatalogGrants.visibleCatalogs(rita).toSet))
+        }
     }
 }

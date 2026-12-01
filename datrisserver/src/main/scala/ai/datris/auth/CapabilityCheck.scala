@@ -118,7 +118,12 @@ object CapabilityCheck {
       * the key's own capabilities for `resource` (or `*`), distinct, sorted,
       * at most [[MaxListedCapabilities]]. Nothing about the target. */
     def scopeDenialMessage(rk: ResolvedKey, resource: String, action: String): String = {
-        val own = rk.effectiveCapabilities.filter(c => c.resource == resource || c.resource == "*").map(_.raw).distinct.sorted
+        // A run token's limit marker is not a capability the caller holds: never listed.
+        val own = rk.effectiveCapabilities
+            .filter(c => (c.resource == resource || c.resource == "*") && !TapRunTokens.isLimitMarker(c))
+            .map(_.raw)
+            .distinct
+            .sorted
         val prefix = deniedPrefix(rk, resource, action)
         if (own.isEmpty) prefix + ". The key holds no " + resource + " capability."
         else {

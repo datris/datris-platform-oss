@@ -133,12 +133,19 @@ object TapTestPreviewCache extends TapTestPreviewCache(() => System.currentTimeM
     /** A preview whose JSON exceeds this is not held. */
     val MaxPreviewBytes: Int = 4 * 1024 * 1024
 
-    /** Who ran a test, as an identity that tells apart a user and a key of
-      * the same name, and two issues of one key label: kind, label, key id. */
+    /** Who ran a test, and with what access: kind, label and key id (a user
+      * and a key of the same name differ, and so do two issues of one key
+      * label), plus a hash of the capabilities that grant, the inert ones,
+      * full access and `restrictedSession` (review round 2, finding 3), so the
+      * same identity whose grants, role or key changed within the hold window
+      * does not reuse rows its earlier access read. */
     def identityOf(rk: ai.datris.model.ResolvedKey): Option[String] =
         Option(rk).map { k =>
             val kind = if (k.label != null && k.label.startsWith("session:")) "user" else if (ai.datris.auth.TapRunTokens.isTapLabel(k.label)) "tap" else "key"
-            kind + "|" + k.label + "|" + k.keyId.getOrElse("")
+            val access = (k.capabilities.map(_.raw).sorted.mkString(",") + "|" + k.inertCapabilities.map(_.raw).sorted.mkString(",") + "|" +
+                k.isLegacyFullAccess + "|" + k.restrictedSession)
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(access.getBytes(StandardCharsets.UTF_8)).map("%02x".format(_)).mkString
+            kind + "|" + k.label + "|" + k.keyId.getOrElse("") + "|" + digest
         }
 
     case class Held(

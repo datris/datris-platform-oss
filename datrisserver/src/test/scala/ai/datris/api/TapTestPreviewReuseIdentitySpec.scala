@@ -83,6 +83,22 @@ class TapTestPreviewReuseIdentitySpec extends AnyFunSuite {
         }
     }
 
+    test("the same identity whose access changed since its test (capabilities cut, or now restricted) is not reused (review round 2, finding 3)") {
+        val cache = new TapTestPreviewCache()
+        asTenant {
+            heldBy(cache, edKey, used = true)
+            val cut = edKey.copy(capabilities = Capability.parseList(Seq("tap:read")))
+            assert(cache.getFor(tap, 20, Some(cut)).isEmpty, "capabilities cut")
+            assert(cache.getFor(tap, 20, Some(edKey.copy(restrictedSession = true))).isEmpty, "now answers as a restricted session")
+            assert(cache.getFor(tap, 20, Some(edKey)).isDefined, "unchanged access still reuses")
+            heldBy(cache, edUser, used = true)
+            val restrictedEd = APIKeyValidator.resolveFromSession(
+                User("ed", "h", User.RoleEditor, null, null, null, restricted = true, catalogGrants = ai.datris.util.InMemoryUserDb.grants("Sales" -> "view"))
+            )
+            assert(cache.getFor(tap, 20, Some(restrictedEd)).isEmpty, "a user whose grants were cut")
+        }
+    }
+
     test("a test that did not read through the callback is reused for any caller, as before") {
         val cache = new TapTestPreviewCache()
         asTenant {

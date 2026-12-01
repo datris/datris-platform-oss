@@ -70,20 +70,40 @@ object TapRunTokens {
 
     /** An identity that stands for a tap's own catalog: pipeline and tap read
       * there only (E10, an owner that no longer exists). Used as a `limits`
-      * identity. A tap with no catalog reads no pipeline or tap. */
+      * identity. A tap with no catalog reads no pipeline or tap: it holds only
+      * the [[LimitMarker]], which grants nothing and keeps it limited. */
     def ownCatalog(catalog: String): ResolvedKey = {
         val c = Option(catalog).map(_.trim).filter(_.nonEmpty)
-        val scoped = c.toSeq.flatMap(cat => Seq("pipeline:read:catalog=" + cat, "tap:read:catalog=" + cat))
-        // With no catalog, a scope no stored item carries: nothing is readable.
-        val none = if (c.isEmpty) Seq("pipeline:read:catalog=" + NoCatalog, "tap:read:catalog=" + NoCatalog) else Nil
-        ResolvedKey(None, OwnCatalogLabelPrefix + c.getOrElse(""), (scoped ++ none).map(Capability.parse), isLegacyFullAccess = false)
+        val caps = c match {
+            case Some(cat) => Seq("pipeline:read:catalog=" + cat, "tap:read:catalog=" + cat).map(Capability.parse)
+            case None => Seq(LimitMarker)
+        }
+        ResolvedKey(None, OwnCatalogLabelPrefix + c.getOrElse(""), caps, isLegacyFullAccess = false)
     }
 
     /** Label prefix of [[ownCatalog]] identities. */
     val OwnCatalogLabelPrefix = "own-catalog:"
 
-    /** A catalog name no item can have (reserved names start with `__`). */
-    private val NoCatalog = "__none__"
+    /** The action of the [[LimitMarker]]: no route requires it, the capability
+      * vocabulary has no such action, and it is not `*`, so the marker never
+      * matches a required (resource, action) and never grants. */
+    val LimitMarkerAction = "held-run-limit"
+
+    /** Marks a run token (or an [[ownCatalog]] identity) as limited for
+      * pipelines and taps without granting anything (review round 2,
+      * finding 1). `CallerVisibility.limitedFor` reads only a capability's
+      * resource and scope KEY (`catalog=` / `owner=` on `pipeline` or `tap`)
+      * to tell a limited identity, then whether it holds an unscoped read; so
+      * with the marker, the token is limited for a resource exactly when it
+      * holds no unscoped read of it, which is never less strict than a source
+      * limited for it. Its action matches no required action
+      * ([[ai.datris.model.Capability.matchesResourceAction]]: neither equal
+      * nor `*`), so it passes no route gate and `grants` nothing in any
+      * context, whatever the catalog is named. Not built through
+      * `Capability.parse` and never stored on a key. */
+    val LimitMarker: Capability = Capability("tap", LimitMarkerAction, Map("catalog" -> "*"), "tap:" + LimitMarkerAction + ":catalog=*")
+
+    def isLimitMarker(c: Capability): Boolean = c != null && c.action == LimitMarkerAction
 
     /** One refused callback answer, kept on the live token for the run log
       * (lead ruling 5). `route` is the route pattern (no item names), `why`
@@ -227,21 +247,17 @@ object TapRunTokens {
                     }
             byLimits.map(scope => capability(resource, action, scope))
         }
-        // The token is limited wherever a source is (review round 1, finding 1):
-        // a source limited through a scope on another capability (`tap:create:catalog=`,
-        // `tap:run:owner=self`, an inert scope) keeps no scoped read of its own
-        // in `caps`, so the token would read as not limited and the
-        // install-wide refusal, the container and tap-stamp rules and every
-        // limited-caller filter would pass it by. A read scoped to a catalog no
-        // item can have marks it limited for that resource and grants nothing.
-        // It never widens: the source holds no unscoped read there, so neither
-        // does the token.
+        // The token is limited wherever a source is (review rounds 1 and 2,
+        // finding 1): a source limited through a scope on another capability
+        // (`tap:create:catalog=`, `tap:run:owner=self`, an inert scope) keeps no
+        // scoped read of its own in `caps`, so the token would read as not
+        // limited and the install-wide refusal, the container and tap-stamp
+        // rules and every limited-caller filter would pass it by. The
+        // LimitMarker marks it limited and grants nothing, passes no gate.
         val sources = held ++ limits
-        val marks = Seq("pipeline", "tap").filter { r =>
-            sources.exists(CallerVisibility.limitedFor(_, r)) &&
-            !CallerVisibility.limitedFor(ResolvedKey(tenant, label, caps, isLegacyFullAccess = false), r)
-        }
-        val all = caps ++ marks.map(r => capability(r, "read", Map("catalog" -> NoCatalog)))
+        val plain = ResolvedKey(tenant, label, caps, isLegacyFullAccess = false)
+        val needsMark = Seq("pipeline", "tap").exists(r => sources.exists(CallerVisibility.limitedFor(_, r)) && !CallerVisibility.limitedFor(plain, r))
+        val all = if (needsMark) caps :+ LimitMarker else caps
         ResolvedKey(tenant, label, all, isLegacyFullAccess = false, restrictedSession = sources.exists(_.restrictedSession))
     }
 
