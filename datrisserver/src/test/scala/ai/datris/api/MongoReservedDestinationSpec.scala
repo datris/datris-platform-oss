@@ -195,13 +195,6 @@ class MongoReservedDestinationSpec extends AnyFunSuite with BeforeAndAfterEach {
         }
     }
 
-    test("multi-tenant: a tenant whose own database is reserved cannot save a MongoDB destination") {
-        ScopeDenialFixtures.install(env(multiTenant = true, environment = "Admin"))
-        assertRefused(PipelineAPIController.databaseNameRefusal(structured(mongoDb(dbName = "acme")), null), "tenant Admin")
-        ScopeDenialFixtures.install(env(multiTenant = true, environment = "acme"))
-        assert(PipelineAPIController.databaseNameRefusal(structured(mongoDb(dbName = "acme")), null).isEmpty)
-    }
-
     test("ordinary MongoDB destinations and other engines are unaffected") {
         for (db <- Seq(mongoDb(), mongoDb(dbName = "analytics"), mongoDb(table = "a.b"), mongoDb(table = "systemic"), mongoDb(dbName = "localdata")))
             assert(PipelineAPIController.databaseNameRefusal(structured(db), null).isEmpty, db)
@@ -252,16 +245,6 @@ class MongoReservedDestinationSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(clients.isEmpty && dropped.isEmpty)
     }
 
-    test("multi-tenant delete drops from the tenant's database, and never when that database is reserved") {
-        ScopeDenialFixtures.install(env(multiTenant = true, environment = "acme"))
-        assert(PipelineAPIController.dropMongoDestination(mongoDb(dbName = "anything")))
-        assert(dropped == Seq("acme.orders"))
-        ScopeDenialFixtures.install(env(multiTenant = true, environment = "Local"))
-        assert(!PipelineAPIController.dropMongoDestination(mongoDb(dbName = "acme")))
-        assert(PipelineAPIController.mongoReservedDeleteWarning(structured(mongoDb(dbName = "acme"))).isDefined)
-        assert(clients.size == 1)
-    }
-
     test("delete with data drops an ordinary collection with one client, and gives no warning") {
         assert(PipelineAPIController.dropMongoDestination(mongoDb(dbName = "analytics", table = "a.b")))
         assert(dropped == Seq("analytics.a.b") && clients.size == 1)
@@ -279,8 +262,6 @@ class MongoReservedDestinationSpec extends AnyFunSuite with BeforeAndAfterEach {
     test("the collection listing of a reserved database is the query route's 400, before any client") {
         val c = new MetadataAPIController()
         for (d <- ReservedDbs) assertNotAvailable(c.getMongoCollections(null, d), d)
-        ScopeDenialFixtures.install(env(multiTenant = true, environment = "Config"))
-        assertNotAvailable(c.getMongoCollections(null, null), "tenant Config")
         assert(clients.isEmpty)
     }
 
@@ -353,18 +334,6 @@ class MongoReservedDestinationSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(MongoReservedNames.sharedDatabaseWarning(MongoDBConfig("x", "datris", Internal)).isEmpty)
     }
 
-    test("platform collections are refused for every caller in the current environment and another tenant's, also multi-tenant") {
-        ScopeDenialFixtures.install(env(multiTenant = true, environment = "acme"))
-        val mt = env(multiTenant = true, environment = "acme")
-        for (c <- mt.platformCollectionNames ++ env(environment = "tenant-b").platformCollectionNames; (who, r) <- callers) {
-            val cfg = structured(mongoDb(dbName = Internal, table = c))
-            assertRefused(PipelineAPIController.databaseNameRefusal(cfg, cfg), s"$c unchanged")
-            assertRefused(EntityVersionAPIController.pipelineRestoreRefusal(r, cfg.copy(version = 2), cfg, Nil), s"$c $who")
-            assert(load(cfg).getMessage == MongoReservedNames.DestinationRefusal, c)
-        }
-        assert(clients.isEmpty)
-    }
-
     test("listings of the internal database show its data collections and never platform or system. ones") {
         collectionsOf =
             db => if (db.equalsIgnoreCase(Internal)) env().platformCollectionNames ++ Seq("system.views", "legacy_orders", "acme-tap-log") else Seq("orders")
@@ -383,7 +352,6 @@ class MongoReservedDestinationSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(MongoReservedNames.platformCollection("oss-user", e))
         assert(!MongoReservedNames.platformCollection("OSS-USER", e))
         assert(!MongoReservedNames.platformCollection("oss-user ", e))
-        assert(MongoReservedNames.platformCollection("x-y-pipeline-status-summary", e.copy(multiTenant = true)))
         assert(!MongoReservedNames.platformCollection("x-y-pipeline-status-summary", e))
         assert(!MongoReservedNames.platformCollection("pipeline", e))
     }
@@ -392,11 +360,11 @@ class MongoReservedDestinationSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     test("delete with data reaches the guarded drop: an ordinary collection is dropped through it, a protected one is not") {
         val ctl = new PipelineAPIController()
-        assert(!ctl.cleanupDestinationData(structured(mongoDb(dbName = "analytics")), Set.empty, Set.empty, None).objectStoreDataDeleted)
+        assert(!ctl.cleanupDestinationData(structured(mongoDb(dbName = "analytics")), Set.empty, Set.empty).objectStoreDataDeleted)
         assert(dropped == Seq("analytics.orders"), dropped)
         dropped.clear(); clients.clear()
-        ctl.cleanupDestinationData(structured(mongoDb(dbName = Internal, table = "oss-user")), Set.empty, Set.empty, None)
-        ctl.cleanupDestinationData(structured(mongoDb(dbName = "admin")), Set.empty, Set.empty, None)
+        ctl.cleanupDestinationData(structured(mongoDb(dbName = Internal, table = "oss-user")), Set.empty, Set.empty)
+        ctl.cleanupDestinationData(structured(mongoDb(dbName = "admin")), Set.empty, Set.empty)
         assert(dropped.isEmpty && clients.isEmpty)
     }
 
@@ -453,17 +421,6 @@ class MongoReservedDestinationSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(named == suffixLike.sorted, named)
         // each exact platform name is still refused
         for (p <- platformCollections) assertRefused(PipelineAPIController.databaseNameRefusal(structured(mongoDb(dbName = Internal, table = p)), null), p)
-    }
-
-    test("multi-tenant: the suffix match still refuses another tenant's collections") {
-        ScopeDenialFixtures.install(env(multiTenant = true, environment = "acme"))
-        for (coll <- suffixLike :+ "tenant-b-user-session" :+ "x-dataset") {
-            val cfg = structured(mongoDb(dbName = Internal, table = coll))
-            assertRefused(PipelineAPIController.databaseNameRefusal(cfg, cfg), coll)
-            assert(load(cfg).getMessage == MongoReservedNames.DestinationRefusal, coll)
-            assert(!PipelineAPIController.dropMongoDestination(cfg.destination.database), coll)
-        }
-        assert(clients.isEmpty)
     }
 
     test("the listings agree: the internal database is listed exactly when its collection listing is non-empty") {

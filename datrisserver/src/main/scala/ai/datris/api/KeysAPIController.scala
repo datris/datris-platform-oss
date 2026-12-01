@@ -46,8 +46,6 @@ class KeysAPIController {
 
     // `def`, not `val` — DatrisEnvironment.current isn't initialized yet when
     // Spring constructs this bean; eager evaluation here NPEs at startup.
-    // Resolving per-request is also the right shape for multi-tenant, where
-    // the environment can vary per request via TenantContext.
     private def apiKeysSecretName: String = DatrisEnvironment.current.environment + "/api-keys"
     private def metadataSecretName: String = DatrisEnvironment.current.environment + "/api-key-metadata"
 

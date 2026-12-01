@@ -247,10 +247,7 @@ object DestinationDrop {
       * use (`DestinationProbe.pgvectorJdbcUrl`) and the bounded properties
       * (username defaults to `postgres`, as the loader). Left "not
       * configured" for no secret or a secret without `jdbcUrl`. */
-    def pgvectorJdbc(
-        secret: Option[java.util.Map[String, String]],
-        tenantDatabase: Option[String]
-    ): Either[Outcome, (String, java.util.Properties)] =
+    def pgvectorJdbc(secret: Option[java.util.Map[String, String]]): Either[Outcome, (String, java.util.Properties)] =
         secret.filter(_ != null) match {
             case None => Left(Failed(NotConfigured))
             case Some(m) =>
@@ -259,7 +256,7 @@ object DestinationDrop {
                 else
                     Right(
                         (
-                            DestinationProbe.pgvectorJdbcUrl(raw, tenantDatabase),
+                            DestinationProbe.pgvectorJdbcUrl(raw),
                             jdbcProperties(Option(m.get("username")).getOrElse("postgres"), Option(m.get("password")).getOrElse(""))
                         )
                     )

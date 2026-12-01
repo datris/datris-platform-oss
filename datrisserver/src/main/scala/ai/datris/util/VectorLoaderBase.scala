@@ -23,7 +23,7 @@ object VectorLoaderBase {
 
 /** Template-method base for the vector-store document loaders (Qdrant, Weaviate,
   * Milvus, Chroma). `process()` owns the shared skeleton — status lifecycle,
-  * unstructured-data guard, text extraction, chunking, multi-tenant secret
+  * unstructured-data guard, text extraction, chunking, secret-name
   * resolution, embedding, batch-of-100 upsert loop with the deterministic PK
   * scheme, and the completion notification. Subclasses supply the destination
   * client lifecycle and the batch marshalling.
@@ -67,7 +67,7 @@ abstract class VectorLoaderBase(jobContext: JobContext) {
     protected def embeddingSecretNameFromConfig: String
     protected def destinationSecretNameFromConfig: String
 
-    /** Multi-tenant override for the destination secret name, or null. */
+    /** The environment's destination secret name (wins over the config's), or null. */
     protected def tenantSecretNameOverride: String
 
     /** Config-level secret name used in the 'host not found' style errors. */
@@ -108,7 +108,7 @@ abstract class VectorLoaderBase(jobContext: JobContext) {
         val chunks = ChunkUtil.chunk(documentText, chunkingConfig)
         statusUtil.info("processing", "Chunked into " + chunks.size + " chunks using strategy: " + chunkingConfig.strategy)
 
-        // Get configs — use tenant secret names if in multi-tenant mode
+        // Get configs — the environment's secret names win over the config's
         val embeddingSecretName =
             if (tenantEmbeddingSecretName != null) tenantEmbeddingSecretName else embeddingSecretNameFromConfig
         val destinationSecretName =

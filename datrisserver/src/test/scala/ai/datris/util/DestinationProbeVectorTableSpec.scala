@@ -14,11 +14,11 @@ import java.sql.{Connection, PreparedStatement, ResultSet, SQLException}
 
 /** The pgvector table probe addresses the table where the pgvector loader
   * writes and the delete's DROP drops it (the pgvector secret's URL, the
-  * tenant database in multi-tenant mode, the quoted schema and table), and
+  * quoted schema and table), and
   * classifies only "definitely absent" as absent. No database: mocks. */
 class DestinationProbeVectorTableSpec extends AnyFunSuite {
 
-    private val env = SharedDatasets.Env(defaultBucket = "dev-data", tenantDatabase = None, pgvectorDatabase = Some("vectors"))
+    private val env = SharedDatasets.Env(defaultBucket = "dev-data", pgvectorDatabase = Some("vectors"))
 
     private def pgv(table: String, schema: String = "public", secret: String = null): PipelineConfig =
         PipelineConfig(
@@ -48,13 +48,9 @@ class DestinationProbeVectorTableSpec extends AnyFunSuite {
         def open: String => Connection = u => { url = u; conn }
     }
 
-    test("the JDBC URL is the secret's, as the loader and the delete use it; multi-tenant replaces the last path segment") {
-        assert(DestinationProbe.pgvectorJdbcUrl("jdbc:postgresql://pg:5432/vectors", None) == "jdbc:postgresql://pg:5432/vectors")
-        assert(DestinationProbe.pgvectorJdbcUrl("jdbc:postgresql://pg:5432", None) == "jdbc:postgresql://pg:5432")
-        assert(DestinationProbe.pgvectorJdbcUrl("jdbc:postgresql://pg:5432/vectors", Some("t1")) == "jdbc:postgresql://pg:5432/t1")
-        // the same regex as PGVectorLoader and the delete
-        val raw = "jdbc:postgresql://pg:5432/vectors?sslmode=require"
-        assert(DestinationProbe.pgvectorJdbcUrl(raw, Some("t1")) == raw.replaceFirst("/[^/]*$", "/t1"))
+    test("the JDBC URL is the secret's, as the loader and the delete use it") {
+        assert(DestinationProbe.pgvectorJdbcUrl("jdbc:postgresql://pg:5432/vectors") == "jdbc:postgresql://pg:5432/vectors")
+        assert(DestinationProbe.pgvectorJdbcUrl("jdbc:postgresql://pg:5432") == "jdbc:postgresql://pg:5432")
     }
 
     test("the secret is the environment's pgvector secret, else the config's, as the loader") {

@@ -135,22 +135,12 @@ class ScheduledBatchTasks {
     }
 
     private def newFileReceived(bucket: String, key: String): Unit = {
-        resolveEnvironmentFromBucket(bucket).foreach(env => TenantContext.set(env))
         try {
             val jobContext = new FileNotifier().process(bucket, key)
             GlobalJobContext.addJobContext(jobContext)
         } finally {
             TenantContext.clear()
         }
-    }
-
-    private def resolveEnvironmentFromBucket(bucket: String): Option[DatrisEnvironment] = {
-        if (DatrisEnvironment.values.multiTenant) {
-            val envName = bucket.replaceAll("-(raw|raw-plus|config|temp)$", "")
-            if (envName != bucket && envName != DatrisEnvironment.values.environment) {
-                Some(DatrisEnvironment.forEnvironment(envName))
-            } else None
-        } else None
     }
 
     @Scheduled(fixedRateString = "${schedule.findJobsToStart}")

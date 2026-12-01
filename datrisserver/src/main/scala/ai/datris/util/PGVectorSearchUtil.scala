@@ -57,9 +57,7 @@ object PGVectorSearchUtil extends VectorSearchUtility {
             .getOrElse(throw new DatrisException("PostgreSQL secret not found: " + postgresSecretName))
         val rawJdbcUrl = pgSecret.get("jdbcUrl")
         if (rawJdbcUrl == null) throw new DatrisException("'jdbcUrl' not found in pgvector secret: " + postgresSecretName)
-        val jdbcUrl = if (DatrisEnvironment.current.multiTenant) {
-            rawJdbcUrl.replaceFirst("/[^/]*$", "/" + DatrisEnvironment.current.environment)
-        } else rawJdbcUrl
+        val jdbcUrl = rawJdbcUrl
         PostgresTlsGuard.validate(jdbcUrl, "pgvector")
         val username = Option(pgSecret.get("username")).getOrElse("postgres")
         val password = Option(pgSecret.get("password")).getOrElse("")

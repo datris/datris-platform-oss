@@ -348,8 +348,7 @@ object DestSchemaApply {
         }
 
     private def postgresDbName(config: PipelineConfig): String =
-        if (DatrisEnvironment.current.multiTenant) DatrisEnvironment.current.environment
-        else config.destination.database.dbName
+        config.destination.database.dbName
 
     private def postgresTableExists(config: PipelineConfig): Boolean = {
         val db = config.destination.database

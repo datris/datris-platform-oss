@@ -38,10 +38,6 @@ object APIKeyValidator {
         .build[String, ResolvedKey]()
 
     def validate(apiKey: String): Unit = {
-        if (DatrisEnvironment.values.multiTenant) {
-            // In multi-tenant mode, validation is handled by TenantInterceptor
-            return
-        }
         if (DatrisEnvironment.values.useApiKeys) {
             // Session-cookie auth bypass: if SessionAuthenticator already
             // established UserContext on this request, the caller is an
@@ -135,27 +131,6 @@ object APIKeyValidator {
             case Failure(_) => throw new DatrisException(MetadataUnavailableMessage)
         }
 
-    /** Validates the API key and resolves the tenant environment name.
-      * Returns Some(environmentName) when multiTenant is true, None otherwise. */
-    def validateAndResolve(apiKey: String): Option[String] = {
-        if (DatrisEnvironment.values.multiTenant) {
-            if (apiKey == null || apiKey.isEmpty)
-                return None // No API key — fall back to global environment
-
-            // Tap-run token: route to the tenant the run was started for.
-            TapRunTokens.lookup(apiKey).foreach(t => return t.tenantEnvironment)
-
-            val mappings = ai.datris.util.SecretsUtil.getSecretMap("api-key-mappings")
-                .getOrElse(return None) // Mappings not found — fall back to global
-            val environment = mappings.asScala.get(apiKey)
-
-            environment // Some(env) if found, None if not (falls back to global)
-        } else {
-            validate(apiKey)
-            None
-        }
-    }
-
     /** Resolves an x-api-key into a `ResolvedKey` carrying its label,
       * tenant routing, and capability bundle. Looks up the api-key-metadata
       * secret; if a key has no metadata entry, it gets full-access legacy
@@ -167,9 +142,8 @@ object APIKeyValidator {
       * capability framework can run uniformly without special-casing the
       * anonymous path at the interceptor level.
       *
-      * Throws DatrisException only when a key IS required (multi-tenant,
-      * or single-tenant + useApiKeys=true) and the value is missing or
-      * unknown. */
+      * Throws DatrisException only when a key IS required (useApiKeys=true)
+      * and the value is missing or unknown. */
     def resolveKey(apiKey: String): ResolvedKey = {
         // Per-run tap token → read-only `tap:<name>` identity. Checked before
         // the cache: tokens are minted and revoked per run, so a 60s cache
@@ -186,18 +160,6 @@ object APIKeyValidator {
     }
 
     private def doResolve(apiKey: String): ResolvedKey = {
-        if (DatrisEnvironment.values.multiTenant) {
-            if (apiKey == null || apiKey.isEmpty)
-                throw new DatrisException(MissingKeyMessage)
-            val mappings = SecretsUtil.getSecretMap("api-key-mappings")
-                .getOrElse(throw new DatrisException("api-key-mappings secret not found"))
-            val env = mappings.asScala.get(apiKey)
-                .getOrElse(throw new DatrisException(InvalidKeyMessage))
-            // Multi-tenant labels are not tracked per-key in v1; the env name
-            // doubles as the label and all multi-tenant keys are legacy.
-            return ResolvedKey(Some(env), env, Seq(Capability.FullAccess), isLegacyFullAccess = true)
-        }
-
         if (!DatrisEnvironment.values.useApiKeys) {
             // Auth disabled — anonymous full-access. Same shape as legacy.
             // We return this regardless of whether a key was presented; the
@@ -208,7 +170,7 @@ object APIKeyValidator {
         if (apiKey == null || apiKey.isEmpty)
             throw new DatrisException(MissingKeyMessage)
 
-        // Single-tenant with API keys enabled: find the label by value.
+        // API keys enabled: find the label by value.
         resolveAgainst(apiKey, readKeysMap(), readMetadataMap())
     }
 
@@ -271,9 +233,7 @@ object APIKeyValidator {
       * resolve its value: None when no key has that label or it is revoked;
       * a key with no metadata is legacy full access. Throws when the key
       * store or its metadata cannot be read (never answers None for an
-      * outage). Not cached: callers use it for one decision, not per request.
-      * With multi-tenant routing every key is legacy full access labelled
-      * with its environment, as [[resolveKey]] answers it. */
+      * outage). Not cached: callers use it for one decision, not per request. */
     def resolveByLabel(label: String): Option[ResolvedKey] = labelResolver()(label)
 
     /** [[resolveByLabel]] for several labels from one read of the key store
@@ -298,22 +258,13 @@ object APIKeyValidator {
     /** [[KeyDirectory]] over one read of the key store and one of its
       * metadata (each on first need, a failed read kept, as
       * [[labelResolver]]). With [[resolveByLabelOverride]] set, `byLabel` is
-      * the override and `all` throws (the keys cannot be listed). With
-      * multi-tenant routing every key is legacy full access, so `all` is
-      * empty (no key narrows anything). */
+      * the override and `all` throws (the keys cannot be listed). */
     def keyDirectory(): KeyDirectory = {
         val o = resolveByLabelOverride
         if (o != null)
             return new KeyDirectory {
                 def byLabel(label: String): Option[ResolvedKey] = o(label)
                 def all(): List[ResolvedKey] = throw new IllegalStateException("the keys cannot be listed")
-            }
-        if (DatrisEnvironment.values.multiTenant)
-            return new KeyDirectory {
-                def byLabel(label: String): Option[ResolvedKey] =
-                    if (label == null || label.isEmpty) None
-                    else Some(ResolvedKey(Some(label), label, Seq(Capability.FullAccess), isLegacyFullAccess = true))
-                def all(): List[ResolvedKey] = Nil
             }
         directoryOver(() => readKeysMap(), () => readMetadataMap())
     }

@@ -43,7 +43,7 @@ class PGVectorLoader(jobContext: JobContext) {
         val chunks = ChunkUtil.chunk(documentText, chunkingConfig)
         statusUtil.info("processing", "Chunked into " + chunks.size + " chunks using strategy: " + chunkingConfig.strategy)
 
-        // Get configs — use tenant secret names if in multi-tenant mode
+        // Get configs — the environment's secret names win over the pipeline's
         val embeddingSecretName =
             if (DatrisEnvironment.current.embeddingSecretName != null) DatrisEnvironment.current.embeddingSecretName else pgvectorConfig.embeddingSecretName
         val pgvectorSecretName =
@@ -53,10 +53,7 @@ class PGVectorLoader(jobContext: JobContext) {
             .getOrElse(throw new DatrisException("PostgreSQL secret not found: " + pgvectorSecretName))
         val rawJdbcUrl = pgSecret.get("jdbcUrl")
         if (rawJdbcUrl == null) throw new DatrisException("'jdbcUrl' not found in pgvector secret: " + pgvectorConfig.postgresSecretName)
-        // In multi-tenant mode, override the database in the JDBC URL to the tenant's isolated database
-        val jdbcUrl = if (DatrisEnvironment.current.multiTenant) {
-            rawJdbcUrl.replaceFirst("/[^/]*$", "/" + DatrisEnvironment.current.environment)
-        } else rawJdbcUrl
+        val jdbcUrl = rawJdbcUrl
         PostgresTlsGuard.validate(jdbcUrl, "pgvector")
         val username = Option(pgSecret.get("username")).getOrElse("postgres")
         val password = Option(pgSecret.get("password")).getOrElse("")

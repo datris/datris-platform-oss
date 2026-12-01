@@ -26,7 +26,7 @@ import org.scalatest.funsuite.AnyFunSuite
 class PipelineDeletePlanSpec extends AnyFunSuite {
     import PipelineDeletePlan.Plan
 
-    private val env = SharedDatasets.Env(defaultBucket = "dev-data", tenantDatabase = None, pgvectorDatabase = Some("datris"))
+    private val env = SharedDatasets.Env(defaultBucket = "dev-data", pgvectorDatabase = Some("datris"))
 
     private val FullDelete = Plan(deleteConfig = true, deleteData = true, keepData = false)
     private val KeepData = Plan(deleteConfig = true, deleteData = false, keepData = true)

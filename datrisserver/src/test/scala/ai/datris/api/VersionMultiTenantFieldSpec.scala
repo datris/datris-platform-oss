@@ -110,10 +110,4 @@ class VersionMultiTenantFieldSpec extends AnyFunSuite with BeforeAndAfterEach {
         val raw = new Gson().toJson(json.asJava)
         assert(raw.contains("\"multiTenant\":\"false\""), "still a string: " + raw)
     }
-
-    test("multiTenant is always \"false\", whatever the environment flag holds") {
-        val json = body(env(multiTenant = true))
-        assert(json.get("multiTenant").contains("false"), json)
-        assert((json.keySet - "environmentLabel") == fieldsWithTheSettingOff, json.keySet)
-    }
 }

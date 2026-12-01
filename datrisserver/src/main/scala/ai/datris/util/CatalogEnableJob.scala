@@ -98,8 +98,7 @@ object CatalogEnableJob {
 
     /** Same tenant key as the tap-run debounce (TapAPIController.recentRunStarts). */
     private def key(catalog: String): String = {
-        val tenant = if (DatrisEnvironment.values.multiTenant) DatrisEnvironment.current.environment else "global"
-        tenant + "::" + catalog
+        "global::" + catalog
     }
 
     private def purgeExpired(): Unit = {

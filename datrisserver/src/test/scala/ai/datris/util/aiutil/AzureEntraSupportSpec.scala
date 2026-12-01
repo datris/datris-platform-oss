@@ -22,34 +22,22 @@ class AzureEntraSupportSpec extends AnyFunSuite {
     // ---- resolveMode: precedence ----
 
     test("a resolved API key wins over everything, including a full SP trio") {
-        val mode = AzureEntraSupport.resolveMode("sk-azure", sp, multiTenant = false)
+        val mode = AzureEntraSupport.resolveMode("sk-azure", sp)
         assert(mode == AzureEntraSupport.KeyMode("sk-azure"))
     }
 
     test("full SP trio in the store selects service-principal mode") {
-        val mode = AzureEntraSupport.resolveMode("", sp, multiTenant = false)
-        assert(mode == AzureEntraSupport.ServicePrincipalMode("tenant-1", "client-1", "s3cret"))
-    }
-
-    test("SP trio works in multi-tenant mode (it's the per-tenant credential)") {
-        val mode = AzureEntraSupport.resolveMode("", sp, multiTenant = true)
+        val mode = AzureEntraSupport.resolveMode("", sp)
         assert(mode == AzureEntraSupport.ServicePrincipalMode("tenant-1", "client-1", "s3cret"))
     }
 
     test("blank everything falls through to the default chain in single-tenant") {
-        assert(AzureEntraSupport.resolveMode("", Map.empty, multiTenant = false) == AzureEntraSupport.DefaultChainMode)
-    }
-
-    test("blank everything in multi-tenant is refused — a tenant never rides the platform identity") {
-        val e = intercept[DatrisException] {
-            AzureEntraSupport.resolveMode("", Map.empty, multiTenant = true)
-        }
-        assert(e.getMessage.contains("No Azure OpenAI credentials"))
+        assert(AzureEntraSupport.resolveMode("", Map.empty) == AzureEntraSupport.DefaultChainMode)
     }
 
     test("partial SP trio is all-or-none, naming the missing fields") {
         val e = intercept[DatrisException] {
-            AzureEntraSupport.resolveMode("", sp - "azureClientSecret", multiTenant = false)
+            AzureEntraSupport.resolveMode("", sp - "azureClientSecret")
         }
         assert(e.getMessage.contains("Client Secret"))
         assert(!e.getMessage.contains("missing Tenant ID"))
@@ -58,12 +46,12 @@ class AzureEntraSupportSpec extends AnyFunSuite {
     test("whitespace-only SP fields count as absent, and present fields are trimmed") {
         // Secret is whitespace-only → trio incomplete despite three map entries.
         val e = intercept[DatrisException] {
-            AzureEntraSupport.resolveMode("", sp + ("azureClientSecret" -> "   "), multiTenant = false)
+            AzureEntraSupport.resolveMode("", sp + ("azureClientSecret" -> "   "))
         }
         assert(e.getMessage.contains("Client Secret"))
         // Padded values resolve trimmed.
         val padded = sp.map { case (k, v) => k -> ("  " + v + " ") }
-        assert(AzureEntraSupport.resolveMode("", padded, multiTenant = false) ==
+        assert(AzureEntraSupport.resolveMode("", padded) ==
             AzureEntraSupport.ServicePrincipalMode("tenant-1", "client-1", "s3cret"))
     }
 

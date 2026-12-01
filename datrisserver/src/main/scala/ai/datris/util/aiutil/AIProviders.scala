@@ -126,18 +126,14 @@ object AIProviders {
       *   2. The slot secret's own inline `apiKey` if non-empty — legacy / pre-store
       *      deployments that stored the key on the slot itself.
       *   3. The matching `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` /
-      *      `AZURE_OPENAI_API_KEY` / `XAI_API_KEY` env var, but ONLY
-      *      in single-tenant mode — env vars hold the platform's keys, and in
-      *      multi-tenant deployments those keys belong to Datris, not to each
-      *      tenant. Multi-tenant tenants must provide their own keys explicitly.
+      *      `AZURE_OPENAI_API_KEY` / `XAI_API_KEY` env var.
       *
       * Returns the empty string when none is available; callers decide whether
       * that's fatal (ai-primary) or skippable (web-search). */
-    def resolveApiKey(rawKey: String, provider: String, multiTenant: Boolean, env: String): String = {
+    def resolveApiKey(rawKey: String, provider: String, env: String): String = {
         val storeKey = providerKeyFromStore(env, provider)
         if (storeKey.nonEmpty) return storeKey
         if (rawKey != null && rawKey.nonEmpty) return rawKey
-        if (multiTenant) return ""
         provider.toLowerCase match {
             case "anthropic" => sys.env.getOrElse("ANTHROPIC_API_KEY", "")
             case "openai" => sys.env.getOrElse("OPENAI_API_KEY", "")

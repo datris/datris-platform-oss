@@ -3511,8 +3511,7 @@ class TapAPIController {
      *  when a recent run is still inside the window (caller should reject), or None when
      *  the slot is now reserved for the caller to proceed. */
     private def checkAndAcceptRunDebounce(tapName: String): Option[Long] = {
-        val tenant = if (DatrisEnvironment.values.multiTenant) DatrisEnvironment.current.environment else "global"
-        val dedupKey = tenant + "::" + tapName
+        val dedupKey = "global::" + tapName
         val now = System.currentTimeMillis()
         val accepted = new java.util.concurrent.atomic.AtomicBoolean(false)
         TapAPIController.recentRunStarts.compute(

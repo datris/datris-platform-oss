@@ -14,7 +14,7 @@ import org.scalatest.funsuite.AnyFunSuite
   * pgvector). Pure target, freshness, cover and name-safety logic. */
 class DestinationTargetsVectorTableSpec extends AnyFunSuite {
 
-    private val env = SharedDatasets.Env(defaultBucket = "dev-data", tenantDatabase = None, pgvectorDatabase = Some("datris"))
+    private val env = SharedDatasets.Env(defaultBucket = "dev-data", pgvectorDatabase = Some("datris"))
 
     private def pgv(name: String, table: String, schema: String = "public", catalog: String = "Sales"): PipelineConfig =
         PipelineConfig(
@@ -40,9 +40,6 @@ class DestinationTargetsVectorTableSpec extends AnyFunSuite {
         assert(DestinationTargets.vectorTableTargets(pgv("v", "orders", schema = null), env).head.exact == Seq("public", "orders"))
         // a blank (non-null) schema is kept as written: the DROP quotes it as is
         assert(DestinationTargets.vectorTableTargets(pgv("v", "orders", schema = " "), env).head.exact == Seq(" ", "orders"))
-        // the database part follows the environment (tenant database in multi-tenant mode)
-        val tenantEnv = env.copy(tenantDatabase = Some("t1"), pgvectorDatabase = Some("t1"))
-        assert(DestinationTargets.vectorTableTargets(pgv("v", "orders"), tenantEnv).head.key.parts.head == "t1")
     }
 
     test("vectorTableTargets: nothing for a non-pgvector or empty destination; targetsOf still lists nothing for pgvector") {

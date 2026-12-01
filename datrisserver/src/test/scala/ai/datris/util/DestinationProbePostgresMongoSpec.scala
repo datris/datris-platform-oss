@@ -18,8 +18,7 @@ import java.sql.{Connection, PreparedStatement, ResultSet, SQLException}
   * absent. No database: the JDBC objects are mocks, MongoDB is a function. */
 class DestinationProbePostgresMongoSpec extends AnyFunSuite {
 
-    private val env = SharedDatasets.Env(defaultBucket = "dev-data", tenantDatabase = None, pgvectorDatabase = Some("datris"))
-    private val tenantEnv = SharedDatasets.Env(defaultBucket = "t1-data", tenantDatabase = Some("t1"), pgvectorDatabase = Some("t1"))
+    private val env = SharedDatasets.Env(defaultBucket = "dev-data", pgvectorDatabase = Some("datris"))
 
     private def pg(table: String, schema: String = "public", dbName: String = "datris"): PipelineConfig =
         PipelineConfig(
@@ -62,13 +61,10 @@ class DestinationProbePostgresMongoSpec extends AnyFunSuite {
         verify(j.conn).close()
     }
 
-    test("postgres: a URL that already names a database is used as is (as the sample and the delete do); the tenant database replaces dbName") {
+    test("postgres: a URL that already names a database is used as is (as the sample and the delete do)") {
         val j = new Jdbc()
         assert(!DestinationProbe.postgresWith(target(pg("t")), "jdbc:postgresql://db:5432/platform", 5, j.open))
         assert(j.url == "jdbc:postgresql://db:5432/platform")
-        val k = new Jdbc()
-        DestinationProbe.postgresWith(target(pg("t", dbName = "datris"), tenantEnv), "jdbc:postgresql://db:5432", 5, k.open)
-        assert(k.url == "jdbc:postgresql://db:5432/t1")
     }
 
     test("postgres: quoting keeps case and doubles embedded quotes") {
@@ -111,12 +107,6 @@ class DestinationProbePostgresMongoSpec extends AnyFunSuite {
         assert(asked.toSeq == Seq("datris" -> "Events"))
         assert(!DestinationProbe.mongoWith(c, target(c), answer(Set("datris" -> "events"))))
 
-        // multi-tenant: the key's tenant database and the loader's dbName
-        val t = target(c, tenantEnv)
-        assert(DestinationProbe.mongoDatabases(c, t) == Seq("t1", "datris"))
-        assert(DestinationProbe.mongoWith(c, t, answer(Set("datris" -> "Events"))))
-        assert(DestinationProbe.mongoWith(c, t, answer(Set("t1" -> "Events"))))
-        assert(!DestinationProbe.mongoWith(c, t, answer(Set.empty)))
     }
 
     test("mongodb: any failure propagates (fail closed)") {

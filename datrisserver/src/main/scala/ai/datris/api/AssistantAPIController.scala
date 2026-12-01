@@ -636,8 +636,8 @@ class AssistantAPIController {
 
         // The worker runs as the identity decided above: its user (the
         // session-bypass in APIKeyValidator.validate, and the on-behalf-of
-        // header MCPClient sends) and the tenant captured here, which routes
-        // multi-tenant requests. It never reads this thread's state.
+        // header MCPClient sends) and the tenant captured here. It never reads
+        // this thread's state.
         val capturedTenant = TenantContext.get()
 
         chatExecutor.submit(new Runnable {

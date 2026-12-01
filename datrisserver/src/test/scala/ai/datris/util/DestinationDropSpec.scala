@@ -38,7 +38,7 @@ import scala.util.Try
   *     def jdbcProperties(user: String, password: String): java.util.Properties
   *     def execute(kind: String, conn: java.sql.Connection, sql: String): Outcome
   *     def mongoSettings(connectionString: String): com.mongodb.MongoClientSettings
-  *     def pgvectorJdbc(secret: Option[java.util.Map[String, String]], tenantDatabase: Option[String])
+  *     def pgvectorJdbc(secret: Option[java.util.Map[String, String]])
   *         : Either[Outcome, (String, java.util.Properties)]
   * }
   * }}}
@@ -253,14 +253,13 @@ class DestinationDropSpec extends AnyFunSuite {
             m
         }
         Seq(None, Some(secret("username" -> "u", "password" -> "p")), Some(secret("jdbcUrl" -> "  ", "username" -> "u"))).foreach { s =>
-            assert(pgvectorJdbc(s, None) == Left(Failed(NC)), s"pgvector secret $s")
-            assert(pgvectorJdbc(s, Some("tenant")) == Left(Failed(NC)), s"pgvector secret $s (multi-tenant)")
+            assert(pgvectorJdbc(s) == Left(Failed(NC)), s"pgvector secret $s")
         }
         // A usable secret: the URL the probe and the loader use, with the bounds.
         val raw = "jdbc:postgresql://pgv-host:5432/datris"
-        pgvectorJdbc(Some(secret("jdbcUrl" -> raw, "username" -> "u", "password" -> "p")), Some("tenant")) match {
+        pgvectorJdbc(Some(secret("jdbcUrl" -> raw, "username" -> "u", "password" -> "p"))) match {
             case Right((url, props)) =>
-                assert(url == DestinationProbe.pgvectorJdbcUrl(raw, Some("tenant")), url)
+                assert(url == DestinationProbe.pgvectorJdbcUrl(raw), url)
                 assert(props.getProperty("user") == "u" && props.getProperty("password") == "p", props)
                 Seq("connectTimeout", "loginTimeout").foreach(p => assert(props.getProperty(p) == "30", s"$p: $props"))
                 // Review finding 2: the socket waits past the bound so the statement timeout answers first.
@@ -510,7 +509,7 @@ class DestinationDropSpec extends AnyFunSuite {
     test("review 3: a pgvector secret without username connects as postgres, as the loader does") {
         val m = new java.util.HashMap[String, String]()
         m.put("jdbcUrl", "jdbc:postgresql://pgv-host:5432/datris")
-        pgvectorJdbc(Some(m), None) match {
+        pgvectorJdbc(Some(m)) match {
             case Right((url, props)) =>
                 assert(url == "jdbc:postgresql://pgv-host:5432/datris")
                 assert(props.getProperty("user") == "postgres" && props.getProperty("password") == "", props)

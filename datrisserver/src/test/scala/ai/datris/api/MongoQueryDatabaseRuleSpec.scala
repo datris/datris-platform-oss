@@ -21,7 +21,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /** The MongoDB query route reads only the data databases: never the
   * platform's internal database nor MongoDB's own system databases, for any
-  * caller and in single- and multi-tenant installs. The decision is made on
+  * caller. The decision is made on
   * the database the query runs against, before any client is created. The
   * projection is checked with the filter's operator rule; the limit rule is
   * unchanged. No MongoDB is reached: the client factory is replaced. */
@@ -179,35 +179,11 @@ class MongoQueryDatabaseRuleSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(created.get == 3 && closed == 3)
     }
 
-    test("multi-tenant: the query runs on the tenant's own database whatever database is named") {
-        ScopeDenialFixtures.install(env(multiTenant = true, environment = "acme"))
-        val c = new QueryAPIController()
-        for (name <- ReservedNames; variant <- caseVariants(name)) {
-            val resp = c.queryMongoDB(null, body(database = variant))
-            assert(resp.getStatusCode.value == 200, variant + " " + resp.getBody)
-            assert(lastDatabase == "acme", variant)
-        }
-    }
-
-    test("multi-tenant: a tenant whose own database name is a system database is refused, in every case variant") {
-        val c = new QueryAPIController()
-        for (name <- ReservedNames; variant <- caseVariants(name).map(_.trim)) {
-            ScopeDenialFixtures.install(env(multiTenant = true, environment = variant))
-            for ((who, _) <- callers) {
-                assertRefused(c.queryMongoDB(null, body()), s"tenant '$variant' $who")
-                assertRefused(c.queryMongoDB(null, body(database = UserDefault)), s"tenant '$variant' $who named db")
-            }
-        }
-        assert(created.get == 0)
-    }
-
     test("resolveQueryDatabase and queryRefused agree with the handler") {
         val single = env(multiTenant = false)
         assert(MongoDBQueryUtil.resolveQueryDatabase(null, single) == UserDefault)
         assert(MongoDBQueryUtil.resolveQueryDatabase("", single) == UserDefault)
         assert(MongoDBQueryUtil.resolveQueryDatabase("x", single) == "x")
-        val multi = env(multiTenant = true, environment = "acme")
-        assert(MongoDBQueryUtil.resolveQueryDatabase("admin", multi) == "acme")
         for (name <- ReservedNames; v <- caseVariants(name)) assert(MongoDBQueryUtil.queryRefused(v, "items", single), v)
         for (ok <- Seq(UserDefault, "analytics", "localdata", "admins", "oss2", Internal))
             assert(!MongoDBQueryUtil.queryRefused(ok, "items", single), ok)
@@ -313,14 +289,6 @@ class MongoQueryDatabaseRuleSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(c.queryMongoDB(null, body(database = "analytics", collection = "oss-user")).getStatusCode.value == 200)
     }
 
-    test("multi-tenant: a tenant whose database is the internal one reads its data collections, never platform ones") {
-        ScopeDenialFixtures.install(env(multiTenant = true, environment = "oss"))
-        val c = new QueryAPIController()
-        assert(c.queryMongoDB(null, body()).getStatusCode.value == 200)
-        assertRefused(c.queryMongoDB(null, body(collection = "acme-tap-log")), "another tenant's platform collection")
-        assertRefused(c.queryMongoDB(null, body(collection = "oss-pipeline")), "own platform collection")
-    }
-
     private val suffixLike = Seq("orders-pipeline", "daily-tap", "app-user", "web-incident")
 
     test("single-tenant: internal-database collections named like another prefix's platform names are data collections") {
@@ -328,13 +296,5 @@ class MongoQueryDatabaseRuleSpec extends AnyFunSuite with BeforeAndAfterEach {
         val other = ai.datris.util.PlatformCollectionFixtures.named(env(multiTenant = false, environment = "tenant-b"))
         for (coll <- suffixLike ++ platformNames(other) :+ "anything-user-session" :+ "oss-foo")
             assert(c.queryMongoDB(null, body(database = Internal, collection = coll)).getStatusCode.value == 200, coll)
-    }
-
-    test("multi-tenant: the internal database's collections of any tenant are refused") {
-        ScopeDenialFixtures.install(env(multiTenant = true, environment = "oss"))
-        val c = new QueryAPIController()
-        for (coll <- suffixLike :+ "anything-user-session" :+ "x-dataset-status")
-            assertRefused(c.queryMongoDB(null, body(collection = coll)), coll)
-        assert(created.get == 0)
     }
 }

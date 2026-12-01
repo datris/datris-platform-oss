@@ -371,15 +371,6 @@ class TenantInterceptor extends AsyncHandlerInterceptor {
         TenantContext.clear()
         val apiKey = request.getHeader("x-api-key")
 
-        if (DatrisEnvironment.values.multiTenant) {
-            APIKeyValidator.validateAndResolve(apiKey) match {
-                case Some(envName) =>
-                    val tenantEnv = DatrisEnvironment.forEnvironment(envName)
-                    TenantContext.set(tenantEnv)
-                case None => // global environment used
-            }
-        }
-
         // Attach the ResolvedKey (capabilities + label) to the request so the
         // CapabilityInterceptor and controllers can read it for owner tagging
         // and scope checks. resolveKey handles the no-key case for anonymous

@@ -38,7 +38,7 @@ class RestrictedPostgresMongoDestinationSpec extends AnyFunSuite {
     private def editor: ResolvedKey = APIKeyValidator.resolveFromSession(User("ed", "h", User.RoleEditor, null, null, null))
     private val fullKey: ResolvedKey = ResolvedKey(None, "full", Nil, isLegacyFullAccess = true)
 
-    private val env = SharedDatasets.Env(defaultBucket = "dev-data", tenantDatabase = None, pgvectorDatabase = Some("datris"))
+    private val env = SharedDatasets.Env(defaultBucket = "dev-data", pgvectorDatabase = Some("datris"))
 
     private def pg(name: String, table: String, catalog: String = "Sales", schema: String = "public"): PipelineConfig =
         PipelineConfig(

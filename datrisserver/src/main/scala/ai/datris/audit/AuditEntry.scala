@@ -76,7 +76,7 @@ case class AuditEntry(
     request: Option[AuditRequestInfo] = None,
     metadata: Option[JsonObject] = None,
     /** Collection the entry belongs to — resolved on the request thread so
-      * multi-tenant routing (TenantContext) is honored even though the
+      * a per-request environment (TenantContext) is honored even though the
       * write happens later on the writer thread. */
     tableName: String = null
 ) {

@@ -32,10 +32,9 @@ import java.util.Locale
 object SharedDatasets {
 
     /** What the keys depend on outside the config: the environment's default
-      * bucket, the tenant database (multiTenant; replaces `dbName` for
-      * Postgres and MongoDB) and the pgvector secret's database (None =
-      * unknown, matches any Postgres database). */
-    case class Env(defaultBucket: String, tenantDatabase: Option[String], pgvectorDatabase: Option[String])
+      * bucket and the pgvector secret's database (None = unknown, matches any
+      * Postgres database). */
+    case class Env(defaultBucket: String, pgvectorDatabase: Option[String])
 
     /** `family` is the identity space, `kind` the destination kind (the
       * `LineageService` dataset kind, or `scratch`), `parts` the normalised
@@ -74,12 +73,12 @@ object SharedDatasets {
         if (d.database != null) {
             val db = d.database
             if (db.usePostgres && !blank(db.table)) {
-                val database = env.tenantDatabase.getOrElse(orEmpty(db.dbName))
+                val database = orEmpty(db.dbName)
                 val schema = if (blank(db.schema)) "public" else db.schema
                 out += Key("pgtable", "postgres", Seq(database, schema, db.table))
             }
             if (db.useMongoDB && !blank(db.table)) {
-                val database = env.tenantDatabase.getOrElse(if (db.dbName == null) "datris" else db.dbName)
+                val database = if (db.dbName == null) "datris" else db.dbName
                 out += Key("mongodb", "mongodb", Seq(database, db.table))
             }
             if (db.useSnowflake && !blank(db.table))

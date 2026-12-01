@@ -83,7 +83,7 @@ class ModelCatalogAPIController {
                         return new ResponseEntity[String](cached.body, HttpStatus.OK)
                     }
                     val env = DatrisEnvironment.current
-                    val body = BedrockSupport.listModels(env.environment, env.multiTenant)
+                    val body = BedrockSupport.listModels(env.environment)
                     discoveryCache.set(Cached(body, now))
                     new ResponseEntity[String](body, HttpStatus.OK)
                 case other =>

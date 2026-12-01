@@ -15,7 +15,7 @@ import scala.collection.JavaConverters._
   * contain one another: a line only when the stored location is not inside
   * the candidate's (or another pipeline's) location. */
 class PipelineSaveDestinationLeftContainmentSpec extends AnyFunSuite {
-    private val env = SharedDatasets.Env(defaultBucket = "dev-data", tenantDatabase = None, pgvectorDatabase = None)
+    private val env = SharedDatasets.Env(defaultBucket = "dev-data", pgvectorDatabase = None)
 
     private def os(prefix: String, name: String = "orders", bucket: String = null): PipelineConfig =
         PipelineConfig(

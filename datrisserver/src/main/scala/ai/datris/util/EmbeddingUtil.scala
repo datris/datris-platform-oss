@@ -74,7 +74,7 @@ object EmbeddingUtil {
         val provider = Option(secret.get("provider")).map(_.trim.toLowerCase).getOrElse("")
         val apiKey =
             if (provider == "openai" || provider == "anthropic" || provider == "azure")
-                AIUtil.resolveApiKey(rawKey, provider, ai.datris.model.DatrisEnvironment.values.multiTenant, secretName.takeWhile(_ != '/'))
+                AIUtil.resolveApiKey(rawKey, provider, secretName.takeWhile(_ != '/'))
             else rawKey
         val batchSize = Option(secret.get("batchSize"))
             .filter(_.nonEmpty)
@@ -219,7 +219,7 @@ object EmbeddingUtil {
             // (disableLocalAuth applies to embedding deployments equally).
             if (config.provider == "azure") {
                 val envValues = ai.datris.model.DatrisEnvironment.current
-                val auth = ai.datris.util.aiutil.AzureEntraSupport.resolveAuth(config.apiKey, envValues.environment, envValues.multiTenant)
+                val auth = ai.datris.util.aiutil.AzureEntraSupport.resolveAuth(config.apiKey, envValues.environment)
                 ai.datris.util.aiutil.AzureEntraSupport.authHeaders(auth).foreach { case (name, value) => httpPost.addHeader(name, value) }
             } else if (config.apiKey.nonEmpty)
                 httpPost.addHeader(HttpHeaders.AUTHORIZATION, "Bearer " + config.apiKey)

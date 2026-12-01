@@ -43,7 +43,7 @@ case class ChatIdentity(user: Option[User], key: Option[ResolvedKey], ownKey: Bo
   *      user's role bundle (catalog grants for a restricted user); an admin
   *      keeps the `ui` key's full access;
   *   3. a full-access identity (legacy key, the `ui` key, keys-off anonymous,
-  *      a multi-tenant key, an unscoped `*:*` key) uses the `ui` key, as before;
+  *      an unscoped `*:*` key) uses the `ui` key, as before;
   *   4. any other key has its own presented key used for the agent's tools,
   *      so the REST layer enforces exactly that key's capabilities and scopes;
   *   5. no identity is 401, a rejected key 401, a key-store outage 503. */

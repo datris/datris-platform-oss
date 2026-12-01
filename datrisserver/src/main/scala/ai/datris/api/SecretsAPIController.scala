@@ -225,8 +225,7 @@ class SecretsAPIController {
                         // the user switches a section's provider (e.g. Anthropic → OpenAI), the
                         // masked-preservation step above blindly keeps the OLD provider's
                         // apiKey, which would fail with 401 at runtime. Drop the preserved key
-                        // so the loader either picks it up from the env-var fallback (single
-                        // tenant) or fails closed (multi-tenant — tenant must re-enter).
+                        // so the loader picks it up from the env-var fallback.
                         //
                         // BUT only clear a *preserved* (masked/absent) key — never a fresh key
                         // the user typed for the NEW provider in this same request. The

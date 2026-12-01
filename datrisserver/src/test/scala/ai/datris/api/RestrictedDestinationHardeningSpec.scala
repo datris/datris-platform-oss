@@ -42,7 +42,7 @@ class RestrictedDestinationHardeningSpec extends AnyFunSuite {
             isLegacyFullAccess = false
         )
 
-    private val env = SharedDatasets.Env(defaultBucket = "dev-data", tenantDatabase = None, pgvectorDatabase = Some("datris"))
+    private val env = SharedDatasets.Env(defaultBucket = "dev-data", pgvectorDatabase = Some("datris"))
 
     private def os(name: String, prefix: String, format: String = "parquet", catalog: String = "Sales", bucket: String = null): PipelineConfig =
         PipelineConfig(

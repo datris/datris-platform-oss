@@ -720,7 +720,7 @@ class StartupRunner extends ApplicationRunner {
                             logger.debug("Invalid maxUses in web search secret " + secretName + ", defaulting to 3", e)
                             3
                     }
-                val apiKey = ai.datris.util.AIUtil.resolveApiKey(rawKey, provider, DatrisEnvironment.values.multiTenant, DatrisEnvironment.values.environment)
+                val apiKey = ai.datris.util.AIUtil.resolveApiKey(rawKey, provider, DatrisEnvironment.values.environment)
                 if (apiKey != rawKey && apiKey.nonEmpty)
                     logger.info("Web search apiKey resolved from the shared key store or " + provider.toUpperCase + "_API_KEY env var (secret has no apiKey)")
                 Some(WebSearchConfig(enabled, provider, endpoint, model, apiKey, version, maxUses))
@@ -804,7 +804,7 @@ class StartupRunner extends ApplicationRunner {
         }
         val apiKey =
             if (keylessProviders.contains(provider.toLowerCase)) rawKey
-            else ai.datris.util.AIUtil.resolveApiKey(rawKey, provider, DatrisEnvironment.values.multiTenant, DatrisEnvironment.values.environment)
+            else ai.datris.util.AIUtil.resolveApiKey(rawKey, provider, DatrisEnvironment.values.environment)
         if (apiKey != rawKey && apiKey.nonEmpty)
             logger.info("AI " + label + " apiKey resolved from the shared key store or " + keyEnvVar + " env var (secret has no apiKey)")
         if (apiKey.isEmpty && !keyOptionalProviders.contains(provider.toLowerCase)) {

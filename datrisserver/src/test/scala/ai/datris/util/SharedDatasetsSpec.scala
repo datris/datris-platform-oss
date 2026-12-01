@@ -14,7 +14,7 @@ import org.scalatest.funsuite.AnyFunSuite
   * Pure identity rules for structured datasets (no I/O). Signatures assumed:
   * {{{
   * object SharedDatasets {
-  *   case class Env(defaultBucket: String, tenantDatabase: Option[String], pgvectorDatabase: Option[String])
+  *   case class Env(defaultBucket: String, pgvectorDatabase: Option[String])
   *   case class Key(family: String, kind: String, parts: Seq[String])
   *   def keysOf(c: PipelineConfig, env: Env, withScratch: Boolean = false): Seq[Key]
   *   def overlaps(a: Key, b: Key): Boolean
@@ -31,7 +31,7 @@ import org.scalatest.funsuite.AnyFunSuite
 class SharedDatasetsSpec extends AnyFunSuite {
     import SharedDatasets.{Env, Key}
 
-    private val env = Env(defaultBucket = "dev-data", tenantDatabase = None, pgvectorDatabase = Some("datris"))
+    private val env = Env(defaultBucket = "dev-data", pgvectorDatabase = Some("datris"))
 
     private def p(name: String, d: Destination, catalog: String = "Sales"): PipelineConfig =
         PipelineConfig(name = name, destination = d, catalog = catalog, createdByKeyLabel = "someone")
@@ -86,9 +86,6 @@ class SharedDatasetsSpec extends AnyFunSuite {
         assert(!same(base, pgT("b", "other", "public", "orders")))
         assert(!same(base, pgT("b", "datris", "staging", "orders")))
         assert(!same(base, pgT("b", "datris", "public", "orders2")))
-        // multiTenant: the tenant database replaces dbName
-        val mt = env.copy(tenantDatabase = Some("tenant_db"))
-        assert(same(pgT("a", "x", "public", "orders"), pgT("b", "y", "public", "orders"), mt))
         // keys are deterministic: equal configs give equal keys
         assert(keys(base) == keys(pgT("z", "datris", null, "orders")))
     }
@@ -185,9 +182,6 @@ class SharedDatasetsSpec extends AnyFunSuite {
         assert(!same(vec, pgT("t", "datris", "other", "docs")))
         assert(!same(vec, pgT("t", "datris", "public", "DOCS")))
         assert(!same(pgv("v", "Docs", "public"), table))
-        // multiTenant: the postgres side uses the tenant database
-        val mt = Env("dev-data", Some("tenant_db"), Some("tenant_db"))
-        assert(same(vec, pgT("t", "ignored", "public", "docs"), mt))
     }
 
     test("a hidden scratch pipeline is hit by an object-store prefix covering its scratch folder; a candidate's own scratch destination never conflicts") {

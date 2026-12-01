@@ -45,8 +45,7 @@ class QueryAPIController {
 
             val sql = Option(body.get("sql")).map(_.toString)
                 .getOrElse(throw new ai.datris.model.DatrisException("'sql' parameter is required"))
-            val database = if (DatrisEnvironment.current.multiTenant) DatrisEnvironment.current.environment
-            else Option(body.get("database")).map(_.toString).getOrElse(DatrisEnvironment.current.postgresDatabase)
+            val database = Option(body.get("database")).map(_.toString).getOrElse(DatrisEnvironment.current.postgresDatabase)
             val limit = QueryAPIController.parseLimit(body.get("limit"), 100)
 
             val results = PostgresQueryUtil.query(sql, database, limit)
@@ -86,8 +85,7 @@ class QueryAPIController {
             val limit = QueryAPIController.parseLimit(body.get("limit"), 20)
 
             // The request's `database`; MongoDBQueryUtil resolves the database
-            // the query runs against (the tenant's own in a multi-tenant
-            // install, else this or the default) and refuses one the route
+            // the query runs against (this or the default) and refuses one the route
             // does not read before any client is created.
             val database = Option(body.get("database")).map(_.toString).orNull
             val results = MongoDBQueryUtil.query(collection, filter, projection, limit, database)
@@ -315,8 +313,7 @@ class QueryAPIController {
                 .getOrElse(throw new DatrisException("'question' parameter is required"))
             val table = Option(body.get("table")).map(_.toString)
                 .getOrElse(throw new DatrisException("'table' parameter is required"))
-            val database = if (DatrisEnvironment.current.multiTenant) DatrisEnvironment.current.environment
-            else Option(body.get("database")).map(_.toString).getOrElse(DatrisEnvironment.current.postgresDatabase)
+            val database = Option(body.get("database")).map(_.toString).getOrElse(DatrisEnvironment.current.postgresDatabase)
             val schema = Option(body.get("schema")).map(_.toString).getOrElse("public")
             val limit = Option(body.get("limit")).map {
                 case d: java.lang.Double => d.intValue()

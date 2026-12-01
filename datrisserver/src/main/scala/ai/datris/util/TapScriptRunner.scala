@@ -1117,12 +1117,8 @@ object TapScriptRunner {
             } else Seq.empty
 
             // Always inject Datris platform env vars so scripts can call back into the platform.
-            // Mongo db follows the same multi-tenant rule as MetadataAPIController.scala (line 226):
-            // in multi-tenant mode the tenant name IS the mongo database name.
-            val mongoDatabase = if (DatrisEnvironment.current.multiTenant)
-                DatrisEnvironment.current.environment
-            else
-                DatrisEnvironment.current.mongoDbConfig.database
+            // The install's MongoDB data database.
+            val mongoDatabase = DatrisEnvironment.current.mongoDbConfig.database
             // Platform callback host: in-process the tap runs in the datris container, so
             // localhost reaches the server. In the sidecar runner the tap is in a different
             // container, so localhost is the runner itself — use the datris service name
@@ -1133,7 +1129,7 @@ object TapScriptRunner {
             // it resolves server-side to a read-only `tap:<name>` identity.
             platformToken = ai.datris.auth.TapRunTokens.issue(
                 tapConfig.name,
-                if (DatrisEnvironment.current.multiTenant) Some(DatrisEnvironment.current.environment) else None,
+                None,
                 timeout.seconds + 60,
                 heldTo
             )

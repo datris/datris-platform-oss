@@ -1632,7 +1632,7 @@ object DoctorService {
         def apiKeyResolves(provider: String, rawKey: String): Boolean =
             try {
                 val env = DatrisEnvironment.values
-                AIUtil.resolveApiKey(rawKey, provider, env.multiTenant, env.environment).nonEmpty
+                AIUtil.resolveApiKey(rawKey, provider, env.environment).nonEmpty
             } catch { case _: Exception => false }
 
         def classPresent(className: String): Boolean =
@@ -1927,7 +1927,7 @@ object DoctorService {
 
         def probeEmbedding(provider: String, endpoint: String, model: String, apiKey: String, timeoutMs: Int): (Int, String) = {
             val env = DatrisEnvironment.values
-            val key = AIUtil.resolveApiKey(apiKey, provider, env.multiTenant, env.environment)
+            val key = AIUtil.resolveApiKey(apiKey, provider, env.environment)
             ai.datris.util.aiutil.AIHttp.probeEmbedding(provider, endpoint, model, key, timeoutMs)
         }
     }

@@ -84,7 +84,7 @@ class HiddenDatasetWriterRuleSpec extends AnyFunSuite {
         )
     )
 
-    private val env = SharedDatasets.Env(defaultBucket = "dev-data", tenantDatabase = None, pgvectorDatabase = Some("datris"))
+    private val env = SharedDatasets.Env(defaultBucket = "dev-data", pgvectorDatabase = Some("datris"))
 
     private def pg(name: String, catalog: String, table: String, authoritative: java.lang.Boolean = null, owner: String = "someone"): PipelineConfig =
         PipelineConfig(

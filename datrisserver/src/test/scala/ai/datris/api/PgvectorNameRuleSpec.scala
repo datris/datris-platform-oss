@@ -43,7 +43,7 @@ class PgvectorNameRuleSpec extends AnyFunSuite {
     private def authOff: HttpServletRequest = req(null)
     private def callers: Seq[(String, HttpServletRequest)] = Seq("unrestricted session" -> editor, "API key" -> fullKey, "auth off" -> authOff)
 
-    private val env = SharedDatasets.Env(defaultBucket = "dev-data", tenantDatabase = None, pgvectorDatabase = Some("datris"))
+    private val env = SharedDatasets.Env(defaultBucket = "dev-data", pgvectorDatabase = Some("datris"))
 
     // --------------------------------------------------------------- fixtures
 

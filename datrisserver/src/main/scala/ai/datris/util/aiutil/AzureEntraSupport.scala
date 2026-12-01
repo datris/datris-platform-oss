@@ -28,12 +28,10 @@ import scala.collection.JavaConverters._
   *      key always wins — the backward-compat guarantee.
   *   2. Service-principal trio in the shared key store `{env}/ai-keys` —
   *      fields `azureTenantId` / `azureClientId` / `azureClientSecret`,
-  *      exchanged for tokens via the Entra client_credentials grant. The
-  *      per-tenant credential in multi-tenant mode; centrally rotatable.
+  *      exchanged for tokens via the Entra client_credentials grant.
+  *      Centrally rotatable.
   *   3. The Azure default credential chain (managed identity on Azure
-  *      compute, AZURE_* env vars, workload identity, az CLI) — single-tenant
-  *      only: a multi-tenant tenant must never ride the platform's identity.
-  *      Mirrors BedrockSupport's default-chain guard.
+  *      compute, AZURE_* env vars, workload identity, az CLI).
   *
   * Tokens are scoped to Cognitive Services and live ~1 hour; they're cached
   * with a 5-minute expiry margin so mid-request expiry can't happen and no
@@ -68,7 +66,7 @@ object AzureEntraSupport {
 
     // Credential objects are cached so MSAL's internal token cache and the
     // default chain's probing (IMDS, env, CLI) apply across calls. SP
-    // credentials are keyed per identity so multi-tenant stores coexist.
+    // credentials are keyed per identity.
     private lazy val defaultCredential: TokenCredential = new DefaultAzureCredentialBuilder().build()
     private val spCredentials = new ConcurrentHashMap[String, TokenCredential]()
 
@@ -78,10 +76,10 @@ object AzureEntraSupport {
     /** Resolve the auth for an Azure OpenAI request. `apiKey` is the slot's
       * already-resolved key (AIProviders.resolveApiKey) — non-empty means API-key
       * mode and nothing else is consulted. Keyless resolution reads the SP trio
-      * from `{env}/ai-keys`, falling back to the Azure default credential chain
-      * in single-tenant mode. Throws a DatrisException naming what's missing and
+      * from `{env}/ai-keys`, falling back to the Azure default credential
+      * chain. Throws a DatrisException naming what's missing and
       * how to fix it — an Azure call cannot proceed with no credential at all. */
-    def resolveAuth(apiKey: String, env: String, multiTenant: Boolean): AzureAuth = {
+    def resolveAuth(apiKey: String, env: String): AzureAuth = {
         if (apiKey != null && apiKey.nonEmpty) return ApiKey(apiKey)
         val store: Map[String, String] =
             try SecretsUtil.getSecretMap(env + "/ai-keys").map(_.asScala.toMap).getOrElse(Map.empty)
@@ -90,7 +88,7 @@ object AzureEntraSupport {
                     logger.debug("Could not read " + env + "/ai-keys for Azure Entra credentials — falling through", e)
                     Map.empty
             }
-        resolveMode("", store, multiTenant) match {
+        resolveMode("", store) match {
             case KeyMode(key) => ApiKey(key)
             case ServicePrincipalMode(tenantId, clientId, clientSecret) =>
                 val credKey = "sp:" + tenantId + ":" + clientId + ":" + clientSecret.hashCode
@@ -109,9 +107,9 @@ object AzureEntraSupport {
         }
     }
 
-    /** Pure precedence decision over (resolved key, ai-keys store fields,
-      * tenancy). Package-private for unit testing. */
-    private[aiutil] def resolveMode(apiKey: String, store: Map[String, String], multiTenant: Boolean): AuthMode = {
+    /** Pure precedence decision over (resolved key, ai-keys store fields).
+      * Package-private for unit testing. */
+    private[aiutil] def resolveMode(apiKey: String, store: Map[String, String]): AuthMode = {
         if (apiKey != null && apiKey.nonEmpty) return KeyMode(apiKey)
         def field(name: String): String = store.get(name).map(_.trim).filter(_.nonEmpty).getOrElse("")
         val tenantId = field("azureTenantId")
@@ -130,12 +128,7 @@ object AzureEntraSupport {
                     ". Enter all three (Tenant ID, Client ID, Client Secret) in the Configuration tab, or clear " +
                     "all three to use a managed identity / the Azure default credential chain."
             )
-        } else if (!multiTenant) DefaultChainMode
-        else
-            throw new DatrisException(
-                "No Azure OpenAI credentials found for this tenant. Enter an API key or an Entra service principal " +
-                    "(Tenant ID, Client ID, Client Secret) in the Configuration tab."
-            )
+        } else DefaultChainMode
     }
 
     /** Serve a token from the cache, refreshing when it has less than the
