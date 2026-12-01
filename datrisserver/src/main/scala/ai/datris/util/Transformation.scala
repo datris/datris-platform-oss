@@ -113,7 +113,7 @@ class Transformation(
             )
         }
 
-        val kept = RowFunctionColumns.of(config, ctx.data.header)
+        val kept = RowFunctionColumns.of(config, ctx.data.header, ctx.data.rowCount)
         val delimiter = CsvAttributes.delimiterOf(config)
         var removed: Long = 0
         val transformed = ctx.data.rows.flatMap(row => {
@@ -154,7 +154,7 @@ class Transformation(
         val pipelineName = config.name
         val pipelineToken = jobContext.pipelineToken
 
-        val kept = RowFunctionColumns.of(config, ctx.data.header)
+        val kept = RowFunctionColumns.of(config, ctx.data.header, ctx.data.rowCount)
 
         statusUtil.info("processing", "Running transformation row function: restEndpoint, mode: " + mode + ", URL: " + endpointUrl)
 
@@ -413,8 +413,8 @@ private[util] final case class RowFunctionColumns(fields: List[ai.datris.model.S
     /** One output row: each kept field's value from the function's result,
       * else from the row it was given (`incoming`), else "", looked up by the
       * destination name and, failing that, without regard to case. */
-    def row(result: java.util.Map[String, Any], incoming: scala.collection.Map[String, Any], delimiter: String, render: Any => String): String =
-        fields.map { field =>
+    def row(result: java.util.Map[String, Any], incoming: scala.collection.Map[String, Any], delimiter: String, render: Any => String): String = {
+        val cells = fields.map { field =>
             RowFunctionColumns.lookup(result, field.name) match {
                 case Some(value) => render(value)
                 case None =>
@@ -423,7 +423,14 @@ private[util] final case class RowFunctionColumns(fields: List[ai.datris.model.S
                         case None => ""
                     }
             }
-        }.mkString(delimiter)
+        }
+        // One column holding an empty value would be a zero-length line, which
+        // the staged reader drops when it is last and the Spark CSV read always
+        // skips: the row would be lost. It is written as a quoted empty value
+        // instead (what a CSV writer emits for a one-field empty record).
+        if (cells.size == 1 && cells.head.isEmpty) RowFunctionColumns.EmptySingleCell
+        else cells.mkString(delimiter)
+    }
 
     /** `data` with its header and schema naming the rows this stage wrote. */
     def describe(data: ai.datris.model.Data): ai.datris.model.Data =
@@ -433,11 +440,24 @@ private[util] final case class RowFunctionColumns(fields: List[ai.datris.model.S
 
 private[util] object RowFunctionColumns {
 
-    def of(config: PipelineConfig, incomingHeader: List[String]): RowFunctionColumns = {
+    /** A single empty cell, quoted so the row is not a zero-length line. */
+    val EmptySingleCell: String = "\"\""
+
+    /** "kept" for a stage whose incoming rows are `incomingHeader`. When the
+      * stage has rows and no destination column is in the incoming header,
+      * there is nothing to write: the stage fails, naming both lists, rather
+      * than writing rows no reader keeps. */
+    def of(config: PipelineConfig, incomingHeader: List[String], rowCount: Long): RowFunctionColumns = {
         val destination = config.destination.schemaProperties.fields.asScala.toList
         if (incomingHeader == null) RowFunctionColumns(destination, null)
         else {
             val spelled = destination.flatMap(f => incomingHeader.find(_.equalsIgnoreCase(f.name)).map(f -> _))
+            if (spelled.isEmpty && destination.nonEmpty && rowCount > 0)
+                throw new DatrisException(
+                    "Row function: no destination column is in the incoming header, so the rows would carry no values. Incoming header: " +
+                        incomingHeader.mkString(", ") + ". Destination columns: " + destination.map(_.name).mkString(", ") +
+                        ". Make the destination schema list the columns the row function receives."
+                )
             RowFunctionColumns(spelled.map(_._1), spelled.map(_._2))
         }
     }

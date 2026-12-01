@@ -109,6 +109,7 @@ class RowFunctionHeaderSpec extends AnyFunSuite with BeforeAndAfterAll {
         System.setProperty("datris.allowPrivateEgress", "true")
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/rowfn", echo)
+        resultFunctions.foreach { case (path, f) => server.createContext("/" + path, rowResultHandler(f)) }
         server.setExecutor(java.util.concurrent.Executors.newCachedThreadPool())
         server.start()
     }
@@ -693,5 +694,221 @@ class RowFunctionHeaderSpec extends AnyFunSuite with BeforeAndAfterAll {
             }
         }
         assert(problems.isEmpty, problems.mkString("\n"))
+    }
+
+    // ==========================================================================
+    // What the function returns (review round 1, finding 3): every case runs
+    // the four kinds with a function that does more than echo.
+    // ==========================================================================
+
+    /** A row function endpoint that applies `f` to each row it receives (row
+      * mode: `row`; batch mode: each of `rows`). `f` returns the result row,
+      * or JsonNull to remove the row. */
+    private def rowResultHandler(f: com.google.gson.JsonObject => com.google.gson.JsonElement): HttpHandler = new HttpHandler {
+        override def handle(exchange: HttpExchange): Unit = {
+            val req = JsonParser.parseString(new String(exchange.getRequestBody.readAllBytes(), StandardCharsets.UTF_8)).getAsJsonObject
+            val resp = new com.google.gson.JsonObject
+            resp.addProperty("status", "success")
+            if (req.has("row")) resp.add("row", f(req.getAsJsonObject("row")))
+            else {
+                val out = new com.google.gson.JsonArray
+                req.getAsJsonArray("rows").asScala.foreach(r => out.add(f(r.getAsJsonObject)))
+                resp.add("rows", out)
+            }
+            val bytes = new com.google.gson.GsonBuilder().serializeNulls().create().toJson(resp).getBytes(StandardCharsets.UTF_8)
+            exchange.getResponseHeaders.set("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, bytes.length.toLong)
+            exchange.getResponseBody.write(bytes)
+            exchange.close()
+        }
+    }
+
+    private def str(o: com.google.gson.JsonObject, k: String): String = o.get(k).getAsString
+
+    private def obj(kvs: (String, com.google.gson.JsonElement)*): com.google.gson.JsonObject = {
+        val o = new com.google.gson.JsonObject
+        kvs.foreach { case (k, v) => o.add(k, v) }
+        o
+    }
+
+    private def js(s: String): com.google.gson.JsonElement = new com.google.gson.JsonPrimitive(s)
+    private def jn(n: Number): com.google.gson.JsonElement = new com.google.gson.JsonPrimitive(n)
+
+    /** The REST endpoints (path -> row result) and the javascript twin of each. */
+    private lazy val resultFunctions: Map[String, com.google.gson.JsonObject => com.google.gson.JsonElement] = Map(
+        // changes a value, adds a key no schema has
+        "upper" -> (r => obj("id" -> r.get("id"), "name" -> js(str(r, "name").toUpperCase), "junk" -> js("j"))),
+        // returns numbers (gson reads them as doubles)
+        "number" -> (_ => obj("id" -> jn(7), "name" -> jn(1.5))),
+        // returns the destination column under another letter case only
+        "case" -> (r => obj("id" -> r.get("id"), "NAME" -> js("X"))),
+        // returns null for a column
+        "nullvalue" -> (r => obj("id" -> r.get("id"), "name" -> com.google.gson.JsonNull.INSTANCE)),
+        // removes the second row
+        "drop" -> (r => if (str(r, "id") == "id#2") com.google.gson.JsonNull.INSTANCE else r),
+        // derives a destination-only column from a source column
+        "derive" -> (r => { val o = r.deepCopy(); o.addProperty("derived", "D-" + str(r, "raw")); o })
+    )
+
+    private val jsPrelude = "var HashMap = Java.type('java.util.HashMap'); var m = new HashMap(); "
+    private val resultScripts: Map[String, String] = Map(
+        "upper" -> (jsPrelude + "m.put('name', name.toUpperCase()); m.put('junk', 'j'); m;"),
+        "number" -> (jsPrelude + "m.put('id', 7); m.put('name', 1.5); m;"),
+        "case" -> (jsPrelude + "m.put('NAME', 'X'); m;"),
+        "nullvalue" -> (jsPrelude + "m.put('name', null); m;"),
+        "drop" -> (jsPrelude + "id == 'id#2' ? null : m;"),
+        "derive" -> (jsPrelude + "m.put('derived', 'D-' + raw); m;")
+    )
+
+    private def functionAt(kind: Kind, path: String): RowFunction = {
+        val u = "http://127.0.0.1:" + server.getAddress.getPort + "/" + path
+        kind match {
+            case RestRow => RowFunction("restEndpoint", List(u, "row").asJava)
+            case RestBatchSized => RowFunction("restEndpoint", List(u, "batch", "30000", "", "", "2").asJava)
+            case RestBatchWhole => RowFunction("restEndpoint", List(u, "batch").asJava)
+            case Js => RowFunction("javascript", List("s3://test-config/javascript/" + path + ".js").asJava)
+        }
+    }
+
+    /** The ingest read, then the stage running the `path` function of `kind`. */
+    private def afterResultFunction(
+        kind: Kind,
+        path: String,
+        source: Seq[String],
+        dest: Seq[SchemaField],
+        csv: String,
+        os: ObjectStore = null
+    ): JobContext = {
+        val base = config(kind, source, dest, os)
+        val cfg =
+            base.copy(transformation = ai.datris.model.Transformation(rowFunctions = new java.util.ArrayList[RowFunction](List(functionAt(kind, path)).asJava)))
+        val (data, evolved) = UploadLaneProbe.stage(csv, cfg, new Status)
+        val c = ctx(evolved, data)
+        (kind match {
+            case Js => new Transformation(c, (_: String) => Some(resultScripts(path)))
+            case _ => new Transformation(c)
+        }).process()
+    }
+
+    /** Runs `body` for every kind and fails with every problem it reports. */
+    private def forEveryKind(body: Kind => List[String]): Unit = {
+        val problems = ListBuffer[String]()
+        for (kind <- kinds) collect(problems, kind.label)(inRun(problems ++= body(kind)))
+        assert(problems.isEmpty, problems.mkString("\n"))
+    }
+
+    private def expectStage(label: String, out: JobContext, header: List[String], rows: List[String]): List[String] =
+        List(
+            if (out.data.header != header) Some(label + ": header " + out.data.header + ", expected " + header) else None,
+            if (stagedRows(out) != rows) Some(label + ": staged rows " + stagedRows(out) + ", expected " + rows) else None
+        ).flatten
+
+    test("a value the function changes is written under its own column, orders differ; a key no schema has is ignored") {
+        forEveryKind { kind =>
+            val out = afterResultFunction(kind, "upper", Seq("name", "id"), Seq(sf("id"), sf("name")), taggedCsv(Seq("name", "id"), 2))
+            expectStage(kind.label, out, List("id", "name"), List("id#1,NAME#1", "id#2,NAME#2"))
+        }
+    }
+
+    test("numbers the function returns are written as text: a whole number without a fraction, others as they are") {
+        forEveryKind { kind =>
+            val out = afterResultFunction(kind, "number", Seq("id", "name"), Seq(sf("id"), sf("name")), taggedCsv(Seq("id", "name"), 1))
+            expectStage(kind.label, out, List("id", "name"), List("7,1.5"))
+        }
+    }
+
+    test("a result key in another letter case than the destination column is that column's value (Decision 6)") {
+        // v1.64.0: row and javascript modes wrote the incoming value, batch wrote "".
+        forEveryKind { kind =>
+            val out = afterResultFunction(kind, "case", Seq("id", "name"), Seq(sf("id"), sf("name")), taggedCsv(Seq("id", "name"), 1))
+            expectStage(kind.label, out, List("id", "name"), List("id#1,X"))
+        }
+    }
+
+    test("a null result value: row and javascript modes keep the incoming value, batch mode writes empty (unchanged)") {
+        forEveryKind { kind =>
+            val out = afterResultFunction(kind, "nullvalue", Seq("name", "id"), Seq(sf("id"), sf("name")), taggedCsv(Seq("name", "id"), 1))
+            val name = kind match {
+                case RestBatchSized | RestBatchWhole => ""
+                case _ => "name#1"
+            }
+            expectStage(kind.label, out, List("id", "name"), List("id#1," + name))
+        }
+    }
+
+    test("a row the function returns null for is removed; the header still names the kept columns") {
+        forEveryKind { kind =>
+            val out = afterResultFunction(kind, "drop", Seq("name", "id"), Seq(sf("id"), sf("name")), taggedCsv(Seq("name", "id"), 3))
+            expectStage(kind.label, out, List("id", "name"), List("id#1,name#1", "id#3,name#3"))
+        }
+    }
+
+    // ---- review round 1, finding 2: one kept column, empty values ---------------
+
+    test("one kept column holding empty values: every row reaches the object store, the SQL body and scratch") {
+        // source name, id; destination name, created_at: kept is (name). The
+        // empty value is written as a quoted empty cell, so the row is not a
+        // zero-length line (which the staged reader drops when last and the
+        // Spark CSV read always skips).
+        val csv = "name,id\n,1\nbob,2\n,3\n"
+        forEveryKind { kind =>
+            val problems = ListBuffer[String]()
+            val os = ObjectStore(prefixKey = "rowfn", fileFormat = "parquet")
+            val out = afterRowFunction(kind, config(kind, Seq("name", "id"), Seq(sf("name"), sf("created_at")), os), csv)
+            if (out.data.header != List("name")) problems += kind.label + ": header " + out.data.header
+            if (out.data.rowCount != 3L || stagedRows(out).size != 3) problems += kind.label + ": rowCount " + out.data.rowCount + ", staged " + stagedRows(out)
+            val loaded = records(writeAndReadBack(loaderFrame(out), "parquet")).map(r => (r("name"), r("created_at")))
+            if (loaded.size != 3 || loaded.count(_ == (("bob", null))) != 1 || loaded.count(_ == ((null, null))) != 2)
+                problems += kind.label + ": object store rows " + loaded
+            val (columns, body) = sqlRecords(out)
+            if (columns != List("name") || body.size != 3 || body(1) != Map("name" -> "bob")) problems += kind.label + ": SQL " + columns + " " + body
+            val recs = scratchRecords(out)
+            if (recs.size != 3 || recs.map(_.keySet) != List.fill(3)(Set("name")) || recs(1)("name") != "bob") problems += kind.label + ": scratch " + recs
+            // The shape the header-keyed and SQL readers see for the empty rows:
+            // the quoted empty cell itself (SQL CSV loads read it as an empty
+            // quoted value; scratch, Kafka and ActiveMQ split without quotes).
+            if (body.headOption.flatMap(_.get("name")).orNull != "\"\"") problems += kind.label + ": SQL cell for an empty value " + body.headOption
+            if (recs.headOption.flatMap(_.get("name")).orNull != "\"\"") problems += kind.label + ": scratch value for an empty value " + recs.headOption
+            problems.toList
+        }
+    }
+
+    test("no destination column in the incoming header: the stage fails, naming both column lists") {
+        // v1.64.0 wrote one all-empty row per input row under the incoming
+        // header; on the object store that loaded all-null rows.
+        forEveryKind { kind =>
+            Try(afterRowFunction(kind, config(kind, Seq("a", "b"), Seq(sf("x"), sf("y"))), taggedCsv(Seq("a", "b"), 1))) match {
+                case scala.util.Failure(e: DatrisException)
+                    if e.getMessage.contains("no destination column is in the incoming header") && e.getMessage.contains("a, b") && e.getMessage.contains(
+                        "x, y"
+                    ) =>
+                    Nil
+                case other => List(kind.label + ": " + other)
+            }
+        }
+    }
+
+    // ---- review round 1, finding 1: AWAITING OWNER RULING ------------------------
+    // These record what this revision does with a value the function computes
+    // for a destination-only column: it is not written. The owner's ruling on
+    // finding 1 decides whether these flip (derived kept) or turn into a refusal.
+
+    test("FINDING-1 AWAITING OWNER RULING (records current behaviour): a value the function derives for a destination-only column is not written") {
+        forEveryKind { kind =>
+            val problems = ListBuffer[String]()
+            val os = ObjectStore(prefixKey = "rowfn", fileFormat = "parquet")
+            val out = afterResultFunction(kind, "derive", Seq("id", "raw"), Seq(sf("id"), sf("derived")), "id,raw\n1,a\n2,b\n", os)
+            problems ++= expectStage(kind.label, out, List("id"), List("1", "2"))
+            val loaded = records(writeAndReadBack(loaderFrame(out), "parquet")).sortBy(_("id").toString)
+            if (loaded != List(Map("id" -> "1", "derived" -> null), Map("id" -> "2", "derived" -> null))) problems += kind.label + ": object store " + loaded
+            problems.toList
+        }
+    }
+
+    test("FINDING-1 AWAITING OWNER RULING (records current behaviour): a derived destination-only column after kept columns is not written") {
+        forEveryKind { kind =>
+            val out = afterResultFunction(kind, "derive", Seq("id", "raw", "note"), Seq(sf("id"), sf("raw"), sf("derived")), "id,raw,note\n1,a,n\n")
+            expectStage(kind.label, out, List("id", "raw"), List("1,a"))
+        }
     }
 }
