@@ -1,0 +1,268 @@
+package ai.datris.util
+
+/*
+Datris
+Copyright (C) 2026 Datris (https://datris.ai)
+ */
+
+import ai.datris.auth.ScopeDenialFixtures
+import ai.datris.auth.TapPrincipal.{Full, Resolution, Resolved, Unresolved}
+import ai.datris.model._
+import ai.datris.util.DoctorService._
+import ai.datris.util.InMemoryUserDb.grants
+import ai.datris.util.TapOwnerScopeScan._
+import org.scalatest.BeforeAndAfterEach
+import org.scalatest.funsuite.AnyFunSuite
+
+/** Story: A tap run reads and feeds only what the people behind the tap may
+  * read and feed (enforcement), plans/stories/tap-runs-hold-owner-scope-enforced.md,
+  * Step 4 and Acceptance bullet 11 (`DoctorServiceSpec`; kept in its own file
+  * so the report-only cases the implementer flips in DoctorServiceSpec stay
+  * readable), plus every "report change" the ruling of 2026-12-01 names:
+  *
+  *  - `tap.owner_scope` is `error` for taps now refused: a limited owner that
+  *    may not load into the target (feed refused on every push run, E9 b), an
+  *    owner that no longer exists (E10), callback reads held to the owner's
+  *    and last editor's access (E1 a);
+  *  - `warn` for what it cannot check or what is not enforced yet: taps it
+  *    could not check, a load-checked owner that is not limited (E9: listed
+  *    one release before it is refused), callback reads while API keys are
+  *    off (E3 a: "not applied while API keys are off"), and capability
+  *    narrowing under `CAPABILITY_ENFORCEMENT=log-only` (E2 a; in
+  *    TapOwnerScopeDoctorLogOnlySpec);
+  *  - E10 wording: a disabled or unscheduled tap whose owner no longer exists
+  *    "will not feed when run"; a targetless one: "callback reads stay in its
+  *    own catalog";
+  *  - E6 (d): a new group for a last editor that no longer exists;
+  *  - the refused groups no longer say a later or the next release.
+  *
+  * Uses only seams that exist at 24ce3e09 (scan results go through the real
+  * scan where the case is about what the scan lists).
+  */
+class TapOwnerScopeDoctorEnforcedSpec extends AnyFunSuite with BeforeAndAfterEach {
+
+    private var saved: DatrisEnvironment = _
+    override def beforeEach(): Unit = {
+        saved = DatrisEnvironment.values
+        ScopeDenialFixtures.install(ScopeDenialFixtures.auditEnv()) // API keys on
+    }
+    override def afterEach(): Unit = ScopeDenialFixtures.install(saved)
+
+    private val doctorSpec = new DoctorServiceSpec
+    private val slots = Slots("oss/ai-primary", "oss/codegen", "oss/embedding")
+    private val KeysOn: Map[String, Boolean] = Map("USE_USER_AUTH" -> true, "USE_API_KEYS" -> true, "USE_AUDIT_LOG" -> true, "USE_AGENT_POLICY" -> true)
+
+    private def probes(r: => TapOwnerScopeScan.Result, controls: Map[String, Boolean]): Probes =
+        new doctorSpec.FakeProbes(governance = controls) {
+            override def tapOwnerScopeScan(): TapOwnerScopeScan.Result = r
+        }
+
+    private def row(r: => TapOwnerScopeScan.Result, controls: Map[String, Boolean] = KeysOn): CheckResult = {
+        val all = DoctorService.checks(probes(r, controls), slots, "1.65.0", Map.empty)
+        DoctorService.runOne(all.find(_.id == "tap.owner_scope").getOrElse(fail("no tap.owner_scope check in " + all.map(_.id))))
+    }
+
+    private def f(group: String, tap: String, pipeline: String, owner: String, reason: String = null) = Finding(group, tap, pipeline, owner, reason)
+
+    private val feed = f(FeedOutsideOwner, "rita-finance", "finance-ledger", "session:rita")
+    private val orphan = f(OwnerUnresolved, "orphan", "sales-orders", "gone-agent")
+    private val reads = f(ReadsNarrowed, "rag-reads", "rag-docs", "rag-builder", "its owner cannot query data, cannot read metadata")
+
+    private def isError(r: CheckResult) = r.status == "error" && r.severity == "error"
+
+    // ================================================================ severity
+
+    test("tap.owner_scope is an error for a tap whose owner may not load into its target, naming it") {
+        val r = row(Result(List(feed), Nil))
+        assert(isError(r), r.toString)
+        assert(r.detail.contains("rita-finance -> finance-ledger (session:rita)"), r.detail)
+    }
+
+    test("tap.owner_scope is an error for a tap whose owner no longer exists") {
+        val r = row(Result(List(orphan), Nil))
+        assert(isError(r), r.toString)
+        assert(r.detail.contains("orphan"), r.detail)
+    }
+
+    test("tap.owner_scope is an error for a tap whose callback reads are now held to its owner's access (API keys on, enforce mode)") {
+        val r = row(Result(List(reads), Nil))
+        assert(isError(r), r.toString)
+        assert(r.detail.contains("rag-reads") && r.detail.contains("cannot query data"), r.detail)
+    }
+
+    test("tap.owner_scope stays an error when refused taps are listed alongside taps it could not check, and names both") {
+        val r = row(Result(List(feed), List("t-flaky")))
+        assert(isError(r), r.toString)
+        assert(r.detail.contains("t-flaky") && r.detail.contains("could not"), r.detail)
+    }
+
+    test("tap.owner_scope warns only for what it cannot check: some taps unreadable, or the scan failing") {
+        val partial = row(Result(Nil, List("t-flaky")))
+        assert(partial.status == "warn" && partial.detail.contains("could not"), partial.toString)
+        val thrown = row(throw new RuntimeException("mongo down"))
+        assert(thrown.status == "warn" && thrown.detail.contains("could not"), thrown.toString)
+    }
+
+    test("pin: tap.owner_scope is ok with nothing to report, and startup-safe") {
+        assert(row(Result(Nil, Nil)).status == "ok")
+        val all = DoctorService.checks(probes(Result.empty, KeysOn), slots, "1.65.0", Map.empty)
+        assert(all.find(_.id == "tap.owner_scope").exists(_.startupSafe))
+    }
+
+    // ================================================================ wording of the refused groups
+
+    test("the refused groups no longer say the next or a later release, nor that nothing changes, in the named or counts-only detail") {
+        for (finding <- Seq(feed, orphan, reads)) {
+            val r = row(Result(List(finding), Nil))
+            for (stale <- Seq("next release", "a later release", "nothing changes in this release", "will stop", "will read or feed less"))
+                assert(!r.detail.contains(stale) && !r.namelessDetail.contains(stale), finding.group + ": '" + stale + "' in " + r.detail)
+            val text = TapOwnerScopeCheck.Groups.toMap.apply(finding.group)
+            assert(!text.contains("next release") && !text.contains("scheduled runs will"), finding.group + ": " + text)
+        }
+    }
+
+    test("pin: the fix names the change-owner action and never tells the operator to delete and recreate the tap") {
+        val r = row(Result(List(feed, orphan, reads), Nil))
+        assert(r.remediation.contains("POST /api/v1/tap/owner"), r.remediation)
+        assert(!r.remediation.toLowerCase.contains("recreate"), r.remediation)
+    }
+
+    // ================================================================ E3: API keys off
+
+    private val KeysOff = KeysOn + ("USE_API_KEYS" -> false)
+
+    test("E3: with API keys off, callback reads are not applied: the reads group is not an error and says it is not applied while keys are off") {
+        val r = row(Result(List(reads), Nil), KeysOff)
+        assert(!isError(r), r.toString)
+        assert(!r.detail.contains("rag-reads") || r.detail.contains("not applied while API keys are off"), r.detail)
+    }
+
+    test("E3: with API keys off, the feed and owner rules still apply (error), and the row says so") {
+        val r = row(Result(List(feed, orphan, reads), Nil), KeysOff)
+        assert(isError(r), r.toString)
+        assert(r.detail.contains("rita-finance") && r.detail.contains("orphan"), r.detail)
+    }
+
+    // ================================================================ E10 wording, from the scan
+
+    private val rita: ResolvedKey = APIKeyValidator.resolveFromSession(
+        User("rita", "h", User.RoleEditor, null, null, null, restricted = true, catalogGrants = grants("Sales" -> "edit"))
+    )
+    private val ragBuilder: ResolvedKey = ScopeDenialFixtures.key(
+        "rag-builder",
+        "pipeline:create",
+        "pipeline:read",
+        "pipeline:run:owner=self",
+        "tap:create",
+        "tap:read",
+        "tap:run:owner=self",
+        "search:vector",
+        "job:read"
+    )
+    private val owners: String => Resolution = {
+        case "session:rita" => Resolved(rita)
+        case "rag-builder" => Resolved(ragBuilder)
+        case "gone-agent" => Unresolved
+        case _ => Full
+    }
+    private val pipelines: Map[String, PipelineConfig] = Seq(
+        PipelineConfig(name = "finance-ledger", catalog = "Finance", createdByKeyLabel = "session:ada"),
+        PipelineConfig(name = "sales-orders", catalog = "Sales", createdByKeyLabel = "session:ada"),
+        PipelineConfig(name = "rag-docs", catalog = "Docs", createdByKeyLabel = "rag-builder")
+    ).map(p => p.name -> p).toMap
+
+    private def tap(name: String, owner: String, target: String, enabled: Boolean = true, cron: String = "0 0 * * * ?", used: Boolean = false) =
+        TapConfig(
+            name = name,
+            description = "d",
+            targetPipeline = target,
+            catalog = "Sales",
+            createdByKeyLabel = owner,
+            enabled = enabled,
+            cronExpression = cron,
+            lastRunUsedCallback = used
+        )
+
+    private def scanned(taps: TapConfig*): Result = TapOwnerScopeScan.scan(taps.toList, n => pipelines.get(n).orNull, owners, _ => null)
+
+    test("E10: a disabled or unscheduled tap whose owner no longer exists is listed, worded 'will not feed when run'") {
+        for (
+            t <-
+                Seq(tap("orphan-disabled", "gone-agent", "sales-orders", enabled = false), tap("orphan-unscheduled", "gone-agent", "sales-orders", cron = null))
+        ) {
+            val r = row(scanned(t))
+            assert(r.detail.contains(t.name), r.detail)
+            assert(r.detail.contains("will not feed when run"), t.name + ": " + r.detail)
+            assert(isError(r), r.toString)
+        }
+    }
+
+    test("E10: a tap with no target whose owner no longer exists is listed, worded 'callback reads stay in its own catalog'") {
+        val r = row(scanned(tap("orphan-fetch-only", "gone-agent", null)))
+        assert(r.detail.contains("orphan-fetch-only") && r.detail.contains("callback reads stay in its own catalog"), r.detail)
+    }
+
+    // ================================================================ E9: the scan widened for a load-checked owner that is not limited
+
+    test("E9: a tap whose load-checked owner is not limited (rag-builder shape) and may not load into its target is listed, as a warning (not refused yet)") {
+        val res = scanned(tap("rag-into-finance", "rag-builder", "finance-ledger"))
+        val mine = res.findings.filter(_.tap == "rag-into-finance")
+        assert(mine.nonEmpty, "listed one release before such an owner is refused: " + res)
+        assert(!mine.exists(_.group == FeedOutsideOwner), "not in the refused feed group: " + mine)
+        val r = row(res)
+        assert(r.status == "warn" && r.detail.contains("rag-into-finance"), r.toString)
+    }
+
+    test("pin (E9): the same owner feeding a pipeline it created is not listed") {
+        assert(scanned(tap("rag-own", "rag-builder", "rag-docs")).findings.isEmpty)
+    }
+
+    // ================================================================ E6 (d), E6 (b), E7 through the live scan wiring
+
+    private class Stores(tapList: List[TapConfig], userList: List[User], keyList: List[ResolvedKey], authors: Map[String, String])
+        extends TapOwnerScopeScan.Stores {
+        def taps(): List[TapConfig] = tapList
+        def users(): List[User] = userList
+        def keys(): APIKeyValidator.KeyDirectory = new APIKeyValidator.KeyDirectory {
+            def byLabel(label: String): Option[ResolvedKey] = keyList.find(_.label == label)
+            def all(): List[ResolvedKey] = keyList
+        }
+        def readPipeline(name: String): PipelineConfig = pipelines.get(name).orNull
+        def latestAuthor(tapName: String): Option[String] = authors.get(tapName)
+    }
+
+    private val ada = User("ada", "h", User.RoleAdmin, null, null, null)
+
+    test("E6 (d): a tap whose last editor no longer exists is listed under its own group, even on an install where nothing else narrows") {
+        val t = tap("edited-by-gone", "session:ada", "sales-orders", used = true)
+        val res = TapOwnerScopeScan.scanWith(new Stores(List(t), List(ada), Nil, Map(t.name -> "gone-agent")))
+        val mine = res.findings.filter(_.tap == t.name)
+        assert(mine.size == 1, res.toString)
+        val text = TapOwnerScopeCheck.Groups.toMap.getOrElse(mine.head.group, fail("group " + mine.head.group + " has no doctor text"))
+        assert(mine.head.group != ReadsNarrowed && text.contains("last editor") && text.contains("no longer exist"), mine.head.group + ": " + text)
+        assert(row(res).detail.contains(t.name))
+    }
+
+    test("E6 (b): a last editor whose bare name is both an unrestricted user and a key lacking a query is listed (both must allow each read)") {
+        val shared = User("shared", "h", User.RoleEditor, null, null, null)
+        val sharedKey = ScopeDenialFixtures.key("shared", "pipeline:read", "tap:read", "tap:update")
+        val t = tap("edited-by-shared", "session:ada", "sales-orders", used = true)
+        val res = TapOwnerScopeScan.scanWith(new Stores(List(t), List(ada, shared), List(sharedKey), Map(t.name -> "shared")))
+        val mine = res.findings.filter(f => f.tap == t.name && f.group == ReadsNarrowed)
+        assert(mine.size == 1 && mine.head.reason.contains("cannot query data"), res.toString)
+    }
+
+    test("E7 (b): with API keys on, a tap owned by 'anonymous' while a key of that name lacks a query is listed under reads") {
+        val anonKey = ScopeDenialFixtures.key("anonymous", "pipeline:read", "tap:read", "tap:create")
+        val t = tap("anon-owned", "anonymous", "sales-orders", used = true)
+        val res = TapOwnerScopeScan.scanWith(new Stores(List(t), List(ada), List(anonKey), Map.empty))
+        assert(res.findings.exists(f => f.tap == t.name && f.group == ReadsNarrowed), res.toString)
+    }
+
+    test("pin (E7): with API keys off, a tap owned by 'anonymous' is not listed") {
+        ScopeDenialFixtures.install(ScopeDenialFixtures.auditEnv().copy(useApiKeys = false))
+        val anonKey = ScopeDenialFixtures.key("anonymous", "pipeline:read", "tap:read", "tap:create")
+        val t = tap("anon-owned", "anonymous", "sales-orders", used = true)
+        assert(TapOwnerScopeScan.scanWith(new Stores(List(t), List(ada), List(anonKey), Map.empty)).findings.isEmpty)
+    }
+}
