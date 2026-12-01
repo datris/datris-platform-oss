@@ -187,10 +187,22 @@ object DoctorService {
           * default has none ([[RestrictedApproverCheck]] is then `ok`). */
         def users(): List[ai.datris.model.User] = Nil
 
-        /** Stored approvals in state executed or failed (the most recent
-          * [[ai.datris.policy.PendingActionIO.MaxListLimit]] of each). Throws
-          * when the approval store cannot be read. The default has none. */
+        /** Stored approvals in state executed or failed. Throws when the
+          * approval store cannot be read. The default has none. */
         def decidedApprovals(): List[ai.datris.policy.PendingAction] = Nil
+
+        /** Stored approvals in state executed or failed whose `decidedBy` is
+          * one of `deciders` (as stored): for each state the most recent
+          * [[ai.datris.policy.PendingActionIO.MaxListLimit]] such rows, so the
+          * cap applies to matching rows only. Throws when the approval store
+          * cannot be read. The default filters [[decidedApprovals]]. */
+        def decidedApprovalsBy(deciders: Set[String]): List[ai.datris.policy.PendingAction] =
+            decidedApprovals().filter(pa => pa != null && pa.decidedBy.exists(deciders.contains))
+
+        /** How long a stored approval is kept: the agent policy's
+          * `pendingTtlHours` (approvals are deleted that many hours after they
+          * were requested). None when it cannot be read; the default. */
+        def approvalRetentionHours(): Option[Int] = None
 
         /** The tap script reference and secret scan
           * ([[TapReferenceScan.liveScan]]): stored taps those rules refuse,
@@ -881,7 +893,7 @@ object DoctorService {
     /** Approvals decided by a user limited to specific catalogs
       * (plans/stories/approval-by-restricted-approver-holds-requester-scope.md,
       * Part R: report only, nothing is refused in this release). `warn` when
-      * stored approvals in state executed or failed were decided by a user
+      * stored approvals in state executed or failed were approved by a user
       * who is restricted now for a request made with an API key other than
       * the platform's own `ui` key (count and approver names), or when
       * `CAPABILITY_ENFORCEMENT` is log-only and a restricted editor exists
@@ -889,6 +901,17 @@ object DoctorService {
       * agent policy, API keys or user sign-in is off (the replay then never
       * uses the requester's access, so the next release changes nothing);
       * never `error`. A store that cannot be read is a warn with the reason.
+      *
+      * Stored approvals are kept only until they expire (the agent policy's
+      * `pendingTtlHours` after they were requested, 24 by default), so the
+      * stored-approvals arm covers that window only, and says so; the WARN
+      * line each affected replay writes is the durable record. Approvers are
+      * matched by username under [[UserStore.normalize]] (case, whitespace).
+      * The read touches the approval collection only when the agent policy,
+      * API keys and user sign-in are on and a restricted user exists; that
+      * first touch creates the collection and its indexes if missing
+      * (`PendingActionIO.collection`).
+      *
       * The detail names up to [[RestrictedApproverCheck.Named]] approvers and
       * states the totals; the counts-only detail names none. */
     class RestrictedApproverCheck(probes: Probes) extends Check {
@@ -912,31 +935,47 @@ object DoctorService {
                 }
             val restricted = people.filter(u => u != null && u.isRestricted)
             if (restricted.isEmpty) return ok("no user is limited to specific catalogs")
-            val restrictedNames = restricted.map(_.username).toSet
+            // normalized username -> the name as stored
+            val byNorm: Map[String, String] = restricted.map(u => UserStore.normalize(u.username) -> u.username).toMap
+            val deciders: Set[String] = restricted.map(_.username).filter(_ != null).toSet ++ byNorm.keySet
             val logOnly =
                 try probes.capabilityLogOnly()
                 catch { case _: Exception => false }
             val editors = if (logOnly) restricted.filter(_.role == ai.datris.model.User.RoleEditor).map(_.username).sorted else Nil
-            val stored: Either[String, List[(String, Int)]] =
+            val window = {
+                val hours =
+                    try probes.approvalRetentionHours()
+                    catch { case _: Exception => None }
+                "approvals are kept until they expire, " + hours.map(h => h + " hours after they were requested").getOrElse("24 hours by default")
+            }
+            val decidedStates = Set(ai.datris.policy.PendingAction.Executed, ai.datris.policy.PendingAction.Failed)
+            val stored: Either[String, (List[(String, Int)], Boolean)] =
                 try {
-                    val counted = probes.decidedApprovals().filter { pa =>
-                        pa != null && (pa.state == ai.datris.policy.PendingAction.Executed || pa.state == ai.datris.policy.PendingAction.Failed) &&
-                        pa.decidedBy.exists(restrictedNames.contains) && ai.datris.config.TenantInterceptor.agentKeyRequester(pa)
+                    val rows = probes.decidedApprovalsBy(deciders).filter { pa =>
+                        pa != null && decidedStates.contains(pa.state) && pa.decidedBy.exists(d => byNorm.contains(UserStore.normalize(d)))
                     }
-                    Right(counted.groupBy(_.decidedBy.get).map { case (u, l) => u -> l.size }.toList.sortBy { case (u, n) => (-n, u) })
+                    // a state that returned the whole read limit may hold more
+                    val capped = decidedStates.exists(st => rows.count(_.state == st) >= ai.datris.policy.PendingActionIO.MaxListLimit)
+                    val counted = rows.filter(ai.datris.config.TenantInterceptor.agentKeyRequester)
+                    val grouped = counted.groupBy(pa => byNorm(UserStore.normalize(pa.decidedBy.get))).map { case (u, l) => u -> l.size }.toList
+                    Right((grouped.sortBy { case (u, n) => (-n, u) }, capped))
                 } catch { case e: Exception => Left(String.valueOf(e.getMessage)) }
-            val byApprover = stored.getOrElse(Nil)
+            val (byApprover, capped) = stored.getOrElse((Nil, false))
             if (byApprover.isEmpty && editors.isEmpty && stored.isRight)
-                return ok("no approval of an agent's request was decided by a user limited to specific catalogs")
+                return ok(
+                    "no stored approval of an agent's request was approved by a user who is limited to specific catalogs now (" + window +
+                        "; the server log keeps a WARN line for each such approval)"
+                )
             val total = byApprover.map(_._2).sum
             def detail(names: Boolean): String = {
                 val storedPart =
                     if (byApprover.isEmpty) Nil
                     else
                         Seq(
-                            total + " approval(s) of requests made with an agent's API key were decided by " + byApprover.size +
-                                " user(s) limited to specific catalogs and ran with that user's access" +
+                            total + (if (capped) " or more" else "") + " stored approval(s) of requests made with an agent's API key were approved by " +
+                                byApprover.size + " user(s) who are limited to specific catalogs now" +
                                 (if (names) ": " + RestrictedApproverCheck.named(byApprover.map { case (u, n) => u + " (" + n + ")" }) else "") +
+                                " (" + window + "; the server log keeps a WARN line for each such approval)" +
                                 "; the next release refuses such approvals and leaves them pending for a user not limited to specific catalogs"
                         )
                 val logOnlyPart =
@@ -1681,23 +1720,28 @@ object DoctorService {
             )
         }
 
-        /** The most recent executed and failed approvals
-          * ([[ai.datris.policy.PendingActionIO.list]], up to its limit for
-          * each state) through [[SharedRun]], bounded like [[users]]. */
-        override def decidedApprovals(): List[ai.datris.policy.PendingAction] = {
+        /** The most recent executed and failed approvals decided by one of
+          * `deciders` ([[ai.datris.policy.PendingActionIO.listDecidedBy]]:
+          * filtered in the query, bodies not loaded, up to its limit for each
+          * state) through [[SharedRun]], bounded like [[users]]. */
+        override def decidedApprovalsBy(deciders: Set[String]): List[ai.datris.policy.PendingAction] = {
             val env = DatrisEnvironment.current
             decidedApprovalsRun.get(
-                String.valueOf(env.environment),
+                String.valueOf(env.environment) + "|" + deciders.toSeq.sorted.hashCode,
                 () => {
                     ai.datris.model.TenantContext.set(env)
                     try {
                         val io = ai.datris.policy.PendingActionIO
                         Seq(ai.datris.policy.PendingAction.Executed, ai.datris.policy.PendingAction.Failed).toList
-                            .flatMap(state => io.list(Some(state), None, io.MaxListLimit))
+                            .flatMap(state => io.listDecidedBy(state, deciders, io.MaxListLimit))
                     } finally ai.datris.model.TenantContext.clear()
                 }
             )
         }
+
+        override def approvalRetentionHours(): Option[Int] =
+            try Some(ai.datris.policy.PolicyIO.current.limits.pendingTtlHours)
+            catch { case _: Exception => None }
 
         private val tapReferenceScanRun = new SharedRun[TapReferenceScan.Result]("doctor-tap-reference-scan", TapOwnerScanTimeoutMs)
 

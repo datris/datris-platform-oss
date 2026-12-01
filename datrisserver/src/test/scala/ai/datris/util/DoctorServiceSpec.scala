@@ -8,7 +8,7 @@ Copyright (C) 2026 Datris (https://datris.ai)
 import ai.datris.audit.AuditActorInfo
 import ai.datris.config.{ChatAuthorityFixtures, ReplayScopeFixtures}
 import ai.datris.model.{AIConfig, User}
-import ai.datris.policy.PendingAction
+import ai.datris.policy.{PendingAction, PendingActionIO}
 import ai.datris.util.DoctorService._
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -1830,6 +1830,7 @@ class DoctorServiceSpec extends AnyFunSuite {
         assert(restrictedApproverCheck(p).optInGroup.isEmpty)
         val fullIds = DoctorService.run("full", Set.empty, Map.empty, p, slots, "1.65.0").checks.map(_.id)
         assert(fullIds.count(_ == RestrictedApproverId) == 1, fullIds.toString)
+        assert(fullIds.indexOf(RestrictedApproverId) == fullIds.indexOf("keys.inert_scopes") + 1, "right after keys.inert_scopes: " + fullIds)
         val quickIds = DoctorService.run("quick", Set.empty, Map.empty, p, slots, "1.65.0").checks.map(_.id)
         assert(quickIds.contains(RestrictedApproverId), quickIds.toString)
         val startup = DoctorService.runStartup(p, slots, "1.65.0")
@@ -1853,5 +1854,51 @@ class DoctorServiceSpec extends AnyFunSuite {
         assert(r.detail.length < 4000, "detail is " + r.detail.length + " chars")
         assert(r.detail.contains("300"), "states the total: " + r.detail.take(300))
         assert(r.detail.contains("restricted-approver-1"), "names the first ones: " + r.detail.take(300))
+    }
+
+    // Review follow-ups (13caef33): approvers matched under UserStore.normalize,
+    // the query filter receives both forms, the window is stated, a full read is
+    // stated as a lower bound, and the stored-approvals wording claims only what is true.
+
+    test("approvals.restricted_approver matches approvers by username regardless of case and surrounding whitespace") {
+        val olgaUpper = olga.copy(username = "Olga")
+        var asked: Set[String] = Set.empty
+        val p = new FakeProbes() {
+            override def users(): List[User] = unrestricted :+ olgaUpper
+            override def decidedApprovalsBy(deciders: Set[String]): List[PendingAction] = {
+                asked = deciders
+                List(decidedAction("pa_case1", opsKey, " olga "), decidedAction("pa_case2", opsKey, "OLGA"), decidedAction("pa_case3", opsKey, "Olga"))
+            }
+        }
+        val r = restrictedApproverRow(p)
+        assert(r.status == "warn", r.toString)
+        assert(r.detail.startsWith("3 stored approval(s)"), r.detail)
+        assert(r.detail.contains("Olga (3)"), "one approver, named as stored: " + r.detail)
+        assert(asked.contains("Olga") && asked.contains("olga"), "the query gets the stored and the normalized name: " + asked)
+    }
+
+    test("approvals.restricted_approver states the retention window, and the ok text does not claim more than it read") {
+        val p = new FakeProbes() {
+            override def users(): List[User] = everyone
+            override def approvalRetentionHours(): Option[Int] = Some(72)
+        }
+        val okRow = restrictedApproverRow(p)
+        assert(okRow.status == "ok", okRow.toString)
+        assert(okRow.detail.contains("no stored approval") && okRow.detail.contains("72 hours"), okRow.detail)
+        val dflt = restrictedApproverRow(approverProbes(everyone, Nil))
+        assert(dflt.detail.contains("24 hours by default"), dflt.detail)
+        val warnRow = restrictedApproverRow(approverProbes(everyone, storedByRestricted))
+        assert(warnRow.detail.contains("24 hours by default") && warnRow.detail.contains("WARN"), warnRow.detail)
+        assert(warnRow.detail.contains("limited to specific catalogs now"), warnRow.detail)
+        assert(!warnRow.detail.contains("ran with"), "a failed row never ran; the approver may have been restricted since: " + warnRow.detail)
+    }
+
+    test("approvals.restricted_approver states a lower bound when a state returned the whole read limit") {
+        val full = (1 to PendingActionIO.MaxListLimit).toList.map(i => decidedAction("pa_cap" + i, opsKey, "olga"))
+        val r = restrictedApproverRow(approverProbes(everyone, full))
+        assert(r.status == "warn", r.toString)
+        assert(r.detail.startsWith(PendingActionIO.MaxListLimit + " or more stored approval(s)"), r.detail.take(200))
+        val under = restrictedApproverRow(approverProbes(everyone, full.tail))
+        assert(!under.detail.contains("or more"), under.detail.take(200))
     }
 }

@@ -297,7 +297,8 @@ object TenantInterceptor {
                 replayLogger.warn(
                     "Approval " + LogSafe.text(pa.id).take(64) + " of a request by '" + requester + "' was approved by '" + who +
                         "', a user limited to specific catalogs; it runs with the approver's access as before, but " + next +
-                        " (datris doctor: approvals.restricted_approver)"
+                        // the doctor row counts agent-key requests only
+                        (if (chat) "" else " (datris doctor: approvals.restricted_approver)")
                 )
             }
         catch { case e: Exception if scala.util.control.NonFatal(e) => () }
