@@ -113,17 +113,14 @@ class Transformation(
             )
         }
 
+        val kept = RowFunctionColumns.of(config, ctx.data.header)
+        val delimiter = CsvAttributes.delimiterOf(config)
         var removed: Long = 0
         val transformed = ctx.data.rows.flatMap(row => {
             val columnMap = RowUtil.getRowAsMap(row, config, ctx.data.header)
             val changedValues = runScript(columnMap, javascript)
             if (changedValues != null) {
-                val newRow = config.destination.schemaProperties.fields.asScala.map(field => {
-                    val value = changedValues.get(field.name)
-                    if (value == null) columnMap.getOrElse(field.name, "")
-                    else value.toString
-                }).toList.mkString(CsvAttributes.delimiterOf(config))
-                Some(newRow)
+                Some(kept.row(changedValues, columnMap, delimiter, _.toString))
             } else {
                 removed = removed + 1
                 None
@@ -133,9 +130,7 @@ class Transformation(
         if (removed > 0)
             statusUtil.info("processing", removed.toString + " rows were removed during the javascript transformation")
 
-        val headerWithSchema = config.destination.schemaProperties.fields.asScala.toList
-        val newData = ctx.data.withRows(transformed).copy(headerWithSchema = headerWithSchema)
-        ctx.copy(data = newData)
+        ctx.copy(data = kept.describe(ctx.data.withRows(transformed)))
     }
 
     private def runRestEndpointFunction(ctx: JobContext, rowFunction: ai.datris.model.RowFunction): JobContext = {
@@ -159,6 +154,8 @@ class Transformation(
         val pipelineName = config.name
         val pipelineToken = jobContext.pipelineToken
 
+        val kept = RowFunctionColumns.of(config, ctx.data.header)
+
         statusUtil.info("processing", "Running transformation row function: restEndpoint, mode: " + mode + ", URL: " + endpointUrl)
 
         mode match {
@@ -171,7 +168,7 @@ class Transformation(
                     try {
                         val transformed = rows.grouped(batchSize).flatMap { batch =>
                             val rowMaps = batch.toList.map(row => RowUtil.getRowAsMap(row, config, ctx.data.header).asJava)
-                            callRestTransformBatch(endpointUrl, pipelineName, pipelineToken, rowMaps, timeoutMs, bearerToken, apiKey, delimiter)
+                            callRestTransformBatch(endpointUrl, pipelineName, pipelineToken, rowMaps, timeoutMs, bearerToken, apiKey, delimiter, kept)
                         }
                         PayloadStager.stageRowIterator("rest-batch", transformed, delimiter)
                     } finally rows.close()
@@ -179,17 +176,16 @@ class Transformation(
                     "processing",
                     "REST batch transformation returned " + newStaged.rowCount + " rows (from " + ctx.data.rowCount + ", " + batchSize + " per call)"
                 )
-                ctx.copy(data = ctx.data.withStaged(newStaged))
+                ctx.copy(data = kept.describe(ctx.data.withStaged(newStaged)))
 
             case "batch" =>
                 // No batch size: today's exact single call with every row, in heap
                 // and gated by name above PIPELINE_MATERIALIZE_MAX_MB.
                 ctx.data.materializeFor("REST endpoint row function in batch mode without a batch size (parameters[5])")
                 val rowMaps = ctx.data.rows.map(row => RowUtil.getRowAsMap(row, config, ctx.data.header).asJava)
-                val transformedRows = callRestTransformBatch(endpointUrl, pipelineName, pipelineToken, rowMaps, timeoutMs, bearerToken, apiKey, delimiter)
+                val transformedRows = callRestTransformBatch(endpointUrl, pipelineName, pipelineToken, rowMaps, timeoutMs, bearerToken, apiKey, delimiter, kept)
                 statusUtil.info("processing", "REST batch transformation returned " + transformedRows.size + " rows (from " + ctx.data.rowCount + ")")
-                val newData = ctx.data.withRows(transformedRows)
-                ctx.copy(data = newData)
+                ctx.copy(data = kept.describe(ctx.data.withRows(transformedRows)))
 
             case _ => // "row" mode: one call per row, streamed straight into a new staged file
                 var removed: Long = 0
@@ -198,7 +194,8 @@ class Transformation(
                     try {
                         val transformed = rows.flatMap(row => {
                             val columnMap = RowUtil.getRowAsMap(row, config, ctx.data.header)
-                            val result = callRestTransformRow(endpointUrl, pipelineName, pipelineToken, columnMap, timeoutMs, bearerToken, apiKey, delimiter)
+                            val result =
+                                callRestTransformRow(endpointUrl, pipelineName, pipelineToken, columnMap, timeoutMs, bearerToken, apiKey, delimiter, kept)
                             if (result != null) {
                                 Some(result)
                             } else {
@@ -212,7 +209,7 @@ class Transformation(
                 if (removed > 0)
                     statusUtil.info("processing", removed.toString + " rows were removed during the REST endpoint transformation")
 
-                ctx.copy(data = ctx.data.withStaged(newStaged))
+                ctx.copy(data = kept.describe(ctx.data.withStaged(newStaged)))
         }
     }
 
@@ -224,7 +221,8 @@ class Transformation(
         timeoutMs: Int,
         bearerToken: String,
         apiKey: String,
-        delimiter: String
+        delimiter: String,
+        kept: RowFunctionColumns
     ): String = {
         val gson = new Gson()
         val payload = mutable.ListMap[String, Any](
@@ -256,12 +254,7 @@ class Transformation(
         val rowData = responseMap.get("row")
         if (rowData == null) return null // null row = remove
 
-        val rowMap = rowData.asInstanceOf[java.util.Map[String, Any]]
-        config.destination.schemaProperties.fields.asScala.map(field => {
-            val value = rowMap.get(field.name)
-            if (value == null) columnMap.getOrElse(field.name, "")
-            else valueToString(value)
-        }).toList.mkString(delimiter)
+        kept.row(rowData.asInstanceOf[java.util.Map[String, Any]], columnMap, delimiter, valueToString)
     }
 
     private def callRestTransformBatch(
@@ -272,7 +265,8 @@ class Transformation(
         timeoutMs: Int,
         bearerToken: String,
         apiKey: String,
-        delimiter: String
+        delimiter: String,
+        kept: RowFunctionColumns
     ): List[String] = {
         val gson = new Gson()
         val wrapper = mutable.ListMap[String, Any](
@@ -308,12 +302,9 @@ class Transformation(
         rowsList.asScala.flatMap { entry =>
             if (entry == null) None // null entry = remove row
             else {
-                val rowMap = entry.asInstanceOf[java.util.Map[String, Any]]
-                val csvRow = config.destination.schemaProperties.fields.asScala.map(field => {
-                    val value = rowMap.get(field.name)
-                    if (value == null) "" else valueToString(value)
-                }).toList.mkString(delimiter)
-                Some(csvRow)
+                // Batch mode has no fallback to the incoming value: a column
+                // the endpoint leaves out is written "".
+                Some(kept.row(entry.asInstanceOf[java.util.Map[String, Any]], Map.empty[String, Any], delimiter, valueToString))
             }
         }.toList
     }
@@ -405,6 +396,58 @@ class Transformation(
 
         engine.eval(script, bindings).asInstanceOf[java.util.HashMap[String, Any]]
     }
+}
+
+/** The columns a row function writes and names ("kept"): the destination
+  * fields whose names the incoming header carries, compared without regard to
+  * case, in destination order. A destination field the incoming header does
+  * not carry is neither written nor named, so the SQL loaders leave it to the
+  * table default and the object-store pre-flight still sees it as
+  * null-filled; a source column the destination leaves out is dropped.
+  * `header` keeps the incoming header's spelling of each kept name (message
+  * keys and payload headers stay as they were where they were right);
+  * `fields` are the destination fields themselves (`headerWithSchema`).
+  * With no incoming header every destination field is written, as before. */
+private[util] final case class RowFunctionColumns(fields: List[ai.datris.model.SchemaField], header: List[String]) {
+
+    /** One output row: each kept field's value from the function's result,
+      * else from the row it was given (`incoming`), else "", looked up by the
+      * destination name and, failing that, without regard to case. */
+    def row(result: java.util.Map[String, Any], incoming: scala.collection.Map[String, Any], delimiter: String, render: Any => String): String =
+        fields.map { field =>
+            RowFunctionColumns.lookup(result, field.name) match {
+                case Some(value) => render(value)
+                case None =>
+                    RowFunctionColumns.lookup(incoming, field.name) match {
+                        case Some(value) => String.valueOf(value)
+                        case None => ""
+                    }
+            }
+        }.mkString(delimiter)
+
+    /** `data` with its header and schema naming the rows this stage wrote. */
+    def describe(data: ai.datris.model.Data): ai.datris.model.Data =
+        if (header == null) data.copy(headerWithSchema = fields)
+        else data.copy(header = header, headerWithSchema = fields)
+}
+
+private[util] object RowFunctionColumns {
+
+    def of(config: PipelineConfig, incomingHeader: List[String]): RowFunctionColumns = {
+        val destination = config.destination.schemaProperties.fields.asScala.toList
+        if (incomingHeader == null) RowFunctionColumns(destination, null)
+        else {
+            val spelled = destination.flatMap(f => incomingHeader.find(_.equalsIgnoreCase(f.name)).map(f -> _))
+            RowFunctionColumns(spelled.map(_._1), spelled.map(_._2))
+        }
+    }
+
+    private def lookup(m: java.util.Map[String, Any], name: String): Option[Any] =
+        if (m == null) None
+        else Option(m.get(name)).orElse(m.asScala.collectFirst { case (k, v) if k != null && v != null && k.equalsIgnoreCase(name) => v })
+
+    private def lookup(m: scala.collection.Map[String, Any], name: String): Option[Any] =
+        m.get(name).orElse(m.collectFirst { case (k, v) if k != null && k.equalsIgnoreCase(name) => v })
 }
 
 object Transformation {
