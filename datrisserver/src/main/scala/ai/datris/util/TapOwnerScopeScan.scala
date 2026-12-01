@@ -130,7 +130,8 @@ object TapOwnerScopeScan {
         if (rk == null || !CallerVisibility.limited(rk)) None
         else if (rk.restrictedSession) Some("is limited to the catalogs it is granted")
         else {
-            val scoped = (rk.capabilities ++ rk.inertCapabilities).filter(c => c.resource == "pipeline" || c.resource == "tap")
+            val scoped =
+                (rk.capabilities ++ rk.inertCapabilities).filter(c => (c.resource == "pipeline" || c.resource == "tap") && !TapRunTokens.isLimitMarker(c))
             val catalogs = scoped.flatMap(_.scope.get("catalog")).distinct.sorted
             val own = scoped.exists(_.scope.get("owner").contains("self"))
             val inCatalogs =

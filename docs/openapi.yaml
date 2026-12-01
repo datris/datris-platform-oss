@@ -6100,7 +6100,9 @@ paths:
                     successful test when the server still holds it (in memory,
                     for 30 minutes, while the tap's script or endpoint is
                     unchanged, and when it previewed at least as many rows as
-                    testLimit asks for); the response then has `reused: true`
+                    testLimit asks for; a test whose script read platform data
+                    is reused only for the same user or key with unchanged
+                    access); the response then has `reused: true`
                     and the tap is not run. Otherwise the test runs as usual.
                     Ignored when `params` is sent and for mode=run. Used by
                     propose_pipeline_schema.

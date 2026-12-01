@@ -256,6 +256,14 @@ object TapRunTokens {
         // LimitMarker marks it limited and grants nothing, passes no gate.
         val sources = held ++ limits
         val plain = ResolvedKey(tenant, label, caps, isLegacyFullAccess = false)
+        // Known over-restriction (review round 3, finding 3; accepted): the one
+        // marker limits the token for BOTH resources wherever it holds no
+        // unscoped read, so with two sources it can be limited for pipelines
+        // when neither source is, e.g. owner {tap:read, search:vector} (no
+        // pipeline read, not limited) and last editor {pipeline:read,
+        // tap:run:owner=self} (limited for taps): the token holds no
+        // pipeline:read, is limited for pipelines, and its vector search is
+        // filtered to nothing. Never looser than a source.
         val needsMark = Seq("pipeline", "tap").exists(r => sources.exists(CallerVisibility.limitedFor(_, r)) && !CallerVisibility.limitedFor(plain, r))
         val all = if (needsMark) caps :+ LimitMarker else caps
         ResolvedKey(tenant, label, all, isLegacyFullAccess = false, restrictedSession = sources.exists(_.restrictedSession))

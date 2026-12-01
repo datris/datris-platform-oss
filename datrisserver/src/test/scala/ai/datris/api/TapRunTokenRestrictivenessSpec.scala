@@ -305,6 +305,19 @@ class TapRunTokenRestrictivenessSpec extends AnyFunSuite {
                     if (!CallerVisibility.mayReadStored(Some(who), "pipeline", p.catalog, p.createdByKeyLabel))
                         assert(!CallerVisibility.mayReadStored(Some(tok), "pipeline", p.catalog, p.createdByKeyLabel), "stored read " + p + " / " + who.label)
                 }
+                // version history and restore answers (EntityVersionAPIController session branch)
+                for (r <- Seq("pipeline", "tap"); c <- Seq("Sales", "Finance", null); o <- Seq("agent", "session:ada", null)) {
+                    val live = Some((c, o))
+                    def refused(rk: ResolvedKey) =
+                        EntityVersionAPIController.versionRefusal(
+                            req(rk, "/api/v1/" + r + "/version"),
+                            r,
+                            "read",
+                            live,
+                            PipelineAPIController.pipelineNotFound("x")
+                        ).isDefined
+                    if (refused(who)) assert(refused(tok), "version " + r + " " + live + " / " + who.label)
+                }
                 for (t <- taps)
                     if (!TapAPIController.mayRead(req(who, "/api/v1/taps"), t))
                         assert(!TapAPIController.mayRead(req(tok, "/api/v1/taps"), t), "tap list " + t.name + " / " + who.label)
