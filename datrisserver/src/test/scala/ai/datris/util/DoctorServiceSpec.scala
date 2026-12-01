@@ -1412,6 +1412,39 @@ class DoctorServiceSpec extends AnyFunSuite {
         // using a secret the owner may read stays a remedy
         assert(r.remediation.contains("use a tap secret the owner may read"), r.remediation)
     }
+
+    // Story: Change a tap's owner from the UI (plans/stories/tap-change-owner-ui.md),
+    // decision U6 (b), Acceptance "DoctorServiceSpec: both fix texts name the
+    // Catalog action and the route". Every place the fix names the owner
+    // change reads "(Catalog, the tap's Change owner action, or POST
+    // /api/v1/tap/owner)"; the route alone in parentheses is gone. The pinned
+    // substrings above still hold (assertNamesOwnerChange).
+
+    private val UiOwnerChange = "(Catalog, the tap's Change owner action, or POST /api/v1/tap/owner)"
+
+    private def assertNamesUiAndRoute(fix: String): Unit = {
+        assert(fix.contains(UiOwnerChange), "names the Catalog action and the route: " + fix)
+        assert(!fix.contains("(POST /api/v1/tap/owner)"), "no remedy names only the route: " + fix)
+        assertNamesOwnerChange(fix)
+    }
+
+    test("tap.owner_scope: every owner-change remedy in the fix names the Catalog's Change owner action and the route") {
+        val all = ownerScopeCheck(ownerScopeProbes(TapOwnerScopeScan.Result(ownerFindings, Nil))).run()
+        assert(all.id == "tap.owner_scope" && all.status == "warn", all.toString)
+        assertNamesUiAndRoute(all.remediation)
+        assert(all.remediation.split(java.util.regex.Pattern.quote(UiOwnerChange), -1).length - 1 == 3, "all three remedies: " + all.remediation)
+    }
+
+    test("tap.references: the secret remedy in the fix names the Catalog's Change owner action and the route") {
+        val p = new FakeProbes() {
+            override def tapReferenceScan(): TapReferenceScan.Result =
+                TapReferenceScan.Result(List(TapReferenceScan.Finding(TapReferenceScan.SecretOutsideOwner, "builder-weather")), Nil)
+        }
+        val all = DoctorService.checks(p, slots, "1.62.0", Map.empty)
+        val r = all.find(_.id == "tap.references").getOrElse(fail("no tap.references check in " + all.map(_.id))).run()
+        assert(r.id == "tap.references" && r.status == "warn", r.toString)
+        assertNamesUiAndRoute(r.remediation)
+    }
     // Story: A tap's script upload and delete act only on that tap's own
     // script file (plans/stories/tap-script-store-writes-and-deletes-in-scope.md),
     // the not-own group of tap.references: its text says what happens now
