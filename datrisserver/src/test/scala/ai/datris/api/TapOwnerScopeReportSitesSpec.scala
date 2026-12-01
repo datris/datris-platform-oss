@@ -214,40 +214,47 @@ class TapOwnerScopeReportSitesSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     private def rowsFor(name: String): List[AuditEntry] = audit.synchronized(audit.toList).filter(_.resourceName.contains(name))
 
-    test("rule 1: a limited caller whose script used the callback gets one WARN line and one audit row naming the tap and the rule") {
+    /** The refusal lines a held token keeps for one refused callback answer. */
+    private def refusedLines(held: ai.datris.auth.TapRunTokens.HeldTo, route: String, status: Int, required: Option[(String, String)]): List[String] = {
+        val t = ai.datris.auth.TapRunTokens.issue("rule-one", None, 60, held)
+        ai.datris.auth.TapRunTokens.noteAnswer(t, "GET", route, status, required)
+        ai.datris.auth.TapRunTokens.revokeWithRefusals(t)._2.map(_.line)
+    }
+
+    test("rule 1 (enforced): a read the caller's test token refuses gets one WARN line and one denied row naming the caller, every time") {
         for ((rk, name) <- Seq(rita -> "rita-reads-test", salesKey -> "key-reads-test")) {
+            val held = ai.datris.auth.TapRunTokens.HeldTo(reads = Seq(rk), kinds = Map(rk.label -> "caller"))
+            val lines = refusedLines(held, "/api/v1/pipeline/{name}", if (rk.restrictedSession) 404 else 403, Some("pipeline" -> "read"))
+            assert(lines.size == 1 && lines.head.contains("the tap's caller") && lines.head.contains("/api/v1/pipeline/{name}"), lines.toString)
             val (r, attrs) = req(rk, "/api/v1/tap/test")
-            val (_, warns) = withWarns(TapAPIController.reportCallerReads(r, tapOwnedBy(name, rk.label), result(usedCallback = true)))
-            assert(warns.count(_.contains(name)) == 1, warns.mkString("\n"))
+            for (_ <- 1 to 2) {
+                val (_, warns) = withWarns(ai.datris.util.TapOwnerScopeReport.callbackRefused(tapOwnedBy(name, rk.label), "test", "manual", Some(rk), lines))
+                assert(warns.count(_.contains(name)) == 1, warns.mkString("\n"))
+            }
             val rows = rowsFor(name)
-            assert(rows.size == 1, rows.toString)
-            assert(rows.head.category == "tap" && rows.head.action == "reads-narrowed" && rows.head.resourceType.contains("tap"), rows.head.toString)
+            assert(rows.size == 2, rows.toString)
+            assert(rows.forall(e => e.category == "tap" && e.action == "reads-narrowed" && e.outcome == "denied" && e.actor.label == rk.label), rows.toString)
             assert(!attrs.contains(AuditLog.RecordedAttr), "the request's own audit entry is kept (no AuditLog.record)")
-            val text = rows.head.toJson.toString + warns.mkString
-            assert(!text.contains("SCRIPT-LOG-MARKER-55d0") && !text.contains("weather-api"), "names only: " + text)
+            val text = rows.head.toJson.toString
+            assert(!text.contains("SCRIPT-LOG-MARKER-55d0") && !text.contains("weather-api") && !text.contains("finance"), "names only: " + text)
         }
     }
 
-    test("rule 1: no report when the script did not use the callback, or when the caller is not limited") {
-        val cases = Seq(
-            (rita, false, "rita-quiet-test"),
-            (salesKey, false, "key-quiet-test"),
-            (editor, true, "editor-reads-test"),
-            (fullKey, true, "full-reads-test"),
-            (null, true, "anon-reads-test")
-        )
-        for ((rk, used, name) <- cases) {
-            val (_, warns) = withWarns(TapAPIController.reportCallerReads(req(rk, "/api/v1/tap/run")._1, tapOwnedBy(name, null), result(used)))
-            assert(rowsFor(name).isEmpty && !warns.exists(_.contains(name)), name + ": " + warns)
-        }
+    test("rule 1: nothing is kept or recorded when the token is not held, or the answer is not a refusal") {
+        assert(refusedLines(ai.datris.auth.TapRunTokens.HeldTo(), "/api/v1/pipeline/{name}", 403, Some("pipeline" -> "read")).isEmpty, "today's bundle")
+        assert(refusedLines(ai.datris.auth.TapRunTokens.HeldTo(reads = Seq(editor, fullKey)), "/x", 403, None).isEmpty, "nobody narrows")
+        assert(refusedLines(ai.datris.auth.TapRunTokens.HeldTo(reads = Seq(salesKey)), "/x", 404, None).isEmpty, "a key-held 404 is a plain not found")
+        assert(refusedLines(ai.datris.auth.TapRunTokens.HeldTo(reads = Seq(salesKey)), "/x", 200, None).isEmpty)
+        val (_, warns) = withWarns(ai.datris.util.TapOwnerScopeReport.callbackRefused(tapOwnedBy("quiet-run", null), "run", "manual", None, Nil))
+        assert(rowsFor("quiet-run").isEmpty && !warns.exists(_.contains("quiet-run")))
     }
 
-    test("rule 1: the report never throws, whatever it is given") {
-        TapAPIController.reportCallerReads(req(rita)._1, null, result(usedCallback = true))
-        TapAPIController.reportCallerReads(req(rita)._1, tapOwnedBy("nulls", null), null)
-        TapAPIController.reportCallerReads(null, tapOwnedBy("nulls", null), result(usedCallback = true))
+    test("rule 1: the refusal record never throws, whatever it is given") {
+        ai.datris.util.TapOwnerScopeReport.callbackRefused(null, "test", "manual", Some(rita), List("x"))
+        ai.datris.util.TapOwnerScopeReport.callbackRefused(tapOwnedBy("nulls", null), null, null, None, null)
+        ai.datris.auth.TapRunTokens.noteAnswer(null, null, null, 403, None)
         AuditLog.sinkOverride = (_: AuditEntry) => throw new IllegalStateException("audit sink down")
-        TapAPIController.reportCallerReads(req(rita)._1, tapOwnedBy("sink-down", "session:rita"), result(usedCallback = true))
+        ai.datris.util.TapOwnerScopeReport.callbackRefused(tapOwnedBy("sink-down", "session:rita"), "run", "manual", Some(rita), List("x"))
     }
 
     // ================================================================ rule 6: script upload

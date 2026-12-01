@@ -102,6 +102,26 @@ object TapPrincipal {
             if (user.isEmpty && key.isEmpty) List(Unresolved) else user ++ key
         }
 
+    /** The last editor as the run is held to it in this release (lead
+      * rulings 1 and 2 on E6 b / d and E7): v1.64.0's reading of a version
+      * author. Null, blank, `system`, `agent`: Nil (no identity, no read). A
+      * `session:<user>` label, or a bare name of a stored user (VersionActor
+      * stamps the signed-in username), is that user; any other bare name is a
+      * key label ([[resolveEnforcedWith]]; a revoked or unknown key is
+      * [[Unresolved]], which the run does not narrow by in this release). A
+      * read that fails throws. */
+    def editorEnforcedWith(author: String, findUser: String => Option[User], keyByLabel: String => Option[ResolvedKey]): List[Resolution] =
+        if (blank(author) || NoIdentityAuthors.contains(author)) Nil
+        else if (author.startsWith(SessionPrefix) || PlatformLabels.contains(author)) List(resolveEnforcedWith(author, findUser, keyByLabel))
+        else
+            findUser(author) match {
+                case Some(u) => List(Resolved(APIKeyValidator.resolveFromSession(u)))
+                case None => List(resolveEnforcedWith(author, findUser, keyByLabel))
+            }
+
+    /** Live [[editorEnforcedWith]]. */
+    def editorEnforced(author: String): List[Resolution] = editorEnforcedWith(author, UserStore.find, APIKeyValidator.resolveByLabel)
+
     /** Live: users through [[UserStore.find]], keys through
       * [[APIKeyValidator.resolveByLabel]]; v1.64.0's rule
       * ([[resolveEnforcedWith]]), which the feed rule decides on. */

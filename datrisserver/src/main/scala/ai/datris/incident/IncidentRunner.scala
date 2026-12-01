@@ -1638,7 +1638,8 @@ object IncidentRunner {
     private def realScratch(tap: TapConfig, candidateScript: Option[String]): ScratchOutcome = {
         val id = scratchIncident.get()
         val started = System.currentTimeMillis()
-        val result = TapRunner.run(tap, mode = TapRunner.ScratchMode, scriptOverride = candidateScript.orNull)
+        // Unattended rehearsal: held to the tap's owner and last editor.
+        val result = TapRunner.run(tap, mode = TapRunner.ScratchMode, scriptOverride = candidateScript.orNull, actingAs = None)
         if (result.error != null) return ScratchOutcome(None, Some(result.error))
         val sha = candidateScript.map(sha256)
         if (result.dataType == "document") return ScratchOutcome(None, None, Some("document taps"))

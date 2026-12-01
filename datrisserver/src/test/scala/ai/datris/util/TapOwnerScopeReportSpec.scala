@@ -67,8 +67,6 @@ class TapOwnerScopeReportSpec extends AnyFunSuite with BeforeAndAfterEach {
     private def tap(name: String, target: String, owner: String = "sales-agent") =
         TapConfig(name = name, description = "d", targetPipeline = target, catalog = "Sales", createdByKeyLabel = owner)
 
-    private def used = TapScriptResult(null, 1, null, usedCallback = true)
-
     // ================================================================ the once-a-day map
 
     test("the de-duplication map: past MaxEntries it drops earlier days first, then everything but the new key; a dropped key reports once more") {
@@ -126,21 +124,47 @@ class TapOwnerScopeReportSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     // ================================================================ rule 1: a caller lacking a run-token read
 
-    test("rule 1: a caller that is not limited but holds no query capability is reported, in plain words") {
-        val r = ScopeDenialFixtures.request(monitorKey, "POST", "/api/v1/tap/test")._1
-        val (_, warns) = withWarns(TapOwnerScopeReport.callerReads(r, tap("monitor-test-run", "sales-orders", "monitor"), used))
-        val line = warns.filter(_.contains("monitor-test-run"))
-        assert(line.size == 1, warns.mkString("\n"))
-        assert(line.head.contains("cannot query data") && line.head.contains("next release"), line.head)
-        assert(!line.head.contains("query:*"), "no capability strings: " + line.head)
-        assert(audit.synchronized(audit.toList).count(e => e.action == "reads-narrowed" && e.resourceName.contains("monitor-test-run")) == 1)
-        // a limited caller's line says what it is limited to
-        val (_, ritaWarns) = withWarns(TapOwnerScopeReport.callerReads(
-            ScopeDenialFixtures.request(rita, "POST", "/api/v1/tap/run")._1,
-            tap("rita-test-run", "sales-orders", "session:rita"),
-            used
-        ))
-        assert(ritaWarns.exists(w => w.contains("rita-test-run") && w.contains("is limited to the catalogs it is granted")), ritaWarns.mkString("\n"))
+    test(
+        "rule 1 (enforced): a test caller that is not limited but holds no query capability gets a token without queries, and the refused read names the caller kind"
+    ) {
+        val held = ai.datris.auth.TapRunTokens.HeldTo(reads = Seq(monitorKey), kinds = Map(monitorKey.label -> "caller"))
+        val t = ai.datris.auth.TapRunTokens.issue("monitor-test-run", None, 60, held)
+        val rk = ai.datris.auth.TapRunTokens.resolve(t).get
+        assert(!ai.datris.auth.CallerVisibility.holdsAny(rk, "query", "postgres"))
+        ai.datris.auth.TapRunTokens.noteAnswer(t, "POST", "/api/v1/query/postgres", 403, Some("query" -> "postgres"))
+        val lines = ai.datris.auth.TapRunTokens.revokeWithRefusals(t)._2.map(_.line)
+        assert(lines == List("POST /api/v1/query/postgres answered 403: the tap's caller does not hold query:postgres"), lines.toString)
+        val (_, warns) =
+            withWarns(TapOwnerScopeReport.callbackRefused(tap("monitor-test-run", "sales-orders", "monitor"), "test", "manual", Some(monitorKey), lines))
+        assert(warns.count(_.contains("monitor-test-run")) == 1, warns.mkString("\n"))
+        assert(!warns.exists(_.contains("next release")), warns.mkString("\n"))
+        assert(audit.synchronized(audit.toList).count(e =>
+            e.action == "reads-narrowed" && e.outcome == "denied" && e.resourceName.contains("monitor-test-run")
+        ) == 1)
+        // a limited caller's refusal says it is limited
+        val ritaHeld = ai.datris.auth.TapRunTokens.HeldTo(reads = Seq(rita), kinds = Map(rita.label -> "caller"))
+        val rt = ai.datris.auth.TapRunTokens.issue("rita-test-run", None, 60, ritaHeld)
+        ai.datris.auth.TapRunTokens.noteAnswer(rt, "GET", "/api/v1/pipeline/{name}", 404, Some("pipeline" -> "read"))
+        val ritaLines = ai.datris.auth.TapRunTokens.revokeWithRefusals(rt)._2.map(_.line)
+        assert(ritaLines.size == 1 && ritaLines.head.contains("not found, or outside what the tap's caller may read"), ritaLines.toString)
+    }
+
+    test("scheduled runs record a refused read once per tap and read a UTC day; manual runs every time") {
+        val saved = TapOwnerScopeReport.today
+        val day = new AtomicLong(42000L)
+        TapOwnerScopeReport.today = () => day.get
+        try {
+            val t = tap("cron-refusals", "sales-orders", "monitor")
+            val lines = List("POST /api/v1/query/postgres answered 403: the tap's owner does not hold query:postgres")
+            (1 to 3).foreach(_ => TapOwnerScopeReport.callbackRefused(t, "run", "cron", None, lines))
+            def rows = audit.synchronized(audit.toList).filter(e => e.resourceName.contains("cron-refusals"))
+            assert(rows.size == 1 && rows.head.actor == ai.datris.audit.AuditActorInfo.System, rows.toString)
+            day.incrementAndGet()
+            TapOwnerScopeReport.callbackRefused(t, "run", "cron", None, lines)
+            assert(rows.size == 2)
+            (1 to 2).foreach(_ => TapOwnerScopeReport.callbackRefused(t, "run", "manual", Some(monitorKey), lines))
+            assert(rows.size == 4 && rows.takeRight(2).forall(_.actor.label == "monitor"), rows.toString)
+        } finally TapOwnerScopeReport.today = saved
     }
 
     // ================================================================ catalog placeholders
@@ -160,7 +184,7 @@ class TapOwnerScopeReportSpec extends AnyFunSuite with BeforeAndAfterEach {
         val read: String => PipelineConfig = n => { reads.incrementAndGet(); pipelines.get(n).orNull }
         val placeholder = tap(CatalogOps.Placeholder.name("Finance"), "finance-ledger")
         val (_, warns) = withWarns {
-            TapOwnerScopeReport.callerReads(ScopeDenialFixtures.request(rita, "POST", "/api/v1/tap/test")._1, placeholder, used)
+            TapOwnerScopeReport.callbackRefused(placeholder, "test", "manual", Some(rita), List("GET /x answered 403: x"))
             assert(
                 ai.datris.api.TapAPIController.scriptTargetRefusal(ScopeDenialFixtures.request(salesKey, "POST", "/api/v1/tap/script")._1, placeholder, read).isEmpty
             )

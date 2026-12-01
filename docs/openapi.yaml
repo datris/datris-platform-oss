@@ -5977,6 +5977,11 @@ paths:
         Executes the tap script without sending data to a pipeline. Returns a preview of the
         records (the first `testLimit` of a record list, up to 500, or the first 20 when
         `testLimit` is absent or 0, with `recordsTruncated: true` when there were more), logs, and an AI-generated diagnosis if errors or zero records are detected.
+        With API keys on, the script's reads through the platform callback are held to the
+        caller's own access (capabilities and catalog or ownership limits): a read the caller
+        may not make gets the caller's own answer (403, or 404 for a user limited to
+        catalogs), and the logs end with a list of refused reads (method, route pattern,
+        status, which identity refused it).
 
         For a user limited to catalogs, or an API key limited to a catalog or to what
         it created, a new or changed script reference follows the save's rule (see
@@ -6054,7 +6059,7 @@ paths:
     post:
       tags: [Taps]
       summary: Run a tap
-      description: "Executes a saved tap. Optionally sends data to the configured pipeline. For a restricted user, a tap outside its catalog grants is 404, and `mode=run` with a `targetPipeline` outside the grants answers the pipeline 404 (403 when the user can view but not run that pipeline); for an API key whose loads are checked, `mode=run` of a tap whose target pipeline does not exist is 404. A `mode=run` of a tap whose owner is limited to catalogs or to what it created and may not load into the target pipeline, or whose owner no longer exists (a revoked key or a deleted user), is refused before its script runs whoever runs it: 200 with `error` `Tap '<name>' was not run: its owner may not load into the target pipeline '<pipeline>'. ...` (or `... its owner '<label>' no longer exists ...`), nothing fed, the tap stamped `failure`."
+      description: "Executes a saved tap. Optionally sends data to the configured pipeline. For a restricted user, a tap outside its catalog grants is 404, and `mode=run` with a `targetPipeline` outside the grants answers the pipeline 404 (403 when the user can view but not run that pipeline); for an API key whose loads are checked, `mode=run` of a tap whose target pipeline does not exist is 404. A `mode=run` of a tap whose owner is limited to catalogs or to what it created and may not load into the target pipeline, or whose owner no longer exists (a revoked key or a deleted user), is refused before its script runs whoever runs it: 200 with `error` `Tap '<name>' was not run: its owner may not load into the target pipeline '<pipeline>'. ...` (or `... its owner '<label>' no longer exists ...`), nothing fed, the tap stamped `failure`. With API keys on, the script's reads through the platform callback are held to the caller's access on `mode=test`, and on `mode=run` to the access of the tap's owner and last editor plus the caller's catalog and ownership limits (not its missing capabilities); a refused read gets that identity's own answer and is listed at the end of the run's logs."
       requestBody:
         required: true
         content:

@@ -16,6 +16,26 @@ import org.springframework.web.servlet.AsyncHandlerInterceptor
 
 object TenantInterceptor {
 
+    /** A 403 (or a hidden 404) answered to a request that presented a tap
+      * run token, recorded on the token with the route pattern (no item
+      * names) and the route's capability ([[ai.datris.auth.TapRunTokens.noteAnswer]]).
+      * Never throws. */
+    private[config] def noteTapCallbackAnswer(request: HttpServletRequest, response: HttpServletResponse): Unit =
+        try {
+            val token = request.getHeader("x-api-key")
+            val status = response.getStatus
+            if (token != null && token.startsWith("trt_") && (status == 403 || status == 404)) {
+                val route = Option(request.getAttribute(org.springframework.web.servlet.HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE)).map(_.toString).orNull
+                val required =
+                    ai.datris.auth.CapabilityRoutes.lookup(ai.datris.auth.RequestPaths.method(request), ai.datris.auth.RequestPaths.path(request)) match {
+                        case ai.datris.auth.RouteCheck.Require(r, a) => Some(r -> a)
+                        case any: ai.datris.auth.RouteCheck.RequireAny => Some(any.primary)
+                        case _ => None
+                    }
+                ai.datris.auth.TapRunTokens.noteAnswer(token, request.getMethod, route, status, required)
+            }
+        } catch { case e: Throwable if scala.util.control.NonFatal(e) => () }
+
     /** Request attribute name under which the ResolvedKey is stored.
       * Controllers and the CapabilityInterceptor read it via
       * `request.getAttribute(TenantInterceptor.ResolvedKeyAttr)`. */
@@ -484,6 +504,10 @@ class TenantInterceptor extends AsyncHandlerInterceptor {
         catch { case _: Exception => false }
 
     override def afterCompletion(request: HttpServletRequest, response: HttpServletResponse, handler: Any, ex: Exception): Unit = {
+        // A tap run's held token refused this callback request: keep it for
+        // the run log (plans/stories/tap-runs-hold-owner-scope-enforced.md).
+        // Runs for every request, including those a later interceptor refused.
+        TenantInterceptor.noteTapCallbackAnswer(request, response)
         TenantContext.clear()
     }
 

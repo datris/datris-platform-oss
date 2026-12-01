@@ -307,10 +307,13 @@ class TapRunHeldToSpec extends AnyFunSuite with BeforeAndAfterEach {
         }
     }
 
-    test("a last editor that no longer exists (deleted user or revoked key) holds the run's reads to the tap's own catalog") {
+    // Lead ruling 1 (2026-12-01): E6 (d) is report-only this release. A last editor that no longer
+    // exists narrows nothing (the doctor lists the tap under its own warning group); was: reads held
+    // to the tap's own catalog.
+    test("a last editor that no longer exists (deleted user or revoked key) narrows nothing in this release (E6 d is report-only)") {
         val t = tap("deleted-editor", "session:ada", catalog = "Marketing")
         val cb = callback(t, "run", None, new Fx(editors = Map(t.name -> List(Unresolved))))
-        assert(readsPipelinesIn(cb, "Marketing") && !readsPipelinesIn(cb, "Sales"))
+        assert(cb == todays(t), cb.capabilities.map(_.raw).toString)
     }
 
     test("pin: a version author that names no identity (system, agent, none) narrows nothing") {
@@ -326,6 +329,14 @@ class TapRunHeldToSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(callback(t, "run", None, fx) == todays(t))
         assert(callback(t, "run", Some(rita), fx) == todays(t))
         assert(fx.ownerReads.get == 0 && fx.editorReads.get == 0)
+    }
+
+    test("a tap named like a catalog placeholder that has a script is no placeholder: it is held like any tap") {
+        val t = tap(CatalogOps.Placeholder.name("Sales"), "rag-builder").copy(scriptPath = "tap-scripts/x_1a2b3c4d.py")
+        val fx = new Fx()
+        val cb = callback(t, "run", None, fx)
+        assert(!queries(cb, "postgres") && !CallerVisibility.holdsAny(cb, "metadata", "read"), cb.capabilities.map(_.raw).toString)
+        assert(fx.ownerReads.get == 1)
     }
 
     // ================================================================ store failure

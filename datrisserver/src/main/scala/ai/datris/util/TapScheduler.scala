@@ -121,7 +121,8 @@ object TapScheduler {
             md.addProperty("cron", tap.cronExpression)
             if (tap.retryCount > 0) md.addProperty("retryAttempt", tap.retryCount)
             try {
-                TapRunner.run(tap, mode = "run", trigger = "cron")
+                // Unattended: held to the tap's owner and last editor.
+                TapRunner.run(tap, mode = "run", trigger = "cron", actingAs = None)
                 ai.datris.audit.AuditLog.system("tap", "run", "tap", tap.name, md)
             } catch {
                 case e: Exception =>

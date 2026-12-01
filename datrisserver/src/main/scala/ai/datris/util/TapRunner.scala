@@ -61,20 +61,32 @@ object TapRunner {
             configOverride: PipelineConfig
         ): String
 
-        /** The tap owner's identity, for the feed rule
-          * ([[feedRefusal]]): read on the run thread, once per push run of a
-          * stored tap with a target, before the script runs. A null owner is
-          * full access with no store read. May throw: the run then fails
-          * before anything is fed. */
+        /** The tap owner's identity, for the feed rule ([[feedRefusal]])
+          * and for who the run's callback reads are held to ([[heldTo]]): read
+          * on the run thread, at most once per run, before the script runs. A
+          * null owner is full access with no store read. May throw: the run
+          * then fails before anything runs or is fed. */
         def resolveOwner(label: String): ai.datris.auth.TapPrincipal.Resolution = ai.datris.auth.TapPrincipal.resolve(label)
 
-        /** The identities the tap's last editor stands for today
-          * ([[ai.datris.auth.TapPrincipal.editorWith]] over the newest
-          * version's author): Nil when the author names no identity. May
-          * throw. Not read by a run in this release (who a run's callback
-          * reads are held to is the story's second unit). */
+        /** The identities the tap's last editor stands for, as a run is held
+          * to it in this release ([[ai.datris.auth.TapPrincipal.editorEnforcedWith]]
+          * over the newest version's author: v1.64.0's reading; Nil when the
+          * author names no identity). May throw. */
         def resolveLastEditor(tapName: String): List[ai.datris.auth.TapPrincipal.Resolution] =
-            ai.datris.auth.TapPrincipal.editor(EntityVersionIO.latestAuthor(DatrisEnvironment.current.tapVersionTableName, tapName).orNull)
+            ai.datris.auth.TapPrincipal.editorEnforced(EntityVersionIO.latestAuthor(DatrisEnvironment.current.tapVersionTableName, tapName).orNull)
+    }
+
+    private def ownerUncheckable(tap: TapConfig, why: String): DatrisException =
+        new DatrisException("Tap '" + tap.name + "' was not run: its owner could not be checked (" + why + ")")
+
+    /** The owner through `fx`, or a [[DatrisException]] naming the tap: a
+      * store failure, or a lookup that answers nothing. */
+    private def ownerOf(tap: TapConfig, fx: Effects): ai.datris.auth.TapPrincipal.Resolution = {
+        val owner =
+            try fx.resolveOwner(tap.createdByKeyLabel)
+            catch { case e: Exception => throw ownerUncheckable(tap, e.getMessage) }
+        if (owner == null) throw ownerUncheckable(tap, "the lookup answered nothing")
+        owner
     }
 
     /** The feed rule for a push run of the stored `tap`, decided before its
@@ -88,16 +100,11 @@ object TapRunner {
       * ([[TapOwnerScopeScan.feedOutsideOwner]], the predicate the doctor row
       * uses). A target not stored is left to the feed. A store failure, or a
       * lookup that answers nothing, throws. */
-    private[util] def feedRefusal(tap: TapConfig, fx: Effects): Option[(String, String)] = {
+    private[util] def feedRefusal(tap: TapConfig, fx: Effects): Option[(String, String)] = feedRefusalWith(tap, () => ownerOf(tap, fx), fx)
+
+    private def feedRefusalWith(tap: TapConfig, owner: () => ai.datris.auth.TapPrincipal.Resolution, fx: Effects): Option[(String, String)] = {
         if (tap == null || tap.targetPipeline == null || tap.targetPipeline.trim.isEmpty || TapOwnerScopeScan.placeholder(tap)) return None
-        val owner =
-            try fx.resolveOwner(tap.createdByKeyLabel)
-            catch {
-                case e: Exception =>
-                    throw new DatrisException("Tap '" + tap.name + "' was not run: its owner could not be checked (" + e.getMessage + ")")
-            }
-        if (owner == null) throw new DatrisException("Tap '" + tap.name + "' was not run: its owner could not be checked (the lookup answered nothing)")
-        owner match {
+        owner() match {
             case o if TapOwnerScopeScan.ownerUnresolved(o) =>
                 Some(TapOwnerScopeReport.OwnerUnresolvedAction -> TapOwnerScopeReport.ownerUnresolvedError(tap))
             case o @ ai.datris.auth.TapPrincipal.Resolved(rk)
@@ -110,11 +117,59 @@ object TapRunner {
         }
     }
 
-    /** Who a run of `tap` in `mode` is held to on the callback; `actingAs`
-      * None = unattended. Not applied in this release: always today's bundle
-      * (the story's second unit fills it in). Reads nothing. */
+    /** Kind words the run log and the refusal record use. */
+    val OwnerKind = "owner"
+    val EditorKind = "last editor"
+    val CallerKind = "caller"
+    val GoneOwnerKind = "owner (it no longer exists, so reads stay in the tap's own catalog)"
+
+    /** Who a run of `tap` in `mode` is held to on the callback
+      * (plans/stories/tap-runs-hold-owner-scope-enforced.md, E1 a, E1b, E2-E5,
+      * E10; lead rulings 1 and 2). `actingAs` None = unattended (scheduler,
+      * retry, recovery rehearsal).
+      *  - API keys off (E3), or a genuine catalog placeholder
+      *    ([[ai.datris.api.TapReferenceRules.genuinePlaceholder]], E5): today's
+      *    bundle, nothing read.
+      *  - test: the caller only (capabilities and limits); owner and last
+      *    editor are not read.
+      *  - any other run of a stored tap: the owner and the last editor
+      *    ([[Effects.resolveLastEditor]]); an owner that no longer exists holds
+      *    reads to the tap's own catalog; a last editor that no longer exists
+      *    narrows nothing in this release; a manual run adds the caller's
+      *    catalog and ownership limits, never its missing capabilities.
+      * Capability narrowing under `CAPABILITY_ENFORCEMENT=log-only` (E2) is
+      * decided by the route gate, which lets it through as would-deny.
+      * A store failure throws. */
     def heldTo(tap: TapConfig, mode: String, actingAs: Option[ai.datris.model.ResolvedKey], fx: Effects): ai.datris.auth.TapRunTokens.HeldTo =
-        ai.datris.auth.TapRunTokens.HeldTo()
+        heldToWith(tap, mode, actingAs, () => ownerOf(tap, fx), () => fx.resolveLastEditor(tap.name))
+
+    private def heldToWith(
+        tap: TapConfig,
+        mode: String,
+        actingAs: Option[ai.datris.model.ResolvedKey],
+        owner: () => ai.datris.auth.TapPrincipal.Resolution,
+        editor: () => List[ai.datris.auth.TapPrincipal.Resolution]
+    ): ai.datris.auth.TapRunTokens.HeldTo = {
+        import ai.datris.auth.TapPrincipal.{Resolved, Unresolved}
+        import ai.datris.auth.TapRunTokens.HeldTo
+        val keysOn = Option(DatrisEnvironment.values).exists(_.useApiKeys)
+        if (!keysOn || tap == null || ai.datris.api.TapReferenceRules.genuinePlaceholder(tap)) return HeldTo()
+        val caller = actingAs.filter(_ != null)
+        if (mode == "test") return HeldTo(reads = caller.toSeq, kinds = caller.map(_.label -> CallerKind).toMap)
+        val o = owner()
+        val ownerKey = o match { case Resolved(rk) if rk != null => Seq(rk); case _ => Nil }
+        val gone = if (o == Unresolved) Seq(ai.datris.auth.TapRunTokens.ownCatalog(tap.catalog)) else Nil
+        val editors =
+            try Option(editor()).getOrElse(Nil).collect { case Resolved(rk) if rk != null => rk }
+            catch {
+                case e: Exception =>
+                    throw new DatrisException("Tap '" + tap.name + "' was not run: its last editor could not be checked (" + e.getMessage + ")")
+            }
+        // A label held in two roles keeps the first kind named.
+        val kinds = (caller.toSeq.map(_.label -> CallerKind) ++ gone.map(_.label -> GoneOwnerKind) ++ editors.map(_.label -> EditorKind) ++
+            ownerKey.map(_.label -> OwnerKind)).toMap
+        HeldTo(reads = ownerKey ++ editors, limits = gone ++ caller.toSeq, kinds = kinds)
+    }
 
     object ProductionEffects extends Effects {
         // A run writes the tap it was handed at its start; the stored owner is
@@ -173,7 +228,8 @@ object TapRunner {
         testLimit: Int = 0,
         params: Map[String, String] = Map.empty,
         trigger: String = "manual",
-        scriptOverride: String = null
+        scriptOverride: String = null,
+        actingAs: Option[ai.datris.model.ResolvedKey] = None
     ): TapScriptResult = {
         val push = mode == "run"
         // Scratch never stamps or commits (push stays false) but does feed the
@@ -206,7 +262,11 @@ object TapRunner {
             // exists, or whose limited owner may not load into the target, is
             // refused before its script runs. A store failure throws (the run
             // fails, retry-safe, nothing fed).
-            val refused = if (push) feedRefusal(tapConfig, fx) else None
+            // The owner is read at most once per run, shared by the feed rule
+            // and by who the callback reads are held to.
+            var ownerRead: Option[ai.datris.auth.TapPrincipal.Resolution] = None
+            val owner = () => { if (ownerRead.isEmpty) ownerRead = Some(ownerOf(tapConfig, fx)); ownerRead.get }
+            val refused = if (push) feedRefusalWith(tapConfig, owner, fx) else None
             if (refused.isDefined) {
                 val (action, msg) = refused.get
                 val durationMs = System.currentTimeMillis() - startMs
@@ -223,9 +283,13 @@ object TapRunner {
                     )
                 )
                 writeRunLog(tapConfig.name, now, "failure", 0, null, null, msg, mode, durationMs, scriptCommitSha = tapConfig.scriptCommitSha)
-                TapOwnerScopeReport.feedRefused(tapConfig, action, trigger, msg)
+                TapOwnerScopeReport.feedRefused(tapConfig, action, trigger, msg, actingAs)
                 return TapScriptResult(null, 0, msg)
             }
+
+            // Who the callback reads are held to (E1 a, E1b): decided before the
+            // script runs; a failed lookup fails the run here.
+            val held = heldToWith(tapConfig, mode, actingAs, owner, () => fx.resolveLastEditor(tapConfig.name))
 
             // Incremental-sync state from the last committed run (null on first run /
             // non-incremental taps). Read for test runs too — a test should exercise
@@ -240,8 +304,9 @@ object TapRunner {
 
             // `mode` (not testLimit) picks the wall-clock ceiling: a UI test with
             // the sample checkbox off has testLimit = 0, and MCP test_tap sends none.
-            val result = TapScriptRunner.run(tapConfig, testLimit, params, previousState, mode, scriptOverride)
+            val result = withRefusalNote(tapConfig, TapScriptRunner.run(tapConfig, testLimit, params, previousState, mode, scriptOverride, held))
             scriptResult = result
+            if (result.callbackRefusals.nonEmpty) TapOwnerScopeReport.callbackRefused(tapConfig, mode, trigger, actingAs, result.callbackRefusals)
             val durationMs = System.currentTimeMillis() - startMs
 
             if (result.error != null) {
@@ -456,6 +521,17 @@ object TapRunner {
             if (push || scratch) TapScriptRunner.release(scriptResult)
         }
     }
+
+    /** The script's logs with the callback reads its held token refused
+      * appended (lead ruling 5): method, route pattern, status, and which
+      * identity kind refused it; no item names. */
+    private[util] def withRefusalNote(tap: TapConfig, result: TapScriptResult): TapScriptResult =
+        if (result == null || result.callbackRefusals.isEmpty) result
+        else {
+            val note = "[datris] Platform reads refused for this run (its reads are held to the access of the tap's owner, last editor or caller):\n" +
+                result.callbackRefusals.map("  - " + _).mkString("\n")
+            result.copy(logs = Option(result.logs).filter(_.nonEmpty).map(_ + "\n" + note).getOrElse(note))
+        }
 
     /** Release the tap run's staging directory (test-mode callers, after the preview). */
     def release(result: TapScriptResult): Unit = TapScriptRunner.release(result)

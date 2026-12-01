@@ -38,11 +38,62 @@ object TapRunTokens {
     ).map(Capability.parse)
 
     /** Who a run's callback reads are held to
-      * (plans/stories/tap-runs-hold-owner-scope-enforced.md, Part A). `reads`:
-      * the identities each read must be allowed by. Empty (the default) is
-      * today's bundle. Kept on the token; [[resolve]] does not apply it yet
-      * (the narrowing is the story's second unit). */
-    final case class HeldTo(reads: Seq[ResolvedKey] = Nil)
+      * (plans/stories/tap-runs-hold-owner-scope-enforced.md, Part A; set by
+      * `TapRunner.heldTo`).
+      *  - `reads`: identities each read must be allowed by, by capability and
+      *    by catalog / ownership limits (the owner and last editor of a stored
+      *    tap; the caller of a test).
+      *  - `limits`: identities whose catalog and ownership limits apply but
+      *    not their missing capabilities (the caller of a manual run; the
+      *    tap's own catalog when its owner no longer exists).
+      *  - `kinds`: label -> the plain word the run log uses for that identity
+      *    ("owner", "last editor", "caller", ...); never shown to anyone as a
+      *    name.
+      * An identity that does not narrow (an administrator, an unrestricted
+      * editor or viewer, a full-access key: [[ai.datris.util.TapOwnerScopeScan.narrowsReads]]
+      * false; for `limits`, one that is not limited) contributes nothing, so
+      * with none left the token is today's bundle exactly (E4). */
+    final case class HeldTo(reads: Seq[ResolvedKey] = Nil, limits: Seq[ResolvedKey] = Nil, kinds: Map[String, String] = Map.empty) {
+
+        /** The identities that narrow, with their kind. */
+        private[auth] def narrowingReads: Seq[ResolvedKey] =
+            Option(reads).getOrElse(Nil).filter(rk => rk != null && ai.datris.util.TapOwnerScopeScan.narrowsReads(rk))
+
+        private[auth] def narrowingLimits: Seq[ResolvedKey] =
+            Option(limits).getOrElse(Nil).filter(rk => rk != null && CallerVisibility.limited(rk))
+
+        /** True when the token is narrower than today's bundle. */
+        def narrows: Boolean = narrowingReads.nonEmpty || narrowingLimits.nonEmpty
+
+        def kindOf(rk: ResolvedKey): String = Option(kinds).flatMap(_.get(rk.label)).getOrElse("identity behind the run")
+    }
+
+    /** An identity that stands for a tap's own catalog: pipeline and tap read
+      * there only (E10, an owner that no longer exists). Used as a `limits`
+      * identity. A tap with no catalog reads no pipeline or tap. */
+    def ownCatalog(catalog: String): ResolvedKey = {
+        val c = Option(catalog).map(_.trim).filter(_.nonEmpty)
+        val scoped = c.toSeq.flatMap(cat => Seq("pipeline:read:catalog=" + cat, "tap:read:catalog=" + cat))
+        // With no catalog, a scope no stored item carries: nothing is readable.
+        val none = if (c.isEmpty) Seq("pipeline:read:catalog=" + NoCatalog, "tap:read:catalog=" + NoCatalog) else Nil
+        ResolvedKey(None, OwnCatalogLabelPrefix + c.getOrElse(""), (scoped ++ none).map(Capability.parse), isLegacyFullAccess = false)
+    }
+
+    /** Label prefix of [[ownCatalog]] identities. */
+    val OwnCatalogLabelPrefix = "own-catalog:"
+
+    /** A catalog name no item can have (reserved names start with `__`). */
+    private val NoCatalog = "__none__"
+
+    /** One refused callback answer, kept on the live token for the run log
+      * (lead ruling 5). `route` is the route pattern (no item names), `why`
+      * names the identity kind and what it lacks. */
+    final case class Refusal(method: String, route: String, status: Int, why: String) {
+        def line: String = method + " " + route + " answered " + status + ": " + why
+    }
+
+    /** Refusals kept per token before further ones are dropped. */
+    val MaxRefusals = 20
 
     case class TapRunToken(tapName: String, tenantEnvironment: Option[String], expiresAtMs: Long, heldTo: HeldTo = HeldTo()) {
 
@@ -50,6 +101,12 @@ object TapRunTokens {
           * ([[lookup]]). Read once, by [[revoke]], when the run ends. It
           * changes nothing about the identity the token resolves to. */
         @volatile private[auth] var used: Boolean = false
+
+        /** The identity the callback gets: today's bundle, or the bundle held
+          * to [[heldTo]] ([[bundle]]). Computed once, at issue. */
+        lazy val identity: ResolvedKey = bundle(tapName, tenantEnvironment, heldTo)
+
+        private[auth] val refusals = new java.util.concurrent.ConcurrentLinkedQueue[Refusal]()
     }
 
     private val tokens = new ConcurrentHashMap[String, TapRunToken]()
@@ -57,22 +114,33 @@ object TapRunTokens {
 
     /** Mint a token for one run. `ttlSeconds` should cover the script timeout
       * plus a margin — a token that outlives its run is only a window for the
-      * (already isolated) script that received it. */
+      * (already isolated) script that received it. `heldTo` (default: nobody,
+      * today's bundle) is who the run's callback reads are held to. */
     def issue(tapName: String, tenantEnvironment: Option[String], ttlSeconds: Int, heldTo: HeldTo = HeldTo()): String = {
         sweep()
         val bytes = new Array[Byte](32)
         random.nextBytes(bytes)
         val token = "trt_" + bytes.map(b => f"${b & 0xff}%02x").mkString
-        tokens.put(token, TapRunToken(tapName, tenantEnvironment, System.currentTimeMillis() + ttlSeconds.toLong * 1000L, Option(heldTo).getOrElse(HeldTo())))
+        val t = TapRunToken(tapName, tenantEnvironment, System.currentTimeMillis() + ttlSeconds.toLong * 1000L, Option(heldTo).getOrElse(HeldTo()))
+        t.identity
+        tokens.put(token, t)
         token
     }
 
     /** Remove the token. True when a request presented it on the callback
       * while it was live (the run read platform data); false for null, an
       * unknown, expired or already revoked token. */
-    def revoke(token: String): Boolean =
-        if (token == null) false
-        else Option(tokens.remove(token)).exists(_.used)
+    def revoke(token: String): Boolean = revokeWithRefusals(token)._1
+
+    /** [[revoke]], also answering the callback answers the held token
+      * refused during the run (in order, at most [[MaxRefusals]]). */
+    def revokeWithRefusals(token: String): (Boolean, List[Refusal]) =
+        if (token == null) (false, Nil)
+        else
+            Option(tokens.remove(token)) match {
+                case Some(t) => (t.used, t.refusals.asScala.toList)
+                case None => (false, Nil)
+            }
 
     /** The run behind a token, if it is live. Every callback request reaches
       * the token here (APIKeyValidator.validate, resolveKey through
@@ -87,8 +155,118 @@ object TapRunTokens {
         }
     }
 
-    def resolve(token: String): Option[ResolvedKey] =
-        lookup(token).map(t => ResolvedKey(t.tenantEnvironment, LabelPrefix + t.tapName, Capabilities, isLegacyFullAccess = false))
+    /** The identity a live token stands for: label `tap:<name>`, the run's
+      * tenant, and today's bundle or the bundle held to its [[HeldTo]]. */
+    def resolve(token: String): Option[ResolvedKey] = lookup(token).map(_.identity)
+
+    // ------------------------------------------------------------ the held bundle
+
+    /** Every read the token may carry, one (resource, action) at a time:
+      * [[Capabilities]] with `query:*` expanded to the query vocabulary. */
+    private[auth] def reads: Seq[(String, String)] = {
+        val vocab = CapabilityScopes.Vocabulary.toMap
+        Capabilities.flatMap(c => if (c.action == "*") vocab.getOrElse(c.resource, Nil).map(c.resource -> _) else Seq(c.resource -> c.action))
+    }
+
+    /** The scopes under which `rk` grants (resource, action): Seq(empty) for
+      * full access or an unscoped grant; `owner=self` becomes the identity's
+      * own label, so a token held to an `owner=self` key reads what the KEY
+      * created. Empty when nothing grants. */
+    private def scopesOf(rk: ResolvedKey, resource: String, action: String): Seq[Map[String, String]] =
+        if (rk.isFullAccess) Seq(Map.empty)
+        else
+            rk.effectiveCapabilities
+                .filter(c => c.matchesResourceAction(resource, action) && !(resource == "protect" && c.scope.nonEmpty))
+                .map(_.scope.map { case (k, v) => if (k == "owner" && v == "self") k -> rk.label else k -> v })
+                .distinct
+
+    /** Both scopes at once, or None when they cannot both hold. */
+    private def both(a: Map[String, String], b: Map[String, String]): Option[Map[String, String]] = {
+        val keys = a.keySet ++ b.keySet
+        val merged = keys.toSeq.map { k =>
+            (a.get(k), b.get(k)) match {
+                case (Some(x), Some(y)) if x == y => Some(k -> x)
+                case (Some("*"), Some(y)) => Some(k -> y)
+                case (Some(x), Some("*")) => Some(k -> x)
+                case (Some(_), Some(_)) => None
+                case (Some(x), None) => Some(k -> x)
+                case (None, Some(y)) => Some(k -> y)
+                case (None, None) => None
+            }
+        }
+        if (merged.contains(None)) None else Some(merged.flatten.toMap)
+    }
+
+    private def intersect(alts: Seq[Map[String, String]], with_ : Seq[Map[String, String]]): Seq[Map[String, String]] =
+        (for (a <- alts; b <- with_; m <- both(a, b)) yield m).distinct
+
+    private def capability(resource: String, action: String, scope: Map[String, String]): Capability = {
+        val raw = resource + ":" + action + (if (scope.isEmpty) "" else ":" + scope.toSeq.sortBy(_._1).map { case (k, v) => k + "=" + v }.mkString(","))
+        Capability(resource, action, scope, raw)
+    }
+
+    /** The callback identity of a run held to `h`. Nobody that narrows: today's
+      * bundle, byte for byte (E4). Otherwise each read the token carries,
+      * kept where every `reads` identity grants it (by capability, scopes
+      * kept) and, for pipeline and tap read, where every limited `limits`
+      * identity reads too; never a write. The token is a restricted session
+      * when one of the identities is (so refusals answer as that user's own
+      * session does). */
+    private[auth] def bundle(tapName: String, tenant: Option[String], h: HeldTo): ResolvedKey = {
+        val label = LabelPrefix + tapName
+        if (h == null || !h.narrows) return ResolvedKey(tenant, label, Capabilities, isLegacyFullAccess = false)
+        val held = h.narrowingReads
+        val limits = h.narrowingLimits
+        val caps = reads.flatMap { case (resource, action) =>
+            val byReads = held.foldLeft(Seq(Map.empty[String, String]))((alts, rk) => intersect(alts, scopesOf(rk, resource, action)))
+            val byLimits =
+                if (resource != "pipeline" && resource != "tap") byReads
+                else
+                    limits.foldLeft(byReads) { (alts, rk) =>
+                        if (CallerVisibility.limitedFor(rk, resource)) intersect(alts, scopesOf(rk, resource, "read")) else alts
+                    }
+            byLimits.map(scope => capability(resource, action, scope))
+        }
+        ResolvedKey(tenant, label, caps, isLegacyFullAccess = false, restrictedSession = (held ++ limits).exists(_.restrictedSession))
+    }
+
+    // ------------------------------------------------------------ refused callback answers
+
+    /** A callback request that presented `token` was answered `status`. For
+      * a held token ([[HeldTo.narrows]]), a 403, or a 404 for a token that
+      * answers as a restricted session (its hidden items are 404), is kept
+      * for the run log with the identity kind that refuses it. `route` is
+      * the route pattern (no item names); `required` the route's capability.
+      * Never throws. */
+    def noteAnswer(token: String, method: String, route: String, status: Int, required: Option[(String, String)]): Unit =
+        try {
+            if (token == null || !token.startsWith("trt_")) return
+            val t = tokens.get(token)
+            if (t == null || !t.heldTo.narrows || t.refusals.size >= MaxRefusals) return
+            val hidden = status == 404 && t.identity.restrictedSession
+            if (status != 403 && !hidden) return
+            val why = refusalWhy(t.heldTo, required, hidden)
+            val r = Refusal(String.valueOf(method), Option(route).filter(_.nonEmpty).getOrElse("(route)"), status, why)
+            if (!t.refusals.contains(r)) t.refusals.add(r)
+        } catch { case e: Throwable if scala.util.control.NonFatal(e) => () }
+
+    /** Which identity kinds refuse a read: those that lack the route's
+      * capability; otherwise those limited to catalogs or to what they
+      * created. Plain words, no names. */
+    private[auth] def refusalWhy(h: HeldTo, required: Option[(String, String)], hidden: Boolean): String = {
+        val lacking = required.toSeq.flatMap { case (r, a) =>
+            h.narrowingReads.filterNot(rk => CallerVisibility.holdsAny(rk, r, a)).map(rk => (rk, r + ":" + a))
+        }
+        if (lacking.nonEmpty)
+            lacking.map { case (rk, cap) => "the tap's " + h.kindOf(rk) + " does not hold " + cap }.distinct.mkString("; ")
+        else {
+            val limited = (h.narrowingReads.filter(CallerVisibility.limited) ++ h.narrowingLimits).map(h.kindOf).distinct
+            val who =
+                if (limited.isEmpty) "the identities behind the run"
+                else limited.map("the tap's " + _).mkString(" and ")
+            (if (hidden) "not found, or outside what " else "outside what ") + who + " may read (limited to catalogs or to what it created)"
+        }
+    }
 
     def isTapLabel(label: String): Boolean = label != null && label.startsWith(LabelPrefix)
 

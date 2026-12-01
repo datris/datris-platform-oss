@@ -9,7 +9,7 @@ import com.google.common.base.Throwables
 import com.google.gson.{Gson, JsonArray, JsonObject, JsonParser}
 import ai.datris.auth.{CapabilityCheck, CapabilityDeniedException, ResolvedKeyAccess, VersionActor}
 import ai.datris.build.sbt.BuildInfo
-import ai.datris.model.{CodeGenScript, CodeRepoConfig, DatrisEnvironment, DatrisException, PipelineConfig, PipelineStatusRollup, TapConfig}
+import ai.datris.model.{CodeGenScript, CodeRepoConfig, DatrisEnvironment, DatrisException, PipelineConfig, PipelineStatusRollup, ResolvedKey, TapConfig}
 import ai.datris.util.{
     APIKeyValidator,
     CatalogArchive,
@@ -540,7 +540,7 @@ class CatalogAPIController {
                 .foreach(r => return r)
             val plan = TapDependencies.order(catalogTaps)
             val actor = VersionActor.resolve(request)
-            CatalogEnableJob.start(name, actor, plan, CatalogAPIController.EnableDeps) match {
+            CatalogEnableJob.start(name, actor, plan, new CatalogAPIController.EnableDepsFor(CapabilityCheck.resolvedKey(request))) match {
                 case Left(err) =>
                     val o = new JsonObject
                     o.addProperty("error", err)
@@ -1973,12 +1973,16 @@ object CatalogAPIController {
         o
     }
 
-    /** Production side effects of an ordered enable (see CatalogEnableJob.Deps). */
-    object EnableDeps extends CatalogEnableJob.Deps {
+    /** Production side effects of an ordered enable started by `startedBy`
+      * (the request's identity; see CatalogEnableJob.Deps): its tests are
+      * held to that caller, its runs to each tap's owner and last editor plus
+      * the caller's catalog and ownership limits
+      * (plans/stories/tap-runs-hold-owner-scope-enforced.md, E1b). */
+    class EnableDepsFor(startedBy: Option[ResolvedKey]) extends CatalogEnableJob.Deps {
         override def read(name: String): TapConfig = TapConfigIO.read(DatrisEnvironment.current.tapTableName, name)
 
         override def test(tap: TapConfig): TapScriptResult = {
-            val result = TapRunner.run(tap, mode = "test", testLimit = TapAPIController.resolveTestLimit("test", null))
+            val result = TapRunner.run(tap, mode = "test", testLimit = TapAPIController.resolveTestLimit("test", null), actingAs = startedBy)
             try {
                 // Status churn: plain write, no version minted (as POST /tap/run);
                 // the stored owner is kept (an owner changed during the test stays).
@@ -2007,7 +2011,7 @@ object CatalogAPIController {
         override def enable(tap: TapConfig, note: String, actor: String): Unit =
             CatalogOps.withCatalogLock { TapConfigIO.writeVersioned(tap, note, actor) }
 
-        override def run(tap: TapConfig): TapScriptResult = TapRunner.run(tap, mode = "run", trigger = "manual")
+        override def run(tap: TapConfig): TapScriptResult = TapRunner.run(tap, mode = "run", trigger = "manual", actingAs = startedBy)
 
         override def rollup(publisherToken: String): PipelineStatusRollup =
             PipelineStatusUtil.getPipelineStatusByPublisherWithRollup(publisherToken).rollup
@@ -2016,4 +2020,7 @@ object CatalogAPIController {
 
         override def waitTimeoutMs: Long = CatalogEnableJob.defaultWaitTimeoutMs
     }
+
+    /** [[EnableDepsFor]] with no starting identity. */
+    object EnableDeps extends EnableDepsFor(None)
 }

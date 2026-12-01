@@ -45,7 +45,11 @@ case class TapScriptResult(
     // True when the script presented its per-run platform token on the
     // callback during the run (TapRunTokens.revoke). Stamped on the tap as
     // lastRunUsedCallback by real runs; changes nothing else.
-    usedCallback: Boolean = false
+    usedCallback: Boolean = false,
+    // Callback answers the run's held token refused (TapRunTokens.Refusal
+    // lines: method, route pattern, status, the identity kind that refused;
+    // no item names). Appended to the run log by TapRunner.
+    callbackRefusals: List[String] = Nil
 )
 
 object TapScriptRunner {
@@ -938,7 +942,8 @@ object TapScriptRunner {
         params: Map[String, String] = Map.empty,
         previousState: String = null,
         mode: String = "run",
-        scriptOverride: String = null
+        scriptOverride: String = null,
+        heldTo: ai.datris.auth.TapRunTokens.HeldTo = ai.datris.auth.TapRunTokens.HeldTo()
     ): TapScriptResult = {
         // HTTP taps run zero code on the platform: the "script" is a user-hosted
         // endpoint speaking the same envelope contract, so the entire Python lane
@@ -968,7 +973,7 @@ object TapScriptRunner {
                         ". Open Edit Tap and regenerate the script, or paste a new one."
             )
         )
-        runScript(tapConfig, scriptContent, testLimit, params, previousState, mode)
+        runScript(tapConfig, scriptContent, testLimit, params, previousState, mode, heldTo)
     }
 
     /** Spec seam for the sidecar hand-off: when non-null, [[runScript]] calls
@@ -1000,18 +1005,30 @@ object TapScriptRunner {
         testLimit: Int = 0,
         params: Map[String, String] = Map.empty,
         previousState: String = null,
-        mode: String = "run"
+        mode: String = "run",
+        heldTo: ai.datris.auth.TapRunTokens.HeldTo = ai.datris.auth.TapRunTokens.HeldTo()
     ): TapScriptResult = {
         val hook = executeOverride
         if (hook != null) return hook(tapConfig, scriptContent, mode)
         val tapToken = "tap-" + java.util.UUID.randomUUID().toString
         // What revoking the run's platform token answered: whether the script
-        // presented it on the callback during the run.
+        // presented it on the callback during the run, and what it refused.
         var usedCallback = false
+        var refusals: List[String] = Nil
         val result =
-            StagingArea.withToken(tapToken)(runScriptStaged(tapConfig, scriptContent, testLimit, params, previousState, mode, used => usedCallback = used))
+            StagingArea.withToken(tapToken)(runScriptStaged(
+                tapConfig,
+                scriptContent,
+                testLimit,
+                params,
+                previousState,
+                mode,
+                (used, refused) => { usedCallback = used; refusals = refused },
+                heldTo
+            ))
         if (result.error != null) StagingArea.delete(tapToken)
-        if (usedCallback) result.copy(usedCallback = true) else result
+        val marked = if (usedCallback) result.copy(usedCallback = true) else result
+        if (refusals.nonEmpty) marked.copy(callbackRefusals = refusals) else marked
     }
 
     private def runScriptStaged(
@@ -1021,7 +1038,8 @@ object TapScriptRunner {
         params: Map[String, String],
         previousState: String,
         mode: String,
-        usedCallback: Boolean => Unit
+        usedCallback: (Boolean, List[String]) => Unit,
+        heldTo: ai.datris.auth.TapRunTokens.HeldTo
     ): TapScriptResult = {
         // Which ceiling this execution runs under, and the knob that raises it.
         val timeout = timeoutFor(mode)
@@ -1116,7 +1134,8 @@ object TapScriptRunner {
             platformToken = ai.datris.auth.TapRunTokens.issue(
                 tapConfig.name,
                 if (DatrisEnvironment.current.multiTenant) Some(DatrisEnvironment.current.environment) else None,
-                timeout.seconds + 60
+                timeout.seconds + 60,
+                heldTo
             )
             val platformEnvVars = Seq(
                 "DATRIS_POSTGRES_DATABASE" -> DatrisEnvironment.current.postgresDatabase,
@@ -1294,7 +1313,8 @@ object TapScriptRunner {
                 val masked = if (secretValuesForMasking.nonEmpty) maskSecrets(e.getMessage, secretValuesForMasking) else e.getMessage
                 TapScriptResult(null, 0, masked, queuedMs = queuedMs)
         } finally {
-            usedCallback(ai.datris.auth.TapRunTokens.revoke(platformToken))
+            val (used, refused) = ai.datris.auth.TapRunTokens.revokeWithRefusals(platformToken)
+            usedCallback(used, refused.map(_.line))
             Files.deleteIfExists(scriptFile)
             Files.deleteIfExists(wrapperFile)
             venvDir.foreach(deleteRecursively)

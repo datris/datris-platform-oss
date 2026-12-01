@@ -271,15 +271,6 @@ object TapAPIController {
                 case _ => None
             }
 
-    /** Report only (plans/stories/tap-runs-hold-owner-scope.md, rule 1):
-      * called by `POST /tap/test` and `POST /tap/run` (every mode) right after
-      * the run, before the response is built. One WARN line and one
-      * `tap/reads-narrowed` audit row when the caller is limited and the
-      * script read platform data through the callback. Reads nothing, never
-      * marks the request as audited, never throws. */
-    def reportCallerReads(request: HttpServletRequest, tap: TapConfig, result: TapScriptResult): Unit =
-        TapOwnerScopeReport.callerReads(request, tap, result)
-
     /** The 404 for a load-checked API key naming a target pipeline that does
       * not exist (rule 5 of plans/stories/tap-runs-hold-owner-scope-enforced.md). */
     private[api] def targetMissing(name: String): ResponseEntity[String] =
@@ -3224,9 +3215,9 @@ class TapAPIController {
             // never set this.
             val testLimitInt: Int = if (testLimit != null && testLimit.intValue() > 0) testLimit.intValue() else 0
             val testStartMs = System.currentTimeMillis()
-            val result = TapRunner.run(tapConfig, mode = "test", testLimit = testLimitInt)
+            // A test is held to the caller's own reads (E1b; plans/stories/tap-runs-hold-owner-scope-enforced.md).
+            val result = TapRunner.run(tapConfig, mode = "test", testLimit = testLimitInt, actingAs = CapabilityCheck.resolvedKey(request))
             val testDurationMs = System.currentTimeMillis() - testStartMs
-            TapAPIController.reportCallerReads(request, tapConfig, result)
             val gson = new Gson
             // Preview off the staged file (Phase 4): the first testPreviewSize(testLimit)
             // records plus `recordsTruncated` when there were more. The staged
@@ -3414,8 +3405,10 @@ class TapAPIController {
                 // script replaced mid-test never has the old script's rows held under it.
                 val testedScriptId: Option[String] = if (mode != "run") TapScriptIdentity.of(tapConfig) else None
 
-                val result = TapRunner.run(tapConfig, mode = mode, testLimit = effectiveTestLimit, params = params)
-                TapAPIController.reportCallerReads(request, tapConfig, result)
+                // A test is held to the caller; a run to the owner and last editor,
+                // plus the caller's catalog and ownership limits (E1b).
+                val result =
+                    TapRunner.run(tapConfig, mode = mode, testLimit = effectiveTestLimit, params = params, actingAs = CapabilityCheck.resolvedKey(request))
 
                 // Save test run status when not pushing to pipeline
                 if (mode != "run") {

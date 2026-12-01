@@ -135,6 +135,8 @@ class TapFeedOwnerReportSpec extends AnyFunSuite with BeforeAndAfterEach {
             configOverride: PipelineConfig
         ): String = synchronized { submits += ((pipeline, filename, configOverride, tapFeed, sizeHint)); "pt-" + submits.size }
         override def resolveOwner(label: String): TapPrincipal.Resolution = { ownerReads.incrementAndGet(); owner(label) }
+        // No last editor here: only the owner decides (the expected edit for unit 2's read of it).
+        override def resolveLastEditor(tapName: String): List[TapPrincipal.Resolution] = Nil
     }
 
     private def stagedResult(records: Int = 3, usedCallback: Boolean = false): TapScriptResult = {
@@ -259,6 +261,8 @@ class TapFeedOwnerReportSpec extends AnyFunSuite with BeforeAndAfterEach {
             override def submit(s: StagedPayload, h: Long, f: String, p: String, pt: String, feed: TapFeedInfo, o: PipelineConfig): String = {
                 submits.incrementAndGet(); "pt"
             }
+            // No last editor in this spec (the live default reads the version store).
+            override def resolveLastEditor(tapName: String): List[TapPrincipal.Resolution] = Nil
         }
         assert(fx.resolveOwner(null) == Full)
         val savedEffects = TapRunner.effects
@@ -345,7 +349,9 @@ class TapFeedOwnerReportSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(r0.error == null && fx0.submits.isEmpty && fx0.ownerReads.get == 1)
         val noTarget = tapNamed("no-target-feed", "session:rita", target = null)
         val (fx1, r1, _) = runWith(noTarget, ritaOwns)
-        assert(r1.error == null && fx1.ownerReads.get == 0, "a tap with no target is not checked")
+        // A tap with no target is not refused by the feed rule; its owner is still read once,
+        // for who its callback reads are held to (unit 2; was: no owner read).
+        assert(r1.error == null && fx1.ownerReads.get == 1, "a tap with no target is not refused, and its owner is read once")
     }
 
     test("repeated scheduled refusals of the same tap: every run is refused, with one audit row and one WARN line a UTC day") {
@@ -428,11 +434,13 @@ class TapFeedOwnerReportSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(r3.error == null && fx3.submits.size == 1, "once the store answers, a tap in scope feeds")
     }
 
-    test("a catalog placeholder tap is never refused or recorded at the feed") {
+    test("a tap named like a catalog placeholder is never refused or recorded at the feed; its callback reads are held like any tap's") {
         val t = tapNamed(CatalogOps.Placeholder.name("Sales"), "gone-agent")
         val (fx, r, warns) = runWith(t, _ => Unresolved)
         assert(r.error == null && fx.submits.size == 1)
-        assert(fx.ownerReads.get == 0, "no owner lookup for a placeholder")
+        // Named like a placeholder but carrying a script, so its callback reads are held like any
+        // tap's (TapReferenceRules.genuinePlaceholder): the owner is read once (was: never read).
+        assert(fx.ownerReads.get == 1, "one owner lookup, for the callback reads")
         assert(ownerRows(t.name).isEmpty && !warns.exists(_.contains(t.name)))
     }
 }

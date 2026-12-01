@@ -5,9 +5,9 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
-import ai.datris.audit.{AuditActor, AuditEntry, AuditLog}
+import ai.datris.audit.{AuditActor, AuditActorInfo, AuditEntry, AuditLog}
 import ai.datris.auth.CapabilityCheck
-import ai.datris.model.TapConfig
+import ai.datris.model.{ResolvedKey, TapConfig}
 import com.google.gson.JsonObject
 import jakarta.servlet.http.HttpServletRequest
 import org.slf4j.{Logger, LoggerFactory}
@@ -24,9 +24,10 @@ import java.util.concurrent.ConcurrentHashMap
   * caller may not load into): one WARN line and one audit row with outcome
   * `denied` (metadata `enforced: true`) for every refusal made on a
   * request; a scheduled run or retry (`trigger` "cron") refused on every
-  * tick is recorded at most once per tap, rule and owner a UTC day. Rule 1
-  * (a test or manual run's callback reads) is still a report: one WARN line
-  * and one audit row a tap a day, outcome `warning`. Nothing here changes an
+  * tick is recorded at most once per tap, rule and owner a UTC day. Callback
+  * reads a run's held token refused (rules 1 and 2): one WARN line and one
+  * `tap/reads-narrowed` row (outcome `denied`), once per tap and refused read
+  * a UTC day for scheduled runs, every time otherwise. Nothing here changes an
   * outcome: every entry point catches everything, never throws, never marks
   * a request as audited and adds no store read. Catalog placeholder taps are
   * never reported.
@@ -93,8 +94,6 @@ object TapOwnerScopeReport {
 
     private def q(s: String): String = "'" + s + "'"
 
-    private val Doctor = " Nothing is refused in this release; `datris doctor` lists every such tap under tap.owner_scope (reported once a day)."
-
     private val OwnerChange = "(Catalog, the tap's Change owner action, or POST /api/v1/tap/owner)"
 
     // ------------------------------------------------------------ rules 3 and 4: the feed rule
@@ -124,14 +123,23 @@ object TapOwnerScopeReport {
             " no longer exists (a revoked key or a deleted user), so it may not feed the target pipeline " + q(tap.targetPipeline) +
             ". Have an administrator change the tap's owner " + OwnerChange + " to a current user or key."
 
+    /** The audit actor of a refusal on a run: the caller of a manual run or
+      * test (lead ruling 4), the system for an unattended run. */
+    private[util] def actorOf(trigger: String, actingAs: Option[ResolvedKey]): AuditActorInfo =
+        actingAs.filter(rk => rk != null && trigger != "cron") match {
+            case Some(rk) => AuditActor.from(Some(rk), None, None, None)
+            case None => AuditActorInfo.System
+        }
+
     /** The feed rule refused a push run of `tap` before its script ran
       * (`action` [[FeedOutsideOwnerAction]] or [[OwnerUnresolvedAction]];
       * `message` the run's error). One WARN line and one `tap/<action>`
-      * audit row (system actor, outcome `denied`, metadata `rule`,
-      * `pipeline`, `owner`, `trigger`, `enforced: true`): for a scheduled
-      * run or retry (`trigger` "cron") at most once per tap, rule and owner
-      * a UTC day; for any other run every time. Never throws. */
-    def feedRefused(tap: TapConfig, action: String, trigger: String, message: String): Unit =
+      * audit row (outcome `denied`, metadata `rule`, `pipeline`, `owner`,
+      * `trigger`, `enforced: true`; actor: the caller of a manual run, the
+      * system otherwise): for a scheduled run or retry (`trigger` "cron") at
+      * most once per tap, rule and owner a UTC day; for any other run every
+      * time. Never throws. */
+    def feedRefused(tap: TapConfig, action: String, trigger: String, message: String, actingAs: Option[ResolvedKey] = None): Unit =
         safe("feed refused") {
             if (tap == null) return
             val scheduled = trigger == "cron"
@@ -142,43 +150,54 @@ object TapOwnerScopeReport {
             )
             val md = metadata(action, tap.targetPipeline, "owner" -> tap.createdByKeyLabel, enforced = true)
             md.addProperty("trigger", trigger)
-            AuditLog.system("tap", action, "tap", tap.name, md, outcome = "denied")
+            submitDenied(tap, action, actorOf(trigger, actingAs), md)
         }
 
-    // ------------------------------------------------------------ rule 1: test and manual run
-
-    /** After `POST /tap/test` or `POST /tap/run` ran `tap`: when the caller
-      * narrows reads ([[TapOwnerScopeScan.narrowsReads]]: limited, or lacking
-      * some read the run token carries) and the script read platform data
-      * through the callback, one WARN line and one `tap/reads-narrowed` audit
-      * row. Reads nothing; never marks the request as audited. Never throws. */
-    def callerReads(request: HttpServletRequest, tap: TapConfig, result: TapScriptResult): Unit =
-        safe("caller reads") {
-            if (tap == null || result == null || request == null || TapOwnerScopeScan.placeholder(tap)) return
-            val caller = CapabilityCheck.resolvedKey(request)
-            if (!TapOwnerScopeScan.callerReadsNarrowed(caller, result.usedCallback)) return
-            if (!firstToday(ReadsNarrowedAction + "|" + tap.name)) return
-            val label = caller.map(_.label).orNull
-            val why = caller.flatMap(TapOwnerScopeScan.narrowingWords).getOrElse("has limited access")
-            logger.warn(
-                "Tap " + q(tap.name) + " read platform data through the callback on a run by " + q(label) + ", which " + why +
-                    ". In the next release a test or manual run's callback reads are held to the access of whoever runs it, " +
-                    "so reads outside it are refused; run the tap as a user or key that holds the reads its script makes." + Doctor
-            )
-            if (AuditLog.enabled)
-                AuditLog.submit(
-                    AuditEntry(
-                        ts = Instant.now(),
-                        actor = AuditActor.resolve(request),
-                        category = "tap",
-                        action = ReadsNarrowedAction,
-                        resourceType = Some("tap"),
-                        resourceName = Option(tap.name),
-                        outcome = "warning",
-                        request = Some(AuditLog.requestInfo(request)),
-                        metadata = Some(metadata("reads-narrowed", tap.targetPipeline, "caller" -> label))
-                    )
+    private def submitDenied(tap: TapConfig, action: String, actor: AuditActorInfo, md: JsonObject): Unit =
+        if (AuditLog.enabled)
+            AuditLog.submit(
+                AuditEntry(
+                    ts = Instant.now(),
+                    actor = actor,
+                    category = "tap",
+                    action = action,
+                    resourceType = Some("tap"),
+                    resourceName = Option(tap.name),
+                    outcome = "denied",
+                    metadata = Some(md)
                 )
+            )
+
+    // ------------------------------------------------------------ rules 1 and 2: callback reads
+
+    /** The run's held token refused the callback reads `refusals`
+      * (TapRunTokens.Refusal lines: method, route pattern, status, the
+      * identity kind; no item names). One WARN line and one
+      * `tap/reads-narrowed` audit row (outcome `denied`, metadata `mode`,
+      * `trigger`, `refused`, `enforced: true`; actor the caller of a test or
+      * manual run, the system otherwise): for a scheduled run or retry at
+      * most once per tap and refused read a UTC day; for any other run every
+      * time. Catalog placeholders are never recorded. Never throws. */
+    def callbackRefused(tap: TapConfig, mode: String, trigger: String, actingAs: Option[ResolvedKey], refusals: List[String]): Unit =
+        safe("callback refused") {
+            if (tap == null || refusals == null || refusals.isEmpty || TapOwnerScopeScan.placeholder(tap)) return
+            val scheduled = trigger == "cron" && mode != "test"
+            val lines = if (scheduled) refusals.filter(r => firstToday(ReadsNarrowedAction + "|" + tap.name + "|" + r)) else refusals
+            if (lines.isEmpty) return
+            logger.warn(
+                "Tap " + q(LogSafe.text(tap.name)) + ": platform reads refused on a " + (if (mode == "test") "test" else String.valueOf(trigger) + " run") +
+                    " (its reads are held to the access of its owner, last editor or caller): " + lines.map(LogSafe.text).mkString("; ") +
+                    (if (scheduled) " (recorded once a day per refused read)" else "")
+            )
+            val md = new JsonObject()
+            md.addProperty("rule", "reads-narrowed")
+            md.addProperty("mode", mode)
+            md.addProperty("trigger", trigger)
+            val arr = new com.google.gson.JsonArray()
+            lines.foreach(arr.add)
+            md.add("refused", arr)
+            md.addProperty("enforced", true)
+            submitDenied(tap, ReadsNarrowedAction, actorOf(if (mode == "test") "manual" else trigger, actingAs), md)
         }
 
     // ------------------------------------------------------------ rules 5 and 6: save and script upload
