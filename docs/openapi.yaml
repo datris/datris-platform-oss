@@ -5141,6 +5141,14 @@ paths:
         pipeline '<name>' does not exist. ..."}`, recorded in the audit log
         (`tap/target-missing`); create the pipeline first.
 
+        Server-owned fields: the run and test status fields (`lastRun*`,
+        `lastTestRun*`, `retryCount`), `createdByKeyLabel` and `createdAt` of an
+        existing tap are never taken from the body; they keep the values stored
+        when the save is written (a save of a running tap leaves it running; a
+        body that omits them clears nothing). An update whose tap is deleted, or
+        deleted and created again under the same name, while the save is in
+        progress writes nothing and answers 409.
+
         Script references: for a user limited to catalogs, or an API key limited
         to a catalog or to what it created, a new or changed `scriptPath` or
         `scriptRepoPath` must be a tap script (an object under `tap-scripts/`, or
@@ -5209,7 +5217,14 @@ paths:
         '409':
           description: >-
             Cron set on an untested script (test-before-cron). Body is
-            `{"error": "<tap name + remedy>"}`.
+            `{"error": "<tap name + remedy>"}`. Also an update whose tap was
+            deleted, or deleted and created again under the same name, while
+            the save was in progress: `{"error": "Tap '<name>' was deleted or
+            replaced while the save was in progress; nothing was saved. Reload
+            the tap and save again."}`; or, rarely, a tap whose script kept
+            changing while the save was written: `{"error": "Tap '<name>' kept
+            changing while it was being saved; nothing was saved. Try again."}`.
+            Nothing is written.
     delete:
       tags: [Taps]
       summary: Delete a tap

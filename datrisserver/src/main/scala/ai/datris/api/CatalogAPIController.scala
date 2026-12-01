@@ -820,9 +820,9 @@ class CatalogAPIController {
                 //     every restored tap is in (no new version, like status
                 //     writes), then count the taps that read another
                 //     restored tap's tables.
-                //     Read-modify-write without a version compare: an edit made
-                //     between loadAll() and the write is overwritten (small window,
-                //     same convention as run-status writes).
+                //     Only the stamp is applied, to the tap read under its lock,
+                //     and only while it is the same tap with the script that was
+                //     analysed: an edit made since loadAll() is kept.
                 val dependentTaps =
                     try {
                         val (tapsNow, pipelinesNow) = loadAll()
@@ -831,7 +831,14 @@ class CatalogAPIController {
                             val restamped = scripts.get(t.name) match {
                                 case Some(script) if !t.isHttp =>
                                     val s = TapAPIController.stampInferredDependsOn(t, Some(script), pipelinesNow, tapsNow)
-                                    if (s.inferredDependsOn != t.inferredDependsOn) TapConfigIO.write(s)
+                                    if (s.inferredDependsOn != t.inferredDependsOn)
+                                        TapConfigIO.updateStored(t.name) { fresh =>
+                                            if (
+                                                TapConfigIO.sameTap(t, fresh) && fresh.scriptPath == t.scriptPath && fresh.scriptRepoPath == t.scriptRepoPath &&
+                                                fresh.scriptCommitSha == t.scriptCommitSha
+                                            ) fresh.copy(inferredDependsOn = s.inferredDependsOn)
+                                            else fresh
+                                        }
                                     s
                                 case _ => t
                             }
@@ -2010,8 +2017,40 @@ object CatalogAPIController {
             result
         }
 
+        /** The enable, under the catalog lock and then the tap's lock: the
+          * tap is read again there and only `enabled` (and the blank-cron
+          * normalisation) is applied to it, after the cron and the
+          * test-before-cron gate are checked again on it (script identities
+          * are computed outside the tap's lock). A tap deleted, replaced or
+          * moved out of the catalog meanwhile, or now refused by the gate, is
+          * not written: the tap fails with the reason. */
         override def enable(tap: TapConfig, note: String, actor: String): Unit =
-            CatalogOps.withCatalogLock { TapConfigIO.writeVersioned(tap, note, actor) }
+            CatalogOps.withCatalogLock {
+                val ids = new ai.datris.util.TapScriptIdentities(t => ai.datris.util.TapScriptIdentity.of(t))
+                ai.datris.util.TapScriptIdentities.underTapLock[Option[String]](tap.name) {
+                    val fresh = read(tap.name)
+                    if (fresh == null || !TapConfigIO.sameTap(tap, fresh)) Some("tap no longer exists")
+                    else if (fresh.catalog != tap.catalog) Some("tap moved out of catalog '" + tap.catalog + "'")
+                    else {
+                        val normalized = ai.datris.util.TapCronGate.normalizeCron(fresh)
+                        val toEnable = normalized.copy(enabled = true)
+                        ai.datris.util.TapCronValidation.check(fresh.name, normalized.cronExpression).orElse(ai.datris.util.TapCronGate.checkWith(
+                            fresh,
+                            toEnable,
+                            ids.known
+                        )) match {
+                            case Some(refused) => Some(refused)
+                            case None =>
+                                if (!fresh.enabled || (normalized ne fresh)) TapConfigIO.writeVersioned(toEnable, note, actor)
+                                None
+                        }
+                    }
+                } match {
+                    case Some(None) =>
+                    case Some(Some(reason)) => throw new DatrisException(reason)
+                    case None => throw new DatrisException("tap kept changing while it was enabled")
+                }
+            }
 
         override def run(tap: TapConfig): TapScriptResult = TapRunner.run(tap, mode = "run", trigger = "manual", actingAs = startedBy)
 

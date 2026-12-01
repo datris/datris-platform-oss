@@ -1143,6 +1143,28 @@ object TapAPIController {
             .contentType(MediaType.APPLICATION_JSON)
             .body[String](ApiErrors.errorBody("Tap '" + name + "' changed while its owner was being changed; nothing was changed. Try again."))
 
+    /** The 409 of a save of an existing tap that finds, under the tap's lock
+      * just before it writes, that the tap it read was deleted (or deleted and
+      * created again) meanwhile: nothing is written
+      * (plans/stories/tap-writes-serialised.md, lead ruling 4). */
+    def tapReplacedDuringSave(name: String): ResponseEntity[String] =
+        ResponseEntity
+            .status(HttpStatus.CONFLICT)
+            .contentType(MediaType.APPLICATION_JSON)
+            .body[String](
+                ApiErrors.errorBody(
+                    "Tap '" + name + "' was deleted or replaced while the save was in progress; nothing was saved. Reload the tap and save again."
+                )
+            )
+
+    /** The 409 of a write that, under the tap's lock, kept finding the tap's
+      * script changed by another writer and gave up: nothing is written. */
+    def tapChangedDuringWrite(name: String): ResponseEntity[String] =
+        ResponseEntity
+            .status(HttpStatus.CONFLICT)
+            .contentType(MediaType.APPLICATION_JSON)
+            .body[String](ApiErrors.errorBody("Tap '" + name + "' kept changing while it was being saved; nothing was saved. Try again."))
+
     /** POST /tap catalog rules for a restricted user's session (no-op for
       * everyone else); see [[RestrictedCatalogRules.catalogForSave]]. */
     def catalogForSave(request: HttpServletRequest, config: TapConfig, existing: TapConfig): Either[ResponseEntity[String], TapConfig] =
@@ -1274,14 +1296,16 @@ object TapAPIController {
         if (!TapDependencies.needsBackfill(t) || script.isEmpty) return t
         try {
             val stamped = stampInferredDependsOn(t, script, pipelines, taps)
-            // Read-modify-write without a version bump (like run-status
-            // writes): only the stamp is copied onto a fresh read, and only
-            // while the script reference is the one that was analysed.
-            val fresh = TapConfigIO.read(DatrisEnvironment.current.tapTableName, t.name)
-            if (
-                fresh != null && fresh.inferredDependsOn == null && fresh.scriptPath == t.scriptPath &&
-                fresh.scriptRepoPath == t.scriptRepoPath && fresh.scriptCommitSha == t.scriptCommitSha
-            ) TapConfigIO.write(fresh.copy(inferredDependsOn = stamped.inferredDependsOn))
+            // No version bump (like run-status writes): only the stamp is
+            // copied onto the tap read under its lock, and only while the
+            // script reference is the one that was analysed.
+            TapConfigIO.updateStored(t.name) { fresh =>
+                if (
+                    fresh.inferredDependsOn == null && fresh.scriptPath == t.scriptPath &&
+                    fresh.scriptRepoPath == t.scriptRepoPath && fresh.scriptCommitSha == t.scriptCommitSha
+                ) fresh.copy(inferredDependsOn = stamped.inferredDependsOn)
+                else fresh
+            }
             stamped
         } catch {
             case e: Exception =>
@@ -2197,7 +2221,11 @@ class TapAPIController {
         // gate applies on the save that enables it.
         // The recovery agent's revert puts back the script that was
         // scheduled before the agent acted: never refused by the gate.
-        val gate = if (revertCheck || (restored && !configToSave.enabled)) None else TapCronGate.check(existing, configToSave)
+        // Identities are remembered by script reference, so the re-check
+        // under the tap's lock below reads no script.
+        val gateIds = new TapScriptIdentities(t => TapScriptIdentity.of(t))
+        val gated = !(revertCheck || (restored && !configToSave.enabled))
+        val gate = if (!gated) None else TapCronGate.checkWith(existing, configToSave, gateIds(_))
         gate match {
             case Some(msg) =>
                 return Left(ResponseEntity.status(HttpStatus.CONFLICT).body[String]("{\"error\": \"" + msg.replace("\"", "'") + "\"}"))
@@ -2222,8 +2250,38 @@ class TapAPIController {
         // live run, retry and test state written are the tap's under the
         // lock. Only the re-read, re-check and write are held.
         val saved =
-            if (versionRestore.isEmpty) io.writeVersioned(stamped, note, VersionActor.resolve(request))
-            else
+            if (versionRestore.isEmpty && existing == null) io.writeVersioned(stamped, note, VersionActor.resolve(request))
+            else if (versionRestore.isEmpty) {
+                // An update (plans/stories/tap-writes-serialised.md, Decision 3):
+                // under the tap's lock, just before the write, the tap is read
+                // again and every server-owned field (run and test status, the
+                // retry count, owner, creation time) is taken from it, whatever
+                // the body said; the body's definition is written. A tap
+                // deleted or replaced since it was read is not written (409).
+                // The test-before-cron gate is decided again on that tap.
+                val actor = VersionActor.resolve(request)
+                TapScriptIdentities.underTapLock(tapConfig.name) {
+                    val fresh = io.readTap(tapConfig.name)
+                    if (fresh == null || !TapConfigIO.sameTap(existing, fresh)) Left(TapAPIController.tapReplacedDuringSave(tapConfig.name))
+                    else {
+                        val toWrite = TapConfigIO.serverOwnedOf(fresh)(stamped)
+                        val freshGate = if (gated) TapCronGate.checkWith(fresh, configToSave, gateIds.known) else None
+                        freshGate match {
+                            case Some(msg) =>
+                                Left(ResponseEntity.status(HttpStatus.CONFLICT).body[String]("{\"error\": \"" + msg.replace("\"", "'") + "\"}"))
+                            case None =>
+                                if (TapScriptStoreVersioning.sameDefinition(fresh, toWrite)) Right(fresh)
+                                else Right(io.writeVersioned(toWrite, note, actor))
+                        }
+                    }
+                } match {
+                    case None => return Left(TapAPIController.tapChangedDuringWrite(tapConfig.name))
+                    case Some(Left(refused)) =>
+                        logger.info("Save of tap " + LogSafe.text(tapConfig.name) + " not written: HTTP " + refused.getStatusCode.value)
+                        return Left(refused)
+                    case Some(Right(t)) => t
+                }
+            } else
                 CatalogOps.withCatalogLock {
                     val fresh = io.readTap(tapConfig.name)
                     EntityVersionAPIController
@@ -2405,12 +2463,38 @@ class TapAPIController {
             case None =>
                 // Same rule as the store lane: new bytes on an existing tap are a
                 // definition edit and land as a new version.
-                val repointed = existing.copy(scriptPath = newScriptPath)
-                TapScriptStoreVersioning.decide(existing, repointed, incidentHeader(request), t => TapScriptIdentity.of(t, io.readScript), note) match {
-                    case Some(n) => io.writeVersioned(repointed, n, VersionActor.resolve(request))
-                    case None => io.write(repointed)
+                val identities = new TapScriptIdentities(t => TapScriptIdentity.of(t, io.readScript))
+                def plan(base: TapConfig, idOf: TapConfig => Option[String]): (TapConfig, Option[String]) = {
+                    val repointed = base.copy(scriptPath = newScriptPath)
+                    (repointed, TapScriptStoreVersioning.decide(base, repointed, incidentHeader(request), idOf, note))
                 }
-                None
+                // Decided on the tap as read (its script read here, outside the
+                // tap's lock), then applied to the tap read again under its lock:
+                // only the script reference changes, an edit made meanwhile is
+                // kept, and the gate is asked again of that tap.
+                plan(existing, identities(_))
+                val actor = VersionActor.resolve(request)
+                TapScriptIdentities.underTapLock(existing.name) {
+                    val fresh = io.readTap(existing.name)
+                    if (fresh == null || !TapConfigIO.sameTap(existing, fresh))
+                        Some("Tap '" + existing.name + "' was deleted or replaced meanwhile; it was not repointed at the new script.")
+                    else
+                        TapCronGate.checkAiRepoint(fresh, newScriptPath) match {
+                            case Some(msg) => Some(msg)
+                            case None =>
+                                plan(fresh, identities.known) match {
+                                    case (repointed, Some(n)) => io.writeVersioned(repointed, n, actor)
+                                    case (repointed, None) => io.write(repointed)
+                                }
+                                None
+                        }
+                } match {
+                    case Some(None) => None
+                    case Some(Some(msg)) =>
+                        logger.info("Not repointing tap '" + existing.name + "': " + msg)
+                        Some(msg)
+                    case None => Some("Tap '" + existing.name + "' kept changing; it was not repointed at the new script. Try again.")
+                }
             case Some(msg) =>
                 logger.info("Not repointing scheduled tap '" + existing.name + "' at untested script: " + msg)
                 Some(msg)
@@ -2499,48 +2583,81 @@ class TapAPIController {
             TapAPIController.reportScriptStore(request, tapName, existing, stored, io)
 
             if (existing != null) {
-                val repointed = existing.copy(
-                    scriptStorage = stored.storage,
-                    scriptPath = stored.scriptPath,
-                    scriptRepoPath = stored.scriptRepoPath,
-                    scriptCommitSha = stored.scriptCommitSha
-                )
-                val identity: TapConfig => Option[String] = t => TapScriptIdentity.of(t, x => io.readScript(x))
-                // Belt and braces behind checkScriptStore above: never repoint a
-                // SCHEDULED tap at untested bytes (the scheduler would fire them
-                // before the gated save ever runs). The new reference is still
-                // returned so the caller can test against it.
-                // A passing scratch rehearsal of exactly these bytes stamped the
-                // tap; the stamp moves onto the new reference so the scheduled
-                // tap is repointed and stays green.
-                val (gateBase, toStore) =
-                    TapCronGate.carryRehearsedStamp(existing, script, repointed, identity) match {
-                        case Some(carried) => (existing.copy(lastTestRunScriptId = carried.lastTestRunScriptId), carried)
-                        case None => (existing, repointed)
+                val identities = new TapScriptIdentities(t => TapScriptIdentity.of(t, x => io.readScript(x)))
+                val gateIds = new TapScriptIdentities(t => TapScriptIdentity.of(t))
+                // The repoint of `base` (the stored tap) at the stored script:
+                // Left(gate message) when a scheduled tap would be repointed at
+                // untested bytes, else the tap to write and its version note.
+                def repoint(
+                    base: TapConfig,
+                    idOf: TapConfig => Option[String],
+                    gateIdOf: TapConfig => Option[String],
+                    inferred: TapConfig => TapConfig
+                ): Either[String, (TapConfig, Option[String])] = {
+                    val repointed = base.copy(
+                        scriptStorage = stored.storage,
+                        scriptPath = stored.scriptPath,
+                        scriptRepoPath = stored.scriptRepoPath,
+                        scriptCommitSha = stored.scriptCommitSha
+                    )
+                    // Belt and braces behind checkScriptStore above: never repoint a
+                    // SCHEDULED tap at untested bytes (the scheduler would fire them
+                    // before the gated save ever runs). The new reference is still
+                    // returned so the caller can test against it.
+                    // A passing scratch rehearsal of exactly these bytes stamped the
+                    // tap; the stamp moves onto the new reference so the scheduled
+                    // tap is repointed and stays green.
+                    val (gateBase, toStore) =
+                        TapCronGate.carryRehearsedStamp(base, script, repointed, idOf) match {
+                            case Some(carried) => (base.copy(lastTestRunScriptId = carried.lastTestRunScriptId), carried)
+                            case None => (base, repointed)
+                        }
+                    TapCronGate.checkWith(gateBase, toStore, gateIdOf) match {
+                        case Some(msg) => Left(msg)
+                        case None =>
+                            val stamped = inferred(toStore)
+                            // Replacing an existing tap's script is a definition
+                            // edit: it lands as a new version naming who made it
+                            // (and the incident, when the recovery agent did).
+                            // An identical re-store or a stamp-only move stays a
+                            // plain write.
+                            Right((stamped, TapScriptStoreVersioning.decide(base, stamped, incidentHeader(request), idOf)))
                     }
-                TapCronGate.check(gateBase, toStore) match {
-                    case None =>
+                }
+                // Decided first on the tap as read (the identities and the
+                // dependency stamp are read here, outside the tap's lock) ...
+                repoint(existing, identities(_), gateIds(_), identity) match {
+                    case Left(msg) =>
+                        logger.info("POST /tap/script: not repointing scheduled tap '" + tapName + "' at untested script: " + msg)
+                    case Right((planned, _)) =>
                         // Re-derive the dependency stamp from the new bytes.
-                        val stamped =
+                        val inferredDependsOn =
                             try {
                                 val (taps, pipelines) = io.loadAll()
-                                TapAPIController.stampInferredDependsOn(toStore, Some(script), pipelines, taps)
+                                TapAPIController.stampInferredDependsOn(planned, Some(script), pipelines, taps).inferredDependsOn
                             } catch {
                                 case e: Exception =>
                                     logger.warn("POST /tap/script: dependency inference failed for '" + tapName + "': " + e.getMessage)
-                                    toStore
+                                    planned.inferredDependsOn
                             }
-                        // Replacing an existing tap's script is a definition
-                        // edit: it lands as a new version naming who made it
-                        // (and the incident, when the recovery agent did).
-                        // An identical re-store or a stamp-only move stays a
-                        // plain write.
-                        TapScriptStoreVersioning.decide(existing, stamped, incidentHeader(request), identity) match {
-                            case Some(note) => io.writeVersioned(stamped, note, VersionActor.resolve(request))
-                            case None => io.write(stamped)
+                        // ... then again on the tap read under its lock, so an edit
+                        // made while the script was stored is kept: only the script
+                        // reference, its test stamp and the dependency stamp change.
+                        val actor = VersionActor.resolve(request)
+                        TapScriptIdentities.underTapLock(tapName) {
+                            val fresh = io.readTap(tapName)
+                            if (fresh == null || !TapConfigIO.sameTap(existing, fresh)) Some("the tap was deleted or replaced while its script was stored")
+                            else
+                                repoint(fresh, identities.known, gateIds.known, _.copy(inferredDependsOn = inferredDependsOn)) match {
+                                    case Left(msg) => Some(msg)
+                                    case Right((toWrite, Some(note))) => io.writeVersioned(toWrite, note, actor); None
+                                    case Right((toWrite, None)) => io.write(toWrite); None
+                                }
+                        } match {
+                            case None => logger.info("POST /tap/script: tap '" + tapName + "' kept changing; it was not repointed")
+                            case Some(Some(why)) => logger.info("POST /tap/script: not repointing tap '" + tapName + "': " + why)
+                            case Some(None) =>
                         }
-                    case Some(msg) =>
-                        logger.info("POST /tap/script: not repointing scheduled tap '" + tapName + "' at untested script: " + msg)
                 }
             }
 

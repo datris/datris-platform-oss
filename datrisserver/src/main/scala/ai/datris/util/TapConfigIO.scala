@@ -129,6 +129,23 @@ object TapConfigIO {
             }
         }
 
+    /** [[updateStored]] for a definition edit: under [[withTapLock]] the
+      * stored tap is read fresh, `f` applied, and the result written with
+      * [[writeVersioned]] when it differs (a new version; prune and script
+      * cleanup run after the lock is released). A missing tap is left missing
+      * and `f` is not called; a null or unchanged result writes nothing.
+      * Some(the written tap) when written. */
+    def updateVersioned(tapName: String, changeNote: String, actor: String)(f: TapConfig => TapConfig): Option[TapConfig] =
+        withTapLock(tapName) {
+            val stored = read(DatrisEnvironment.current.tapTableName, tapName)
+            if (stored == null) None
+            else {
+                val updated = f(stored)
+                if (updated != null && (updated ne stored) && differs(updated, stored)) Some(writeVersioned(updated, changeNote, actor))
+                else None
+            }
+        }
+
     /** A run, test or rehearsal status write (Decision 2 of
       * plans/stories/tap-writes-serialised.md). Under [[withTapLock]] the tap
       * is re-read by name: when the stored tap is the same tap as `tap`
