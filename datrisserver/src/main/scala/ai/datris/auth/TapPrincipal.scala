@@ -5,7 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
-import ai.datris.model.{ResolvedKey, User}
+import ai.datris.model.{DatrisEnvironment, ResolvedKey, User}
 import ai.datris.util.{APIKeyValidator, UserStore}
 
 /** Who stands behind a tap: the identity its owner label (`createdByKeyLabel`)
@@ -20,8 +20,11 @@ import ai.datris.util.{APIKeyValidator, UserStore}
   * are [[Unresolved]]. A store failure throws: it is never [[Full]] and never
   * [[Unresolved]].
   *
-  * Used only to report (the `tap.owner_scope` doctor check and the run-time
-  * report lines); nothing is decided on it in this release. */
+  * The feed rule of plans/stories/tap-runs-hold-owner-scope-enforced.md
+  * decides on [[resolve]] (v1.64.0's rule, [[resolveEnforcedWith]]). The
+  * key-store-first lookup of reserved-looking labels (E7) and the last
+  * editor's resolution ([[editorWith]], E6) are reported by the
+  * `tap.owner_scope` doctor row in this release and decide nothing yet. */
 object TapPrincipal {
 
     sealed trait Resolution
@@ -38,19 +41,72 @@ object TapPrincipal {
     /** The platform's own labels: full access, never looked up. */
     val PlatformLabels: Set[String] = Set(ai.datris.audit.AuditActor.UiKeyLabel, ai.datris.incident.RecoveryKey.Label, "anonymous")
 
+    /** Labels that look like the platform's own but may also be the label of
+      * an API key issued before such labels were refused (E7): `anonymous`
+      * (a tap saved while API keys were off) and the version actors'
+      * fallbacks `system` and `agent`. */
+    val ReservedLooking: Set[String] = Set("anonymous", "system", "agent")
+
+    /** Version authors that name no identity (VersionActor's fallbacks and
+      * the pre-versioning seed), unless E7 finds a key of that name. */
+    val NoIdentityAuthors: Set[String] = Set("system", "agent")
+
     private val SessionPrefix = "session:"
 
-    /** Pure core. `findUser(username)` and `keyByLabel(label)` are the store
-      * reads; either may throw, and the throw propagates. */
-    def resolveWith(label: String, findUser: String => Option[User], keyByLabel: String => Option[ResolvedKey]): Resolution =
-        if (label == null || label.trim.isEmpty || PlatformLabels.contains(label)) Full
+    private def keysOn: Boolean = Option(DatrisEnvironment.values).exists(_.useApiKeys)
+
+    private def blank(s: String): Boolean = s == null || s.trim.isEmpty
+
+    /** v1.64.0's rule, the one a run is decided on in this release. Pure core.
+      * `findUser(username)` and `keyByLabel(label)` are the store reads;
+      * either may throw, and the throw propagates. */
+    def resolveEnforcedWith(label: String, findUser: String => Option[User], keyByLabel: String => Option[ResolvedKey]): Resolution =
+        if (blank(label) || PlatformLabels.contains(label)) Full
         else if (label.startsWith(SessionPrefix)) {
             val username = label.substring(SessionPrefix.length)
             if (username.trim.isEmpty) Unresolved
             else findUser(username).map(u => Resolved(APIKeyValidator.resolveFromSession(u))).getOrElse(Unresolved)
         } else keyByLabel(label).map(Resolved(_)).getOrElse(Unresolved)
 
+    /** The owner rule with E7 (b)'s lookup: with API keys on, a reserved-looking
+      * label ([[ReservedLooking]]) resolves to the non-revoked key of that name
+      * when one exists, falling back to [[resolveEnforcedWith]]. With API keys
+      * off nothing more is looked up. Reported only in this release (the
+      * doctor row lists the taps it would change). */
+    def resolveWith(label: String, findUser: String => Option[User], keyByLabel: String => Option[ResolvedKey]): Resolution =
+        if (label != null && ReservedLooking.contains(label) && keysOn)
+            keyByLabel(label).map(Resolved(_)).getOrElse(resolveEnforcedWith(label, findUser, keyByLabel))
+        else resolveEnforcedWith(label, findUser, keyByLabel)
+
+    /** The identities a version author (the last editor of a tap) stands for
+      * today, with E6 (b) and (d) and E7 (b). Pure; either read may throw, and
+      * the throw propagates (never "no identity", never unresolved).
+      *  - null, blank: Nil (no identity), no read.
+      *  - `system`, `agent`: with API keys on, the non-revoked key of that name
+      *    when one exists; otherwise Nil. With API keys off, no read.
+      *  - the platform's own labels: [[Full]] (`anonymous` with E7 as in
+      *    [[resolveWith]]).
+      *  - `session:<user>`: that user, or [[Unresolved]] for a deleted user.
+      *  - a bare name: the user of that name and the non-revoked key of that
+      *    label, both when both exist (E6 b); [[Unresolved]] when neither
+      *    does (E6 d). */
+    def editorWith(author: String, findUser: String => Option[User], keyByLabel: String => Option[ResolvedKey]): List[Resolution] =
+        if (blank(author)) Nil
+        else if (NoIdentityAuthors.contains(author)) {
+            if (keysOn) keyByLabel(author).map(k => Resolved(k): Resolution).toList else Nil
+        } else if (PlatformLabels.contains(author)) List(resolveWith(author, findUser, keyByLabel))
+        else if (author.startsWith(SessionPrefix)) List(resolveEnforcedWith(author, findUser, keyByLabel))
+        else {
+            val user = findUser(author).map(u => Resolved(APIKeyValidator.resolveFromSession(u)): Resolution).toList
+            val key = keyByLabel(author).map(k => Resolved(k): Resolution).toList
+            if (user.isEmpty && key.isEmpty) List(Unresolved) else user ++ key
+        }
+
     /** Live: users through [[UserStore.find]], keys through
-      * [[APIKeyValidator.resolveByLabel]]. */
-    def resolve(label: String): Resolution = resolveWith(label, UserStore.find, APIKeyValidator.resolveByLabel)
+      * [[APIKeyValidator.resolveByLabel]]; v1.64.0's rule
+      * ([[resolveEnforcedWith]]), which the feed rule decides on. */
+    def resolve(label: String): Resolution = resolveEnforcedWith(label, UserStore.find, APIKeyValidator.resolveByLabel)
+
+    /** Live [[editorWith]]. */
+    def editor(author: String): List[Resolution] = editorWith(author, UserStore.find, APIKeyValidator.resolveByLabel)
 }

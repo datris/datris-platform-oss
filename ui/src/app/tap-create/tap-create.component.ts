@@ -183,6 +183,9 @@ export class TapCreateComponent implements OnInit, OnDestroy {
 
   // Step 4 — Pipeline link (attach to existing or generate new)
   targetPipeline = '';
+  /** The stored tap's target when editing; the script upload is checked
+   *  against it, so a tap repointed into the caller's scope is saved first. */
+  storedTargetPipeline = '';
   showAttachModal = false;
   loadingPipelines = false;
   availablePipelines: any[] = [];
@@ -275,6 +278,7 @@ export class TapCreateComponent implements OnInit, OnDestroy {
           this.tagsInput = (tap.tags || []).join(', ');
           this.sourceInput = tap.source || '';
           this.targetPipeline = tap.targetPipeline || '';
+          this.storedTargetPipeline = this.targetPipeline;
           this.tapType = (tap.tapType === 'document') ? 'document' : 'structured';
           this.scriptStorage = tap.scriptStorage || '';
           this.scriptRepoPath = tap.scriptRepoPath || '';
@@ -1321,7 +1325,16 @@ export class TapCreateComponent implements OnInit, OnDestroy {
       err && err.status === 409 && typeof (err.error && err.error.error) === 'string' &&
       err.error.error.indexOf('cannot be scheduled') >= 0;
 
-    const storeThenWrite = (retryAfterClearingCron: boolean) => {
+    // The server checks a script upload against the stored tap's target
+    // pipeline: when the caller may not load into it (403 / 404) and this edit
+    // points the tap somewhere else, save the new target first (with the
+    // stored script reference), then store the script and save again. One
+    // retry only.
+    const isStoredTargetRefusal = (err: any) =>
+      this.isEditMode && err && (err.status === 403 || err.status === 404) &&
+      (this.targetPipeline || '') !== (this.storedTargetPipeline || '');
+
+    const storeThenWrite = (retryAfterClearingCron: boolean, retryAfterSavingTarget = true) => {
       this.tapService.storeScript(this.tapName.trim(), this.script, this.scriptPath, this.storageParam(), this.scriptCommitSha).subscribe({
         next: (result) => {
           this.applyStoredScript(result);
@@ -1329,10 +1342,23 @@ export class TapCreateComponent implements OnInit, OnDestroy {
           writeTapConfig(this.scriptPath);
         },
         error: (err) => {
+          if (retryAfterSavingTarget && isStoredTargetRefusal(err)) {
+            this.tapService.createOrUpdateTap(buildConfig(this.scriptPath)).subscribe({
+              next: () => {
+                this.storedTargetPipeline = this.targetPipeline;
+                storeThenWrite(retryAfterClearingCron, false);
+              },
+              error: (e2) => {
+                this.error = 'Save failed: ' + ((e2 && e2.error && e2.error.error) || (e2 && e2.error) || (e2 && e2.message));
+                this.saving = false;
+              }
+            });
+            return;
+          }
           if (isCronGate(err) && retryAfterClearingCron) {
             const unscheduled = { ...buildConfig(this.scriptPath), cronExpression: null };
             this.tapService.createOrUpdateTap(unscheduled).subscribe({
-              next: () => storeThenWrite(false),
+              next: () => storeThenWrite(false, retryAfterSavingTarget),
               error: (e2) => {
                 this.error = 'Save failed: ' + ((e2 && e2.error && e2.error.error) || (e2 && e2.error) || (e2 && e2.message));
                 this.saving = false;

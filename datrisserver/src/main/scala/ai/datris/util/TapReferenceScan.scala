@@ -204,7 +204,7 @@ object TapReferenceScan {
         lazy val repo = Try(CodeRepoConfigIO.readEnabled())
         scan(
             taps,
-            label => TapPrincipal.resolveWith(label, n => users.get.get(UserStore.normalize(n)), l => keys.byLabel(l)),
+            label => TapPrincipal.resolveEnforcedWith(label, n => users.get.get(UserStore.normalize(n)), l => keys.byLabel(l)),
             n => TapAPIController.liveSecretOwner(n),
             () => repo.get.map(c => TapReferenceRules.normalizePrefix(c.pathPrefix)).getOrElse(""),
             () => repo.get.map(TapScriptOwnership.earlierOf).getOrElse(Nil),

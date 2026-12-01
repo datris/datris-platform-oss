@@ -20,11 +20,11 @@ import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 import scala.collection.JavaConverters._
 import scala.collection.mutable
 
-/** Tap runs and owner access, report-only release, review follow-ups for
-  * [[TapOwnerScopeReport]]: the once-a-day map's overflow, the script-upload
-  * report's one pipeline read per tap a day whatever the answer, rule 1 for a
-  * caller lacking a run-token read, and catalog placeholder taps never
-  * reported. Report only: none of these calls changes an answer. */
+/** [[TapOwnerScopeReport]]: the once-a-day map's overflow; the script-upload
+  * refusal (rule 6, enforced by plans/stories/tap-runs-hold-owner-scope-enforced.md)
+  * recorded every time; rule 1 for a caller lacking a run-token read (still a
+  * report); catalog placeholder taps never refused or reported; the feed
+  * refusal's remedy text and its once-a-day bound per owner. */
 class TapOwnerScopeReportSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     private val env: DatrisEnvironment = ScopeDenialFixtures.auditEnv()
@@ -95,33 +95,33 @@ class TapOwnerScopeReportSpec extends AnyFunSuite with BeforeAndAfterEach {
         } finally TapOwnerScopeReport.today = saved
     }
 
-    // ================================================================ rule 6: one pipeline read per tap a day
+    // ================================================================ rule 6: the script upload refusal
 
-    test("rule 6: a limited caller whose target is in scope pays one pipeline read per tap a day, not one per upload") {
+    test("rule 6: a script upload whose stored target the caller may not load into is refused and recorded every time; one in scope is not") {
         val reads = new AtomicInteger(0)
         val read: String => PipelineConfig = n => { reads.incrementAndGet(); pipelines.get(n).orNull }
         val r = ScopeDenialFixtures.request(salesKey, "POST", "/api/v1/tap/script")._1
-        val (_, warns) = withWarns((1 to 5).foreach(_ => TapOwnerScopeReport.scriptTarget(r, tap("in-scope-uploads", "sales-orders"), read)))
-        assert(reads.get == 1, reads.get.toString)
+        val (inScope, warns) =
+            withWarns((1 to 5).map(_ => ai.datris.api.TapAPIController.scriptTargetRefusal(r, tap("in-scope-uploads", "sales-orders"), read)))
+        assert(inScope.forall(_.isEmpty) && reads.get == 5, reads.get.toString)
         assert(!warns.exists(_.contains("in-scope-uploads")), warns.mkString("\n"))
-        // the refused case also reads once and warns once
-        reads.set(0)
-        val (_, refusedWarns) = withWarns((1 to 5).foreach(_ => TapOwnerScopeReport.scriptTarget(r, tap("out-of-scope-uploads", "finance-ledger"), read)))
-        assert(reads.get == 1, reads.get.toString)
-        assert(refusedWarns.count(_.contains("out-of-scope-uploads")) == 1, refusedWarns.mkString("\n"))
+        val (refused, refusedWarns) =
+            withWarns((1 to 3).map(_ => ai.datris.api.TapAPIController.scriptTargetRefusal(r, tap("out-of-scope-uploads", "finance-ledger"), read)))
+        assert(refused.forall(_.exists(_.getStatusCode.value == 403)), refused.toString)
+        assert(refusedWarns.count(_.contains("out-of-scope-uploads")) == 3, refusedWarns.mkString("\n"))
+        val rows = audit.synchronized(audit.toList).filter(e => e.resourceName.contains("out-of-scope-uploads"))
+        assert(rows.size == 3 && rows.forall(e => e.action == "script-target-refused" && e.outcome == "denied"), rows.toString)
     }
 
-    test("rule 6: a pipeline read that throws is not counted as the day's read") {
-        val reads = new AtomicInteger(0)
+    test("rule 6: a pipeline read that throws is an error, never a pass") {
         val r = ScopeDenialFixtures.request(salesKey, "POST", "/api/v1/tap/script")._1
-        TapOwnerScopeReport.scriptTarget(
-            r,
-            tap("flaky-read-uploads", "finance-ledger"),
-            _ => { reads.incrementAndGet(); throw new IllegalStateException("mongo down") }
-        )
-        val (_, warns) =
-            withWarns(TapOwnerScopeReport.scriptTarget(r, tap("flaky-read-uploads", "finance-ledger"), n => { reads.incrementAndGet(); pipelines(n) }))
-        assert(reads.get == 2 && warns.count(_.contains("flaky-read-uploads")) == 1, (reads.get, warns).toString)
+        intercept[IllegalStateException] {
+            ai.datris.api.TapAPIController.scriptTargetRefusal(
+                r,
+                tap("flaky-read-uploads", "finance-ledger"),
+                _ => throw new IllegalStateException("mongo down")
+            )
+        }
     }
 
     // ================================================================ rule 1: a caller lacking a run-token read
@@ -145,15 +145,26 @@ class TapOwnerScopeReportSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     // ================================================================ catalog placeholders
 
-    test("a catalog placeholder tap is never reported by the run, save or script-upload lines, and nothing is read for it") {
+    private class OwnerFx(owner: String => ai.datris.auth.TapPrincipal.Resolution, read: String => PipelineConfig) extends TapRunner.Effects {
+        override def writeTap(t: TapConfig): Unit = ()
+        override def readState(tapName: String): String = null
+        override def commitState(st: TapState): Unit = ()
+        override def writeRunLog(log: TapRunLog): Unit = ()
+        override def readPipeline(name: String): PipelineConfig = read(name)
+        override def submit(st: StagedPayload, h: Long, f: String, p: String, pt: String, feed: TapFeedInfo, o: PipelineConfig): String = "pt"
+        override def resolveOwner(label: String): ai.datris.auth.TapPrincipal.Resolution = owner(label)
+    }
+
+    test("a catalog placeholder tap is never refused or reported by the run, feed or script-upload rules, and nothing is read for it") {
         val reads = new AtomicInteger(0)
         val read: String => PipelineConfig = n => { reads.incrementAndGet(); pipelines.get(n).orNull }
         val placeholder = tap(CatalogOps.Placeholder.name("Finance"), "finance-ledger")
         val (_, warns) = withWarns {
             TapOwnerScopeReport.callerReads(ScopeDenialFixtures.request(rita, "POST", "/api/v1/tap/test")._1, placeholder, used)
-            TapOwnerScopeReport.saveTarget(ScopeDenialFixtures.request(salesKey, "POST", "/api/v1/tap")._1, placeholder.copy(targetPipeline = "missing"), read)
-            TapOwnerScopeReport.scriptTarget(ScopeDenialFixtures.request(salesKey, "POST", "/api/v1/tap/script")._1, placeholder, read)
-            TapOwnerScopeReport.feedReport(placeholder, _ => throw new IllegalStateException("never called"), read)
+            assert(
+                ai.datris.api.TapAPIController.scriptTargetRefusal(ScopeDenialFixtures.request(salesKey, "POST", "/api/v1/tap/script")._1, placeholder, read).isEmpty
+            )
+            assert(TapRunner.feedRefusal(placeholder, new OwnerFx(_ => throw new IllegalStateException("never called"), read)).isEmpty)
         }
         assert(reads.get == 0, reads.get.toString)
         assert(!warns.exists(_.contains(placeholder.name)), warns.mkString("\n"))
@@ -162,9 +173,9 @@ class TapOwnerScopeReportSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     // ================================================================ remedy text (plans/stories/tap-change-owner.md)
 
-    // Story: Change a tap's owner, Design 8: the two scheduled-feed WARN lines
-    // name an administrator's owner change instead of recreating the tap.
-    // Widening the owner stays a remedy; the audit rows are unchanged.
+    // Story: Change a tap's owner, Design 8: the feed rule's run errors and
+    // WARN lines name an administrator's owner change instead of recreating
+    // the tap. Widening the owner stays a remedy.
 
     private def assertNamesOwnerChange(line: String): Unit = {
         assert(line.contains("change the tap's owner"), "names the change-owner action: " + line)
@@ -173,34 +184,42 @@ class TapOwnerScopeReportSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(!line.toLowerCase.contains("recreate"), "no longer says recreate: " + line)
     }
 
-    test("the scheduled-feed line for an owner that may not load into the target names the owner change, not recreating the tap") {
-        val name = "remedy-outside-" + System.nanoTime()
-        val (_, warns) = withWarns {
-            TapOwnerScopeReport.feedReport(tap(name, "finance-ledger"), _ => ai.datris.auth.TapPrincipal.Resolved(salesKey), n => pipelines.get(n).orNull)
-        }
-        val lines = warns.filter(_.contains(name))
-        assert(lines.size == 1, warns.mkString("\n"))
-        assertNamesOwnerChange(lines.head)
-        assert(lines.head.contains("point the tap at a pipeline its owner may load into"), lines.head)
-        assert(audit.synchronized(audit.toList).count(e => e.resourceName.contains(name) && e.action == "feed-outside-owner-scope") == 1)
+    private def refuse(t: TapConfig, owner: String => ai.datris.auth.TapPrincipal.Resolution, trigger: String = "cron"): Option[(String, String)] = {
+        val r = TapRunner.feedRefusal(t, new OwnerFx(owner, n => pipelines.get(n).orNull))
+        r.foreach { case (action, msg) => TapOwnerScopeReport.feedRefused(t, action, trigger, msg) }
+        r
     }
 
-    test("the scheduled-feed line for an owner that no longer exists names the owner change, not recreating the tap") {
-        val name = "remedy-unresolved-" + System.nanoTime()
-        val (_, warns) = withWarns {
-            TapOwnerScopeReport.feedReport(tap(name, "sales-orders", "gone-agent"), _ => ai.datris.auth.TapPrincipal.Unresolved, n => pipelines.get(n).orNull)
-        }
+    test("the feed refusal for an owner that may not load into the target names the owner change, not recreating the tap") {
+        val name = "remedy-outside-" + System.nanoTime()
+        val (r, warns) = withWarns(refuse(tap(name, "finance-ledger"), _ => ai.datris.auth.TapPrincipal.Resolved(salesKey)))
+        assert(r.isDefined)
         val lines = warns.filter(_.contains(name))
         assert(lines.size == 1, warns.mkString("\n"))
         assertNamesOwnerChange(lines.head)
-        assert(audit.synchronized(audit.toList).count(e => e.resourceName.contains(name) && e.action == "owner-unresolved") == 1)
+        assertNamesOwnerChange(r.get._2)
+        assert(lines.head.contains("point the tap at a pipeline its owner may load into"), lines.head)
+        assert(audit.synchronized(audit.toList).count(e =>
+            e.resourceName.contains(name) && e.action == "feed-outside-owner-scope" && e.outcome == "denied"
+        ) == 1)
+    }
+
+    test("the feed refusal for an owner that no longer exists names the owner change, not recreating the tap") {
+        val name = "remedy-unresolved-" + System.nanoTime()
+        val (r, warns) = withWarns(refuse(tap(name, "sales-orders", "gone-agent"), _ => ai.datris.auth.TapPrincipal.Unresolved))
+        assert(r.isDefined)
+        val lines = warns.filter(_.contains(name))
+        assert(lines.size == 1, warns.mkString("\n"))
+        assertNamesOwnerChange(lines.head)
+        assertNamesOwnerChange(r.get._2)
+        assert(audit.synchronized(audit.toList).count(e => e.resourceName.contains(name) && e.action == "owner-unresolved" && e.outcome == "denied") == 1)
     }
 
     // Story: Change a tap's owner. A tap handed to another owner that is
-    // also ineligible is reported again the same day for the new owner; the
-    // same tap and owner is still reported once a day.
+    // also refused is recorded again the same day for the new owner; the
+    // same tap and owner is still recorded once a day on scheduled runs.
 
-    test("a tap handed to another owner that also may not load into the target is reported again the same day") {
+    test("a scheduled tap handed to another owner that also may not load into the target is recorded again the same day") {
         val name = "handed-outside-" + System.nanoTime()
         val otherKey = ScopeDenialFixtures.key("other-sales-agent", "pipeline:read:catalog=Sales", "pipeline:run:catalog=Sales", "tap:read:catalog=Sales")
         val resolve: String => ai.datris.auth.TapPrincipal.Resolution = {
@@ -208,25 +227,28 @@ class TapOwnerScopeReportSpec extends AnyFunSuite with BeforeAndAfterEach {
             case _ => ai.datris.auth.TapPrincipal.Resolved(salesKey)
         }
         val (_, warns) = withWarns {
-            TapOwnerScopeReport.feedReport(tap(name, "finance-ledger"), resolve, n => pipelines.get(n).orNull)
-            TapOwnerScopeReport.feedReport(tap(name, "finance-ledger"), resolve, n => pipelines.get(n).orNull)
-            TapOwnerScopeReport.feedReport(tap(name, "finance-ledger", "other-sales-agent"), resolve, n => pipelines.get(n).orNull)
-            TapOwnerScopeReport.feedReport(tap(name, "finance-ledger", "other-sales-agent"), resolve, n => pipelines.get(n).orNull)
+            refuse(tap(name, "finance-ledger"), resolve)
+            refuse(tap(name, "finance-ledger"), resolve)
+            refuse(tap(name, "finance-ledger", "other-sales-agent"), resolve)
+            refuse(tap(name, "finance-ledger", "other-sales-agent"), resolve)
         }
         val lines = warns.filter(_.contains(name))
         assert(lines.size == 2, warns.mkString("\n"))
-        assert(lines.head.contains("'sales-agent'") && lines(1).contains("'other-sales-agent'"), lines.mkString("\n"))
         val rows = audit.synchronized(audit.toList).filter(e => e.resourceName.contains(name) && e.action == "feed-outside-owner-scope")
         assert(rows.size == 2, rows.toString)
+        assert(
+            rows.head.metadata.exists(_.toString.contains("sales-agent")) && rows(1).metadata.exists(_.toString.contains("other-sales-agent")),
+            rows.toString
+        )
     }
 
-    test("a tap handed to another owner that also no longer exists is reported again the same day") {
+    test("a scheduled tap handed to another owner that also no longer exists is recorded again the same day") {
         val name = "handed-unresolved-" + System.nanoTime()
         val gone: String => ai.datris.auth.TapPrincipal.Resolution = _ => ai.datris.auth.TapPrincipal.Unresolved
         val (_, warns) = withWarns {
-            TapOwnerScopeReport.feedReport(tap(name, "sales-orders", "gone-agent"), gone, n => pipelines.get(n).orNull)
-            TapOwnerScopeReport.feedReport(tap(name, "sales-orders", "gone-agent"), gone, n => pipelines.get(n).orNull)
-            TapOwnerScopeReport.feedReport(tap(name, "sales-orders", "also-gone-agent"), gone, n => pipelines.get(n).orNull)
+            refuse(tap(name, "sales-orders", "gone-agent"), gone)
+            refuse(tap(name, "sales-orders", "gone-agent"), gone)
+            refuse(tap(name, "sales-orders", "also-gone-agent"), gone)
         }
         val lines = warns.filter(_.contains(name))
         assert(lines.size == 2, warns.mkString("\n"))

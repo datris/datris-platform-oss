@@ -94,10 +94,7 @@ class KeysAPIController {
             val label = readString(req, "label")
             val capStrings = readStringArray(req, "capabilities")
 
-            if (label == null || label.isEmpty)
-                return badRequest("label is required")
-            if (!isValidLabel(label))
-                return badRequest("label must be 1-64 chars of [a-z0-9_-] (lowercase, no whitespace)")
+            KeysAPIController.labelProblem(label).foreach(m => return badRequest(m))
 
             // Parse + validate capabilities up front; reject before any write.
             // Beyond parsing, every scope must be one the platform applies on
@@ -407,10 +404,6 @@ class KeysAPIController {
         arr
     }
 
-    /** Label rules: lowercase alphanumerics, dash, underscore, 1-64 chars.
-      * Matches the convention of `ui`, `claude-desktop`, `support-rag-builder`. */
-    private def isValidLabel(s: String): Boolean = s != null && s.matches("[a-z0-9_-]{1,64}")
-
     private def badRequest(msg: String): ResponseEntity[String] =
         ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String](errorJson(msg))
 
@@ -422,6 +415,25 @@ class KeysAPIController {
 }
 
 object KeysAPIController {
+
+    /** Label rules: lowercase alphanumerics, dash, underscore, 1-64 chars.
+      * Matches the convention of `ui`, `claude-desktop`, `support-rag-builder`. */
+    private def isValidLabel(s: String): Boolean = s != null && s.matches("[a-z0-9_-]{1,64}")
+
+    /** Why `label` cannot be issued, or None: missing, not 1-64 chars of
+      * `[a-z0-9_-]`, or a label the platform keeps for its own identities and
+      * the version actors' fallbacks ([[ai.datris.util.TapOwnerChange.ReservedLabels]]:
+      * `anonymous`, `recovery-agent`, `system`, `agent`), which a tap owner or
+      * editor label would otherwise be mistaken for
+      * (plans/stories/tap-runs-hold-owner-scope-enforced.md, E7 b). Keys
+      * already issued under such a label are untouched. `issueKey` answers
+      * 400 with it before any store read. */
+    private[api] def labelProblem(label: String): Option[String] =
+        if (label == null || label.isEmpty) Some("label is required")
+        else if (!isValidLabel(label)) Some("label must be 1-64 chars of [a-z0-9_-] (lowercase, no whitespace)")
+        else if (ai.datris.util.TapOwnerChange.ReservedLabels.contains(label))
+            Some("label '" + label + "' is reserved for the platform's own identities; choose another label")
+        else None
 
     private val logger: Logger = LoggerFactory.getLogger(classOf[KeysAPIController])
 

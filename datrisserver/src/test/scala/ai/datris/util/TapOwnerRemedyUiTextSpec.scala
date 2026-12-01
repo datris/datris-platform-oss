@@ -19,10 +19,11 @@ import scala.collection.JavaConverters._
 import scala.collection.mutable
 
 /** Story: Change a tap's owner from the UI (plans/stories/tap-change-owner-ui.md),
-  * decision U6 (b): the two scheduled-feed WARN lines of
-  * [[TapOwnerScopeReport.feedReport]] name the Catalog's Change owner action
-  * next to the route, "(Catalog, the tap's Change owner action, or POST
-  * /api/v1/tap/owner)". The substrings `TapOwnerScopeReportSpec` pins
+  * decision U6 (b), carried into the enforcement story
+  * (plans/stories/tap-runs-hold-owner-scope-enforced.md): the feed rule's two
+  * refusals (the run error and its WARN line) name the Catalog's Change owner
+  * action next to the route, "(Catalog, the tap's Change owner action, or
+  * POST /api/v1/tap/owner)". The substrings `TapOwnerScopeReportSpec` pins
   * ("change the tap's owner", "POST /api/v1/tap/owner") still hold. */
 class TapOwnerRemedyUiTextSpec extends AnyFunSuite with BeforeAndAfterEach {
 
@@ -71,23 +72,35 @@ class TapOwnerRemedyUiTextSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(line.contains("POST /api/v1/tap/owner"), "keeps the pinned route: " + line)
     }
 
-    test("the scheduled-feed line for an owner that may not load into the target names the Catalog's Change owner action and the route") {
-        val name = "ui-remedy-outside-" + System.nanoTime()
-        val (_, warns) = withWarns {
-            TapOwnerScopeReport.feedReport(tap(name, "finance-ledger"), _ => ai.datris.auth.TapPrincipal.Resolved(salesKey), n => pipelines.get(n).orNull)
-        }
-        val lines = warns.filter(_.contains(name))
-        assert(lines.size == 1, warns.mkString("\n"))
-        assertNamesUiAndRoute(lines.head)
+    private class OwnerFx(owner: ai.datris.auth.TapPrincipal.Resolution) extends TapRunner.Effects {
+        override def writeTap(t: TapConfig): Unit = ()
+        override def readState(tapName: String): String = null
+        override def commitState(st: TapState): Unit = ()
+        override def writeRunLog(log: TapRunLog): Unit = ()
+        override def readPipeline(name: String): PipelineConfig = pipelines.get(name).orNull
+        override def submit(st: StagedPayload, h: Long, f: String, p: String, pt: String, feed: TapFeedInfo, o: PipelineConfig): String = "pt"
+        override def resolveOwner(label: String): ai.datris.auth.TapPrincipal.Resolution = owner
     }
 
-    test("the scheduled-feed line for an owner that no longer exists names the Catalog's Change owner action and the route") {
-        val name = "ui-remedy-unresolved-" + System.nanoTime()
-        val (_, warns) = withWarns {
-            TapOwnerScopeReport.feedReport(tap(name, "sales-orders", "gone-agent"), _ => ai.datris.auth.TapPrincipal.Unresolved, n => pipelines.get(n).orNull)
+    private def refusalLines(t: TapConfig, owner: ai.datris.auth.TapPrincipal.Resolution): List[String] = {
+        val (r, warns) = withWarns {
+            val refused = TapRunner.feedRefusal(t, new OwnerFx(owner))
+            refused.foreach { case (action, msg) => TapOwnerScopeReport.feedRefused(t, action, "manual", msg) }
+            refused
         }
-        val lines = warns.filter(_.contains(name))
+        assert(r.isDefined, "refused")
+        val lines = warns.filter(_.contains(t.name))
         assert(lines.size == 1, warns.mkString("\n"))
-        assertNamesUiAndRoute(lines.head)
+        List(r.get._2, lines.head)
+    }
+
+    test("the feed refusal for an owner that may not load into the target names the Catalog's Change owner action and the route") {
+        val name = "ui-remedy-outside-" + System.nanoTime()
+        refusalLines(tap(name, "finance-ledger"), ai.datris.auth.TapPrincipal.Resolved(salesKey)).foreach(assertNamesUiAndRoute)
+    }
+
+    test("the feed refusal for an owner that no longer exists names the Catalog's Change owner action and the route") {
+        val name = "ui-remedy-unresolved-" + System.nanoTime()
+        refusalLines(tap(name, "sales-orders", "gone-agent"), ai.datris.auth.TapPrincipal.Unresolved).foreach(assertNamesUiAndRoute)
     }
 }

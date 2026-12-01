@@ -227,15 +227,25 @@ object TapAPIController {
       * when its scope does not grant, on the stored target, `pipeline:run`
       * (when it holds any `pipeline:run`) and `pipeline:read`
       * ([[ai.datris.auth.CallerVisibility.loadDenial]]), so a key holding
-      * only tap capabilities feeds no stored pipeline; a target not stored
-      * yet is left to the save. None when no target and for everyone else
-      * (keys with no `pipeline:run` that are not limited for pipelines; no
-      * request),
-      * who read nothing here. */
+      * only tap capabilities feeds no stored pipeline; a target that does
+      * not exist is refused for such a key too, with a 404 naming it
+      * (plans/stories/tap-runs-hold-owner-scope-enforced.md, rule 5; one WARN
+      * line and one `tap/target-missing` audit row). None when no target and
+      * for everyone else (keys with no `pipeline:run` that are not limited
+      * for pipelines; no request), who read nothing here. */
     def targetPipelineRefusal(
         request: HttpServletRequest,
         tap: TapConfig,
         readPipeline: String => PipelineConfig = n => PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, n)
+    ): Option[ResponseEntity[String]] = targetRefusal(request, tap, readPipeline, recordMissing = true)
+
+    /** [[targetPipelineRefusal]]; `recordMissing` false leaves the record of a
+      * missing target to the caller (the script upload records its own). */
+    private def targetRefusal(
+        request: HttpServletRequest,
+        tap: TapConfig,
+        readPipeline: String => PipelineConfig,
+        recordMissing: Boolean
     ): Option[ResponseEntity[String]] =
         if (tap == null || tap.targetPipeline == null || tap.targetPipeline.trim.isEmpty) None
         else if (CapabilityCheck.isRestrictedSession(request))
@@ -243,16 +253,20 @@ object TapAPIController {
         else
             CapabilityCheck.resolvedKey(request) match {
                 case Some(rk) if ai.datris.auth.CallerVisibility.loadChecked(rk) =>
-                    Option(readPipeline(tap.targetPipeline)).flatMap { p =>
-                        val ctx = CatalogOps.scopeContext(p.catalog, p.createdByKeyLabel)
-                        ai.datris.auth.CallerVisibility.loadDenial(rk, ctx).map { action =>
-                            try {
-                                CapabilityCheck.assertScope(request, "pipeline", action, ctx)
-                                PipelineAPIController.capabilityDenied(new CapabilityDeniedException("capability denied"))
-                            } catch {
-                                case e: CapabilityDeniedException => PipelineAPIController.capabilityDenied(e)
+                    readPipeline(tap.targetPipeline) match {
+                        case null =>
+                            if (recordMissing) TapOwnerScopeReport.targetMissingRefused(request, tap)
+                            Some(targetMissing(tap.targetPipeline))
+                        case p =>
+                            val ctx = CatalogOps.scopeContext(p.catalog, p.createdByKeyLabel)
+                            ai.datris.auth.CallerVisibility.loadDenial(rk, ctx).map { action =>
+                                try {
+                                    CapabilityCheck.assertScope(request, "pipeline", action, ctx)
+                                    PipelineAPIController.capabilityDenied(new CapabilityDeniedException("capability denied"))
+                                } catch {
+                                    case e: CapabilityDeniedException => PipelineAPIController.capabilityDenied(e)
+                                }
                             }
-                        }
                     }
                 case _ => None
             }
@@ -266,12 +280,46 @@ object TapAPIController {
     def reportCallerReads(request: HttpServletRequest, tap: TapConfig, result: TapScriptResult): Unit =
         TapOwnerScopeReport.callerReads(request, tap, result)
 
-    /** Report only (rule 6): called by `POST /tap/script` after the script
-      * was stored, with the stored tap. One WARN line when the save-time
-      * target rule ([[targetPipelineRefusal]]) would refuse the stored target
-      * for the caller. Never throws. */
-    def reportScriptTarget(request: HttpServletRequest, tap: TapConfig, readPipeline: String => PipelineConfig): Unit =
-        TapOwnerScopeReport.scriptTarget(request, tap, readPipeline)
+    /** The 404 for a load-checked API key naming a target pipeline that does
+      * not exist (rule 5 of plans/stories/tap-runs-hold-owner-scope-enforced.md). */
+    private[api] def targetMissing(name: String): ResponseEntity[String] =
+        ResponseEntity
+            .status(HttpStatus.NOT_FOUND)
+            .body[String](
+                QueryAPIController.errorBody(
+                    new DatrisException(
+                        "Target pipeline '" + name + "' does not exist. An API key whose loads are checked may not name a pipeline that does not exist; " +
+                            "create the pipeline before the tap."
+                    )
+                )
+            )
+
+    /** Rule 6 (plans/stories/tap-runs-hold-owner-scope-enforced.md): `POST
+      * /tap/script` for the stored `tap`, when
+      * [[TapOwnerScopeScan.scriptTargetRefused]] holds for the caller,
+      * answers what the save-time target rule ([[targetPipelineRefusal]])
+      * answers for its stored target, before anything is stored, and records
+      * the refusal (one WARN line, one `tap/script-target-refused` audit row).
+      * The target is read only for a restricted session or a key whose loads
+      * are checked; a read that fails throws. A tap with no target, no stored
+      * tap, and a key's target that does not exist (left to the save, rule 5)
+      * are not refused here. To repoint such a tap, save it with a target in
+      * scope first, then upload. */
+    def scriptTargetRefusal(request: HttpServletRequest, tap: TapConfig, readPipeline: String => PipelineConfig): Option[ResponseEntity[String]] =
+        if (tap == null || tap.targetPipeline == null || tap.targetPipeline.trim.isEmpty || TapOwnerScopeScan.placeholder(tap)) None
+        else {
+            val caller = CapabilityCheck.resolvedKey(request)
+            if (!caller.exists(rk => rk != null && (rk.restrictedSession || ai.datris.auth.CallerVisibility.loadChecked(rk)))) None
+            else {
+                val read = readOnce(readPipeline)
+                if (!TapOwnerScopeScan.scriptTargetRefused(caller, tap, read(tap.targetPipeline))) None
+                else {
+                    val r = targetRefusal(request, tap, read, recordMissing = false)
+                    if (r.isDefined) TapOwnerScopeReport.scriptTargetRefused(request, tap)
+                    r
+                }
+            }
+        }
 
     /** `read` answering each name from at most one call (a throw is not kept). */
     private[api] def readOnce(read: String => PipelineConfig): String => PipelineConfig = {
@@ -1839,16 +1887,12 @@ class TapAPIController {
         // caller may load into (restricted session: hidden/missing -> pipeline
         // 404; pipeline-limited key: 403).
         if (versionRestore.isEmpty) {
-            // The save's own pipeline read, shared with the report below so the
-            // report adds no read.
+            // The save's own pipeline read. A key whose loads are checked may
+            // not name a target that does not exist (rule 5).
             val readTarget = TapAPIController.readOnce(io.readPipeline)
             TapAPIController.targetPipelineRefusal(request, scoped, readTarget).foreach(r => return Left(r))
             if (!revertCheck) referenceCheck(TapReferenceRules.Save, scoped, storedOnce()).foreach(r => return Left(r))
-            val saved = saveTapScoped(scoped, changeNote, request, restored, versionRestore, hidden, coreIO, revertCheck)
-            // Report only (rule 5): a key whose loads are checked saved a tap
-            // whose target does not exist yet. The save's answer is unchanged.
-            if (saved.isRight) TapOwnerScopeReport.saveTarget(request, scoped, readTarget)
-            saved
+            saveTapScoped(scoped, changeNote, request, restored, versionRestore, hidden, coreIO, revertCheck)
         } else {
             // A version restore is held to the script reference rules (the
             // version's reference over the live tap's); the recovery agent's
@@ -2424,6 +2468,8 @@ class TapAPIController {
             // repository reference is not written while another stored tap
             // runs from the same file.
             TapAPIController.sharedFileUploadRefusal(request, tapName, store, existing, io).foreach(return _)
+            // Rule 6: the stored target must be one the caller may load into.
+            TapAPIController.scriptTargetRefusal(request, existing, io.readPipeline).foreach(return _)
 
             // The editor sends the commit sha it opened against so a concurrent
             // external commit to the same file is a conflict, not an overwrite.
@@ -2478,8 +2524,6 @@ class TapAPIController {
                     case Some(msg) =>
                         logger.info("POST /tap/script: not repointing scheduled tap '" + tapName + "' at untested script: " + msg)
                 }
-                // Report only (rule 6): the stored target and this caller.
-                TapAPIController.reportScriptTarget(request, existing, io.readPipeline)
             }
 
             val gson = new Gson

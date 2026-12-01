@@ -220,6 +220,9 @@ object TapScheduler {
 
         val retriesPending = env.cronRetryEnabled && tap.lastRunRetrySafe && tap.retryCount < env.cronRetryCap
         if (retriesPending) return
+        // A run refused by the feed rule already says what a person must
+        // change and repeats on every tick: no AI suggestion, no incident.
+        if (TapOwnerScopeReport.isFeedRefusal(tap.name, tap.lastRunError)) return
 
         val key = tap.name + "|" + tap.lastRunTime
         val gson = new Gson

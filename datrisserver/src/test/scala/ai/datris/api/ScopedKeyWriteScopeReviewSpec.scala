@@ -286,9 +286,9 @@ class ScopedKeyWriteScopeReviewSpec extends AnyFunSuite {
             Seq("HR")
         )
         assert(TapAPIController.targetPipelineRefusal(req(runner), tap("t", "Sales", target = "orders"), pipelines).isEmpty)
-        // no target, a target not stored yet: as today
+        // no target: as today; a target not stored yet is refused (plans/stories/tap-runs-hold-owner-scope-enforced.md, rule 5)
         assert(TapAPIController.targetPipelineRefusal(req(reader), tap("t", "Sales"), failPipeline).isEmpty)
-        assert(TapAPIController.targetPipelineRefusal(req(reader), tap("t", "Sales", target = "not_yet"), pipelines).isEmpty)
+        assert(TapAPIController.targetPipelineRefusal(req(reader), tap("t", "Sales", target = "not_yet"), pipelines).exists(_.getStatusCode.value == 404))
         // keys not limited for pipelines: unchanged, nothing read (a key holding
         // only tap capabilities is checked since the owner closed finding 3:
         // see "tap target, owner decision" below)
@@ -431,13 +431,14 @@ class ScopedKeyWriteScopeReviewSpec extends AnyFunSuite {
         val withRunRead = key("own", (withRunCaps :+ "pipeline:read:owner=self"): _*)
         assert(TapAPIController.targetPipelineRefusal(req(withRunRead), tap("t", "HR", owner = "own", target = "mine"), pipelines).isEmpty)
         assert(CatalogAPIController.enableOrderedRefusal(req(withRunRead), members.map(_.copy(targetPipeline = "mine")), pipelines).isEmpty)
-        // as today: no target, a target not stored yet, keys not limited, rag-builder, no request
+        // as today: no target, keys not limited, rag-builder, no request; a target not stored yet is
+        // refused for a key whose loads are checked (plans/stories/tap-runs-hold-owner-scope-enforced.md, rule 5)
         assert(TapAPIController.targetPipelineRefusal(req(tapOnly), tap("t", "HR"), failPipeline).isEmpty)
-        assert(TapAPIController.targetPipelineRefusal(req(tapOnly), tap("t", "HR", target = "not_yet"), pipelines).isEmpty)
+        assert(TapAPIController.targetPipelineRefusal(req(tapOnly), tap("t", "HR", target = "not_yet"), pipelines).isDefined)
         val rag = key("rb", KeyTemplatesForSpecs.capabilities("rag-builder"): _*)
         for (rk <- Seq(full, editor, key("monitor", "job:read", "tap:run"), key(RecoveryKey.Label, RecoveryKey.Capabilities: _*)))
             assert(TapAPIController.targetPipelineRefusal(req(rk), tap("t", "HR", target = "theirs"), failPipeline).isEmpty, rk.label)
-        // rag-builder: another key's pipeline is refused on run; a target it created, no target, or one not stored yet pass
+        // rag-builder: another key's pipeline is refused on run; a target it created and no target pass; one not stored yet is refused
         val ragCaps = KeyTemplatesForSpecs.capabilities("rag-builder")
         assertDenied(
             TapAPIController.targetPipelineRefusal(req(rag), tap("t", "HR", target = "theirs"), pipelines),
@@ -449,7 +450,9 @@ class ScopedKeyWriteScopeReviewSpec extends AnyFunSuite {
         )
         assert(TapAPIController.targetPipelineRefusal(req(rag), tap("t", "HR", target = "rb_docs"), _ => pg("rb_docs", "HR", owner = "rb")).isEmpty)
         assert(TapAPIController.targetPipelineRefusal(req(rag), tap("t", "HR"), failPipeline).isEmpty)
-        assert(TapAPIController.targetPipelineRefusal(req(rag), tap("t", "HR", target = "not_yet"), pipelines).isEmpty)
+        // a target that does not exist is refused for a key whose loads are checked
+        // (plans/stories/tap-runs-hold-owner-scope-enforced.md, rule 5)
+        assert(TapAPIController.targetPipelineRefusal(req(rag), tap("t", "HR", target = "not_yet"), pipelines).isDefined)
         assert(TapAPIController.targetPipelineRefusal(null, tap("t", "HR", target = "theirs"), failPipeline).isEmpty)
         assert(CatalogAPIController.enableOrderedRefusal(null, members, failPipeline).isEmpty, "the enable job and schedulers run with no request")
         // tap save, /tap/run mode=run and tap version restore all call this seam

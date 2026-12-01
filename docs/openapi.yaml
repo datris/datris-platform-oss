@@ -5135,7 +5135,11 @@ paths:
         404. Moving a tap to Uncataloged is 400. A `targetPipeline` outside the
         user's grants answers the pipeline 404 (`{"error": "Pipeline: <name> is
         not configured in the NoSQL database"}`); one the user can view but
-        not run is 403.
+        not run is 403. An API key whose loads are checked (it holds a scoped
+        `pipeline:run`, or is limited to catalogs or to what it created) may not
+        name a `targetPipeline` that does not exist: 404 `{"error": "Target
+        pipeline '<name>' does not exist. ..."}`, recorded in the audit log
+        (`tap/target-missing`); create the pipeline first.
 
         Script references: for a user limited to catalogs, or an API key limited
         to a catalog or to what it created, a new or changed `scriptPath` or
@@ -5199,7 +5203,9 @@ paths:
             A restricted user's tap, catalog, script reference or secret outside
             its grants (the same cases as the 403): `{"error":"Tap: <name> not
             found"}` (a target pipeline outside the grants answers the pipeline
-            404).
+            404); or an API key whose loads are checked naming a target pipeline
+            that does not exist (`Target pipeline '<name>' does not exist. ...`).
+            Nothing is written.
         '409':
           description: >-
             Cron set on an untested script (test-before-cron). Body is
@@ -5554,7 +5560,16 @@ paths:
         backend and, if the tap already exists, updates its script reference.
         Backend resolution: explicit `storage` in the body, else the existing
         tap's backend, else the tenant default (the code repository when one is
-        enabled, built-in storage otherwise).
+        enabled, built-in storage otherwise). For a stored tap with a target
+        pipeline, the caller must be one that may save the tap with that target:
+        a user limited to catalogs whose grants do not allow pipeline read and
+        run on the stored target (or whose target does not exist) gets the
+        pipeline 404, and an API key whose loads are checked gets 403 when it
+        may not load into the stored target (a target that does not exist is
+        left to the save); nothing is stored and the refusal is recorded
+        (`tap/script-target-refused`). To repoint such a
+        tap, save it with a target in scope first (`POST /api/v1/tap`), then
+        upload the script.
       requestBody:
         required: true
         content:
@@ -6039,7 +6054,7 @@ paths:
     post:
       tags: [Taps]
       summary: Run a tap
-      description: Executes a saved tap. Optionally sends data to the configured pipeline. For a restricted user, a tap outside its catalog grants is 404, and `mode=run` with a `targetPipeline` outside the grants answers the pipeline 404 (403 when the user can view but not run that pipeline).
+      description: "Executes a saved tap. Optionally sends data to the configured pipeline. For a restricted user, a tap outside its catalog grants is 404, and `mode=run` with a `targetPipeline` outside the grants answers the pipeline 404 (403 when the user can view but not run that pipeline); for an API key whose loads are checked, `mode=run` of a tap whose target pipeline does not exist is 404. A `mode=run` of a tap whose owner is limited to catalogs or to what it created and may not load into the target pipeline, or whose owner no longer exists (a revoked key or a deleted user), is refused before its script runs whoever runs it: 200 with `error` `Tap '<name>' was not run: its owner may not load into the target pipeline '<pipeline>'. ...` (or `... its owner '<label>' no longer exists ...`), nothing fed, the tap stamped `failure`."
       requestBody:
         required: true
         content:
@@ -7746,7 +7761,11 @@ paths:
               properties:
                 label:
                   type: string
-                  description: 1-64 chars of lowercase letters, digits, dash, underscore
+                  description: >-
+                    1-64 chars of lowercase letters, digits, dash, underscore. The
+                    labels `anonymous`, `recovery-agent`, `system` and `agent` are
+                    kept for the platform's own identities and refused (400); keys
+                    already issued under them are left as they are.
                 capabilities:
                   type: array
                   items:
@@ -7778,7 +7797,8 @@ paths:
                     type: string
         '400':
           description: >-
-            Missing/invalid label, or a capability that may not be issued: an invalid
+            Missing/invalid label (including a reserved label: `label '<label>' is reserved
+            for the platform's own identities; choose another label`), or a capability that may not be issued: an invalid
             string, an unknown resource or action, a repeated scope key, or a scope the
             platform does not apply on that capability (only `catalog`/`owner` on
             `pipeline:*` and `tap:*`, `_type` on `secret:*`, `collection` on

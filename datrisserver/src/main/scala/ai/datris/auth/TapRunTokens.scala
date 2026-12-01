@@ -37,7 +37,14 @@ object TapRunTokens {
         "tap:read"
     ).map(Capability.parse)
 
-    case class TapRunToken(tapName: String, tenantEnvironment: Option[String], expiresAtMs: Long) {
+    /** Who a run's callback reads are held to
+      * (plans/stories/tap-runs-hold-owner-scope-enforced.md, Part A). `reads`:
+      * the identities each read must be allowed by. Empty (the default) is
+      * today's bundle. Kept on the token; [[resolve]] does not apply it yet
+      * (the narrowing is the story's second unit). */
+    final case class HeldTo(reads: Seq[ResolvedKey] = Nil)
+
+    case class TapRunToken(tapName: String, tenantEnvironment: Option[String], expiresAtMs: Long, heldTo: HeldTo = HeldTo()) {
 
         /** Set when a request presented this token while it was live
           * ([[lookup]]). Read once, by [[revoke]], when the run ends. It
@@ -51,12 +58,12 @@ object TapRunTokens {
     /** Mint a token for one run. `ttlSeconds` should cover the script timeout
       * plus a margin — a token that outlives its run is only a window for the
       * (already isolated) script that received it. */
-    def issue(tapName: String, tenantEnvironment: Option[String], ttlSeconds: Int): String = {
+    def issue(tapName: String, tenantEnvironment: Option[String], ttlSeconds: Int, heldTo: HeldTo = HeldTo()): String = {
         sweep()
         val bytes = new Array[Byte](32)
         random.nextBytes(bytes)
         val token = "trt_" + bytes.map(b => f"${b & 0xff}%02x").mkString
-        tokens.put(token, TapRunToken(tapName, tenantEnvironment, System.currentTimeMillis() + ttlSeconds.toLong * 1000L))
+        tokens.put(token, TapRunToken(tapName, tenantEnvironment, System.currentTimeMillis() + ttlSeconds.toLong * 1000L, Option(heldTo).getOrElse(HeldTo())))
         token
     }
 

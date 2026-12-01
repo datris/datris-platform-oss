@@ -61,14 +61,60 @@ object TapRunner {
             configOverride: PipelineConfig
         ): String
 
-        /** The tap owner's identity, for the feed report of a scheduled run.
-          * Called on the report's own thread, never on the run's:
-          * [[TapOwnerScopeReport.afterScheduledFeed]] only queues the report,
-          * so the run neither waits on nor fails by this lookup. A null owner
-          * is full access with no store read. May throw (the report is then
-          * skipped for that tap for the rest of the UTC day). */
+        /** The tap owner's identity, for the feed rule
+          * ([[feedRefusal]]): read on the run thread, once per push run of a
+          * stored tap with a target, before the script runs. A null owner is
+          * full access with no store read. May throw: the run then fails
+          * before anything is fed. */
         def resolveOwner(label: String): ai.datris.auth.TapPrincipal.Resolution = ai.datris.auth.TapPrincipal.resolve(label)
+
+        /** The identities the tap's last editor stands for today
+          * ([[ai.datris.auth.TapPrincipal.editorWith]] over the newest
+          * version's author): Nil when the author names no identity. May
+          * throw. Not read by a run in this release (who a run's callback
+          * reads are held to is the story's second unit). */
+        def resolveLastEditor(tapName: String): List[ai.datris.auth.TapPrincipal.Resolution] =
+            ai.datris.auth.TapPrincipal.editor(EntityVersionIO.latestAuthor(DatrisEnvironment.current.tapVersionTableName, tapName).orNull)
     }
+
+    /** The feed rule for a push run of the stored `tap`, decided before its
+      * script runs: Some((audit action, run error)) when the run is refused,
+      * None when it may go on. Only a tap with a target is checked; a catalog
+      * placeholder tap never is. The owner is resolved once
+      * ([[Effects.resolveOwner]]); the target is read once, and only for a
+      * limited owner whose loads are checked. Refused: an owner that no longer
+      * exists ([[TapOwnerScopeScan.ownerUnresolved]], E10), and a limited
+      * owner that may not load into the stored target
+      * ([[TapOwnerScopeScan.feedOutsideOwner]], the predicate the doctor row
+      * uses). A target not stored is left to the feed. A store failure, or a
+      * lookup that answers nothing, throws. */
+    private[util] def feedRefusal(tap: TapConfig, fx: Effects): Option[(String, String)] = {
+        if (tap == null || tap.targetPipeline == null || tap.targetPipeline.trim.isEmpty || TapOwnerScopeScan.placeholder(tap)) return None
+        val owner =
+            try fx.resolveOwner(tap.createdByKeyLabel)
+            catch {
+                case e: Exception =>
+                    throw new DatrisException("Tap '" + tap.name + "' was not run: its owner could not be checked (" + e.getMessage + ")")
+            }
+        if (owner == null) throw new DatrisException("Tap '" + tap.name + "' was not run: its owner could not be checked (the lookup answered nothing)")
+        owner match {
+            case o if TapOwnerScopeScan.ownerUnresolved(o) =>
+                Some(TapOwnerScopeReport.OwnerUnresolvedAction -> TapOwnerScopeReport.ownerUnresolvedError(tap))
+            case o @ ai.datris.auth.TapPrincipal.Resolved(rk)
+                if rk != null && ai.datris.auth.CallerVisibility.limited(rk) && ai.datris.auth.CallerVisibility.loadChecked(rk) =>
+                val target = fx.readPipeline(tap.targetPipeline)
+                if (TapOwnerScopeScan.feedOutsideOwner(o, target))
+                    Some(TapOwnerScopeReport.FeedOutsideOwnerAction -> TapOwnerScopeReport.feedOutsideOwnerError(tap))
+                else None
+            case _ => None
+        }
+    }
+
+    /** Who a run of `tap` in `mode` is held to on the callback; `actingAs`
+      * None = unattended. Not applied in this release: always today's bundle
+      * (the story's second unit fills it in). Reads nothing. */
+    def heldTo(tap: TapConfig, mode: String, actingAs: Option[ai.datris.model.ResolvedKey], fx: Effects): ai.datris.auth.TapRunTokens.HeldTo =
+        ai.datris.auth.TapRunTokens.HeldTo()
 
     object ProductionEffects extends Effects {
         // A run writes the tap it was handed at its start; the stored owner is
@@ -155,6 +201,32 @@ object TapRunner {
         }
 
         try {
+            // The feed rule (plans/stories/tap-runs-hold-owner-scope-enforced.md,
+            // E9 b, E10): a push run of a stored tap whose owner no longer
+            // exists, or whose limited owner may not load into the target, is
+            // refused before its script runs. A store failure throws (the run
+            // fails, retry-safe, nothing fed).
+            val refused = if (push) feedRefusal(tapConfig, fx) else None
+            if (refused.isDefined) {
+                val (action, msg) = refused.get
+                val durationMs = System.currentTimeMillis() - startMs
+                // Structural: a retry hits the same wall, so it is not retry-safe.
+                fx.writeTap(
+                    tapConfig.copy(
+                        lastRunStatus = "failure",
+                        lastRunTime = now,
+                        lastRunRecordCount = 0,
+                        lastRunError = msg,
+                        lastRunTrigger = trigger,
+                        // the script did not run: the last run's callback mark is kept
+                        lastRunRetrySafe = false
+                    )
+                )
+                writeRunLog(tapConfig.name, now, "failure", 0, null, null, msg, mode, durationMs, scriptCommitSha = tapConfig.scriptCommitSha)
+                TapOwnerScopeReport.feedRefused(tapConfig, action, trigger, msg)
+                return TapScriptResult(null, 0, msg)
+            }
+
             // Incremental-sync state from the last committed run (null on first run /
             // non-incremental taps). Read for test runs too — a test should exercise
             // the same window a real run would — but only real successful runs commit.
@@ -343,13 +415,6 @@ object TapRunner {
                 scriptCommitSha = tapConfig.scriptCommitSha,
                 queuedMs = result.queuedMs
             )
-            // Report only (plans/stories/tap-runs-hold-owner-scope.md, rules 3
-            // and 4): after a scheduled run's feed was handed off and the run
-            // is stamped and logged, the report is offered to its own thread's
-            // queue (dropped when full); nothing is read here. Never throws; the
-            // run's result is as before.
-            if (push && trigger == "cron" && tokensOut != null)
-                TapOwnerScopeReport.afterScheduledFeed(tapConfig, fx.resolveOwner, fx.readPipeline)
             result.copy(publisherToken = pubOut, pipelineTokens = tokensOut)
         } catch {
             case e: Exception =>

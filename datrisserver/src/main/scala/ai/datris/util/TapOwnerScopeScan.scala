@@ -12,21 +12,25 @@ import ai.datris.model.{DatrisEnvironment, PipelineConfig, ResolvedKey, TapConfi
 import scala.collection.mutable
 import scala.util.{Failure, Success, Try}
 
-/** Which stored taps will read or feed less once taps are held to their
-  * owner's access (plans/stories/tap-runs-hold-owner-scope.md). Report only:
-  * nothing here refuses, filters or changes a run, save or read. Backs the
-  * `tap.owner_scope` doctor check and the run-time report lines
-  * ([[TapOwnerScopeReport]]).
+/** Which stored taps are held to the access of the people behind them
+  * (plans/stories/tap-runs-hold-owner-scope.md, the report;
+  * plans/stories/tap-runs-hold-owner-scope-enforced.md, the rules). Backs the
+  * `tap.owner_scope` doctor check; the feed rule
+  * ([[TapRunner]]), the save-time target rule and the script upload
+  * (`TapAPIController.targetPipelineRefusal`) decide on the same predicates
+  * ([[feedOutsideOwner]], [[ownerUnresolved]], [[saveTargetMissing]],
+  * [[scriptTargetRefused]]), so a refusal and a doctor line cannot disagree.
   *
   * The owner of a tap is its `createdByKeyLabel` ([[TapPrincipal]]); the last
   * editor is the actor of the tap's latest version. "Limited" is
   * [[CallerVisibility.limited]]; a load into a stored pipeline is decided by
   * [[CallerVisibility.loadChecked]] and [[CallerVisibility.loadDenial]], the
-  * rule `TapAPIController.targetPipelineRefusal` applies to a caller today.
+  * rule `TapAPIController.targetPipelineRefusal` applies to a caller.
   * An identity "narrows reads" ([[narrowsReads]]) when it is limited or when
-  * it lacks some read the run token carries ([[TapRunTokens.Capabilities]]),
-  * because the next release gives a run token only what the identity holds.
-  * Catalog placeholder taps ([[CatalogOps.Placeholder]]) are never reported. */
+  * it lacks some read the run token carries ([[TapRunTokens.Capabilities]]).
+  * Some groups are reported one release before they are enforced
+  * ([[NextRelease]]). Catalog placeholder taps ([[CatalogOps.Placeholder]])
+  * are never reported. */
 object TapOwnerScopeScan {
 
     /** The owner is limited and may not load into the stored target (rule 3). */
@@ -42,12 +46,40 @@ object TapOwnerScopeScan {
       * platform data through the callback (rule 2). */
     val ReadsNarrowed = "readsNarrowed"
 
+    /** Reported one release before it is enforced: the owner is an API key
+      * whose loads are checked but which is not limited (it may load only
+      * into what it created, with unscoped read), and it may not load into the
+      * stored target (E9). Runs still feed in this release. */
+    val FeedOutsideLoadChecked = "feedOutsideLoadChecked"
+
+    /** Reported one release before it is enforced: the tap's last run read
+      * through the callback and its last editor no longer exists (a deleted
+      * user, a revoked or unknown key; E6 d). */
+    val EditorUnresolved = "editorUnresolved"
+
+    /** Reported one release before it is enforced: the last editor's bare
+      * name is both a user and a non-revoked API key, and the key narrows
+      * reads where the user does not (E6 b). */
+    val EditorSharedName = "editorSharedName"
+
+    /** Reported one release before it is enforced: with API keys on, the
+      * owner `anonymous` or the last editor `system` / `agent` is also the
+      * label of a non-revoked API key, which narrows reads or may not load
+      * into the target (E7 b, the key-store-first lookup). */
+    val ReservedLabelKey = "reservedLabelKey"
+
+    /** The groups this release reports and does not enforce yet. */
+    val NextRelease: Set[String] = Set(FeedOutsideLoadChecked, EditorUnresolved, EditorSharedName, ReservedLabelKey)
+
     /** `owner` is the tap's `createdByKeyLabel` as stored (may be null);
-      * `pipeline` its `targetPipeline` (may be null). `reason`, on a
-      * [[ReadsNarrowed]] finding, says in plain words why the reads narrow
-      * ("its owner cannot query data", "its last editor 'x' is limited to
-      * catalog Sales"); null otherwise. */
-    case class Finding(group: String, tap: String, pipeline: String, owner: String, reason: String = null)
+      * `pipeline` its `targetPipeline` (may be null). `reason` says in plain
+      * words why the tap is listed ("its owner cannot query data", "its last
+      * editor 'x' is limited to catalog Sales", "is disabled or unscheduled
+      * and will not feed when run"); null when the group says it all.
+      * `byLimits`, on a [[ReadsNarrowed]] finding: the narrowing comes from
+      * catalog or ownership limits (applied in every capability mode), not
+      * only from a missing capability. */
+    case class Finding(group: String, tap: String, pipeline: String, owner: String, reason: String = null, byLimits: Boolean = false)
 
     /** `unreadable`: names of taps that could not be checked (an owner,
       * last-editor or pipeline read failed), so "could not check" is never
@@ -121,7 +153,7 @@ object TapOwnerScopeScan {
             if (s.isEmpty) None else Some(s.mkString(", "))
         }
 
-    // ------------------------------------------------------------ the six rules
+    // ------------------------------------------------------------ the rules
 
     private def limited(r: Resolution): Boolean = r match {
         case Resolved(rk) => rk != null && CallerVisibility.limited(rk)
@@ -132,6 +164,19 @@ object TapOwnerScopeScan {
         case Resolved(rk) => narrowsReads(rk)
         case _ => false
     }
+
+    private def loadCheckedOnly(r: Resolution): Boolean = r match {
+        case Resolved(rk) => rk != null && !CallerVisibility.limited(rk) && CallerVisibility.loadChecked(rk)
+        case _ => false
+    }
+
+    /** E10's wording for a tap whose owner no longer exists, by what the tap
+      * does: no target, nothing to feed; disabled or unscheduled, it feeds
+      * nothing when it is run; otherwise the group says it all (null). */
+    private def orphanWords(t: TapConfig): String =
+        if (!hasTarget(t)) "has no target; its callback reads stay in its own catalog"
+        else if (!t.enabled || t.cronExpression == null || t.cronExpression.trim.isEmpty) "is disabled or unscheduled and will not feed when run"
+        else null
 
     private def hasTarget(t: TapConfig): Boolean = t != null && t.targetPipeline != null && t.targetPipeline.trim.nonEmpty
 
@@ -160,18 +205,29 @@ object TapOwnerScopeScan {
             case _ => false
         }
 
+    /** E9, reported only in this release: the owner is load-checked but not
+      * limited (the shipped "builds what it creates" key shape) and may not
+      * load into the stored target. Disjoint from [[feedOutsideOwner]]. */
+    def feedOutsideLoadChecked(owner: Resolution, target: PipelineConfig): Boolean =
+        owner match {
+            case Resolved(rk) if rk != null && target != null && !CallerVisibility.limited(rk) && CallerVisibility.loadChecked(rk) =>
+                CallerVisibility.loadDenial(rk, contextOf(target)).isDefined
+            case _ => false
+        }
+
     /** Rule 4: the owner no longer resolves. */
     def ownerUnresolved(owner: Resolution): Boolean = owner == Unresolved
 
-    /** Rule 5 (save): an API key whose loads are checked saves a tap whose
-      * target is named but not stored (`target` null). A restricted session
-      * is already refused that save today, so it is not this rule. */
+    /** Rule 5 (save, refused): an API key whose loads are checked saves a
+      * tap whose target is named but not stored (`target` null). A
+      * restricted session is refused that save by its own rule, so it is
+      * not this rule. */
     def saveTargetMissing(caller: Option[ResolvedKey], tap: TapConfig, target: PipelineConfig): Boolean =
         hasTarget(tap) && target == null && caller.exists(rk => rk != null && !rk.restrictedSession && CallerVisibility.loadChecked(rk))
 
-    /** Rule 6 (script upload): the save-time target rule
-      * (`TapAPIController.targetPipelineRefusal`) would refuse the stored
-      * target for this caller. Pure: no request, no audit note. A restricted
+    /** Rule 6 (script upload, refused): the save-time target rule
+      * (`TapAPIController.targetPipelineRefusal`) refuses the stored target
+      * for this caller. Pure: no request, no audit note. A restricted
       * session: the target is missing or its grants do not allow pipeline read
       * and run on it. An API key whose loads are checked: the stored target
       * is refused by [[CallerVisibility.loadDenial]]; a target not stored is
@@ -199,11 +255,12 @@ object TapOwnerScopeScan {
       * when a last editor would be looked up (a throw counts as true). Each
       * distinct label is resolved and each distinct pipeline read at most
       * once per scan; a pipeline is read only for a tap whose owner is
-      * limited, and the last editor only for a tap whose last run used the
+      * limited or load-checked, and the last editor only for a tap whose last run used the
       * callback, whose owner does not narrow reads, and when
       * `narrowingPossible` is true (otherwise no last editor can narrow
-      * anything). Catalog placeholder taps are skipped. Findings in tap
-      * order; a tap with a failed read is listed under `unreadable` and in no
+      * anything). An owner that no longer exists carries E10's wording
+      * (`reason`) for a tap with no target or one disabled or unscheduled.
+      * Catalog placeholder taps are skipped. Findings in tap order; a tap with a failed read is listed under `unreadable` and in no
       * group. */
     def scan(
         taps: List[TapConfig],
@@ -224,16 +281,20 @@ object TapOwnerScopeScan {
         val findings = mutable.ListBuffer[Finding]()
         val unreadable = mutable.ListBuffer[String]()
         Option(taps).getOrElse(Nil).filter(t => t != null && !placeholder(t)).foreach { t =>
-            def finding(group: String, reason: String = null) = Finding(group, t.name, t.targetPipeline, t.createdByKeyLabel, reason)
+            def finding(group: String, reason: String = null, byLimits: Boolean = false) =
+                Finding(group, t.name, t.targetPipeline, t.createdByKeyLabel, reason, byLimits)
             val checked: Try[List[Finding]] = principal(t.createdByKeyLabel).flatMap {
-                case Unresolved => Success(List(finding(OwnerUnresolved)))
+                case Unresolved => Success(List(finding(OwnerUnresolved, orphanWords(t))))
                 case owner =>
                     val feed: Try[List[Finding]] =
-                        if (!hasTarget(t) || !limited(owner)) Success(Nil)
+                        if (!hasTarget(t) || !(limited(owner) || loadCheckedOnly(owner))) Success(Nil)
                         else
                             pipeline(t.targetPipeline).map {
-                                case None => List(finding(TargetMissing))
-                                case Some(p) => if (feedOutsideOwner(owner, p)) List(finding(FeedOutsideOwner)) else Nil
+                                case None => if (limited(owner)) List(finding(TargetMissing)) else Nil
+                                case Some(p) =>
+                                    if (feedOutsideOwner(owner, p)) List(finding(FeedOutsideOwner))
+                                    else if (feedOutsideLoadChecked(owner, p)) List(finding(FeedOutsideLoadChecked))
+                                    else Nil
                             }
                     val ownerWords = owner match {
                         case Resolved(rk) => narrowingWords(rk)
@@ -241,13 +302,13 @@ object TapOwnerScopeScan {
                     }
                     val reads: Try[List[Finding]] =
                         if (!t.lastRunUsedCallback) Success(Nil)
-                        else if (ownerWords.isDefined) Success(List(finding(ReadsNarrowed, "its owner " + ownerWords.get)))
+                        else if (ownerWords.isDefined) Success(List(finding(ReadsNarrowed, "its owner " + ownerWords.get, limited(owner))))
                         else if (!anyNarrowing) Success(Nil)
                         else {
                             Try(lastEditor(t.name)).flatMap { label =>
                                 principal(label).map {
-                                    case Resolved(rk) if narrowsReads(rk) =>
-                                        List(finding(ReadsNarrowed, "its last editor " + q(label) + " " + narrowingWords(rk).getOrElse("")))
+                                    case r @ Resolved(rk) if narrowsReads(rk) =>
+                                        List(finding(ReadsNarrowed, "its last editor " + q(label) + " " + narrowingWords(rk).getOrElse(""), limited(r)))
                                     case _ => Nil
                                 }
                             }
@@ -304,10 +365,10 @@ object TapOwnerScopeScan {
       * read, on the first `session:` label or the first last-editor lookup);
       * the API key store and its metadata (one read each, on the first key
       * label or the first last-editor lookup, [[APIKeyValidator.keyDirectory]]);
-      * each distinct target of a tap whose owner is limited; and, only when
-      * some user or key of the install narrows reads, the newest version's
-      * author (one document, one field) of each tap whose last run used the
-      * callback and whose owner does not narrow reads. */
+      * each distinct target of a tap whose owner is limited or load-checked;
+      * and the newest version's author (one document, one field) of each tap
+      * whose last run used the callback. The next-release groups
+      * ([[NextRelease]]) are added by [[nextReleaseFindings]]. */
     def liveScan(): Result = scanWith(LiveStores)
 
     private[util] def scanWith(stores: Stores): Result = {
@@ -320,12 +381,94 @@ object TapOwnerScopeScan {
         val findUser: String => Option[User] = n => users.get(UserStore.normalize(n))
         def narrowingPossible(): Boolean =
             users.values.exists(u => narrowsReads(APIKeyValidator.resolveFromSession(u))) || keys.all().exists(narrowsReads)
-        scan(
+        // The newest author of each tap, read at most once per scan (a failure is kept).
+        val authors = mutable.HashMap[String, Try[Option[String]]]()
+        def author(name: String): Option[String] = authors.getOrElseUpdate(name, Try(stores.latestAuthor(name))).get
+        val enforced = scan(
             taps,
             stores.readPipeline,
-            label => TapPrincipal.resolveWith(label, findUser, keys.byLabel),
-            name => stores.latestAuthor(name).map(a => editorLabel(a, n => users.contains(UserStore.normalize(n)))).orNull,
+            label => TapPrincipal.resolveEnforcedWith(label, findUser, keys.byLabel),
+            name => author(name).map(a => editorLabel(a, n => users.contains(UserStore.normalize(n)))).orNull,
             () => narrowingPossible()
         )
+        val later = nextReleaseFindings(taps, enforced, stores.readPipeline, findUser, keys.byLabel, author)
+        val order = Option(taps).getOrElse(Nil).filter(_ != null).map(_.name).zipWithIndex.toMap
+        Result(
+            (enforced.findings ++ later.findings).zipWithIndex.sortBy { case (f, i) => (order.getOrElse(f.tap, Int.MaxValue), i) }.map(_._1),
+            (enforced.unreadable ++ later.unreadable).distinct
+        )
+    }
+
+    /** The groups reported one release before they are enforced
+      * ([[NextRelease]]), for the taps `enforced` listed as neither
+      * unreadable nor already held (owner no longer exists; reads narrowed):
+      *  - E7 (b): with API keys on, an owner `anonymous` that is also the
+      *    label of a non-revoked key, which narrows reads (the last run used
+      *    the callback) or may not load into the stored target;
+      *  - for a tap whose last run used the callback, its last editor
+      *    ([[TapPrincipal.editorWith]] over the newest author): E6 (d) no
+      *    longer exists; E6 (b) a bare name that is also a key which narrows
+      *    reads; E7 (b) `system` / `agent` that is also a key which narrows
+      *    reads.
+      * A failed read lists the tap as unreadable. Pure over the reads given. */
+    private[util] def nextReleaseFindings(
+        taps: List[TapConfig],
+        enforced: Result,
+        readPipeline: String => PipelineConfig,
+        findUser: String => Option[User],
+        keyByLabel: String => Option[ResolvedKey],
+        author: String => Option[String]
+    ): Result = {
+        val held = enforced.findings.filter(f => f.group == OwnerUnresolved || f.group == ReadsNarrowed).map(_.tap).toSet
+        val skip = enforced.unreadable.toSet ++ held
+        val findings = mutable.ListBuffer[Finding]()
+        val unreadable = mutable.ListBuffer[String]()
+        val keysOn = Option(DatrisEnvironment.values).exists(_.useApiKeys)
+        Option(taps).getOrElse(Nil).filter(t => t != null && !placeholder(t) && !skip.contains(t.name)).foreach { t =>
+            def finding(group: String, reason: String) = Finding(group, t.name, t.targetPipeline, t.createdByKeyLabel, reason)
+            val checked: Try[List[Finding]] = Try {
+                val owner: List[Finding] =
+                    if (!keysOn || t.createdByKeyLabel != "anonymous") Nil
+                    else
+                        keyByLabel(t.createdByKeyLabel) match {
+                            case Some(rk) if rk != null =>
+                                val reads = if (t.lastRunUsedCallback) narrowingWords(rk) else None
+                                val feed =
+                                    hasTarget(t) && Option(readPipeline(t.targetPipeline)).exists { p =>
+                                        CallerVisibility.loadChecked(rk) && CallerVisibility.loadDenial(rk, contextOf(p)).isDefined
+                                    }
+                                val what = reads.toList ++ (if (feed) List("may not load into the target") else Nil)
+                                if (what.isEmpty) Nil
+                                else List(finding(ReservedLabelKey, "its owner 'anonymous' is also an API key label; that key " + what.mkString(" and ")))
+                            case _ => Nil
+                        }
+                val editor: List[Finding] =
+                    if (!t.lastRunUsedCallback) Nil
+                    else {
+                        val a = author(t.name).orNull
+                        val rs = TapPrincipal.editorWith(a, findUser, keyByLabel)
+                        if (rs.contains(Unresolved))
+                            List(finding(EditorUnresolved, "its last editor " + q(a) + " no longer exists"))
+                        else if (rs.size > 1)
+                            rs.collectFirst { case Resolved(rk) if rk.label == a && narrowsReads(rk) => rk }.toList.map { rk =>
+                                finding(
+                                    EditorSharedName,
+                                    "its last editor " + q(a) + " is both a user and an API key, and the key " + narrowingWords(rk).getOrElse("")
+                                )
+                            }
+                        else if (a != null && TapPrincipal.NoIdentityAuthors.contains(a))
+                            rs.collectFirst { case Resolved(rk) if narrowsReads(rk) => rk }.toList.map { rk =>
+                                finding(ReservedLabelKey, "its last editor " + q(a) + " is also an API key label; that key " + narrowingWords(rk).getOrElse(""))
+                            }
+                        else Nil
+                    }
+                owner ++ editor
+            }
+            checked match {
+                case Success(fs) => findings ++= fs
+                case Failure(_) => unreadable += t.name
+            }
+        }
+        Result(findings.toList, unreadable.toList)
     }
 }

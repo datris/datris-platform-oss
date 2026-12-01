@@ -1167,9 +1167,10 @@ class DoctorServiceSpec extends AnyFunSuite {
         assert(r.detail.contains("vault down"), r.detail)
     }
     // tap.owner_scope — plans/stories/tap-runs-hold-owner-scope.md, Acceptance
-    // bullet 3 (`DoctorServiceSpec`). Report-only release: nothing is refused
-    // yet, so the check is `warn` at most, never `error` (an error would turn
-    // `datris doctor` into exit 2 and is reserved for the enforcing release).
+    // bullet 3 (`DoctorServiceSpec`), rewritten for the enforcing release
+    // (plans/stories/tap-runs-hold-owner-scope-enforced.md, lead ruling e): the
+    // row is an `error` (exit 2 from `datris doctor`) when a refused group has a
+    // finding, and a `warn` for what is listed but not refused.
     // Pinned (does not exist at 4f38ae31): `class TapOwnerScopeCheck(probes)`,
     // id "tap.owner_scope", startupSafe = true, registered in
     // DoctorService.checks immediately after tap.secret_scope, reading
@@ -1206,28 +1207,37 @@ class DoctorServiceSpec extends AnyFunSuite {
         assert(empty.remediation.isEmpty, empty.toString)
     }
 
-    test("tap.owner_scope warns naming each tap and what will stop") {
+    test("tap.owner_scope is an error naming each tap and what is refused") {
         val r = ownerScopeCheck(ownerScopeProbes(TapOwnerScopeScan.Result(ownerFindings, Nil))).run()
-        assert(r.status == "warn" && r.severity == "warn", r.toString)
+        assert(r.status == "error" && r.severity == "error", r.toString)
         for (f <- ownerFindings)
             assert(r.detail.contains(f.tap + " -> " + f.pipeline + " (" + f.owner + ")"), "names " + f + ": " + r.detail)
         val text = r.detail + " " + r.remediation
-        assert(text.contains("next release"), "says what stops in the next release: " + text)
+        assert(text.contains("refused"), "says what is refused: " + text)
+        assert(r.detail.contains("to look at"), "the missing target is listed to look at, not refused: " + r.detail)
         assert(text.contains("since the upgrade"), "says reads are known only for taps run since the upgrade: " + text)
         assert(r.remediation.nonEmpty, r.toString)
         // a tap that is fine is not named
         assert(!r.detail.contains("rita-sales"), r.detail)
     }
 
-    test("tap.owner_scope never reports error") {
-        val inputs = Seq(
-            TapOwnerScopeScan.Result(Nil, Nil),
+    test("tap.owner_scope reports error only when a refused group has a finding") {
+        val errors = Seq(
             TapOwnerScopeScan.Result(ownerFindings, Nil),
-            TapOwnerScopeScan.Result(Nil, List("t-flaky")),
             TapOwnerScopeScan.Result(ownerFindings, List("t-flaky")),
             TapOwnerScopeScan.Result((1 to 300).toList.map(i => ownerFinding(TapOwnerScopeScan.FeedOutsideOwner, "t" + i, "p" + i, "session:u" + i)), Nil)
         )
-        for (in <- inputs) {
+        for (in <- errors) {
+            val r = DoctorService.runOne(ownerScopeCheck(ownerScopeProbes(in)))
+            assert(r.status == "error" && r.severity == "error", in.toString + " -> " + r)
+        }
+        val notRefused = Seq(
+            TapOwnerScopeScan.Result(Nil, Nil),
+            TapOwnerScopeScan.Result(Nil, List("t-flaky")),
+            TapOwnerScopeScan.Result(List(ownerFinding(TapOwnerScopeScan.TargetMissing, "rita-early", "not-created-yet", "session:rita")), Nil),
+            TapOwnerScopeScan.Result(TapOwnerScopeScan.NextRelease.toList.map(g => ownerFinding(g, "t-" + g, "p", "rag-builder")), Nil)
+        )
+        for (in <- notRefused) {
             val r = DoctorService.runOne(ownerScopeCheck(ownerScopeProbes(in)))
             assert(r.status != "error" && r.severity != "error", in.toString + " -> " + r)
         }
@@ -1246,7 +1256,7 @@ class DoctorServiceSpec extends AnyFunSuite {
         assert(partial.detail.contains("could not") && partial.detail.contains("t-flaky") && partial.detail.contains("t-broken"), partial.detail)
         // findings and unreadable taps together: both are named
         val both = ownerScopeCheck(ownerScopeProbes(TapOwnerScopeScan.Result(ownerFindings.take(1), List("t-flaky")))).run()
-        assert(both.status == "warn", both.toString)
+        assert(both.status == "error", "a refused tap keeps the row an error: " + both)
         assert(both.detail.contains("rita-finance") && both.detail.contains("t-flaky"), both.detail)
     }
 
@@ -1259,7 +1269,7 @@ class DoctorServiceSpec extends AnyFunSuite {
         val quickIds = DoctorService.run("quick", Set.empty, Map.empty, p, slots, "1.62.0").checks.map(_.id)
         assert(quickIds.contains("tap.owner_scope"), quickIds.toString)
         val startup = DoctorService.runStartup(p, slots, "1.62.0")
-        assert(startup.find(_.id == "tap.owner_scope").exists(_.status == "warn"), "one DOCTOR tap.owner_scope line at start: " + startup)
+        assert(startup.find(_.id == "tap.owner_scope").exists(_.status == "error"), "one DOCTOR tap.owner_scope line at start: " + startup)
         // the other checks keep their order around it
         assert(fullIds.filterNot(_ == "tap.owner_scope") == DoctorService.run("full", Set.empty, Map.empty, new FakeProbes(), slots, "1.62.0").checks.map(_.id)
             .filterNot(_ == "tap.owner_scope"))
@@ -1271,7 +1281,7 @@ class DoctorServiceSpec extends AnyFunSuite {
     test("tap.owner_scope (proposed bound): many affected taps give a bounded detail that still states how many") {
         val many = (1 to 500).toList.map(i => ownerFinding(TapOwnerScopeScan.FeedOutsideOwner, "tap-number-" + i, "pipeline-number-" + i, "session:user-" + i))
         val r = ownerScopeCheck(ownerScopeProbes(TapOwnerScopeScan.Result(many, Nil))).run()
-        assert(r.status == "warn", r.toString)
+        assert(r.status == "error", r.toString)
         assert(r.detail.length < 4000, "detail is " + r.detail.length + " chars")
         assert(r.detail.contains("500"), "states the total: " + r.detail.take(300))
         assert(r.detail.contains("tap-number-1 -> pipeline-number-1 (session:user-1)"), "names the first ones: " + r.detail.take(300))
@@ -1287,7 +1297,7 @@ class DoctorServiceSpec extends AnyFunSuite {
         assert(!r.namelessDetail.contains("t-flaky"), r.namelessDetail)
         assert(r.namelessDetail.contains("(2)") && r.namelessDetail.contains("(1)"), "counts per group: " + r.namelessDetail)
         assert(r.namelessDetail.contains("could not check 1 tap(s)"), r.namelessDetail)
-        assert(r.namelessDetail.contains("next release"), r.namelessDetail)
+        assert(r.namelessDetail.contains("refused"), r.namelessDetail)
         val onlyUnreadable = ownerScopeCheck(ownerScopeProbes(TapOwnerScopeScan.Result(Nil, List("t-flaky")))).run()
         assert(onlyUnreadable.namelessDetail != null && !onlyUnreadable.namelessDetail.contains("t-flaky"), onlyUnreadable.toString)
         // the report keeps the named detail unless asked for the nameless one
@@ -1375,13 +1385,12 @@ class DoctorServiceSpec extends AnyFunSuite {
         assert(!fix.contains("delete it and save it again"), "no longer says delete and save again: " + fix)
     }
 
-    test("tap.owner_scope: the fix names the owner change, not recreating the tap; id, status and detail unchanged") {
+    test("tap.owner_scope: the fix names the owner change, not recreating the tap; id, error status and detail") {
         val f = ownerFinding(TapOwnerScopeScan.FeedOutsideOwner, "rita-finance", "finance-ledger", "session:rita")
         val r = ownerScopeCheck(ownerScopeProbes(TapOwnerScopeScan.Result(List(f), Nil))).run()
-        assert(r.id == "tap.owner_scope" && r.status == "warn" && r.severity == "warn", r.toString)
+        assert(r.id == "tap.owner_scope" && r.status == "error" && r.severity == "error", r.toString)
         assert(
-            r.detail == "1 tap(s) will read or feed less in the next release, which holds each tap to its owner's access " +
-                "(nothing changes in this release; callback reads are known only for taps run since the upgrade). " +
+            r.detail == "1 tap(s) refused or held to the access of the people behind them: " +
                 TapOwnerScopeCheck.Groups.toMap.apply(TapOwnerScopeScan.FeedOutsideOwner) + " (1): rita-finance -> finance-ledger (session:rita)",
             r.detail
         )
@@ -1392,7 +1401,7 @@ class DoctorServiceSpec extends AnyFunSuite {
         // every finding group gets the same fix text
         val all = ownerScopeCheck(ownerScopeProbes(TapOwnerScopeScan.Result(ownerFindings, Nil))).run()
         assertNamesOwnerChange(all.remediation)
-        assert(all.status == "warn")
+        assert(all.status == "error")
     }
 
     test("tap.references: the fix names the owner change, not recreating the tap; the secret group is an error row (enforced)") {
@@ -1431,7 +1440,7 @@ class DoctorServiceSpec extends AnyFunSuite {
 
     test("tap.owner_scope: every owner-change remedy in the fix names the Catalog's Change owner action and the route") {
         val all = ownerScopeCheck(ownerScopeProbes(TapOwnerScopeScan.Result(ownerFindings, Nil))).run()
-        assert(all.id == "tap.owner_scope" && all.status == "warn", all.toString)
+        assert(all.id == "tap.owner_scope" && all.status == "error", all.toString)
         assertNamesUiAndRoute(all.remediation)
         assert(all.remediation.split(java.util.regex.Pattern.quote(UiOwnerChange), -1).length - 1 == 3, "all three remedies: " + all.remediation)
     }

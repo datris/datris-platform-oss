@@ -313,7 +313,7 @@ class TapOwnerScopeScanSpec extends AnyFunSuite {
         assert(!saveTargetMissing(Some(salesKey), tap("t", "sales-agent", "  "), null), "a blank target")
     }
 
-    test("rule 6 (script upload): reported exactly when the save-time target rule (targetPipelineRefusal) would refuse the stored target") {
+    test("rule 6 (script upload): refused exactly when the save-time target rule (targetPipelineRefusal) refuses the stored target") {
         val cases: Seq[(Option[ResolvedKey], TapConfig, Boolean)] = Seq(
             (Some(salesKey), tap("t", "sales-agent", "finance-ledger"), true),
             (Some(ownKey), tap("t", "own-agent", "finance-ledger"), true),
@@ -323,7 +323,7 @@ class TapOwnerScopeScanSpec extends AnyFunSuite {
             (Some(salesKey), tap("t", "sales-agent", "sales-orders"), false),
             (Some(ownKey), tap("t", "own-agent", "own-pipe"), false),
             (Some(rita), tap("t", "session:rita", "sales-orders"), false),
-            (Some(salesKey), tap("t", "sales-agent", "not-created-yet"), false), // left to the save (rule 5)
+            (Some(salesKey), tap("t", "sales-agent", "not-created-yet"), false), // left to the save (rule 5), which refuses it
             (Some(fullKey), tap("t", "root", "finance-ledger"), false),
             (Some(editor), tap("t", "session:ed", "finance-ledger"), false),
             (None, tap("t", null, "finance-ledger"), false),
@@ -332,11 +332,17 @@ class TapOwnerScopeScanSpec extends AnyFunSuite {
         for ((caller, t, expected) <- cases) {
             val target = Option(t.targetPipeline).map(readPipeline).orNull
             assert(scriptTargetRefused(caller, t, target) == expected, s"${caller.map(_.label)} -> ${t.targetPipeline}")
-            // the same rule the save path applies today, so the next release's refusal is the one reported here
+            // the same rule the save path applies, so the script upload and the save cannot disagree;
+            // a key's target that does not exist is refused by the save (rule 5) and left to it by the upload
             val request = ScopeDenialFixtures.request(caller.orNull, "POST", "/api/v1/tap/script")._1
+            val keyMissing = caller.contains(salesKey) && t.targetPipeline == "not-created-yet"
             assert(
-                TapAPIController.targetPipelineRefusal(request, t, readPipeline).isDefined == expected,
+                TapAPIController.targetPipelineRefusal(request, t, readPipeline).isDefined == (expected || keyMissing),
                 s"targetPipelineRefusal ${caller.map(_.label)} -> ${t.targetPipeline}"
+            )
+            assert(
+                TapAPIController.scriptTargetRefusal(request, t, readPipeline).isDefined == expected,
+                s"scriptTargetRefusal ${caller.map(_.label)} -> ${t.targetPipeline}"
             )
         }
     }
@@ -446,12 +452,14 @@ class TapOwnerScopeScanSpec extends AnyFunSuite {
     private val ritaUser = User("rita", "h", User.RoleEditor, null, null, null, restricted = true, catalogGrants = grants("Sales" -> "edit"))
     private val oldAgent = ResolvedKey(None, "old-agent", Seq(Capability.FullAccess), isLegacyFullAccess = true)
 
-    test("an install with only unrestricted identities makes zero version reads in a scan") {
+    test(
+        "an install with only unrestricted identities reads each callback tap's newest author once (a last editor that no longer exists is listed) and lists nothing else"
+    ) {
         val taps = (1 to 5).toList.map(i => tap("t" + i, if (i % 2 == 0) "session:ed" else "old-agent", "finance-ledger", usedCallback = true))
         val stores = new CountingStores(taps, List(adaUser, edUser), List(oldAgent))
         val r = scanWith(stores)
         assert(r.findings.isEmpty && r.unreadable.isEmpty, r.toString)
-        assert(stores.versionReads == 0, "no last editor can narrow anything: " + stores.versionReads)
+        assert(stores.versionReads == 5, "one author read per tap that used the callback: " + stores.versionReads)
         assert(stores.userReads == 1 && stores.keyListReads == 1, (stores.userReads, stores.keyListReads).toString)
     }
 

@@ -25,40 +25,20 @@ import scala.collection.JavaConverters._
 import scala.collection.mutable
 
 /** Story: Tap runs and owner access, report-only release
-  * (plans/stories/tap-runs-hold-owner-scope.md), Acceptance bullet 5
-  * (`TapFeedOwnerReportSpec`): a scheduled run of a tap whose owner may not
-  * load into the target still feeds, and records one report line; the same
-  * for an unresolved owner; a failure while resolving the owner does not fail
-  * the run. Plus the central guard of this release: every run of a tap in a
-  * "would be refused" situation has exactly the outcome it has on v1.61.0
-  * (same result, same rows fed, same tap stamps, same run log); the only
-  * differences are one WARN line, one audit row and the additive
-  * `lastRunUsedCallback` stamp.
+  * (plans/stories/tap-runs-hold-owner-scope.md), Acceptance bullet 5, rewritten
+  * for the enforcement story (plans/stories/tap-runs-hold-owner-scope-enforced.md,
+  * Part B, lead ruling c): a scheduled run of a tap whose owner may not load
+  * into the target, or whose owner no longer exists, is refused before its
+  * script runs; the refusal writes one WARN line and one audit row with
+  * outcome `denied`, at most once per tap a UTC day for scheduled runs and
+  * retries; a failure while resolving the owner fails the run.
+  * TapFeedOwnerScopeSpec covers the run kinds; this file keeps the report
+  * release's names-only, stamp and placeholder pins.
   *
   * Driven like TapRunnerScratchSpec: TapRunner.effects and
   * TapScriptRunner.executeOverride, no Mongo, no MinIO, no sidecar. The audit
   * log is on with a test sink (AuditLog.sinkOverride); WARN lines are read off
   * the root logger.
-  *
-  * Pinned seams (do not exist at 4f38ae31; the implementation adds them):
-  * {{{
-  * object TapRunner {
-  *   trait Effects {
-  *     ... // unchanged abstract members
-  *     // The tap owner's identity for the feed report. CONCRETE default, so
-  *     // existing Effects fakes compile and resolve a null owner to Full with
-  *     // no store read. May throw: the run then proceeds exactly as before.
-  *     def resolveOwner(label: String): TapPrincipal.Resolution = TapPrincipal.resolve(label)
-  *   }
-  * }
-  * case class TapScriptResult(..., usedCallback: Boolean = false)   // TapScriptRunner sets it from TapRunTokens.revoke
-  * case class TapConfig(..., lastRunUsedCallback: Boolean = false)  // stamped where lastRunRetrySafe is stamped
-  * }}}
-  * Report emitted at the feed of a scheduled (`trigger = "cron"`) run:
-  * one `logger.warn` naming the tap and the target pipeline, and
-  * `AuditLog.system("tap", <action>, "tap", <tap name>, metadata)` with
-  * action `feed-outside-owner-scope` (rule 3, named by the story) or
-  * `owner-unresolved` (rule 4, name chosen here). Metadata carries names only.
   */
 class TapFeedOwnerReportSpec extends AnyFunSuite with BeforeAndAfterEach {
 
@@ -135,6 +115,7 @@ class TapFeedOwnerReportSpec extends AnyFunSuite with BeforeAndAfterEach {
     // ---------------------------------------------------------------- fakes
 
     private class FakeEffects(owner: String => Resolution) extends TapRunner.Effects {
+        val scriptRuns = new AtomicInteger(0)
         val tapWrites = mutable.ArrayBuffer[TapConfig]()
         val runLogs = mutable.ArrayBuffer[TapRunLog]()
         val submits = mutable.ArrayBuffer[(String, String, PipelineConfig, TapFeedInfo, Long)]() // (pipeline, filename, override, feed, bytes)
@@ -186,11 +167,9 @@ class TapFeedOwnerReportSpec extends AnyFunSuite with BeforeAndAfterEach {
         appender.start()
         rootLogger.addAppender(appender)
         TapRunner.effects = fx
-        TapScriptRunner.executeOverride = (_: TapConfig, _: String, _: String) => script()
+        TapScriptRunner.executeOverride = (_: TapConfig, _: String, _: String) => { fx.scriptRuns.incrementAndGet(); script() }
         try {
             val result = TapRunner.run(tap, mode = mode, trigger = trigger, scriptOverride = "# " + ScriptMarker + "\n")
-            // the after-feed report runs on the report's own thread
-            assert(TapOwnerScopeReport.awaitIdle(), "the report thread drained")
             val warns = appender.list.asScala.toList.filter(_.getLevel == Level.WARN).map(_.getFormattedMessage)
             (fx, result, warns)
         } finally {
@@ -205,72 +184,55 @@ class TapFeedOwnerReportSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     private def warnsFor(warns: List[String], tap: TapConfig): List[String] = warns.filter(w => w.contains(tap.name) && w.contains(tap.targetPipeline))
 
-    // The run as v1.61.0 has it, with the clock and random tokens taken out.
-    private case class Outcome(
-        error: String,
-        recordCount: Int,
-        dataType: String,
-        columns: java.util.List[String],
-        pipelineTokens: java.util.List[String],
-        hasPublisherToken: Boolean,
-        submits: List[(String, String, PipelineConfig, TapFeedInfo, Long)],
-        tapWrites: List[TapConfig],
-        runLogs: List[TapRunLog]
-    )
-
-    private def outcomeOf(fx: FakeEffects, r: TapScriptResult): Outcome = Outcome(
-        r.error,
-        r.recordCount,
-        r.dataType,
-        r.columns,
-        r.pipelineTokens,
-        r.publisherToken != null,
-        fx.submits.toList.map { case (p, f, o, feed, b) => (p, f, o, feed.copy(runTime = null), b) },
-        // the additive stamp is the one permitted difference; compared separately
-        fx.tapWrites.toList.map(_.copy(lastRunTime = null, lastRunUsedCallback = false)),
-        fx.runLogs.toList.map(l => l.copy(runTime = null, durationMs = 0L, publisherToken = if (l.publisherToken == null) null else "set"))
-    )
-
     private val fine: String => Resolution = _ => Full
+    private val ritaOwns: String => Resolution = { case "session:rita" => Resolved(rita); case _ => Full }
+
+    /** The run was refused before its script: nothing fed, the script never ran, the tap stamped failure. */
+    private def assertRefused(fx: FakeEffects, result: TapScriptResult, t: TapConfig): Unit = {
+        assert(result.error != null && result.error.contains("Tap '" + t.name + "' was not run"), String.valueOf(result.error))
+        assert(fx.submits.isEmpty, "nothing fed: " + fx.submits)
+        assert(fx.scriptRuns.get == 0, "the script never ran")
+        assert(fx.tapWrites.map(_.lastRunStatus).toList == List("running", "failure"), fx.tapWrites.map(_.lastRunStatus).toString)
+        assert(!fx.tapWrites.last.lastRunRetrySafe, "a retry hits the same wall")
+        assert(fx.runLogs.map(_.status).toList == List("failure"))
+    }
 
     // ================================================================ rule 3: feed outside the owner's scope
 
-    test("a scheduled run of a tap whose owner may not load into the target still feeds, and records one report line") {
+    test("a scheduled run of a tap whose owner may not load into the target is refused before its script, and records one denied row and one WARN line") {
         val t = tapNamed("rita-finance-feed", "session:rita")
-        val (fx, result, warns) = runWith(t, { case "session:rita" => Resolved(rita); case _ => Full })
-        // the run is a success that fed the stored config of the target, as on v1.61.0
-        assert(result.error == null, String.valueOf(result.error))
-        assert(fx.submits.size == 1 && fx.submits.head._1 == "finance-ledger" && fx.submits.head._3 == null, fx.submits.toString)
-        assert(fx.tapWrites.map(_.lastRunStatus).toList == List("running", "success"))
-        assert(fx.runLogs.map(_.status).toList == List("success"))
-        // one report: a WARN line and an audit row naming the tap, the rule and the pipeline
+        val (fx, result, warns) = runWith(t, ritaOwns)
+        assertRefused(fx, result, t)
+        assert(result.error.contains("its owner may not load into the target pipeline"), result.error)
         assert(warnsFor(warns, t).size == 1, warns.mkString("\n"))
         val rows = ownerRows(t.name)
         assert(rows.size == 1, rows.toString)
         val row = rows.head
-        assert(row.action == "feed-outside-owner-scope" && row.resourceType.contains("tap") && row.actor == ai.datris.audit.AuditActorInfo.System, row.toString)
+        assert(row.action == "feed-outside-owner-scope" && row.outcome == "denied" && row.resourceType.contains("tap"), row.toString)
+        assert(row.actor == ai.datris.audit.AuditActorInfo.System, row.toString)
         val md = row.metadata.map(_.toString).getOrElse("")
         assert(md.contains("finance-ledger"), "names the target pipeline: " + md)
         assert(md.contains("session:rita"), "names the owner: " + md)
+        assert(md.contains("\"enforced\":true") && md.contains("\"trigger\":\"cron\""), md)
     }
 
     test("the same holds for a catalog-scoped key owner") {
         val t = tapNamed("key-finance-feed", "sales-agent")
         val (fx, result, _) = runWith(t, { case "sales-agent" => Resolved(salesKey); case _ => Full })
-        assert(result.error == null && fx.submits.size == 1, String.valueOf(result.error))
+        assertRefused(fx, result, t)
         assert(ownerRows(t.name).map(_.action) == List("feed-outside-owner-scope"), ownerRows(t.name).toString)
     }
 
-    test("the run of a tap whose owner may not load into the target has exactly the outcome of the same tap whose owner may") {
-        val t = tapNamed("guard-compare", "session:rita")
-        val (fxReported, rReported, _) = runWith(t, { case "session:rita" => Resolved(rita); case _ => Full })
-        val (fxFine, rFine, _) = runWith(t, fine)
-        assert(outcomeOf(fxReported, rReported) == outcomeOf(fxFine, rFine))
+    test("the same tap aimed at a pipeline its owner may load into runs, feeds and succeeds as before") {
+        val t = tapNamed("guard-compare", "session:rita", target = "sales-orders")
+        val (fx, r, _) = runWith(t, ritaOwns)
+        assert(r.error == null && fx.scriptRuns.get == 1 && fx.submits.map(_._1).toList == List("sales-orders"), String.valueOf(r.error))
+        assert(fx.tapWrites.map(_.lastRunStatus).toList == List("running", "success"))
     }
 
-    test("no report when the owner may load into the target, for a full-access owner, or for a tap with no owner") {
+    test("no record when the owner may load into the target, for a full-access owner, or for a tap with no owner") {
         val inScope = tapNamed("rita-sales-feed", "session:rita", target = "sales-orders")
-        val (_, r1, w1) = runWith(inScope, { case "session:rita" => Resolved(rita); case _ => Full })
+        val (_, r1, w1) = runWith(inScope, ritaOwns)
         assert(r1.error == null && ownerRows(inScope.name).isEmpty && warnsFor(w1, inScope).isEmpty, ownerRows(inScope.name).toString)
 
         val adminOwned = tapNamed("ada-finance-feed", "session:ada")
@@ -314,97 +276,102 @@ class TapFeedOwnerReportSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     // ================================================================ rule 4: owner no longer resolves
 
-    test("a scheduled run of a tap whose owner no longer resolves still feeds, and records one report line") {
+    test("a scheduled run of a tap whose owner no longer resolves is refused before its script, and records one denied row") {
         val t = tapNamed("orphan-feed", "gone-agent", target = "sales-orders")
         val (fx, result, warns) = runWith(t, { case "gone-agent" => Unresolved; case _ => Full })
-        assert(result.error == null, String.valueOf(result.error))
-        assert(fx.submits.size == 1 && fx.submits.head._1 == "sales-orders")
-        assert(fx.tapWrites.map(_.lastRunStatus).toList == List("running", "success"))
+        assertRefused(fx, result, t)
+        assert(result.error.contains("no longer exists"), result.error)
         val rows = ownerRows(t.name)
-        assert(rows.map(_.action) == List("owner-unresolved"), rows.toString)
+        assert(rows.map(_.action) == List("owner-unresolved") && rows.head.outcome == "denied", rows.toString)
         assert(rows.head.metadata.map(_.toString).getOrElse("").contains("gone-agent"), rows.toString)
         assert(warns.count(_.contains(t.name)) == 1, warns.mkString("\n"))
-        val (fxFine, rFine, _) = runWith(t, fine)
-        assert(outcomeOf(fx, result) == outcomeOf(fxFine, rFine))
     }
 
-    // ================================================================ a failing report never breaks the run
+    // ================================================================ store failures
 
-    test("a failure while resolving the owner does not fail the run, and the run is otherwise unchanged") {
+    test("a failure while resolving the owner fails the run before its script: nothing fed, retry-safe, no claim about the owner") {
         val t = tapNamed("flaky-owner-feed", "session:rita")
         val (fx, result, _) = runWith(t, _ => throw new IllegalStateException("user store down"))
-        assert(result.error == null, "the owner lookup failing is not the run failing: " + result.error)
-        assert(fx.submits.size == 1)
-        assert(fx.tapWrites.map(_.lastRunStatus).toList == List("running", "success"), fx.tapWrites.map(_.lastRunError).toString)
-        assert(!fx.tapWrites.exists(_.lastRunError != null), fx.tapWrites.map(_.lastRunError).toString)
-        val (fxFine, rFine, _) = runWith(t, fine)
-        assert(outcomeOf(fx, result) == outcomeOf(fxFine, rFine))
+        assert(result.error != null && result.error.contains("could not be checked") && result.error.contains("user store down"), String.valueOf(result.error))
+        assert(fx.submits.isEmpty && fx.scriptRuns.get == 0)
+        assert(fx.tapWrites.map(_.lastRunStatus).toList == List("running", "failure"), fx.tapWrites.map(_.lastRunError).toString)
+        assert(fx.tapWrites.last.lastRunRetrySafe, "nothing was fed, so a retry is safe")
         assert(!ownerRows(t.name).exists(_.action == "feed-outside-owner-scope"), "nothing is claimed about an owner that could not be read")
     }
 
-    test("a failure in the audit write of a report does not fail the run") {
+    test("a failure in the audit write of a refusal does not change the run's outcome") {
         AuditLog.sinkOverride = (_: AuditEntry) => throw new IllegalStateException("audit sink down")
         val t = tapNamed("audit-down-feed", "session:rita")
-        val (fx, result, _) = runWith(t, { case "session:rita" => Resolved(rita); case _ => Full })
-        assert(result.error == null && fx.submits.size == 1, String.valueOf(result.error))
-        assert(fx.tapWrites.map(_.lastRunStatus).toList == List("running", "success"))
+        val (fx, result, _) = runWith(t, ritaOwns)
+        assertRefused(fx, result, t)
+        assert(result.error.contains("its owner may not load into the target pipeline"), result.error)
     }
 
-    test("an owner lookup that answers null does not fail the run") {
+    test("an owner lookup that answers null fails the run rather than feeding unchecked") {
         val t = tapNamed("null-answer-feed", "session:rita")
         val (fx, result, _) = runWith(t, _ => null)
-        assert(result.error == null && fx.submits.size == 1, String.valueOf(result.error))
+        assert(result.error != null && fx.submits.isEmpty && fx.scriptRuns.get == 0, String.valueOf(result.error))
     }
 
-    // ================================================================ no secrets, scripts or data in the report
+    // ================================================================ no secrets, scripts or data in the record
 
-    test("the report row and line carry names only: no record values, script text, script logs or secret name") {
+    test("the refusal row and line carry names only: no record values, script text, script logs or secret name") {
         val t = tapNamed("names-only-feed", "session:rita")
-        val (_, _, warns) = runWith(t, { case "session:rita" => Resolved(rita); case _ => Full })
+        val (_, _, warns) = runWith(t, ritaOwns)
         val rows = ownerRows(t.name)
         assert(rows.size == 1, rows.toString)
         val text = rows.head.toJson.toString + "\n" + warnsFor(warns, t).mkString("\n")
         for (marker <- Seq(SecretRowValue, ScriptMarker, LogMarker, "weather-api"))
-            assert(!text.contains(marker), "report carries '" + marker + "': " + text)
+            assert(!text.contains(marker), "record carries '" + marker + "': " + text)
     }
 
-    // ================================================================ when the report is computed
+    // ================================================================ when the rule is checked
 
-    test("a test run never checks the feed: no owner read, no report, nothing written to the tap") {
+    test("a test run never checks the feed: no owner read, no record, nothing written to the tap") {
         val t = tapNamed("test-mode-feed", "session:rita")
-        val (fx, result, warns) = runWith(t, { case "session:rita" => Resolved(rita); case _ => Full }, mode = "test", trigger = "manual")
+        val (fx, result, warns) = runWith(t, ritaOwns, mode = "test", trigger = "manual")
         assert(result.error == null)
         assert(fx.ownerReads.get == 0, "a test run resolves no owner")
         assert(fx.submits.isEmpty && fx.tapWrites.isEmpty, "a test run feeds and stamps nothing, as before")
         assert(ownerRows(t.name).isEmpty && warnsFor(warns, t).isEmpty)
     }
 
-    // PROPOSED, for the lead to confirm (the story does not say): the owner is
-    // resolved only when the run reaches the feed, at most once per run.
-    test("(proposed) the owner is resolved at most once per run, and not at all when the run feeds nothing") {
-        val t = tapNamed("once-per-run-feed", "session:rita")
-        val (fx, _, _) = runWith(t, { case "session:rita" => Resolved(rita); case _ => Full })
-        assert(fx.ownerReads.get <= 1, fx.ownerReads.get.toString)
-        val empty = tapNamed("empty-run-feed", "session:rita")
-        val (fx0, r0, _) = runWith(empty, { case "session:rita" => Resolved(rita); case _ => Full }, script = () => stagedResult(records = 0))
-        assert(r0.error == null && fx0.submits.isEmpty)
-        assert(fx0.ownerReads.get == 0, "nothing fed, no owner read")
-        assert(ownerRows(empty.name).isEmpty)
-        val failed = tapNamed("failed-run-feed", "session:rita")
-        val (fx1, r1, _) = runWith(failed, { case "session:rita" => Resolved(rita); case _ => Full }, script = () => TapScriptResult(null, 0, "script failed"))
-        assert(r1.error == "script failed" && fx1.ownerReads.get == 0)
+    test("the owner is resolved once per push run, before the script; a run that may feed then runs its script as before") {
+        val t = tapNamed("once-per-run-feed", "session:rita", target = "sales-orders")
+        val (fx, _, _) = runWith(t, ritaOwns)
+        assert(fx.ownerReads.get == 1 && fx.scriptRuns.get == 1, (fx.ownerReads.get, fx.scriptRuns.get).toString)
+        val empty = tapNamed("empty-run-feed", "session:rita", target = "sales-orders")
+        val (fx0, r0, _) = runWith(empty, ritaOwns, script = () => stagedResult(records = 0))
+        assert(r0.error == null && fx0.submits.isEmpty && fx0.ownerReads.get == 1)
+        val noTarget = tapNamed("no-target-feed", "session:rita", target = null)
+        val (fx1, r1, _) = runWith(noTarget, ritaOwns)
+        assert(r1.error == null && fx1.ownerReads.get == 0, "a tap with no target is not checked")
     }
 
-    // PROPOSED, for the lead to confirm: the story does not bound report volume.
-    // A tap on a 5-minute schedule would otherwise write 288 audit rows and WARN
-    // lines a day, forever. Proposed rule: at most once per tap per rule per day.
-    test("(proposed) repeated scheduled runs of the same reported tap write one audit row and one WARN line, not one per run") {
-        val t = tapNamed("every-five-minutes-feed", "session:rita")
-        val owner: String => Resolution = { case "session:rita" => Resolved(rita); case _ => Full }
-        val all = (1 to 3).map(_ => runWith(t, owner))
-        assert(all.forall { case (fx, r, _) => r.error == null && fx.submits.size == 1 }, "every run still feeds")
-        assert(ownerRows(t.name).size == 1, ownerRows(t.name).toString)
-        assert(all.map { case (_, _, w) => warnsFor(w, t).size }.sum == 1, all.map(_._3).toString)
+    test("repeated scheduled refusals of the same tap: every run is refused, with one audit row and one WARN line a UTC day") {
+        val saved = TapOwnerScopeReport.today
+        val day = new java.util.concurrent.atomic.AtomicLong(31000L)
+        TapOwnerScopeReport.today = () => day.get
+        try {
+            val t = tapNamed("every-five-minutes-feed", "session:rita")
+            val all = (1 to 3).map(_ => runWith(t, ritaOwns))
+            all.foreach { case (fx, r, _) => assertRefused(fx, r, t) }
+            assert(ownerRows(t.name).size == 1, ownerRows(t.name).toString)
+            assert(all.map { case (_, _, w) => warnsFor(w, t).size }.sum == 1, all.map(_._3).toString)
+            day.incrementAndGet()
+            runWith(t, ritaOwns)
+            assert(ownerRows(t.name).size == 2, "a new day records again: " + ownerRows(t.name))
+        } finally TapOwnerScopeReport.today = saved
+    }
+
+    test("manual runs refused by the feed rule are recorded every time") {
+        val t = tapNamed("manual-refusals-feed", "session:rita")
+        (1 to 3).foreach { _ =>
+            val (fx, r, _) = runWith(t, ritaOwns, trigger = "manual")
+            assertRefused(fx, r, t)
+        }
+        val rows = ownerRows(t.name)
+        assert(rows.size == 3 && rows.forall(r => r.outcome == "denied" && r.metadata.exists(_.toString.contains("\"trigger\":\"manual\""))), rows.toString)
     }
 
     // ================================================================ the additive lastRunUsedCallback stamp
@@ -437,122 +404,34 @@ class TapFeedOwnerReportSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(r.error == null && fx.tapWrites.isEmpty)
     }
 
-    // ================================================================ review follow-ups: nothing held on the run thread
-
-    test("the run completes, with its stamps, run log and the scheduler's run audit row, while the owner lookup is blocked") {
-        val t = tapNamed("blocked-lookup-feed", "session:rita")
-        val entered = new java.util.concurrent.CountDownLatch(1)
-        val release = new java.util.concurrent.CountDownLatch(1)
-        val fx = new FakeEffects(_ => {
-            entered.countDown()
-            release.await(10, java.util.concurrent.TimeUnit.SECONDS)
-            Resolved(rita)
-        })
-        val savedEffects = TapRunner.effects
-        val savedExec = TapScriptRunner.executeOverride
-        TapRunner.effects = fx
-        TapScriptRunner.executeOverride = (_: TapConfig, _: String, _: String) => stagedResult()
-        try {
-            val result = TapRunner.run(t, mode = "run", trigger = "cron", scriptOverride = "# x\n")
-            // what TapScheduler.fireCronRun writes right after the run returns
-            AuditLog.system("tap", "run", "tap", t.name, new com.google.gson.JsonObject())
-            assert(entered.await(10, java.util.concurrent.TimeUnit.SECONDS), "the lookup started on the report thread")
-            assert(release.getCount == 1, "and is still blocked")
-            assert(result.error == null && fx.submits.size == 1, String.valueOf(result.error))
-            assert(fx.tapWrites.map(_.lastRunStatus).toList == List("running", "success"))
-            assert(fx.runLogs.map(_.status).toList == List("success"))
-            assert(audit.synchronized(audit.toList).exists(e => e.action == "run" && e.resourceName.contains(t.name)), "the run's audit row")
-            assert(ownerRows(t.name).isEmpty, "the report is not written yet")
-        } finally {
-            release.countDown()
-            TapRunner.effects = savedEffects
-            TapScriptRunner.executeOverride = savedExec
-        }
-        assert(TapOwnerScopeReport.awaitIdle())
-        assert(ownerRows(t.name).map(_.action) == List("feed-outside-owner-scope"), "the report follows once the lookup answers: " + ownerRows(t.name))
+    test("a feed refusal is recognised by its run error (the scheduler asks no fix suggestion and opens no incident for it); a store failure is not") {
+        val t = tapNamed("recognised-feed", "session:rita")
+        val (_, refused, _) = runWith(t, ritaOwns)
+        assert(TapOwnerScopeReport.isFeedRefusal(t.name, refused.error), refused.error)
+        val (_, orphan, _) = runWith(t.copy(createdByKeyLabel = "gone-agent"), { case "gone-agent" => Unresolved; case _ => Full })
+        assert(TapOwnerScopeReport.isFeedRefusal(t.name, orphan.error), orphan.error)
+        val (_, failed, _) = runWith(t, _ => throw new IllegalStateException("user store down"))
+        assert(!TapOwnerScopeReport.isFeedRefusal(t.name, failed.error), failed.error)
+        assert(!TapOwnerScopeReport.isFeedRefusal("other-tap", refused.error) && !TapOwnerScopeReport.isFeedRefusal(t.name, "boom"))
     }
 
-    test("a report that throws an Error does not stop the reports after it, and the report thread keeps running") {
-        assert(TapOwnerScopeReport.awaitIdle())
-        val before = TapOwnerScopeReport.workerThread
-        assert(before != null && before.isAlive)
-        class ReportBoom extends Error("report failed")
-        assert(TapOwnerScopeReport.enqueue(() => throw new ReportBoom))
-        assert(TapOwnerScopeReport.enqueue(() => throw new LinkageError("a class failed to load")))
-        assert(TapOwnerScopeReport.enqueue(() => throw new IllegalStateException("store down")))
-        val later = new java.util.concurrent.CountDownLatch(1)
-        assert(TapOwnerScopeReport.enqueue(() => later.countDown()))
-        assert(later.await(10, java.util.concurrent.TimeUnit.SECONDS), "the report queued after the failures ran")
-        assert(TapOwnerScopeReport.workerThread eq before, "the same report thread ran it")
-        assert(before.isAlive)
+    // ================================================================ store failures on every run
+
+    test("a failed owner lookup fails every run: the lookup is asked again on each run, not once a day") {
+        val t = tapNamed("outage-feed", "session:rita")
+        val failing: String => Resolution = _ => throw new IllegalStateException("user store down")
+        val (fx1, r1, _) = runWith(t, failing)
+        val (fx2, r2, _) = runWith(t, failing)
+        assert(r1.error != null && r2.error != null)
+        assert(fx1.ownerReads.get == 1 && fx2.ownerReads.get == 1, (fx1.ownerReads.get, fx2.ownerReads.get).toString)
+        val (fx3, r3, _) = runWith(t.copy(targetPipeline = "sales-orders"), ritaOwns)
+        assert(r3.error == null && fx3.submits.size == 1, "once the store answers, a tap in scope feeds")
     }
 
-    test("a report thread that has ended is replaced by the next report offered") {
-        assert(TapOwnerScopeReport.awaitIdle())
-        val old = TapOwnerScopeReport.workerThread
-        old.interrupt()
-        old.join(10000)
-        assert(!old.isAlive, "an interrupt (shutdown) ends the report thread")
-        val ran = new java.util.concurrent.CountDownLatch(1)
-        assert(TapOwnerScopeReport.enqueue(() => ran.countDown()))
-        assert(ran.await(10, java.util.concurrent.TimeUnit.SECONDS), "the report offered after it ended ran")
-        val now = TapOwnerScopeReport.workerThread
-        assert((now ne old) && now.isAlive && now.isDaemon, String.valueOf(now))
-        assert(TapOwnerScopeReport.awaitIdle())
-    }
-
-    test("a full report queue drops the report without throwing, and the run is unchanged") {
-        val entered = new java.util.concurrent.CountDownLatch(1)
-        val release = new java.util.concurrent.CountDownLatch(1)
-        assert(TapOwnerScopeReport.enqueue(() => { entered.countDown(); release.await(10, java.util.concurrent.TimeUnit.SECONDS); () }))
-        try {
-            assert(entered.await(10, java.util.concurrent.TimeUnit.SECONDS), "the report thread is busy")
-            val accepted = (1 to TapOwnerScopeReport.QueueCapacity).count(_ => TapOwnerScopeReport.enqueue(() => ()))
-            assert(accepted == TapOwnerScopeReport.QueueCapacity, accepted.toString)
-            assert(!TapOwnerScopeReport.enqueue(() => ()), "the queue is full: the offer is refused")
-            // a scheduled run that reports while the queue is full: the report is dropped, the run is as before
-            val t = tapNamed("queue-full-feed", "session:rita")
-            val fx = new FakeEffects({ case "session:rita" => Resolved(rita); case _ => Full })
-            val savedEffects = TapRunner.effects
-            val savedExec = TapScriptRunner.executeOverride
-            TapRunner.effects = fx
-            TapScriptRunner.executeOverride = (_: TapConfig, _: String, _: String) => stagedResult()
-            try {
-                val r = TapRunner.run(t, mode = "run", trigger = "cron", scriptOverride = "# x\n")
-                assert(r.error == null && fx.submits.size == 1, String.valueOf(r.error))
-                assert(fx.tapWrites.map(_.lastRunStatus).toList == List("running", "success"))
-            } finally {
-                TapRunner.effects = savedEffects
-                TapScriptRunner.executeOverride = savedExec
-            }
-            TapOwnerScopeReport.afterScheduledFeed(t, _ => throw new IllegalStateException("never called"), _ => null)
-        } finally release.countDown()
-        assert(TapOwnerScopeReport.awaitIdle())
-        assert(ownerRows("queue-full-feed").isEmpty, "the dropped report wrote nothing")
-    }
-
-    test("a failed owner lookup is not retried on the tap's next run the same day, and is retried the next day") {
-        val saved = TapOwnerScopeReport.today
-        val day = new java.util.concurrent.atomic.AtomicLong(30000L)
-        TapOwnerScopeReport.today = () => day.get
-        try {
-            val t = tapNamed("outage-feed", "session:rita")
-            val failing: String => Resolution = _ => throw new IllegalStateException("user store down")
-            val (fx1, r1, _) = runWith(t, failing)
-            val (fx2, r2, _) = runWith(t, failing)
-            assert(r1.error == null && r2.error == null)
-            assert(fx1.ownerReads.get == 1 && fx2.ownerReads.get == 0, (fx1.ownerReads.get, fx2.ownerReads.get).toString)
-            day.incrementAndGet()
-            val (fx3, _, _) = runWith(t, { case "session:rita" => Resolved(rita); case _ => Full })
-            assert(fx3.ownerReads.get == 1, "a new day asks again")
-            assert(ownerRows(t.name).map(_.action) == List("feed-outside-owner-scope"), ownerRows(t.name).toString)
-        } finally TapOwnerScopeReport.today = saved
-    }
-
-    test("a catalog placeholder tap is never reported after a feed") {
+    test("a catalog placeholder tap is never refused or recorded at the feed") {
         val t = tapNamed(CatalogOps.Placeholder.name("Sales"), "gone-agent")
         val (fx, r, warns) = runWith(t, _ => Unresolved)
-        assert(r.error == null)
+        assert(r.error == null && fx.submits.size == 1)
         assert(fx.ownerReads.get == 0, "no owner lookup for a placeholder")
         assert(ownerRows(t.name).isEmpty && !warns.exists(_.contains(t.name)))
     }
