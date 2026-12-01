@@ -1984,9 +1984,11 @@ object CatalogAPIController {
         override def test(tap: TapConfig): TapScriptResult = {
             val result = TapRunner.run(tap, mode = "test", testLimit = TapAPIController.resolveTestLimit("test", null), actingAs = startedBy)
             try {
-                // Status churn: plain write, no version minted (as POST /tap/run);
-                // the stored owner is kept (an owner changed during the test stays).
-                TapConfigIO.writeRunState(TapAPIController.stampTestResult(tap, result, TapAPIController.nowStamp()))
+                // Status churn: no version minted (as POST /tap/run). Only the
+                // lastTestRun* fields are applied to the stored tap; the stamp
+                // is computed before the tap's lock.
+                val stamped = TapAPIController.stampTestResult(tap, result, TapAPIController.nowStamp())
+                TapConfigIO.updateRunState(tap)(TapConfigIO.testFieldsOf(stamped))
                 // This test returns no preview, so nothing is held: a failed test
                 // drops any preview held for a later reuseLastTest request (and a
                 // passing one is followed by the enable's versioned save, which

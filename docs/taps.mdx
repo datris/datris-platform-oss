@@ -390,7 +390,7 @@ def fetch():
 - Never put credentials in state — it is stored and displayed unmasked.
 - Test runs read state but never commit it.
 
-**Inspecting and resetting:** the bookmark icon on the taps list shows a tap's current state, when it was committed, and a **Reset** button (the next run then does a full first-run fetch). Agents use `get_tap_state` / `set_tap_state`; the REST surface is `GET/POST/DELETE /api/v1/tap/state`. Deleting a tap deletes its state, so a recreated tap starts fresh.
+**Inspecting and resetting:** the bookmark icon on the taps list shows a tap's current state, when it was committed, and a **Reset** button (the next run then does a full first-run fetch). Agents use `get_tap_state` / `set_tap_state`; the REST surface is `GET/POST/DELETE /api/v1/tap/state`. Deleting a tap deletes its state, so a recreated tap starts fresh. A run commits its new state only if the stored state is still the one it started from: a reset or edit made while the tap was running is kept (that run's state is not committed, and the server log says so), and a run that ends after its tap was deleted commits nothing.
 
 ### Run Status Outcomes
 
@@ -403,6 +403,10 @@ Each tap run produces one of three states on its `lastRunStatus` field and match
 | `failure` | Script errored (Python exception, HTTP error from the source, timeout, output-size guard, etc.). The `error` field carries the message. A run that timed out also keeps the script's own logs and reports a partial record count — the records that reached the staging file before the kill (nothing landed in the destination; the tap's last-run record count stays 0). |
 
 Cron-scheduled runs that legitimately produce zero records (incremental tap that's caught up, polling tap with no new entries) record `no_records` rather than `failure` and the Ops Activity dashboard surfaces them as healthy.
+
+### Changes made while a tap runs
+
+A run or a test writes only its own status fields when it ends: the `lastRun*` fields and the retry count for a run, the `lastTestRun*` fields for a test. Anything else changed on the tap while it was running or being tested (an edit, a disable, a new schedule, a move to another catalog, a script fix, an owner change) is kept. A run or test that ends after its tap was deleted writes no status, so the deleted tap stays deleted; if a new tap was created under the same name meanwhile, the old run leaves it untouched. The run's entry in the run history is still written.
 
 ### Output Size Guard
 

@@ -2364,10 +2364,14 @@ class TapAPIController {
 
         // Incremental-sync state: a recreated tap with the same name must start
         // from scratch, not inherit the old tap's cursor.
-        try TapStateIO.delete(name)
-        catch { case ex: Exception => logger.warn("Tap state cleanup failed for " + name + ": " + ex.getMessage) }
+        // State row and document go under the tap's lock, so a run or test
+        // finishing now either lands before the delete or finds the tap gone.
+        TapConfigIO.withTapLock(name) {
+            try TapStateIO.delete(name)
+            catch { case ex: Exception => logger.warn("Tap state cleanup failed for " + name + ": " + ex.getMessage) }
 
-        TapConfigIO.delete(DatrisEnvironment.current.tapTableName, name)
+            TapConfigIO.delete(DatrisEnvironment.current.tapTableName, name)
+        }
         TapTestPreviewCache.drop(name)
         if (existing == null) None else Some(warnings.result())
     }
@@ -2662,15 +2666,20 @@ class TapAPIController {
 
             // Re-read and write under the lock a rename, a catalog restore and
             // a version restore hold, so a move or repoint since the decision
-            // is seen before anything is written. Only the owner changes.
+            // is seen before anything is written; and under the tap's lock,
+            // taken inside it (catalog lock, then one tap lock), so no run or
+            // test status write lands between the re-read and the write. Only
+            // the owner changes.
             val previous: Either[ResponseEntity[String], Option[String]] = CatalogOps.withCatalogLock {
-                val fresh = io.readTap(name)
-                if (fresh == null) Left(TapAPIController.tapNotFound(name))
-                else if (fresh.catalog != tap.catalog || fresh.targetPipeline != tap.targetPipeline) Left(TapAPIController.ownerChangeConflict(name))
-                else if (fresh.createdByKeyLabel == newLabel) Right(None)
-                else {
-                    io.write(fresh.copy(createdByKeyLabel = newLabel))
-                    Right(Some(fresh.createdByKeyLabel))
+                TapConfigIO.withTapLock(name) {
+                    val fresh = io.readTap(name)
+                    if (fresh == null) Left(TapAPIController.tapNotFound(name))
+                    else if (fresh.catalog != tap.catalog || fresh.targetPipeline != tap.targetPipeline) Left(TapAPIController.ownerChangeConflict(name))
+                    else if (fresh.createdByKeyLabel == newLabel) Right(None)
+                    else {
+                        io.write(fresh.copy(createdByKeyLabel = newLabel))
+                        Right(Some(fresh.createdByKeyLabel))
+                    }
                 }
             }
             previous match {
@@ -3437,9 +3446,12 @@ class TapAPIController {
 
                 // Save test run status when not pushing to pipeline
                 if (mode != "run") {
-                    // Status churn: plain write, no version minted; the stored
-                    // owner is kept (an owner changed during the test stays).
-                    TapConfigIO.writeRunState(TapAPIController.stampTestResult(tapConfig, result, TapAPIController.nowStamp()))
+                    // Status churn: no version minted. Only the lastTestRun*
+                    // fields are applied to the stored tap (an edit, owner change
+                    // or delete made during the test is kept). The stamp (its
+                    // script identity read) is computed before the tap's lock.
+                    val stamped = TapAPIController.stampTestResult(tapConfig, result, TapAPIController.nowStamp())
+                    TapConfigIO.updateRunState(tapConfig)(TapConfigIO.testFieldsOf(stamped))
                 }
 
                 val gson = new Gson

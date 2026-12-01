@@ -177,8 +177,11 @@ object IncidentRunner {
         (name: String, stamp: RehearsalStamp) => writeRehearsalStamp(name, stamp)
 
     /** The plain (non-versioned) stored-tap write that puts back the test
-      * fields a rehearsal overwrote, when the candidate was never stored. */
-    @volatile private[incident] var tapWrite: TapConfig => Unit = (t: TapConfig) => TapConfigIO.write(t)
+      * fields a rehearsal overwrote, when the candidate was never stored.
+      * Production applies only the `lastTestRun*` fields of the given tap to
+      * the stored one, under the tap's lock (an edit made meanwhile is kept;
+      * a deleted tap is not created again). */
+    @volatile private[incident] var tapWrite: TapConfig => Unit = (t: TapConfig) => TapConfigIO.updateRunState(t)(TapConfigIO.testFieldsOf(t))
 
     /** Raw-document field: the stored tap's test fields before a rehearsal stamp. */
     private val RehearsalPriorField = "rehearsalPriorTest"
@@ -1572,8 +1575,9 @@ object IncidentRunner {
 
     /** Production [[stampTest]]: plain (non-versioned) write, as a `mode=test` run. */
     private def writeRehearsalStamp(tapName: String, stamp: RehearsalStamp): Unit = {
-        val live = TapConfigIO.read(DatrisEnvironment.current.tapTableName, tapName)
-        if (live != null) TapConfigIO.write(stamp.applyTo(live, ai.datris.api.TapAPIController.nowStamp()))
+        // Applied to the tap read fresh under its lock; a missing tap is not created.
+        val now = ai.datris.api.TapAPIController.nowStamp()
+        TapConfigIO.updateStored(tapName)(live => stamp.applyTo(live, now))
     }
 
     /** Some(reason) when the scratch lane cannot rehearse `tap`: it emits

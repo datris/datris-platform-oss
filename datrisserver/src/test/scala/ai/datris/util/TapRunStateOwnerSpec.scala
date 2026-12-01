@@ -17,7 +17,10 @@ import scala.collection.mutable
   * status writes do not put the previous owner back. Each run and test status
   * write re-reads the stored tap and keeps the stored owner; every other
   * field is the run's. When the re-read fails, the status write still happens
-  * exactly as it did before this story (the tap as the run holds it).
+  * exactly as it did before this story (the tap as the run holds it). Since
+  * plans/stories/tap-writes-serialised.md a status write applies only the
+  * run's and test's own fields, and writes nothing for a tap no longer stored
+  * or deleted and created again.
   *
   * Names the implementation must provide:
   * {{{
@@ -164,16 +167,24 @@ class TapRunStateOwnerSpec extends AnyFunSuite {
         assert(t.writes == Seq(runWrite), t.writes.toString)
     }
 
-    test("when the tap was deleted and created again during the run, the status write is the run's tap, as before") {
+    // Rewritten deliberately by plans/stories/tap-writes-serialised.md
+    // (Decision 2): a status write never creates or replaces a tap. On
+    // v1.64.0 both cases wrote the run's copy (the deleted tap came back; the
+    // recreated tap was replaced by the old one).
+
+    test("when the tap was deleted and created again during the run, the status write leaves the new tap untouched") {
         val run = runWrite.copy(createdAt = "2026-01-01 00:00:00")
-        val t = new Tables(stored.copy(createdAt = "2026-11-22 03:00:30", createdByKeyLabel = "someone-else"))
+        val recreated = stored.copy(createdAt = "2026-11-22 03:00:30", createdByKeyLabel = "someone-else")
+        val t = new Tables(recreated)
         TapConfigIO.writeRunStateWith(run, t.read, t.write)
-        assert(t.writes == Seq(run), t.writes.toString)
+        assert(t.writes.isEmpty, t.writes.toString)
+        assert(t.row eq recreated)
     }
 
-    test("when the tap is no longer stored, the status write is the run's tap, as before") {
+    test("when the tap is no longer stored, the status write writes nothing (the tap stays deleted)") {
         val t = new Tables(null)
         TapConfigIO.writeRunStateWith(runWrite, t.read, t.write)
-        assert(t.writes == Seq(runWrite), t.writes.toString)
+        assert(t.writes.isEmpty, t.writes.toString)
+        assert(t.row == null)
     }
 }

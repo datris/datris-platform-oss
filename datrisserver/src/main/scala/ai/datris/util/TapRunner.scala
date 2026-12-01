@@ -46,6 +46,26 @@ object TapRunner {
         def writeTap(tap: TapConfig): Unit
         def readState(tapName: String): String
         def commitState(state: TapState): Unit
+
+        /** A run's status write: `delta` sets the run's own fields
+          * ([[TapConfigIO.runFieldsOf]] of the run's copy) on the stored tap.
+          * Production: [[TapConfigIO.updateRunState]] (edits made during the
+          * run are kept; a deleted or recreated tap is not written). The
+          * default hands the run's whole copy to [[writeTap]], so a fake that
+          * overrides only `writeTap` sees exactly what it saw before. */
+        def updateRunState(tap: TapConfig, delta: TapConfig => TapConfig): Unit = writeTap(delta(tap))
+
+        /** The state row read once at run start; its `state` is the blob the
+          * run injects. Default over [[readState]] (no time or author). */
+        def readStateRow(tapName: String): TapState = {
+            val s = readState(tapName)
+            if (s == null) null else TapState(tapName, s)
+        }
+
+        /** Commit `next` only when the stored row is still `expected` and the
+          * tap is still `tap`; true when committed. Production:
+          * [[TapStateIO.commitIfUnchanged]]. Default: a blind [[commitState]]. */
+        def commitStateIfUnchanged(expected: TapState, next: TapState, tap: TapConfig): Boolean = { commitState(next); true }
         def writeRunLog(log: TapRunLog): Unit
         def readPipeline(name: String): PipelineConfig
 
@@ -172,11 +192,15 @@ object TapRunner {
     }
 
     object ProductionEffects extends Effects {
-        // A run writes the tap it was handed at its start; the stored owner is
-        // kept, so an owner changed during the run is not put back.
+        // A run's status writes are deltas of its own fields (updateRunState);
+        // writeTap stays for callers that hand a whole status copy.
         override def writeTap(tap: TapConfig): Unit = TapConfigIO.writeRunState(tap)
         override def readState(tapName: String): String = TapStateIO.readStateJson(tapName)
         override def commitState(state: TapState): Unit = TapStateIO.write(state)
+        override def updateRunState(tap: TapConfig, delta: TapConfig => TapConfig): Unit = TapConfigIO.updateRunState(tap)(delta)
+        override def readStateRow(tapName: String): TapState = TapStateIO.read(tapName)
+        override def commitStateIfUnchanged(expected: TapState, next: TapState, tap: TapConfig): Boolean =
+            TapStateIO.commitIfUnchanged(expected, next, tap)
         override def writeRunLog(log: TapRunLog): Unit = {
             val key = log.tapName + "|" + log.runTime
             // Stamp top-level created_at so the Ops activity dashboard can do an
@@ -253,7 +277,7 @@ object TapRunner {
         // Only update status in DB for real runs, not tests
         if (push) {
             val runningConfig = tapConfig.copy(lastRunStatus = "running", lastRunTime = now, lastRunError = null, lastRunTrigger = trigger)
-            fx.writeTap(runningConfig)
+            fx.updateRunState(tapConfig, TapConfigIO.runFieldsOf(runningConfig))
         }
 
         try {
@@ -271,15 +295,18 @@ object TapRunner {
                 val (action, msg) = refused.get
                 val durationMs = System.currentTimeMillis() - startMs
                 // Structural: a retry hits the same wall, so it is not retry-safe.
-                fx.writeTap(
-                    tapConfig.copy(
-                        lastRunStatus = "failure",
-                        lastRunTime = now,
-                        lastRunRecordCount = 0,
-                        lastRunError = msg,
-                        lastRunTrigger = trigger,
-                        // the script did not run: the last run's callback mark is kept
-                        lastRunRetrySafe = false
+                fx.updateRunState(
+                    tapConfig,
+                    TapConfigIO.runFieldsOf(
+                        tapConfig.copy(
+                            lastRunStatus = "failure",
+                            lastRunTime = now,
+                            lastRunRecordCount = 0,
+                            lastRunError = msg,
+                            lastRunTrigger = trigger,
+                            // the script did not run: the last run's callback mark is kept
+                            lastRunRetrySafe = false
+                        )
                     )
                 )
                 writeRunLog(tapConfig.name, now, "failure", 0, null, null, msg, mode, durationMs, scriptCommitSha = tapConfig.scriptCommitSha)
@@ -294,13 +321,16 @@ object TapRunner {
             // Incremental-sync state from the last committed run (null on first run /
             // non-incremental taps). Read for test runs too — a test should exercise
             // the same window a real run would — but only real successful runs commit.
-            val previousState: String =
-                try fx.readState(tapConfig.name)
+            // The row is kept: the commit below writes only when the stored row
+            // is still this one (a manual edit or reset made during the run wins).
+            val stateRow: Option[TapState] =
+                try Some(fx.readStateRow(tapConfig.name))
                 catch {
                     case e: Exception =>
                         logger.warn("TapRunner: state read failed for tap: " + tapConfig.name + " — running without state: " + e.getMessage)
-                        null
+                        None
                 }
+            val previousState: String = stateRow.flatMap(Option(_)).map(_.state).orNull
 
             // `mode` (not testLimit) picks the wall-clock ceiling: a UI test with
             // the sample checkbox off has testLimit = 0, and MCP test_tap sends none.
@@ -325,7 +355,7 @@ object TapRunner {
                         lastRunRetrySafe = true,
                         lastRunUsedCallback = result.usedCallback
                     )
-                    fx.writeTap(failedConfig)
+                    fx.updateRunState(tapConfig, TapConfigIO.runFieldsOf(failedConfig))
                 }
                 writeRunLog(
                     tapConfig.name,
@@ -368,7 +398,7 @@ object TapRunner {
                             lastRunRetrySafe = false,
                             lastRunUsedCallback = result.usedCallback
                         )
-                        fx.writeTap(failedConfig)
+                        fx.updateRunState(tapConfig, TapConfigIO.runFieldsOf(failedConfig))
                     }
                     writeRunLog(
                         tapConfig.name,
@@ -404,11 +434,11 @@ object TapRunner {
                         lastRunUsedCallback = result.usedCallback,
                         retryCount = 0
                     )
-                    fx.writeTap(noRecordsConfig)
+                    fx.updateRunState(tapConfig, TapConfigIO.runFieldsOf(noRecordsConfig))
                     // "Caught up, nothing new" is a legitimate cursor advance (e.g. a
                     // checked-through timestamp). A script that emitted no state simply
                     // leaves the bookmark where it was.
-                    commitState(tapConfig, result, now)
+                    commitState(fx, tapConfig, stateRow, result, now)
                 }
                 writeRunLog(
                     tapConfig.name,
@@ -456,12 +486,12 @@ object TapRunner {
                     lastRunUsedCallback = result.usedCallback,
                     retryCount = 0
                 )
-                fx.writeTap(successConfig)
+                fx.updateRunState(tapConfig, TapConfigIO.runFieldsOf(successConfig))
                 // Commit point for incremental state: the feed was accepted. Failure
                 // paths never reach here, so a failed run leaves the old cursor and
                 // the retry ladder re-fetches the same window (at-least-once; upsert
                 // destinations absorb the overlap).
-                commitState(tapConfig, result, now)
+                commitState(fx, tapConfig, stateRow, result, now)
             }
 
             val tokensOut = if (pipelineTokens.isEmpty) null else pipelineTokens
@@ -498,7 +528,7 @@ object TapRunner {
                         lastRunRetrySafe = !feedStarted,
                         lastRunUsedCallback = scriptResult != null && scriptResult.usedCallback
                     )
-                    fx.writeTap(failedConfig)
+                    fx.updateRunState(tapConfig, TapConfigIO.runFieldsOf(failedConfig))
                 }
                 writeRunLog(
                     tapConfig.name,
@@ -569,13 +599,24 @@ object TapRunner {
 
     /** Persist the state blob a run emitted. Only called from the success and
       * no_records paths of real runs (push) — the commit-on-success rule that
-      * makes incremental sync hole-free. Best-effort: the data already fed, so a
-      * failed commit must not fail the run; the next run just re-fetches. */
-    private def commitState(tapConfig: TapConfig, result: TapScriptResult, runTime: String): Unit = {
+      * makes incremental sync hole-free. Committed only when the stored row is
+      * still the one the run read at its start (`startRow`) and the tap is
+      * still the same tap ([[Effects.commitStateIfUnchanged]]): a manual edit
+      * or reset made during the run is kept, and a run ending after its tap
+      * was deleted leaves no row. When the start read failed (`startRow`
+      * None) the commit is a plain put, as before. Best-effort: the data
+      * already fed, so a failed commit must not fail the run; the next run
+      * just re-fetches. */
+    private def commitState(fx: Effects, tapConfig: TapConfig, startRow: Option[TapState], result: TapScriptResult, runTime: String): Unit = {
         if (result.newState == null) return
         try {
-            effects.commitState(TapState(tapConfig.name, result.newState, runTime, tapConfig.name + "|" + runTime))
-            logger.info("TapRunner: committed incremental state for tap: " + tapConfig.name)
+            val next = TapState(tapConfig.name, result.newState, runTime, tapConfig.name + "|" + runTime)
+            val committed = startRow match {
+                case Some(expected) => fx.commitStateIfUnchanged(expected, next, tapConfig)
+                case None => fx.commitState(next); true
+            }
+            if (committed) logger.info("TapRunner: committed incremental state for tap: " + tapConfig.name)
+            else logger.info("TapRunner: incremental state of this run not committed for tap: " + tapConfig.name + " (see the line above)")
         } catch {
             case e: Exception =>
                 logger.warn("TapRunner: state commit failed for tap: " + tapConfig.name +
