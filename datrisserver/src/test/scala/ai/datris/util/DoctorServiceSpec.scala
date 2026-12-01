@@ -501,6 +501,8 @@ class DoctorServiceSpec extends AnyFunSuite {
             // plans/stories/tap-save-references-in-scope.md: position pinned in TapReferenceScanSpec.
             "tap.references",
             "keys.inert_scopes",
+            // plans/stories/approval-by-restricted-approver-holds-requester-scope.md: position pinned by the approvals.restricted_approver tests below.
+            "approvals.restricted_approver",
             "ai.sample_values",
             "codegen.isolation",
             "runner.concurrency",

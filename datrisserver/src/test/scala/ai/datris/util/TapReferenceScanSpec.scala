@@ -381,7 +381,9 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
             "env.seen",
             "env.label"
         )
-        assert(fullIds.filterNot(_ == "tap.references") == v1610Order, fullIds.toString)
+        // approvals.restricted_approver (plans/stories/approval-by-restricted-approver-holds-requester-scope.md)
+        // has its position pinned in DoctorServiceSpec.
+        assert(fullIds.filterNot(Set("tap.references", "approvals.restricted_approver")) == v1610Order, fullIds.toString)
         // a failing scan does not fail the doctor run
         val failing = DoctorService.run("full", Set.empty, Map.empty, probes(throw new RuntimeException("mongo down")), slots, "1.62.0")
         assert(failing.checks.map(_.id) == fullIds)
