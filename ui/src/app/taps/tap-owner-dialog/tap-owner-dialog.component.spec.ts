@@ -41,7 +41,7 @@ import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { CUSTOM_ELEMENTS_SCHEMA, NO_ERRORS_SCHEMA } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { HttpErrorResponse } from '@angular/common/http';
-import { of, throwError } from 'rxjs';
+import { of, Subject, throwError } from 'rxjs';
 
 import * as dialogModule from './tap-owner-dialog.component';
 import { TapOwnerDialogComponent } from './tap-owner-dialog.component';
@@ -359,5 +359,72 @@ describe('TapOwnerDialogComponent', () => {
     changeTo('ci-bot');
     expect(text()).toContain('Insufficient role');
     expect(changedSpy).not.toHaveBeenCalled();
+  });
+  // Review follow-ups on f723a5a6 (findings 2 and 3).
+
+  it('after a change the Owner line shows the new owner and the pick prompt is gone', () => {
+    open('session:ed');
+    changeTo('ci-bot');
+    const cur = el.querySelector('.owner-current');
+    expect((cur?.textContent || '').replace(/\s+/g, ' ').trim()).toBe('Owner: ci-bot (API key)');
+    expect(text()).not.toContain('Pick the user or API key that should own this tap');
+    expect(text()).toContain('Owner changed from ed (user) to ci-bot (API key).');
+  });
+
+  it('while the change is in flight a second confirm, Escape and the overlay do nothing', () => {
+    const pending = new Subject<any>();
+    tapSvc.changeTapOwner.and.returnValue(pending.asObservable());
+    open('session:ed');
+    choose('ci-bot');
+    click('.owner-next');
+    const confirm = el.querySelector('.owner-confirm') as HTMLButtonElement;
+    confirm.click();
+    settle();
+    comp.confirm();
+    confirm.click();
+    settle();
+    expect(tapSvc.changeTapOwner).toHaveBeenCalledTimes(1);
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    (el.querySelector('.modal-overlay') as HTMLElement).click();
+    settle();
+    expect(closedSpy).withContext('no close while in flight').not.toHaveBeenCalled();
+    pending.next({ name: 'tap_one', owner: 'ci-bot', previousOwner: 'session:ed', changed: true, warnings: [] });
+    pending.complete();
+    settle();
+    expect(changedSpy).toHaveBeenCalledTimes(1);
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    expect(closedSpy).withContext('closes once the answer is in').toHaveBeenCalledTimes(1);
+  });
+
+  it('falls back to a text field when the user list cannot be loaded and sends {user}', () => {
+    auth.userAuthEnabled = true;
+    auth.listUsers.and.returnValue(throwError(() => new HttpErrorResponse({ status: 500, error: { error: 'boom' } })));
+    open();
+    pickSide('user');
+    const input = el.querySelector('input[type=text]') as HTMLInputElement | null;
+    expect(input).withContext('text field in place of the user list').not.toBeNull();
+    expect(text()).toMatch(/user list could not be loaded/i);
+    if (!input) return;
+    input.value = 'ed';
+    input.dispatchEvent(new Event('input'));
+    settle();
+    click('.owner-next');
+    click('.owner-confirm');
+    expect(tapSvc.changeTapOwner).toHaveBeenCalledTimes(1);
+    expect(wire(tapSvc.changeTapOwner.calls.mostRecent()?.args[1])).toEqual({ user: 'ed' });
+  });
+
+  it('sends {user} after switching from the key side to the user side', () => {
+    auth.userAuthEnabled = true;
+    open('ci-bot');
+    pickSide('key');
+    choose('ci-bot');
+    pickSide('user');
+    choose('ed');
+    click('.owner-next');
+    expect(text()).toMatch(/Hand tap tap_one from ci-bot \(API key\) to ed \(user\)\?/);
+    click('.owner-confirm');
+    expect(tapSvc.changeTapOwner).toHaveBeenCalledTimes(1);
+    expect(wire(tapSvc.changeTapOwner.calls.mostRecent()?.args[1])).toEqual({ user: 'ed' });
   });
 });

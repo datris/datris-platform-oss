@@ -25,7 +25,8 @@ OWNER_ROW = doc.result(
     "tap.owner_scope", "warn",
     "2 tap(s) will read or feed less in the next release: rita-finance -> finance-ledger (session:rita); "
     "orphan -> sales-orders (gone-agent)",
-    "Point each tap at a pipeline its owner may load into, or recreate it as an identity that may.",
+    "Point each tap at a pipeline its owner may load into, or have an administrator change the tap's owner "
+    "(Catalog, the tap's Change owner action, or POST /api/v1/tap/owner) to a user or key that may load into the target.",
     surface="server", ms=3,
 )
 

@@ -1,5 +1,5 @@
 <div class="modal-overlay" (click)="close()">
-  <div class="owner-modal" (click)="$event.stopPropagation()">
+  <div class="owner-modal" role="dialog" aria-modal="true" [attr.aria-label]="'Change owner of tap ' + name" (click)="$event.stopPropagation()">
     <div class="modal-header">
       <h2 class="modal-title">Change owner: {{ name }}</h2>
       <button class="modal-close" (click)="close()" [disabled]="busy" title="Close">
@@ -8,8 +8,8 @@
     </div>
 
     <div class="modal-body">
-      <p class="owner-current">Owner: <strong>{{ currentLabel }}</strong></p>
-      <p class="owner-note">
+      <p class="owner-current">Owner: <strong>{{ result?.changed === true ? label(result.owner) : currentLabel }}</strong></p>
+      <p class="owner-note" *ngIf="step !== 'done'">
         A tap's scheduled runs and its script's reads are held to its owner's access.
         Pick the user or API key that should own this tap.
       </p>
@@ -33,21 +33,21 @@
         <ng-container *ngIf="side === 'user'">
           <div class="owner-loading" *ngIf="usersLoading">Loading users...</div>
           <ng-container *ngIf="!usersLoading && !usersError">
-            <select class="owner-select" (change)="setUser($any($event.target).value)">
+            <select class="owner-select" aria-label="New owner" (change)="setUser($any($event.target).value)">
               <option value="" [selected]="!selectedUser">Choose a user...</option>
               <option *ngFor="let u of users" [value]="u.username" [selected]="u.username === selectedUser">{{ userOptionText(u) }}</option>
             </select>
           </ng-container>
           <ng-container *ngIf="!usersLoading && usersError">
             <p class="owner-fallback-note">The user list could not be loaded ({{ usersError }}); type the username.</p>
-            <input type="text" class="owner-input" placeholder="username" [value]="selectedUser" (input)="setUser($any($event.target).value)">
+            <input type="text" class="owner-input" aria-label="New owner" placeholder="username" [value]="selectedUser" (input)="setUser($any($event.target).value)">
           </ng-container>
         </ng-container>
 
         <ng-container *ngIf="side === 'key'">
           <div class="owner-loading" *ngIf="keysLoading">Loading API keys...</div>
           <ng-container *ngIf="!keysLoading && !keysError">
-            <select class="owner-select" (change)="setKey($any($event.target).value)">
+            <select class="owner-select" aria-label="New owner" (change)="setKey($any($event.target).value)">
               <option value="" [selected]="!selectedKey">Choose an API key...</option>
               <option *ngFor="let k of keys" [value]="k.label" [selected]="k.label === selectedKey">{{ keyOptionText(k) }}</option>
             </select>
@@ -55,12 +55,12 @@
           </ng-container>
           <ng-container *ngIf="!keysLoading && keysError">
             <p class="owner-fallback-note">The API key list could not be loaded ({{ keysError }}); type the key label.</p>
-            <input type="text" class="owner-input" placeholder="key label" [value]="selectedKey" (input)="setKey($any($event.target).value)">
+            <input type="text" class="owner-input" aria-label="New owner" placeholder="key label" [value]="selectedKey" (input)="setKey($any($event.target).value)">
           </ng-container>
         </ng-container>
 
         <p class="owner-hint">
-          A scoped key or a restricted user may be refused if it could not edit this tap where it is or load into its target pipeline.
+          Any owner other than an administrator or a full-access key is refused if it could not edit this tap where it is or load into its target pipeline.
         </p>
       </ng-container>
 
