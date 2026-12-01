@@ -763,6 +763,8 @@ class RowFunctionHeaderSpec extends AnyFunSuite with BeforeAndAfterAll {
             if (str(r, "id") == "2") o.addProperty("d", "D")
             o
         }),
+        // the one kept column as whitespace, except bob for id 2
+        "ws" -> (r => { val o = r.deepCopy(); o.addProperty("name", if (str(r, "id") == "2") "bob" else " "); o }),
         // returns a provenance column name
         "datris" -> (r => { val o = r.deepCopy(); o.addProperty("_datris_run_id", "planted"); o })
     )
@@ -779,7 +781,8 @@ class RowFunctionHeaderSpec extends AnyFunSuite with BeforeAndAfterAll {
         "derive-blank" -> (jsPrelude + "m.put('derived', ''); m.put('k', null); m;"),
         "k-some" -> (jsPrelude + "if (id == '2') m.put('k', 'K2'); m;"),
         "mixed" -> (jsPrelude + "m.put('w', ' '); m.put('z', 0); m.put('f', false); if (id == '2') m.put('d', 'D'); m;"),
-        "datris" -> (jsPrelude + "m.put('_datris_run_id', 'planted'); m;")
+        "datris" -> (jsPrelude + "m.put('_datris_run_id', 'planted'); m;"),
+        "ws" -> (jsPrelude + "m.put('name', id == '2' ? 'bob' : ' '); m;")
     )
 
     private def functionAt(kind: Kind, path: String): RowFunction = {
@@ -1218,6 +1221,119 @@ class RowFunctionHeaderSpec extends AnyFunSuite with BeforeAndAfterAll {
                 finally listing.close()
             (if (rows != 2) List(kind.label + ": " + rows + " rows") else Nil) ++ (if (copies != 0) List(kind.label + ": " + copies + " read copies left")
                                                                                    else Nil)
+        }
+    }
+
+    // ---- review round 3 ---------------------------------------------------------
+
+    /** The stage with `k-some` for `kind` under `destination` (any extra
+      * destination config), source id, rows 1, 2, 3. */
+    private def kSome(kind: Kind, destination: Destination => Destination): Try[JobContext] = Try {
+        val base = config(kind, Seq("id"), Seq(sf("id"), sf("k")), os = null)
+        val cfg = base.copy(
+            destination = destination(base.destination),
+            transformation = ai.datris.model.Transformation(rowFunctions = new java.util.ArrayList[RowFunction](List(functionAt(kind, "k-some")).asJava))
+        )
+        val (data, evolved) = UploadLaneProbe.stage("id\n1\n2\n3\n", cfg, new Status)
+        val c = ctx(evolved, data)
+        (kind match {
+            case Js => new Transformation(c, (_: String) => Some(resultScripts("k-some")))
+            case _ => new Transformation(c)
+        }).process()
+    }
+
+    test("round 3 finding 1: a Kafka key only the function supplies, missing in some rows, does not fail the stage; rows carry it, empty where not supplied") {
+        forEveryKind { kind =>
+            kSome(kind, _.copy(kafka = Kafka("t", "k", null))) match {
+                case scala.util.Success(out) => expectStage(kind.label, out, List("id", "k"), List("1,", "2,K2", "3,"))
+                case other => List(kind.label + ": " + other)
+            }
+        }
+    }
+
+    test(
+        "round 3 finding 2: object-store keyFields outside an Iceberg merge, and partitionBy on an Iceberg append, are not required of a function-only column"
+    ) {
+        forEveryKind { kind =>
+            val cases = Seq(
+                "parquet keyFields" -> ObjectStore(prefixKey = "rowfn", fileFormat = "parquet", keyFields = jl("k")),
+                "iceberg append keyFields" -> ObjectStore(prefixKey = "rowfn", fileFormat = "iceberg", writeMode = "append", keyFields = jl("k")),
+                "iceberg append partitionBy" -> ObjectStore(prefixKey = "rowfn", fileFormat = "iceberg", partitionBy = jl("k"))
+            )
+            cases.toList.flatMap { case (label, os) =>
+                kSome(kind, _.copy(objectStore = os)) match {
+                    case scala.util.Success(out) => expectStage(kind.label + " / " + label, out, List("id", "k"), List("1,", "2,K2", "3,"))
+                    case other => List(kind.label + " / " + label + ": " + other)
+                }
+            }
+        }
+    }
+
+    test(
+        "round 3 finding 2: the stage requires what the object-store pre-flight requires (Iceberg merge keys; partitionBy on Parquet, ORC, and Iceberg with deleteBeforeWrite)"
+    ) {
+        forEveryKind { kind =>
+            val cases = Seq(
+                "iceberg merge keyFields" -> ObjectStore(prefixKey = "rowfn", fileFormat = "iceberg", writeMode = "merge", keyFields = jl("k")),
+                "parquet partitionBy" -> ObjectStore(prefixKey = "rowfn", fileFormat = "parquet", partitionBy = jl("k")),
+                "orc partitionBy ignore" -> ObjectStore(prefixKey = "rowfn", fileFormat = "orc", writeMode = "ignore", partitionBy = jl("k")),
+                "iceberg deleteBeforeWrite partitionBy" -> ObjectStore(
+                    prefixKey = "rowfn",
+                    fileFormat = "iceberg",
+                    partitionBy = jl("k"),
+                    deleteBeforeWrite = true
+                )
+            )
+            cases.toList.flatMap { case (label, os) =>
+                kSome(kind, _.copy(objectStore = os)) match {
+                    case scala.util.Failure(e: DatrisException) if e.getMessage.contains("'k' is a key field or partition column") => Nil
+                    case other => List(kind.label + " / " + label + ": " + other)
+                }
+            }
+        }
+    }
+
+    test("round 3 finding 3: one kept column holding whitespace values: every row loads on the object store (null) and reaches the SQL body") {
+        forEveryKind { kind =>
+            val problems = ListBuffer[String]()
+            val os = ObjectStore(prefixKey = "rowfn", fileFormat = "parquet")
+            val out = afterResultFunction(kind, "ws", Seq("name", "id"), Seq(sf("name"), sf("created_at")), "name,id\na,1\nb,2\nc,3\n", os)
+            problems ++= expectStage(kind.label, out, List("name"), List(" ", "bob", " "))
+            val loaded = records(writeAndReadBack(loaderFrame(out), "parquet")).map(_("name"))
+            if (loaded.size != 3 || loaded.count(_ == "bob") != 1 || loaded.count(_ == null) != 2) problems += kind.label + ": object store " + loaded
+            if (sqlBodyText(out) != " \nbob\n ") problems += kind.label + ": SQL body " + sqlBodyText(out)
+            problems.toList
+        }
+    }
+
+    test("round 3 finding 5: when the load fails, the object store read copy is deleted all the same") {
+        forEveryKind { kind =>
+            val out = afterRowFunction(kind, config(kind, Seq("name", "id"), Seq(sf("name"), sf("created_at"))), "name,id\n,1\nbob,2\n")
+            def copies: Int = {
+                val listing = Files.list(java.nio.file.Paths.get(out.data.staged.path).getParent)
+                try listing.iterator().asScala.count(_.getFileName.toString.contains("-nonblank-"))
+                finally listing.close()
+            }
+            var during = -1
+            // The loader's process() runs its write inside deletingReadCopies;
+            // here the write reads the staged file as the loader does, then fails.
+            val failed = Try(SparkObjectStoreLoader.deletingReadCopies(out.data) {
+                SparkObjectStoreLoader.stagedDataFrameFor(
+                    spark,
+                    out.data.staged.path,
+                    destFieldsOf(out.config),
+                    out.data.header,
+                    ",",
+                    out.data.staged.emptyRecordsAreRows
+                )
+                during = copies
+                throw new DatrisException("write failed")
+            })
+            List(
+                if (!failed.failed.toOption.exists(_.getMessage == "write failed")) Some(kind.label + ": " + failed) else None,
+                if (during != 1) Some(kind.label + ": " + during + " read copies during the write") else None,
+                if (copies != 0) Some(kind.label + ": " + copies + " read copies left after the failed load") else None
+            ).flatten
         }
     }
 }

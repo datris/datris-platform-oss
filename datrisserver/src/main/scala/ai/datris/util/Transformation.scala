@@ -421,8 +421,11 @@ class Transformation(
   * of them. In a row without a value for a kept field, a field the incoming
   * header carries keeps the incoming value (row and javascript modes) and any
   * other is empty, which a SQL destination loads as NULL. A supplied-only
-  * field the config names as a key field, merge key, Kafka key or partition
-  * column must have a value in every row, or the stage fails.
+  * field the config names as a SQL key field, an Iceberg merge key or a
+  * partition column (as the object-store pre-flight requires them,
+  * `SparkObjectStoreLoader.requiredColumns`) must have a value in every row,
+  * or the stage fails. A Kafka key is not required: a row without it is sent
+  * with an empty key, as a plain file with a blank key cell is.
   *
   * `data.header` spells each kept field the way the incoming header does, and
   * a supplied-only field as the destination does; `headerWithSchema` is the
@@ -529,14 +532,17 @@ private[util] object RowFunctionColumns {
         )
 
     /** Lower-cased names the config needs a value in every row for: database
-      * and object-store key fields, object-store partition columns, the Kafka key. */
+      * key fields, and the object-store merge keys and partition columns the
+      * object-store pre-flight requires (`SparkObjectStoreLoader.requiredColumns`). */
     private[util] def requiredNames(config: PipelineConfig): Set[String] = {
         val d = config.destination
         def names(l: java.util.List[String]): List[String] = Option(l).map(_.asScala.toList).getOrElse(Nil)
         val all =
             Option(d.database).toList.flatMap(db => names(db.keyFields)) ++
-                Option(d.objectStore).toList.flatMap(os => names(os.keyFields) ++ names(os.partitionBy)) ++
-                Option(d.kafka).toList.flatMap(k => Option(k.keyField).toList)
+                Option(d.objectStore).toList.flatMap { os =>
+                    val (keys, partitions) = SparkObjectStoreLoader.requiredColumns(os)
+                    keys ++ partitions
+                }
         all.filter(_ != null).map(_.trim.toLowerCase).filter(_.nonEmpty).toSet
     }
 
