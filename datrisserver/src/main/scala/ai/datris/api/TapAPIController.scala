@@ -469,7 +469,10 @@ object TapAPIController {
                 case e: Exception =>
                     LoggerFactory
                         .getLogger(classOf[TapAPIController])
-                        .warn("Tap '" + LogSafe.text(Option(candidate).map(_.name).orNull) + "': script reference and secret check failed: " + e.getMessage)
+                        .warn(
+                            "Tap '" + LogSafe.text(Option(candidate).map(_.name).orNull) + "': script reference and secret check failed (" +
+                                e.getClass.getName + "): " + LogSafe.text(e.getMessage) + "; refused with 503"
+                        )
                     return Some(referenceCheckUnavailable(Option(candidate).map(_.name).orNull))
             }
         findings.headOption.map { f =>

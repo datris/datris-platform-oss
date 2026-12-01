@@ -265,9 +265,16 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(ownerReads.get <= 2, "one lookup per distinct owner: " + ownerReads.get)
     }
 
-    test("scan: catalog placeholder taps are never listed") {
-        val r = scan(List(tap(CatalogOps.Placeholder.name("Sales"), "Sales", "session:ada", "uploads/x.csv")))
+    test("scan: genuine catalog placeholders (no script, no secret) are never listed") {
+        val r = scan(List(tap(CatalogOps.Placeholder.name("Sales"), "Sales", "session:ada", null)))
         assert(r.findings.isEmpty, r.toString)
+    }
+
+    test("scan: a tap named like a placeholder but carrying a script is judged as any tap (enforcement refuses it, so the doctor lists it)") {
+        // (was: every __catalog__ name skipped, a script outside the area included)
+        val r =
+            scan(List(tap("__catalog__x", "Sales", "session:ada", "pipeline-scripts/p/x.py"), tap("real", "Sales", "session:ada", "pipeline-scripts/p/x.py")))
+        assert(names(r, TapReferenceScan.OutsideArea).toSet == Set("__catalog__x", "real"), r.toString)
     }
 
     // ================================================================ the doctor row

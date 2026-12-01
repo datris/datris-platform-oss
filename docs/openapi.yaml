@@ -2388,6 +2388,11 @@ paths:
             type: string
           description: Catalog name. `Uncataloged` (any case) is refused.
       responses:
+        '503':
+          description: >-
+            A store read the tap script reference and secret rules need failed
+            (the tap list, the secret store or the code repository settings).
+            Fail closed; body `{"error": "The script reference and secret check for tap '<name>' could not be completed (a store read failed), so nothing was run or written. Try again later."}`.
         '202':
           description: The job started
           content:
@@ -5156,6 +5161,11 @@ paths:
             schema:
               $ref: '#/components/schemas/TapConfig'
       responses:
+        '503':
+          description: >-
+            A store read the tap script reference and secret rules need failed
+            (the tap list, the secret store or the code repository settings).
+            Fail closed; body `{"error": "The script reference and secret check for tap '<name>' could not be completed (a store read failed), so nothing was run or written. Try again later."}`.
         '200':
           description: Saved tap configuration
           content:
@@ -5380,6 +5390,11 @@ paths:
                     a restricted user's default catalog; an API key with
                     neither is judged on the secret's creator alone.
       responses:
+        '503':
+          description: >-
+            A store read the tap script reference and secret rules need failed
+            (the tap list, the secret store or the code repository settings).
+            Fail closed; body `{"error": "The script reference and secret check for tap '<name>' could not be completed (a store read failed), so nothing was run or written. Try again later."}`.
         '200':
           description: Generated script
           content:
@@ -5967,6 +5982,11 @@ paths:
             schema:
               $ref: '#/components/schemas/TapConfig'
       responses:
+        '503':
+          description: >-
+            A store read the tap script reference and secret rules need failed
+            (the tap list, the secret store or the code repository settings).
+            Fail closed; body `{"error": "The script reference and secret check for tap '<name>' could not be completed (a store read failed), so nothing was run or written. Try again later."}`.
         '200':
           description: Test results
           content:
@@ -6076,6 +6096,11 @@ paths:
                     since: "2026-05-01"
                     until: "2026-05-02"
       responses:
+        '503':
+          description: >-
+            A store read the tap script reference and secret rules need failed
+            (the tap list, the secret store or the code repository settings).
+            Fail closed; body `{"error": "The script reference and secret check for tap '<name>' could not be completed (a store read failed), so nothing was run or written. Try again later."}`.
         '200':
           description: Run result
           content:
@@ -6519,6 +6544,11 @@ paths:
           schema:
             type: integer
       responses:
+        '503':
+          description: >-
+            A store read the tap script reference and secret rules need failed
+            (the tap list, the secret store or the code repository settings).
+            Fail closed; body `{"error": "The script reference and secret check for tap '<name>' could not be completed (a store read failed), so nothing was run or written. Try again later."}`.
         '200':
           description: The restored tap configuration
           content:

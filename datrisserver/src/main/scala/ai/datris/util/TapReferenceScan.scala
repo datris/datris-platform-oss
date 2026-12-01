@@ -50,7 +50,9 @@ object TapReferenceScan {
         val empty: Result = Result(Nil, Nil)
     }
 
-    private def placeholder(t: TapConfig): Boolean = CatalogOps.Placeholder.is(t.name)
+    /** A genuine catalog placeholder, the only kind the rules exempt
+      * ([[TapReferenceRules.genuinePlaceholder]]). */
+    private def placeholder(t: TapConfig): Boolean = TapReferenceRules.genuinePlaceholder(t)
 
     /** The script a tap runs, as comparable keys: a built-in key as stored;
       * a repository path normalised, so two taps on one file share a key
