@@ -189,7 +189,7 @@ object TapOwnerScopeReport {
                             "Tap " + q(tap.name) + " fed pipeline " + q(tap.targetPipeline) + " on a scheduled run; its owner " +
                                 q(String.valueOf(tap.createdByKeyLabel)) + " no longer exists (a revoked key or a deleted user). " +
                                 "In the next release such a tap's scheduled runs feed nothing and its callback reads stay in its own catalog; " +
-                                "to keep it feeding, have an administrator change the tap's owner (POST /api/v1/tap/owner) to a current user or key." + Doctor
+                                "to keep it feeding, have an administrator change the tap's owner (Catalog, the tap's Change owner action, or POST /api/v1/tap/owner) to a current user or key." + Doctor
                         )
                         AuditLog.system(
                             "tap",
@@ -213,7 +213,7 @@ object TapOwnerScopeReport {
                                 q(tap.createdByKeyLabel) + " may not load into that pipeline. " +
                                 "In the next release this tap's scheduled runs will not feed it; to keep it feeding, give the owning user " +
                                 "edit on that pipeline's catalog, point the tap at a pipeline its owner may load into, or have an administrator " +
-                                "change the tap's owner (POST /api/v1/tap/owner) to a user or key that may load into it." + Doctor
+                                "change the tap's owner (Catalog, the tap's Change owner action, or POST /api/v1/tap/owner) to a user or key that may load into it." + Doctor
                         )
                         AuditLog.system(
                             "tap",

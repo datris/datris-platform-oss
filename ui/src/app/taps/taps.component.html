@@ -177,6 +177,7 @@
             <ng-container *ngIf="deleteTarget !== tap.name">
               <button class="embed-action-btn" (click)="viewLogs($event, tap.name)" title="Run history"><span class="material-icons">history</span></button>
               <button class="embed-action-btn" (click)="openHistory($event, tap.name)" title="Version history"><span class="material-icons">manage_history</span></button>
+              <button class="embed-action-btn" *ngIf="canChangeOwner(tap)" (click)="openOwner($event, tap)" title="Change owner"><span class="material-icons">manage_accounts</span></button>
               <button class="embed-action-btn" *ngIf="tap.tapType !== 'document'"
                       (click)="viewState($event, tap.name)" title="Sync state (incremental bookmark)"><span class="material-icons">bookmark</span></button>
               <button class="embed-action-btn" (click)="editTap($event, tap.name)" title="Edit" *ngIf="canEditItem(tap)"><span class="material-icons">edit</span></button>
@@ -292,6 +293,9 @@
             </button>
             <button class="action-btn history-btn" (click)="openHistory($event, tap.name)" title="Version history">
               <span class="material-icons">manage_history</span>
+            </button>
+            <button class="action-btn history-btn" *ngIf="canChangeOwner(tap)" (click)="openOwner($event, tap)" title="Change owner">
+              <span class="material-icons">manage_accounts</span>
             </button>
             <button class="action-btn ledger-btn" *ngIf="tap.tapType === 'document'"
                     (click)="viewLedger($event, tap.name)" title="Document ledger">
@@ -606,3 +610,12 @@
   (closed)="closeHistory()"
   (restored)="onHistoryRestored()">
 </app-version-history>
+
+<!-- Change owner dialog (administrators) -->
+<app-tap-owner-dialog
+  *ngIf="ownerTap"
+  [name]="ownerTap"
+  [currentOwner]="ownerTapCurrent"
+  (changed)="onOwnerChanged()"
+  (closed)="closeOwner()">
+</app-tap-owner-dialog>

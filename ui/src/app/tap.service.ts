@@ -139,4 +139,14 @@ export class TapService {
     return this.http.post<any>('/api/v1/tap/version/restore?name=' + encodeURIComponent(name) +
       '&version=' + version, {});
   }
+
+  /** Hand a tap to another user or API key (administrators only; the server
+   *  decides). Exactly one of `user` and `key` is sent. The 200 body is
+   *  `{name, owner, previousOwner, changed, warnings}`. */
+  changeTapOwner(name: string, owner: { user?: string, key?: string }): Observable<any> {
+    const body: any = { name };
+    if (owner.user) body.user = owner.user;
+    else if (owner.key) body.key = owner.key;
+    return this.http.post<any>('/api/v1/tap/owner', body);
+  }
 }

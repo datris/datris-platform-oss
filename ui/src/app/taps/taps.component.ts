@@ -302,7 +302,7 @@ export class TapsComponent implements OnInit, OnDestroy {
       // destroy: inline edits, an open move-to-catalog menu, a pending delete
       // confirmation, or an in-flight column-resize drag.
       if (!this.editingName && !this.editingPipeline && !this.editingCronTap &&
-          !this.moveMenuOpen && !this.enableMenuOpen && !this.deleteTarget && !this.deleteCatalogTarget && !isColumnDragActive()) this.loadTaps();
+          !this.moveMenuOpen && !this.enableMenuOpen && !this.deleteTarget && !this.deleteCatalogTarget && !this.ownerTap && !isColumnDragActive()) this.loadTaps();
     }, 5000);
   }
 
@@ -559,6 +559,40 @@ export class TapsComponent implements OnInit, OnDestroy {
 
   onHistoryRestored(): void {
     this.loadTaps();
+  }
+
+  // Change owner dialog state (administrators; with user sign-in off every
+  // operator, and the server decides).
+  /** Tap whose Change owner dialog is open, '' for none. */
+  ownerTap = '';
+  /** That tap's stored owner (`createdByKeyLabel`) when the dialog opened. */
+  ownerTapCurrent: string | null = null;
+  /** True once the open dialog reported a change: the list reloads on close. */
+  ownerChanged = false;
+
+  /** Who sees the Change owner control. Not a security check: the server
+   *  refuses anyone but an administrator or a full-access key. */
+  canChangeOwner(_tap: any): boolean {
+    return !this.auth.userAuthEnabled || this.auth.isAdmin();
+  }
+
+  openOwner(event: Event, tap: any): void {
+    event.stopPropagation();
+    this.ownerTap = tap.name;
+    this.ownerTapCurrent = tap.createdByKeyLabel ?? null;
+    this.ownerChanged = false;
+  }
+
+  onOwnerChanged(): void {
+    this.ownerChanged = true;
+  }
+
+  closeOwner(): void {
+    const reload = this.ownerChanged;
+    this.ownerTap = '';
+    this.ownerTapCurrent = null;
+    this.ownerChanged = false;
+    if (reload) this.loadTaps();
   }
 
   openScriptEditor(event: Event, tap: any): void {
