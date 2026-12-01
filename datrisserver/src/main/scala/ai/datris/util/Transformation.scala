@@ -16,7 +16,12 @@ import scala.collection.JavaConverters._
 import scala.collection.mutable
 import scala.util.Try
 
-class Transformation(jobContext: JobContext) {
+/** `readScript` fetches a javascript row function's script by its resolved
+  * url; the default reads it from the object store. */
+class Transformation(
+    jobContext: JobContext,
+    readScript: String => Option[String] = url => ObjectStoreUtil.readBucketObject(ObjectStoreUtil.getBucket(url), ObjectStoreUtil.getKey(url))
+) {
     private val config = jobContext.config
     private val statusUtil = jobContext.statusUtil
 
@@ -103,7 +108,7 @@ class Transformation(jobContext: JobContext) {
                     "s3://" + DatrisEnvironment.current.environment + "-config/javascript/" + filePath
             }
             statusUtil.info("processing", "Running row function: javascript, using script: " + url)
-            ObjectStoreUtil.readBucketObject(ObjectStoreUtil.getBucket(url), ObjectStoreUtil.getKey(url)).getOrElse(
+            readScript(url).getOrElse(
                 throw new DatrisException("Javascript file not found using the first parameter of the row function: " + filePath)
             )
         }
