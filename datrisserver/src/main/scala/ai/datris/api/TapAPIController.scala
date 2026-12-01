@@ -458,10 +458,21 @@ object TapAPIController {
         site: String,
         candidate: TapConfig,
         stored: TapConfig,
-        lookups: TapReferenceRules.Lookups
+        lookups: TapReferenceRules.Lookups,
+        ownerOnly: Boolean = false
     ): Option[ResponseEntity[String]] = {
         val caller = CapabilityCheck.resolvedKey(request)
-        TapReferenceRules.judge(caller, site, candidate, stored, lookups).headOption.map { f =>
+        // Fail closed with a clear answer when a lookup the rules need fails.
+        val findings =
+            try TapReferenceRules.judge(caller, site, candidate, stored, lookups, ownerOnly)
+            catch {
+                case e: Exception =>
+                    LoggerFactory
+                        .getLogger(classOf[TapAPIController])
+                        .warn("Tap '" + LogSafe.text(Option(candidate).map(_.name).orNull) + "': script reference and secret check failed: " + e.getMessage)
+                    return Some(referenceCheckUnavailable(Option(candidate).map(_.name).orNull))
+            }
+        findings.headOption.map { f =>
             // The first release logged and audited rules 5-8 and rule 3 at a
             // version restore; those rows are now the refusal's. Rule 3 at
             // save and test was refused without a row then and still is.
@@ -511,6 +522,19 @@ object TapAPIController {
                     .orNull
         }
     }
+
+    /** The 503 when a store read the script reference and secret rules need
+      * fails: the request is refused, nothing was run or written. */
+    def referenceCheckUnavailable(tapName: String): ResponseEntity[String] =
+        ResponseEntity
+            .status(HttpStatus.SERVICE_UNAVAILABLE)
+            .contentType(MediaType.APPLICATION_JSON)
+            .body[String](ApiErrors.errorBody(referenceCheckUnavailableMessage(tapName)))
+
+    /** The text of [[referenceCheckUnavailable]]. */
+    def referenceCheckUnavailableMessage(tapName: String): String =
+        "The script reference and secret check for tap '" + Option(tapName).getOrElse("") +
+            "' could not be completed (a store read failed), so nothing was run or written. Try again later."
 
     /** The answer `POST /tap/test` gives a tap the caller may not use: a
       * restricted session the 404 of the tap named in `candidate`, an API key
@@ -2758,8 +2782,17 @@ class TapAPIController {
                     secretName = secretName,
                     catalog = TapAPIController.secretCatalog(request, tapName, body.get("catalog"), stored)
                 )
+                // A tap not saved yet with no usable catalog: the secret's owner alone is judged.
+                val ownerOnly = stored == null && candidate.catalog == null
                 TapAPIController
-                    .referenceRefusal(request, TapReferenceRules.Generate, candidate, stored, TapReferenceRules.Lookups(() => Nil, io.secretOwner, () => ""))
+                    .referenceRefusal(
+                        request,
+                        TapReferenceRules.Generate,
+                        candidate,
+                        stored,
+                        TapReferenceRules.Lookups(() => Nil, io.secretOwner, () => ""),
+                        ownerOnly
+                    )
                     .foreach(return _)
             }
 
@@ -3125,7 +3158,8 @@ class TapAPIController {
                     if (hasSecret && TapReferenceRules.scopedTapRead(rk))
                         tapConfig.copy(catalog = TapAPIController.secretCatalog(request, tapConfig.name, tapConfig.catalog, stored))
                     else tapConfig
-                TapAPIController.referenceRefusal(request, TapReferenceRules.Test, judged, stored, lookups).foreach(return _)
+                val ownerOnly = stored == null && (judged.catalog == null || judged.catalog.isEmpty)
+                TapAPIController.referenceRefusal(request, TapReferenceRules.Test, judged, stored, lookups, ownerOnly).foreach(return _)
             }
 
             // HTTP taps have no script — a test run is just a call with testLimit set.

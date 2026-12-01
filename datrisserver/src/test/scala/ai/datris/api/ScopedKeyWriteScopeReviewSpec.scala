@@ -242,9 +242,10 @@ class ScopedKeyWriteScopeReviewSpec extends AnyFunSuite {
         assert(testCheck(req(own), body("new_feed", null, "creds"), read, _ => Some(Some("own"))).isEmpty)
         assert(testCheck(req(own), body("new_feed", null, "creds"), read, noSecret).isEmpty)
 
-        // a failed secret-store read refuses (the exception reaches the handler's 500), never passes
-        intercept[IllegalStateException](
-            testCheck(req(own), body("new_feed", null, "creds"), read, _ => throw new IllegalStateException("vault down"))
+        // a failed secret-store read refuses, never passes
+        // (since the enforcement story: a 503 saying the check could not be completed; nothing runs)
+        assert(
+            testCheck(req(own), body("new_feed", null, "creds"), read, _ => throw new IllegalStateException("vault down")).exists(_.getStatusCode.value == 503)
         )
 
         // unchanged callers: nothing read, no refusal

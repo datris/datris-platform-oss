@@ -983,15 +983,15 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(rowsFor(n).isEmpty)
     }
 
-    test("a refusal's log and audit row never throw (the request is still refused); a lookup a rule needs that fails is thrown (was: reports never throw)") {
+    test("a refusal's log and audit row never throw (the request is still refused); a lookup a rule needs that fails is a 503 (was: reports never throw)") {
         AuditLog.sinkOverride = (_: AuditEntry) => throw new IllegalStateException("audit sink down")
         assert(
             TapAPIController.referenceRefusal(req(admin)._1, TapReferenceRules.Save, newTap("sink-down", "uploads/x.py"), null, new Counted().lookups).isDefined
         )
         val failing = Lookups(() => throw new IllegalStateException("mongo down"), _ => throw new IllegalStateException("vault down"), () => RepoPrefix)
-        intercept[IllegalStateException](
-            TapAPIController.referenceRefusal(req(builder)._1, TapReferenceRules.Run, builderTap.copy(secretName = "ada-weather"), builderTap, failing)
-        )
+        // fail closed with a clear answer (review round 2): 503, nothing run or written
+        val failed = TapAPIController.referenceRefusal(req(builder)._1, TapReferenceRules.Run, builderTap.copy(secretName = "ada-weather"), builderTap, failing)
+        assert(failed.exists(_.getStatusCode.value == 503), failed.map(_.getBody))
     }
 
     // ================================================================ rules 5-8 at the real entry points: refused (were: v1.61.0's outcome)

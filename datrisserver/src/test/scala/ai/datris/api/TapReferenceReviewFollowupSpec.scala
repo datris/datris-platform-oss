@@ -170,7 +170,7 @@ class TapReferenceReviewFollowupSpec extends AnyFunSuite with BeforeAndAfterEach
             val r = req(rk, "/api/v1/tap/test")
             val judged = body.copy(catalog = TapAPIController.secretCatalog(r, body.name, body.catalog, null))
             val out = TapAPIController.testRefusal(r, body, _ => null, n => secretOwners.get(n))
-                .orElse(TapAPIController.referenceRefusal(r, TapReferenceRules.Test, judged, null, lookups()))
+                .orElse(TapAPIController.referenceRefusal(r, TapReferenceRules.Test, judged, null, lookups(), ownerOnly = judged.catalog == null))
             assert(out.isEmpty, rk.label + " " + bodyCatalog + ": " + out.map(_.getBody))
         }
     }

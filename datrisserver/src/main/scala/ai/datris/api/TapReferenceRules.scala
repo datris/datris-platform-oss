@@ -182,33 +182,45 @@ object TapReferenceRules {
     /** Whether `rk`'s tap read covers a secret created by `owner` for a tap
       * in `catalog`. With no catalog (a tap not saved yet, none given) an API
       * key is judged on the owner alone: covered when some catalog its tap
-      * read names, or none, grants it. A restricted session always gets a
-      * catalog from the caller (the one its save would assign). */
-    private def readCoversSecret(rk: ResolvedKey, catalog: String, owner: String): Boolean =
-        if (catalog != null || rk.restrictedSession) rk.grants("tap", "read", CatalogOps.scopeContext(catalog, owner))
+      * read names, or none, grants it, but only when `ownerOnly` (a generate
+      * or test of a tap not saved yet with no usable catalog); a save or run
+      * of an uncataloged tap is judged strictly. A restricted session always
+      * gets a catalog from the caller (the one its save would assign). */
+    private def readCoversSecret(rk: ResolvedKey, catalog: String, owner: String, ownerOnly: Boolean): Boolean =
+        if (!ownerOnly || catalog != null || rk.restrictedSession) rk.grants("tap", "read", CatalogOps.scopeContext(catalog, owner))
         else {
             val catalogs = rk.effectiveCapabilities.filter(_.matchesResourceAction("tap", "read")).flatMap(_.scope.get("catalog")).distinct
             (null +: catalogs).exists(c => rk.grants("tap", "read", CatalogOps.scopeContext(c, owner)))
         }
 
+    /** A catalog placeholder: a `__catalog__` name with no script reference,
+      * no secret and not an HTTP tap. Only such a tap is exempt from the
+      * rules; any other tap whose name starts with `__catalog__` is judged
+      * as any tap. */
+    def genuinePlaceholder(t: TapConfig): Boolean =
+        t != null && CatalogOps.Placeholder.is(t.name) && !t.isHttp && nonEmpty(t.scriptPath).isEmpty &&
+            nonEmpty(t.scriptRepoPath).isEmpty && Option(t.secretName).forall(_.trim.isEmpty)
+
     /** The finding for `candidate` (the tap as sent, after the save's catalog
       * rules) over `stored` (the stored tap of that name, or null) at `site`:
-      * at most one, the first rule that refuses. Placeholder taps have none.
+      * at most one, the first rule that refuses. Genuine catalog placeholders
+      * ([[genuinePlaceholder]]) have none. `ownerOnly`: see [[readCoversSecret]].
       * A lookup a rule needs that fails is thrown. */
     def judge(
         caller: Option[ResolvedKey],
         site: String,
         candidate: TapConfig,
         stored: TapConfig,
-        lookups: Lookups
+        lookups: Lookups,
+        ownerOnly: Boolean = false
     ): Seq[Finding] = {
-        if (candidate == null || CatalogOps.Placeholder.is(candidate.name)) return Nil
+        if (candidate == null || genuinePlaceholder(candidate)) return Nil
         val rk = caller.orNull
         val isLimited = limited(rk)
         val sets = site == Save || site == Test || site == Restore
         val carries = nonEmpty(candidate.scriptPath).isEmpty && nonEmpty(candidate.scriptRepoPath).isEmpty
         lazy val taps: Seq[TapConfig] =
-            Option(lookups.allTaps()).getOrElse(Nil).filter(t => t != null && !CatalogOps.Placeholder.is(t.name))
+            Option(lookups.allTaps()).getOrElse(Nil).filter(t => t != null && !genuinePlaceholder(t))
         lazy val prefix: String = Option(lookups.repoPathPrefix()).getOrElse("")
 
         // Rules 3 and 5: a limited caller's new or changed reference.
@@ -252,7 +264,7 @@ object TapReferenceRules {
         if (secret.isDefined && secretSite && scopedTapRead(rk)) {
             val catalog = nonEmpty(candidate.catalog).orElse(Option(stored).flatMap(s => nonEmpty(s.catalog))).orNull
             lookups.secretOwner(secret.get).foreach { owner =>
-                if (!readCoversSecret(rk, catalog, owner.orNull))
+                if (!readCoversSecret(rk, catalog, owner.orNull, ownerOnly && stored == null && (site == Generate || site == Test)))
                     return Seq(
                         if (site == Run) Finding(8, Enforced, "a run with a secret the caller's tap access does not cover")
                         else Finding(7, Enforced, "a secret the caller's tap access does not cover")
