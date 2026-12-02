@@ -1111,7 +1111,11 @@ object TapAPIController {
         keyByLabel: String => Option[ai.datris.model.ResolvedKey],
         readPipeline: String => PipelineConfig,
         secretOwner: String => Option[Option[String]],
-        writeVersioned: (TapConfig, String, String) => TapConfig
+        writeVersioned: (TapConfig, String, String) => TapConfig,
+        // The author of the tap's last script change ([[TapLastEditor]]);
+        // None: none. May throw. Read only for a tap whose last run used the
+        // callback, while API keys are on.
+        lastEditor: String => Option[String] = _ => None
     )
 
     private[datris] lazy val ProductionOwnerChangeIO: TapOwnerChangeIO = TapOwnerChangeIO(
@@ -1121,7 +1125,8 @@ object TapAPIController {
         keyByLabel = l => APIKeyValidator.resolveByLabel(l),
         readPipeline = readPipelineForSave,
         secretOwner = n => liveSecretOwner(n),
-        writeVersioned = (t, note, actor) => TapConfigIO.writeVersioned(t, note, actor)
+        writeVersioned = (t, note, actor) => TapConfigIO.writeVersioned(t, note, actor),
+        lastEditor = n => TapLastEditor.live.lastScriptAuthor(n)
     )
 
     /** The one refusal of `POST /tap/owner` for a caller that is neither an
@@ -1157,8 +1162,22 @@ object TapAPIController {
                 )
             )
 
+    /** True when the tap re-read under its lock (`fresh`) is in another
+      * catalog or has another owner than the copy a writer decided its access
+      * rules on (`decidedOn`): the writer must not write it (whole-branch
+      * review A2). Pure; no read. */
+    def accessChanged(decidedOn: TapConfig, fresh: TapConfig): Boolean =
+        decidedOn != null && fresh != null && (fresh.catalog != decidedOn.catalog || fresh.createdByKeyLabel != decidedOn.createdByKeyLabel)
+
+    /** True when `a` and `b` run the same script reference: kind, endpoint,
+      * storage, object path, repository path and commit. Pure. */
+    def sameScriptReference(a: TapConfig, b: TapConfig): Boolean =
+        a != null && b != null && a.isHttp == b.isHttp && a.endpointUrl == b.endpointUrl && a.scriptStorage == b.scriptStorage &&
+            a.scriptPath == b.scriptPath && a.scriptRepoPath == b.scriptRepoPath && a.scriptCommitSha == b.scriptCommitSha
+
     /** The 409 of a write that, under the tap's lock, kept finding the tap's
-      * script changed by another writer and gave up: nothing is written. */
+      * script changed by another writer and gave up, or found it moved to another catalog or given another owner
+      * (whole-branch review A2): nothing is written. */
     def tapChangedDuringWrite(name: String): ResponseEntity[String] =
         ResponseEntity
             .status(HttpStatus.CONFLICT)
@@ -2242,7 +2261,9 @@ class TapAPIController {
         if (revertCheck) return Right(stamped)
         if (versionRestore.isEmpty && existing != null && TapScriptStoreVersioning.sameDefinition(existing, stamped)) return Right(existing)
         val note = if (versionRestore.isDefined) "restored from version " + versionRestore.get.version
-        else if (changeNote != null && changeNote.nonEmpty) changeNote
+        // A save never carries the storage move's own note, which tells the
+        // last-script-editor rule that the code did not change (TapLastEditor).
+        else if (changeNote != null && changeNote.nonEmpty) TapLastEditor.userNote(changeNote)
         else if (existing != null) "updated" else "created"
         // A version restore re-reads, re-checks and writes under the lock a
         // rename, a catalog restore and the enable-in-order job hold, so a
@@ -2260,11 +2281,31 @@ class TapAPIController {
                 // deleted or replaced since it was read is not written (409).
                 // The test-before-cron gate is decided again on that tap.
                 val actor = VersionActor.resolve(request)
+                // What this save carried over from `existing` because its body
+                // omitted it (whole-branch review A3): taken from the tap read
+                // under the lock instead. A carried script reference or kind
+                // that changed meanwhile would need rule 6 and the script
+                // reads again, which may not run under the lock: 409.
+                val scriptCarried = (tapConfigWithScript ne tapConfigWithKind) || (tapConfigWithKind ne tapConfig)
+                val tagsCarried = tapConfigWithScript.tags == null
+                val sourceCarried = tapConfigWithScript.source == null
+                val dependsOnCarried = tapConfigWithScript.dependsOn == null
                 TapScriptIdentities.underTapLock(tapConfig.name) {
                     val fresh = io.readTap(tapConfig.name)
                     if (fresh == null || !TapConfigIO.sameTap(existing, fresh)) Left(TapAPIController.tapReplacedDuringSave(tapConfig.name))
+                    // The access rules were decided on `existing` (review A2):
+                    // a tap moved to another catalog or handed to another
+                    // owner meanwhile is not written.
+                    else if (TapAPIController.accessChanged(existing, fresh)) Left(TapAPIController.tapChangedDuringWrite(tapConfig.name))
+                    else if (scriptCarried && !TapAPIController.sameScriptReference(existing, fresh))
+                        Left(TapAPIController.tapChangedDuringWrite(tapConfig.name))
                     else {
-                        val toWrite = TapConfigIO.serverOwnedOf(fresh)(stamped)
+                        val carried = stamped.copy(
+                            tags = if (tagsCarried) fresh.tags else stamped.tags,
+                            source = if (sourceCarried) fresh.source else stamped.source,
+                            dependsOn = if (dependsOnCarried) fresh.dependsOn else stamped.dependsOn
+                        )
+                        val toWrite = TapConfigIO.serverOwnedOf(fresh)(carried)
                         val freshGate = if (gated) TapCronGate.checkWith(fresh, configToSave, gateIds.known) else None
                         freshGate match {
                             case Some(msg) =>
@@ -2478,6 +2519,12 @@ class TapAPIController {
                     val fresh = io.readTap(existing.name)
                     if (fresh == null || !TapConfigIO.sameTap(existing, fresh))
                         Some("Tap '" + existing.name + "' was deleted or replaced meanwhile; it was not repointed at the new script.")
+                    // Who may write it was decided on `existing` (review A2).
+                    else if (TapAPIController.accessChanged(existing, fresh))
+                        Some(
+                            "Tap '" + existing.name + "' changed meanwhile (it was moved to another catalog or given another owner); " +
+                                "it was not repointed at the new script. Try again."
+                        )
                     else
                         TapCronGate.checkAiRepoint(fresh, newScriptPath) match {
                             case Some(msg) => Some(msg)
@@ -2619,9 +2666,12 @@ class TapAPIController {
                             // Replacing an existing tap's script is a definition
                             // edit: it lands as a new version naming who made it
                             // (and the incident, when the recovery agent did).
-                            // An identical re-store or a stamp-only move stays a
-                            // plain write.
-                            Right((stamped, TapScriptStoreVersioning.decide(base, stamped, incidentHeader(request), idOf)))
+                            // The same bytes stored again at a new reference are
+                            // a version too, naming who stored them: that makes
+                            // them the tap's last script editor (TapLastEditor),
+                            // the documented way to take over a script. A
+                            // stamp-only move stays a plain write.
+                            Right((stamped, TapScriptStoreVersioning.decide(base, stamped, incidentHeader(request), idOf, storedAgainCounts = true)))
                     }
                 }
                 // Decided first on the tap as read (the identities and the
@@ -2644,10 +2694,15 @@ class TapAPIController {
                         // made while the script was stored is kept: only the script
                         // reference, its test stamp and the dependency stamp change.
                         val actor = VersionActor.resolve(request)
+                        val accessMoved = new java.util.concurrent.atomic.AtomicBoolean(false)
                         TapScriptIdentities.underTapLock(tapName) {
                             val fresh = io.readTap(tapName)
                             if (fresh == null || !TapConfigIO.sameTap(existing, fresh)) Some("the tap was deleted or replaced while its script was stored")
-                            else
+                            // Rules S2-S5 and 6 were decided on `existing` (review A2).
+                            else if (TapAPIController.accessChanged(existing, fresh) || fresh.targetPipeline != existing.targetPipeline) {
+                                accessMoved.set(true)
+                                Some("the tap was moved to another catalog, given another owner or pointed at another target while its script was stored")
+                            } else
                                 repoint(fresh, identities.known, gateIds.known, _.copy(inferredDependsOn = inferredDependsOn)) match {
                                     case Left(msg) => Some(msg)
                                     case Right((toWrite, Some(note))) => io.writeVersioned(toWrite, note, actor); None
@@ -2655,7 +2710,9 @@ class TapAPIController {
                                 }
                         } match {
                             case None => logger.info("POST /tap/script: tap '" + tapName + "' kept changing; it was not repointed")
-                            case Some(Some(why)) => logger.info("POST /tap/script: not repointing tap '" + tapName + "': " + why)
+                            case Some(Some(why)) =>
+                                logger.info("POST /tap/script: not repointing tap '" + tapName + "': " + why)
+                                if (accessMoved.get) return TapAPIController.tapChangedDuringWrite(tapName)
                             case Some(None) =>
                         }
                 }
@@ -2776,7 +2833,11 @@ class TapAPIController {
             val storedTarget =
                 if (decidesOnTarget && tap.targetPipeline != null && tap.targetPipeline.trim.nonEmpty) io.readPipeline(tap.targetPipeline)
                 else null
-            val warnings = TapOwnerChange.decide(tap, newLabel, resolution, storedTarget, io.secretOwner) match {
+            // The last script editor holds the tap's callback reads whoever
+            // owns it: the answer says so (whole-branch review A1).
+            val lastEditor = () =>
+                io.lastEditor(name).map(a => (a, ai.datris.auth.TapPrincipal.editorEnforcedWith(a, io.findUser, io.keyByLabel)))
+            val warnings = TapOwnerChange.decide(tap, newLabel, resolution, storedTarget, io.secretOwner, lastEditor) match {
                 case TapOwnerChange.Refused(reason) => return answer(HttpStatus.CONFLICT, reason)
                 case TapOwnerChange.Accepted(w) => w
             }

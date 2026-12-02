@@ -5221,10 +5221,15 @@ paths:
             deleted, or deleted and created again under the same name, while
             the save was in progress: `{"error": "Tap '<name>' was deleted or
             replaced while the save was in progress; nothing was saved. Reload
-            the tap and save again."}`; or, rarely, a tap whose script kept
-            changing while the save was written: `{"error": "Tap '<name>' kept
-            changing while it was being saved; nothing was saved. Try again."}`.
-            Nothing is written.
+            the tap and save again."}`; or a tap that changed in a way the
+            save may not write over while the save was in progress: it was
+            moved to another catalog or given another owner, its script
+            reference changed while the body named none (the body would have
+            carried the old one), or, rarely, its script kept changing:
+            `{"error": "Tap '<name>' kept changing while it was being saved;
+            nothing was saved. Try again."}`. Nothing is written. Tags, source
+            and dependsOn a body omits are taken from the tap as stored when
+            it is written.
     delete:
       tags: [Taps]
       summary: Delete a tap
@@ -5588,6 +5593,13 @@ paths:
         message. To repoint such a
         tap, save it with a target in scope first (`POST /api/v1/tap`), then
         upload the script.
+
+        Storing the script of an existing tap writes a tap version naming the
+        caller, also when the script is unchanged (a new stored object): the
+        caller becomes the tap's last script editor, whose access the tap's
+        callback reads are held to. This is how a user or key that holds the
+        reads takes over a script whose last editor narrows them; saving the
+        tap unchanged does not.
       requestBody:
         required: true
         content:
@@ -5616,7 +5628,13 @@ paths:
                     is rejected with 409 instead of overwriting.
       responses:
         '200':
-          description: Reference of the saved script (fields depend on the backend)
+          description: >-
+            Reference of the saved script (fields depend on the backend). The
+            script is stored, but a 200 can leave an existing tap NOT
+            repointed at it: when the tap was deleted or replaced while the
+            script was stored, when it kept changing under the write, or when
+            it is scheduled and the new script has not passed a test run. Read
+            the tap (`GET /api/v1/tap`) to see which script it runs.
           content:
             application/json:
               schema:
@@ -5659,7 +5677,11 @@ paths:
             administrator to move the script to the tap's own path. Other
             callers, including a key limited only for pipelines whose tap
             capabilities carry no limit, still have such a tap's script written
-            at its stored path.
+            at its stored path. Also 409 when, while the script was stored, the
+            tap was moved to another catalog, given another owner or pointed at
+            another target pipeline: the script is stored but the tap is not
+            repointed at it ("kept changing while it was being saved"); try
+            again.
         '500':
           description: Error (including missing tapName or script)
         '503':
@@ -6222,7 +6244,9 @@ paths:
         through the new owner: the new
         owning key may read and update it, the previous owning key may not.
         A run or test in progress finishes as it started; the next run reads
-        the new owner.
+        the new owner. The change does not change the tap's last script
+        editor (whoever last changed its script), so callback reads that its
+        access narrows stay narrowed; `warnings` says so.
       requestBody:
         required: true
         content:
@@ -6272,7 +6296,8 @@ paths:
                     description: >-
                       Findings datris doctor reports that do not decide the
                       change (a target pipeline that does not exist, callback
-                      reads the new owner's access narrows, a tap secret
+                      reads the new owner's access narrows, callback reads
+                      still held to the tap's last script editor, a tap secret
                       outside the new owner's tap access), in the doctor
                       rows' words.
                     items:

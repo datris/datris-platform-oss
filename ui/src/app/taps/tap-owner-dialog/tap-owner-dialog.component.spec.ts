@@ -305,6 +305,14 @@ describe('TapOwnerDialogComponent', () => {
     expect(changedSpy).toHaveBeenCalledTimes(1);
   });
 
+  it('the note says reads are held to the owner and to whoever last changed the script, which an owner change does not lift (review A1)', () => {
+    open('session:ed');
+    const t = text();
+    expect(t).not.toContain("held to its owner's access.");
+    expect(t).toContain('whoever last changed its script');
+    expect(t).toContain('Changing the owner does not change who last changed the script.');
+  });
+
   it('after a change with no warnings says the self-check has nothing to report', () => {
     open('session:ed');
     changeTo('ci-bot');

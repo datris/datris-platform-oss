@@ -255,16 +255,19 @@ object TapOwnerScopeScan {
 
     /** Pure. `readPipeline`: null = not stored (may throw); `resolveOwner`: an
       * owner or last-editor label to its [[TapPrincipal.Resolution]] (may
-      * throw); `lastEditor`: tap name to the actor label of the tap's latest
-      * version, or null (may throw); `narrowingPossible`: whether any
-      * identity of the install narrows reads, asked at most once and only
-      * when a last editor would be looked up (a throw counts as true). Each
-      * distinct label is resolved and each distinct pipeline read at most
-      * once per scan; a pipeline is read only for a tap whose owner is
-      * limited or load-checked, and the last editor only for a tap whose last run used the
-      * callback, whose owner does not narrow reads, and when
+      * throw); `lastEditor`: tap name to the label of the tap's last script
+      * editor ([[TapLastEditor]]), or null (may throw); `narrowingPossible`:
+      * whether any identity of the install narrows reads, asked at most once
+      * and only when a last editor would be looked up (a throw counts as
+      * true). Each distinct label is resolved and each distinct pipeline read
+      * at most once per scan; a pipeline is read only for a tap whose owner is
+      * limited or load-checked, and the last script editor only for a tap
+      * whose last run used the callback, when its owner narrows reads or
       * `narrowingPossible` is true (otherwise no last editor can narrow
-      * anything). An owner that no longer exists carries E10's wording
+      * anything). A reads finding names the owner, the last script editor or
+      * both (each has its own remedy); a last script editor that cannot be
+      * read leaves an owner's finding as it is, and otherwise lists the tap
+      * as unreadable. An owner that no longer exists carries E10's wording
       * (`reason`) for a tap with no target or one disabled or unscheduled.
       * Catalog placeholder taps are skipped. Findings in tap order; a tap with a failed read is listed under `unreadable` and in no
       * group. */
@@ -306,19 +309,27 @@ object TapOwnerScopeScan {
                         case Resolved(rk) => narrowingWords(rk)
                         case _ => None
                     }
-                    val reads: Try[List[Finding]] =
-                        if (!t.lastRunUsedCallback) Success(Nil)
-                        else if (ownerWords.isDefined) Success(List(finding(ReadsNarrowed, "its owner " + ownerWords.get, limited(owner))))
-                        else if (!anyNarrowing) Success(Nil)
-                        else {
+                    // Which identity narrows: the owner, the last script editor,
+                    // or both; each is named, as each has its own remedy.
+                    val ownerPart = ownerWords.map(w => ("its owner " + w, limited(owner)))
+                    val editorPart: Try[Option[(String, Boolean)]] =
+                        if (!t.lastRunUsedCallback || !(ownerWords.isDefined || anyNarrowing)) Success(None)
+                        else
                             Try(lastEditor(t.name)).flatMap { label =>
                                 principal(label).map {
                                     case r @ Resolved(rk) if narrowsReads(rk) =>
-                                        List(finding(ReadsNarrowed, "its last editor " + q(label) + " " + narrowingWords(rk).getOrElse(""), limited(r)))
-                                    case _ => Nil
+                                        Some(("its last script editor " + q(label) + " " + narrowingWords(rk).getOrElse(""), limited(r)))
+                                    case _ => None
                                 }
                             }
-                        }
+                    val reads: Try[List[Finding]] =
+                        if (!t.lastRunUsedCallback) Success(Nil)
+                        else
+                            // An editor that could not be read leaves the owner's finding.
+                            editorPart.recover { case _ if ownerPart.isDefined => None }.map { e =>
+                                val parts = ownerPart.toList ++ e.toList
+                                if (parts.isEmpty) Nil else List(finding(ReadsNarrowed, parts.map(_._1).mkString("; "), parts.exists(_._2)))
+                            }
                     for (f <- feed; r <- reads) yield f ++ r
             }
             checked match {
@@ -352,7 +363,9 @@ object TapOwnerScopeScan {
         def keys(): APIKeyValidator.KeyDirectory
         def readPipeline(name: String): PipelineConfig
 
-        /** The `createdBy` of the tap's newest version (None: no version). */
+        /** The author (`createdBy`) of the tap's last script change, platform
+          * authors skipped ([[TapLastEditor]], the lookup runs use); None: no
+          * such version. */
         def latestAuthor(tapName: String): Option[String]
     }
 
@@ -362,7 +375,7 @@ object TapOwnerScopeScan {
         def users(): List[User] = UserStore.list()
         def keys(): APIKeyValidator.KeyDirectory = APIKeyValidator.keyDirectory()
         def readPipeline(name: String): PipelineConfig = PipelineConfigIO.read(env.pipelineTableName, name)
-        def latestAuthor(tapName: String): Option[String] = EntityVersionIO.latestAuthor(env.tapVersionTableName, tapName)
+        def latestAuthor(tapName: String): Option[String] = TapLastEditor.live.lastScriptAuthor(tapName)
     }
 
     /** Scan every stored tap. Listing the taps throws (the doctor check turns
@@ -372,8 +385,10 @@ object TapOwnerScopeScan {
       * the API key store and its metadata (one read each, on the first key
       * label or the first last-editor lookup, [[APIKeyValidator.keyDirectory]]);
       * each distinct target of a tap whose owner is limited or load-checked;
-      * and the newest version's author (one document, one field) of each tap
-      * whose last run used the callback. The next-release groups
+      * and the last script editor ([[TapLastEditor]]: the newest version,
+      * one document, plus at most `Window + 1` versions when that newest
+      * version changed since it was last asked) of each tap whose last run
+      * used the callback. The next-release groups
       * ([[NextRelease]]) are added by [[nextReleaseFindings]]. */
     def liveScan(): Result = scanWith(LiveStores)
 

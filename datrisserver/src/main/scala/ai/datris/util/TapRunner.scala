@@ -88,12 +88,13 @@ object TapRunner {
           * then fails before anything runs or is fed. */
         def resolveOwner(label: String): ai.datris.auth.TapPrincipal.Resolution = ai.datris.auth.TapPrincipal.resolve(label)
 
-        /** The identities the tap's last editor stands for, as a run is held
-          * to it in this release ([[ai.datris.auth.TapPrincipal.editorEnforcedWith]]
-          * over the newest version's author: v1.64.0's reading; Nil when the
-          * author names no identity). May throw. */
+        /** The identities the tap's last script editor stands for, as a run
+          * is held to it in this release ([[ai.datris.auth.TapPrincipal.editorEnforcedWith]]
+          * over the author of the newest version that changed the script,
+          * platform authors skipped: [[TapLastEditor]]; Nil when there is
+          * none). May throw. */
         def resolveLastEditor(tapName: String): List[ai.datris.auth.TapPrincipal.Resolution] =
-            ai.datris.auth.TapPrincipal.editorEnforced(EntityVersionIO.latestAuthor(DatrisEnvironment.current.tapVersionTableName, tapName).orNull)
+            TapLastEditor.live.identities(tapName)
     }
 
     private def ownerUncheckable(tap: TapConfig, why: String): DatrisException =

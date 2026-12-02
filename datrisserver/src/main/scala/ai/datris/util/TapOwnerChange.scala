@@ -91,11 +91,12 @@ object TapOwnerChange {
         newLabel: String,
         resolution: TapPrincipal.Resolution,
         storedTarget: PipelineConfig,
-        secretOwner: String => Option[Option[String]]
+        secretOwner: String => Option[Option[String]],
+        lastEditor: () => Option[(String, List[TapPrincipal.Resolution])] = () => None
     ): Decision =
         resolution match {
-            case Full => Accepted(Nil)
-            case Resolved(rk) if rk == null || rk.isFullAccess => Accepted(Nil)
+            case Full => Accepted(editorWarnings(tap, newLabel, lastEditor))
+            case Resolved(rk) if rk == null || rk.isFullAccess => Accepted(editorWarnings(tap, newLabel, lastEditor))
             case Unresolved => Refused("The new owner does not exist (an unknown or revoked key, or a deleted user); pick another owner.")
             case Resolved(rk) =>
                 val asOwned = tap.copy(createdByKeyLabel = newLabel)
@@ -111,8 +112,44 @@ object TapOwnerChange {
                             "edit on that pipeline's catalog, point the tap at a pipeline it may load into, or pick another owner; an " +
                             "administrator or a full-access key can always own a tap."
                     )
-                else Accepted(scopeWarnings(asOwned, resolution, storedTarget) ++ secretWarnings(asOwned, rk, secretOwner))
+                else
+                    Accepted(scopeWarnings(asOwned, resolution, storedTarget) ++ editorWarnings(tap, newLabel, lastEditor) ++ secretWarnings(
+                        asOwned,
+                        rk,
+                        secretOwner
+                    ))
         }
+
+    /** The warning that the tap's callback reads stay held to its last
+      * script editor whoever owns it (lead ruling 2 on the whole-branch
+      * review, finding A1): an owner change writes no version and does not
+      * change who last changed the script. Given only while API keys are on,
+      * for a tap whose last run read through the callback (as the doctor row),
+      * when the last script editor narrows reads and is not the new owner.
+      * `lastEditor` (the author and the identities it stands for) is read only
+      * then; a throw propagates. */
+    private def editorWarnings(
+        tap: TapConfig,
+        newLabel: String,
+        lastEditor: () => Option[(String, List[TapPrincipal.Resolution])]
+    ): List[String] = {
+        val keysOn = Option(ai.datris.model.DatrisEnvironment.values).exists(_.useApiKeys)
+        if (!keysOn || tap == null || !tap.lastRunUsedCallback) Nil
+        else
+            lastEditor().toList.flatMap { case (author, identities) =>
+                identities.collectFirst {
+                    case Resolved(rk) if rk != null && rk.label != newLabel && TapOwnerScopeScan.narrowsReads(rk) =>
+                        TapOwnerChange.heldToLastEditor(author, TapOwnerScopeScan.narrowingWords(rk).getOrElse(""))
+                }
+            }
+    }
+
+    /** The owner-change warning for a last script editor `author` that
+      * narrows reads (`words`: why, without the subject). */
+    def heldToLastEditor(author: String, words: String): String =
+        "Callback reads are still held to the tap's last script editor '" + author + "' (it " + words + "): changing the owner does not " +
+            "change that. To lift it, a user or key that holds those reads changes the script: store it again from the tap's script editor or " +
+            "with POST /api/v1/tap/script (the same script counts). Saving the tap unchanged does not."
 
     /** The `tap.owner_scope` findings the doctor would list for `asOwned`
       * (the tap with its new owner) other than a refusal: a missing target

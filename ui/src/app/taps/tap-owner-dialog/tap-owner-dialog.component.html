@@ -10,7 +10,8 @@
     <div class="modal-body">
       <p class="owner-current">Owner: <strong>{{ result?.changed === true ? label(result.owner) : currentLabel }}</strong></p>
       <p class="owner-note" *ngIf="step !== 'done'">
-        A tap's scheduled runs and its script's reads are held to its owner's access.
+        A tap's runs feed only where its owner may load. With API keys on, its script's reads are held to the access
+        of its owner and of whoever last changed its script. Changing the owner does not change who last changed the script.
         Pick the user or API key that should own this tap.
       </p>
 

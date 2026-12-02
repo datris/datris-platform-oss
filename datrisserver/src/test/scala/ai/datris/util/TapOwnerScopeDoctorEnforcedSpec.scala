@@ -239,7 +239,7 @@ class TapOwnerScopeDoctorEnforcedSpec extends AnyFunSuite with BeforeAndAfterEac
         val mine = res.findings.filter(_.tap == t.name)
         assert(mine.size == 1, res.toString)
         val text = TapOwnerScopeCheck.Groups.toMap.getOrElse(mine.head.group, fail("group " + mine.head.group + " has no doctor text"))
-        assert(mine.head.group != ReadsNarrowed && text.contains("last editor") && text.contains("no longer exist"), mine.head.group + ": " + text)
+        assert(mine.head.group != ReadsNarrowed && text.contains("last script editor") && text.contains("no longer exist"), mine.head.group + ": " + text)
         assert(row(res).detail.contains(t.name))
     }
 
@@ -276,5 +276,24 @@ class TapOwnerScopeDoctorEnforcedSpec extends AnyFunSuite with BeforeAndAfterEac
         val anonKey = ScopeDenialFixtures.key("anonymous", "pipeline:read", "tap:read", "tap:create")
         val t = tap("anon-owned", "anonymous", "sales-orders", used = true)
         assert(TapOwnerScopeScan.scanWith(new Stores(List(t), List(ada), List(anonKey), Map.empty)).findings.isEmpty)
+    }
+
+    // ================================================================ whole-branch review A1: the remedy is true
+
+    test(
+        "A1: the fix names a remedy for each identity: change the owner for the owner, change the script for the last script editor, and an unchanged save does not count"
+    ) {
+        val both = f(ReadsNarrowed, "rag-reads", "rag-docs", "session:ada", "its owner cannot query data; its last script editor 'rag-k' cannot query data")
+        val r = row(Result(List(both), Nil))
+        assert(isError(r), r.toString)
+        assert(r.detail.contains("its last script editor 'rag-k'"), r.detail)
+        assert(r.remediation.contains("last script editor"), r.remediation)
+        assert(
+            r.remediation.contains("does not lift") || r.remediation.contains("does not change"),
+            "says an owner change does not lift the editor's hold: " + r.remediation
+        )
+        assert(r.remediation.contains("POST /api/v1/tap/script"), r.remediation)
+        assert(r.remediation.contains("unchanged does not"), r.remediation)
+        assert(!r.remediation.contains("saves the tap again"), "a save is not a remedy: " + r.remediation)
     }
 }

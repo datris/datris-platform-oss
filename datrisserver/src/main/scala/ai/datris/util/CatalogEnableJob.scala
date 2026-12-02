@@ -20,8 +20,8 @@ import scala.collection.JavaConverters._
   * pipeline rollup says the data landed, then move on. A tap whose source
   * did not land is skipped with the reason.
   *
-  * Mutual exclusion is the registry itself (one active job per
-  * `tenant::catalog`, started atomically); the global catalog lock is only
+  * Mutual exclusion is the registry itself (one active job per catalog,
+  * started atomically); the global catalog lock is only
   * taken around each enable write (by the production [[Deps]]), never for the
   * job's lifetime. Finished jobs stay readable for [[RetentionMs]].
   *
@@ -96,7 +96,8 @@ object CatalogEnableJob {
 
     private val jobs = new ConcurrentHashMap[String, Job]()
 
-    /** Same tenant key as the tap-run debounce (TapAPIController.recentRunStarts). */
+    /** One registry key per catalog, with the same `global::` prefix as the
+      * tap-run debounce (TapAPIController.recentRunStarts). */
     private def key(catalog: String): String = {
         "global::" + catalog
     }

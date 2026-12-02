@@ -139,6 +139,27 @@ class MongoDBUtil(database: MongoDatabase) extends NoSQLDbUtility with SessionDa
         ).map(_.toJson(jsonSettings))
     }
 
+    override def getNewestItemsByKeyAsJSON(
+        tableName: String,
+        keyName: String,
+        key: String,
+        sortField: String,
+        limit: Int,
+        fields: Seq[String]
+    ): List[String] = {
+        if (limit <= 0) return Nil
+        val collection = database.getCollection(tableName)
+        val projection = new Document("_id", 0)
+        fields.foreach(f => projection.append(f, 1))
+        collection.find(Filters.eq(keyName, key))
+            .sort(new Document(sortField, -1))
+            .limit(limit)
+            .projection(projection)
+            .asScala
+            .map(_.toJson(jsonSettings))
+            .toList
+    }
+
     override def getAllItemsAsJSON(tableName: String): List[String] = {
         val collection = database.getCollection(tableName)
         collection.find()

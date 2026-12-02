@@ -18,9 +18,7 @@ object TapConfigIO {
     /** One lock per tap name, for writes of that tap's stored document and
       * its state row within this JVM (plans/stories/tap-writes-serialised.md).
       * As with the pipeline locks, entries are never removed (one small lock
-      * per distinct tap name this process has written); keyed by name only,
-      * so same-named taps of two tenants share a lock (they only wait on each
-      * other). */
+      * per distinct tap name this process has written); keyed by tap name. */
     private val tapLocks = new ConcurrentHashMap[String, ReentrantLock]()
 
     /** A wait for a tap's lock longer than this logs one WARN naming the tap,

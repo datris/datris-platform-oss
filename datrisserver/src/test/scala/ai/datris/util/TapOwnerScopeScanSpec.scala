@@ -404,7 +404,7 @@ class TapOwnerScopeScanSpec extends AnyFunSuite {
             _ => "monitor"
         )
         assert(groupOf(r, ReadsNarrowed).map(_._1) == List("ada-edited-by-monitor"), r.toString)
-        assert(r.findings.head.reason.startsWith("its last editor 'monitor' cannot query data"), r.findings.head.reason)
+        assert(r.findings.head.reason.startsWith("its last script editor 'monitor' cannot query data"), r.findings.head.reason)
     }
 
     test("tokenShortfall names what is missing in plain words, a partly held query with the kinds it lacks") {
@@ -521,5 +521,39 @@ class TapOwnerScopeScanSpec extends AnyFunSuite {
         assert(editorLabel("rita", exists) == "session:rita")
         assert(editorLabel("sales-agent", exists) == "sales-agent")
         for (none <- Seq(null, "", "  ", "system", "agent")) assert(editorLabel(none, exists) == null, String.valueOf(none))
+    }
+
+    // ================================================================ whole-branch review A1/A4: which identity narrows
+
+    test("A1: owner and last script editor both narrow: the reason names both, the owner first") {
+        val r = scan(
+            List(tap("sales-edited-by-monitor", "sales-agent", "sales-orders", usedCallback = true)),
+            readPipeline,
+            l => if (l == "monitor") Resolved(monitorKey) else resolveOwner(l),
+            _ => "monitor"
+        )
+        val reason = r.findings.filter(_.group == ReadsNarrowed).map(_.reason)
+        assert(reason.size == 1, r.toString)
+        assert(reason.head.startsWith("its owner is limited to catalog Sales; its last script editor 'monitor' cannot query data"), reason.head)
+    }
+
+    test("A1: the owner is also the last script editor: both are named, so the row does not suggest an owner change alone") {
+        val r = scanOf(List(tap("sales-own", "sales-agent", "sales-orders", usedCallback = true)), Map("sales-own" -> "sales-agent"))
+        val reason = r.findings.filter(_.group == ReadsNarrowed).map(_.reason)
+        assert(reason == List("its owner is limited to catalog Sales; its last script editor 'sales-agent' is limited to catalog Sales"), reason.toString)
+    }
+
+    test("A1: an owner that narrows keeps its finding when the last script editor cannot be read; an owner that does not leaves the tap unreadable") {
+        val r = scan(
+            List(tap("sales-x", "sales-agent", "sales-orders", usedCallback = true), tap("ada-x", "session:ada", "sales-orders", usedCallback = true)),
+            readPipeline,
+            resolveOwner,
+            _ => throw new IllegalStateException("version store down")
+        )
+        assert(
+            r.findings.filter(_.group == ReadsNarrowed).map(f => (f.tap, f.reason)) == List(("sales-x", "its owner is limited to catalog Sales")),
+            r.toString
+        )
+        assert(r.unreadable == List("ada-x"), r.toString)
     }
 }

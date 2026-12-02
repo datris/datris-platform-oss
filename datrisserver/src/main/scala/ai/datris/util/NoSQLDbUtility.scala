@@ -61,6 +61,27 @@ trait NoSQLDbUtility {
         }
     }
 
+    /** Up to `limit` items whose `keyName` equals `key`, highest top-level
+      * numeric `sortField` first, each holding only the top-level `fields`,
+      * as JSON. This default reads every matching item and picks in memory;
+      * [[MongoDBUtil]] asks the store (filter, sort descending, limit,
+      * projection). */
+    def getNewestItemsByKeyAsJSON(tableName: String, keyName: String, key: String, sortField: String, limit: Int, fields: Seq[String]): List[String] = {
+        if (limit <= 0) return Nil
+        val parsed = Option(queryJSONItemsByKey(tableName, keyName, key)).getOrElse(Nil).flatMap { json =>
+            scala.util.Try(com.google.gson.JsonParser.parseString(json)).toOption.filter(_.isJsonObject).map(_.getAsJsonObject)
+        }
+        def num(o: com.google.gson.JsonObject): Double = {
+            val e = o.get(sortField)
+            if (e != null && e.isJsonPrimitive && e.getAsJsonPrimitive.isNumber) e.getAsDouble else Double.MinValue
+        }
+        parsed.sortBy(o => -num(o)).take(limit).map { o =>
+            val out = new com.google.gson.JsonObject()
+            fields.foreach(f => if (o.has(f)) out.add(f, o.get(f)))
+            out.toString
+        }
+    }
+
     def getAllItemsAsJSON(tableName: String): List[String]
 
     def getPageOfItemsAsJSON(tableName: String, pageNbr: Int, maxPageSize: Int, sortField: String = null, sortDescending: Boolean = true): List[String]

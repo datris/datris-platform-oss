@@ -1,0 +1,289 @@
+package ai.datris.util
+
+/*
+Datris
+Copyright (C) 2026 Datris (https://datris.ai)
+ */
+
+import ai.datris.auth.{CallerVisibility, ScopeDenialFixtures, TapPrincipal, TapRunTokens}
+import ai.datris.auth.TapPrincipal.{Full, Resolution, Resolved}
+import ai.datris.model._
+import org.scalatest.BeforeAndAfterEach
+import org.scalatest.funsuite.AnyFunSuite
+
+import java.util.concurrent.atomic.AtomicInteger
+import scala.collection.mutable
+
+/** Whole-branch review of feature/row-header-and-enforcement, finding A4,
+  * with the owner's ruling (Todd, 2026-12-01) and the lead's ruling 1: the
+  * "last editor" a tap's unattended callback reads are held to is the author
+  * of the newest version in which the tap's SCRIPT changed (its kind, HTTP
+  * endpoint, storage, object path, repository path or commit) compared with
+  * the version before it. Versions authored by platform identities (the
+  * recovery agent, `ui`, `system`, `agent`, `anonymous`) are skipped. The
+  * first version (creation) counts as a script change by its author. A
+  * storage move of the same bytes (the server's own "moved script storage
+  * to" note with a changed storage) is not a script change. At most
+  * [[TapLastEditor.Window]] versions are examined; when none qualifies, the
+  * oldest examined non-platform author is used. The answer is cached per tap
+  * by its newest version: an unchanged tap costs one one-document read per
+  * run, as before. A store failure throws. The doctor scan uses the same
+  * lookup. */
+class TapLastScriptEditorSpec extends AnyFunSuite with BeforeAndAfterEach {
+
+    private val keysOn: DatrisEnvironment = ScopeDenialFixtures.auditEnv()
+    private var savedValues: DatrisEnvironment = _
+
+    override def beforeEach(): Unit = {
+        savedValues = DatrisEnvironment.values
+        ScopeDenialFixtures.install(keysOn)
+    }
+
+    override def afterEach(): Unit = ScopeDenialFixtures.install(savedValues)
+
+    // ---------------------------------------------------------------- versions
+
+    private val base = TapConfig(
+        name = "orders-feed",
+        description = "orders",
+        scriptPath = "tap-scripts/orders-feed_aaaa1111.py",
+        targetPipeline = "sales-orders",
+        catalog = "Sales",
+        createdByKeyLabel = "rag-k"
+    )
+
+    /** A version store over a list of (author, note, config) in version order. */
+    private class Versions {
+        val rows: mutable.Buffer[TapLastEditor.Snapshot] = mutable.Buffer.empty
+        val headReads = new AtomicInteger(0)
+        val listReads = new AtomicInteger(0)
+        val listed = mutable.Buffer[Int]()
+        @volatile var fail = false
+        def add(author: String, note: String, config: TapConfig): this.type = {
+            val v = rows.size + 1
+            rows += TapLastEditor.Snapshot(v, "2026-11-" + "%02d".format(math.min(v, 28)) + " 10:00:00", author, note, config)
+            this
+        }
+        val store: TapLastEditor.Store = new TapLastEditor.Store {
+            def head(tapName: String): Option[TapLastEditor.Head] = {
+                headReads.incrementAndGet()
+                if (fail) throw new IllegalStateException("version store down")
+                rows.lastOption.map(_.head)
+            }
+            def newest(tapName: String, limit: Int): List[TapLastEditor.Snapshot] = {
+                listReads.incrementAndGet()
+                listed += limit
+                if (fail) throw new IllegalStateException("version store down")
+                rows.reverse.take(limit).toList
+            }
+        }
+        def lookup = new TapLastEditor.Lookup(store)
+    }
+
+    private def created(by: String) = new Versions().add(by, "created", base)
+
+    private def scriptEdit(t: TapConfig, n: Int) = t.copy(scriptPath = "tap-scripts/orders-feed_" + "%08x".format(n) + ".py")
+
+    // ================================================================ the rule
+
+    test("the first version counts as a script change by its author") {
+        assert(created("rag-k").lookup.lastScriptAuthor(base.name).contains("rag-k"))
+    }
+
+    test("a platform-authored fix after K's edit: still K (the recovery agent, ui, system, agent and anonymous are skipped)") {
+        for (platform <- Seq("recovery-agent", "ui", "system", "agent", "anonymous")) {
+            val v =
+                created("session:ada").add("rag-k", "script replaced", scriptEdit(base, 2)).add(platform, "script fixed (incident inc_1)", scriptEdit(base, 3))
+            assert(v.lookup.lastScriptAuthor(base.name).contains("rag-k"), platform)
+        }
+    }
+
+    test("an unrestricted editor's catalog rename, enable, cron edit, target change and owner-style edits after K's script edit: still K") {
+        val k = scriptEdit(base, 2)
+        val v = created("session:ada")
+            .add("rag-k", "script replaced", k)
+            .add("session:ed", "catalog renamed from Sales to Revenue", k.copy(catalog = "Revenue"))
+            .add("session:ed", "enabled in order", k.copy(catalog = "Revenue", enabled = true))
+            .add("session:ed", "updated", k.copy(catalog = "Revenue", cronExpression = "0 0 * * * ?"))
+            .add("session:ed", "updated", k.copy(catalog = "Revenue", cronExpression = "0 0 * * * ?", targetPipeline = "rev-orders", description = "x"))
+            .add("session:ed", "updated", k.copy(catalog = "Revenue", cronExpression = "0 0 * * * ?", targetPipeline = "rev-orders", packages = jl("pandas")))
+        assert(v.lookup.lastScriptAuthor(base.name).contains("rag-k"))
+    }
+
+    test("a restricted user's ordered enable is not the last editor") {
+        val v = created("session:ada").add("session:rita", "enabled in order", base.copy(enabled = true))
+        assert(v.lookup.lastScriptAuthor(base.name).contains("session:ada"))
+    }
+
+    test("an administrator's real script change makes the administrator the last editor") {
+        val v = created("rag-k").add("session:ada", "script replaced", scriptEdit(base, 2))
+        assert(v.lookup.lastScriptAuthor(base.name).contains("session:ada"))
+    }
+
+    test("the same bytes stored again at a new reference count as a script change by whoever stored them") {
+        val v = created("rag-k").add("session:ada", TapScriptStoreVersioning.ScriptStoredAgain, scriptEdit(base, 2))
+        assert(v.lookup.lastScriptAuthor(base.name).contains("session:ada"))
+    }
+
+    test("a drift pull (new commit) counts by its author; a storage move of the same bytes does not") {
+        val gh = base.copy(scriptPath = null, scriptStorage = "github", scriptRepoPath = "datris-taps/orders-feed.py", scriptCommitSha = "abc1234")
+        val pulled = created("rag-k").add("session:ada", "pulled external repo edits (def5678)", gh.copy(scriptCommitSha = "def5678"))
+        val v0 = new Versions().add("rag-k", "created", gh).add("session:ada", "pulled external repo edits (def5678)", gh.copy(scriptCommitSha = "def5678"))
+        assert(v0.lookup.lastScriptAuthor(base.name).contains("session:ada"))
+        assert(pulled.lookup.lastScriptAuthor(base.name).contains("session:ada"))
+        val moved = new Versions().add("rag-k", "created", base).add("session:ada", "moved script storage to github", gh)
+        assert(moved.lookup.lastScriptAuthor(base.name).contains("rag-k"))
+        val back = new Versions().add("rag-k", "created", gh).add("session:ada", "moved script storage to minio", base)
+        assert(back.lookup.lastScriptAuthor(base.name).contains("rag-k"))
+    }
+
+    test("the storage-move note on a version whose storage did not change is a script change (a note alone proves nothing)") {
+        val v = created("rag-k").add("session:ada", "moved script storage to minio", scriptEdit(base, 2))
+        assert(v.lookup.lastScriptAuthor(base.name).contains("session:ada"))
+    }
+
+    test("a save cannot carry the server's storage-move note: a user note that starts with it is stored marked as a note") {
+        assert(TapLastEditor.userNote("moved script storage to github") != "moved script storage to github")
+        assert(!TapLastEditor.userNote("moved script storage to github").startsWith(TapLastEditor.StorageMoveNotePrefix))
+        assert(TapLastEditor.userNote("nightly cron") == "nightly cron")
+        assert(TapLastEditor.userNote(null) == null)
+    }
+
+    test("an HTTP endpoint change, and a change of kind, count") {
+        val http = base.copy(scriptPath = null, scriptKind = "http", endpointUrl = "https://feed.example.org/v1")
+        val v = new Versions().add("rag-k", "created", http).add("session:ada", "updated", http.copy(endpointUrl = "https://feed.example.org/v2"))
+        assert(v.lookup.lastScriptAuthor(base.name).contains("session:ada"))
+        val kind = created("rag-k").add("session:ada", "updated", http)
+        assert(kind.lookup.lastScriptAuthor(base.name).contains("session:ada"))
+    }
+
+    test("only platform versions: no last editor") {
+        val v = new Versions().add("system", "(seeded from pre-versioning state)", base).add("recovery-agent", "script fixed", scriptEdit(base, 2))
+        assert(v.lookup.lastScriptAuthor(base.name).isEmpty)
+        assert(new Versions().lookup.lastScriptAuthor(base.name).isEmpty, "no version at all")
+    }
+
+    test("window exhausted: at most Window versions are examined, and the oldest examined non-platform author is used") {
+        val v = created("rag-k")
+        for (i <- 1 to TapLastEditor.Window + 10) v.add(if (i % 2 == 0) "session:ed" else "session:vi", "updated", base.copy(description = "d" + i))
+        // the newest Window versions are description edits only; rag-k's creation is beyond the window
+        val answer = v.lookup.lastScriptAuthor(base.name)
+        assert(v.listed.forall(_ <= TapLastEditor.Window + 1), "read more than the window: " + v.listed)
+        val examined = v.rows.reverse.take(TapLastEditor.Window)
+        assert(answer.contains(examined.last.createdBy), answer.toString)
+        // a pre-versioning seed (system) followed by edits that never touch the script
+        val seeded =
+            new Versions().add("system", "(seeded from pre-versioning state)", base).add("session:ed", "updated", base.copy(cronExpression = "0 0 * * * ?"))
+        assert(seeded.lookup.lastScriptAuthor(base.name).contains("session:ed"))
+    }
+
+    test("cache: an unchanged tap costs one head read per lookup; a new version is seen at once") {
+        val v = created("rag-k").add("session:ed", "updated", base.copy(description = "x"))
+        val lookup = v.lookup
+        assert(lookup.lastScriptAuthor(base.name).contains("rag-k"))
+        assert(v.headReads.get == 1 && v.listReads.get == 1)
+        for (_ <- 1 to 5) assert(lookup.lastScriptAuthor(base.name).contains("rag-k"))
+        assert(v.headReads.get == 6 && v.listReads.get == 1, "an unchanged tap read its history again: " + v.listReads.get)
+        v.add("session:ada", "script replaced", scriptEdit(base, 3))
+        assert(lookup.lastScriptAuthor(base.name).contains("session:ada"))
+        assert(v.listReads.get == 2)
+    }
+
+    test("cache: a tap deleted and created again under the same name at the same version number is not answered from the cache") {
+        val v = created("rag-k")
+        val lookup = v.lookup
+        assert(lookup.lastScriptAuthor(base.name).contains("rag-k"))
+        v.rows.clear()
+        v.rows += TapLastEditor.Snapshot(1, "2026-12-01 09:00:00", "session:ada", "created", base)
+        assert(lookup.lastScriptAuthor(base.name).contains("session:ada"))
+    }
+
+    test("a store failure throws (never no editor)") {
+        val v = created("rag-k")
+        v.fail = true
+        intercept[IllegalStateException](v.lookup.lastScriptAuthor(base.name))
+    }
+
+    // ================================================================ who a run is held to
+
+    private def key(label: String, caps: String*): ResolvedKey = ScopeDenialFixtures.key(label, caps: _*)
+    private val ragK = key(
+        "rag-k",
+        "pipeline:create",
+        "pipeline:read",
+        "pipeline:run:owner=self",
+        "tap:create",
+        "tap:read",
+        "tap:run:owner=self",
+        "search:vector",
+        "job:read"
+    )
+    private val ada = User("ada", "h", User.RoleAdmin, null, null, null)
+    private val ed = User("ed", "h", User.RoleEditor, null, null, null)
+    private val rita = User(
+        "rita",
+        "h",
+        User.RoleEditor,
+        null,
+        null,
+        null,
+        restricted = true,
+        catalogGrants = {
+            val m = new java.util.HashMap[String, String](); m.put("Sales", "edit"); m
+        }
+    )
+    private val users = Map("ada" -> ada, "ed" -> ed, "rita" -> rita)
+    private val keys = Map("rag-k" -> ragK)
+
+    private def jl(xs: String*): java.util.List[String] = new java.util.ArrayList[String](java.util.Arrays.asList(xs: _*))
+
+    private class Fx(lookup: TapLastEditor.Lookup) extends TapRunner.Effects {
+        override def writeTap(tap: TapConfig): Unit = ()
+        override def readState(tapName: String): String = null
+        override def commitState(state: TapState): Unit = ()
+        override def writeRunLog(log: TapRunLog): Unit = ()
+        override def readPipeline(name: String): PipelineConfig = null
+        override def submit(s: StagedPayload, h: Long, f: String, p: String, pt: String, feed: TapFeedInfo, o: PipelineConfig): String = "pt"
+        override def resolveOwner(label: String): Resolution =
+            if (label == null) Full else TapPrincipal.resolveEnforcedWith(label, users.get, keys.get)
+        override def resolveLastEditor(tapName: String): List[Resolution] = lookup.identitiesWith(tapName, users.get, keys.get)
+    }
+
+    private def callback(t: TapConfig, fx: TapRunner.Effects): ResolvedKey = {
+        val token = TapRunTokens.issue(t.name, None, 60, TapRunner.heldTo(t, "run", None, fx))
+        try TapRunTokens.resolve(token).getOrElse(fail("the run token does not resolve"))
+        finally TapRunTokens.revoke(token)
+    }
+
+    test("a scheduled run of an administrator-owned tap whose script K last changed, then a recovery fix and an editor's rename: held to K") {
+        val owned = base.copy(createdByKeyLabel = "session:ada")
+        val v = new Versions()
+            .add("session:ada", "created", owned)
+            .add("rag-k", "script replaced", scriptEdit(owned, 2))
+            .add("recovery-agent", "script fixed (incident inc_9)", scriptEdit(owned, 3))
+            .add("session:ed", "catalog renamed", scriptEdit(owned, 3).copy(catalog = "Revenue"))
+        val cb = callback(owned, new Fx(v.lookup))
+        assert(!CallerVisibility.holdsAny(cb, "query", "postgres"), "K holds no query: " + cb.capabilities.map(_.raw))
+    }
+
+    test("a restricted user's ordered enable does not narrow an administrator's tap") {
+        val owned = base.copy(createdByKeyLabel = "session:ada")
+        val v = new Versions().add("session:ada", "created", owned).add("session:rita", "enabled in order", owned.copy(enabled = true))
+        val cb = callback(owned, new Fx(v.lookup))
+        assert(!CallerVisibility.limited(cb), "held to rita: " + cb.capabilities.map(_.raw))
+        assert(CallerVisibility.holdsAny(cb, "query", "postgres"))
+    }
+
+    test("the live wiring: the run and the doctor scan read the last editor through the same lookup (source)") {
+        def source(rel: String): String = {
+            val file = Seq(java.nio.file.Paths.get(rel), java.nio.file.Paths.get("datrisserver", rel))
+                .find(java.nio.file.Files.isRegularFile(_)).getOrElse(fail(rel + " not found"))
+            new String(java.nio.file.Files.readAllBytes(file), java.nio.charset.StandardCharsets.UTF_8)
+        }
+        val runner = source("src/main/scala/ai/datris/util/TapRunner.scala")
+        val scan = source("src/main/scala/ai/datris/util/TapOwnerScopeScan.scala")
+        assert(runner.contains("TapLastEditor.live.identities(tapName)"), "the run's last editor is not the script-editor lookup")
+        assert(scan.contains("TapLastEditor.live.lastScriptAuthor(tapName)"), "the doctor scan's last editor is not the script-editor lookup")
+        assert(!runner.contains("EntityVersionIO.latestAuthor") && !scan.contains("EntityVersionIO.latestAuthor"))
+    }
+}

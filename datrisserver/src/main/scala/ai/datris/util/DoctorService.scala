@@ -611,7 +611,7 @@ object DoctorService {
                 }
             val findings = Option(result).map(_.findings).getOrElse(Nil)
             val unreadable = Option(result).map(_.unreadable).getOrElse(Nil)
-            if (findings.isEmpty && unreadable.isEmpty) return ok("no tap reads or feeds beyond the access of its owner or last editor")
+            if (findings.isEmpty && unreadable.isEmpty) return ok("no tap reads or feeds beyond the access of its owner or last script editor")
             def unreadableText(names: Boolean) =
                 if (unreadable.isEmpty) ""
                 else
@@ -656,7 +656,9 @@ object DoctorService {
                             if (!keysOn) "not applied while API keys are off; applies when they are switched on"
                             else "capability narrowing is logged, not applied, while CAPABILITY_ENFORCEMENT=log-only; catalog and ownership limits still apply"
                         Seq(
-                            taps(notApplied) + " tap(s) whose callback reads would be held to the owner's access narrowed by the last editor's (" + why + ") " +
+                            taps(
+                                notApplied
+                            ) + " tap(s) whose callback reads would be held to the owner's access narrowed by the last script editor's (" + why + ") " +
                                 listed(notApplied, names)
                         )
                     }
@@ -681,12 +683,14 @@ object DoctorService {
                     "or have an administrator change the tap's owner (Catalog, the tap's Change owner action, or POST /api/v1/tap/owner) to a user or key that may load into the target. " +
                     "Target pipeline missing: create the pipeline, or point the tap at one that exists. " +
                     "Owner no longer exists: have an administrator change the tap's owner (Catalog, the tap's Change owner action, or POST /api/v1/tap/owner) to a current user or key. " +
-                    "Reads held to the owner's access: give the owning user (and the last editor) access to what the script reads; " +
-                    "API keys cannot be edited, so for a key that is limited or lacks a read the script makes, have an administrator change the tap's owner " +
-                    "(Catalog, the tap's Change owner action, or POST /api/v1/tap/owner) to a user or key that holds those reads. " +
-                    "Last editor no longer exists: a current user or key that holds the reads the script makes saves the tap again. " +
-                    "Last editor named like an API key, or a reserved-looking label that is also an API key: save the tap again as a user or key that holds those reads, " +
-                    "or have an administrator change the tap's owner." +
+                    "Reads held to the access of the people behind the tap (each tap says whether its owner, its last script editor, or both narrow): " +
+                    "give that user access to what the script reads; API keys cannot be edited, so for a key: " +
+                    "when the owner narrows, have an administrator change the tap's owner (Catalog, the tap's Change owner action, or POST /api/v1/tap/owner) " +
+                    "to a user or key that holds those reads; when the last script editor (whoever last changed the script) narrows, changing the owner does not lift it: " +
+                    "a user or key that holds those reads changes the script, for example by storing it again from the tap's script editor or with " +
+                    "POST /api/v1/tap/script (storing the same script counts); saving the tap unchanged does not, nor does a rename, an enable or a schedule change. " +
+                    "Last script editor no longer exists, or named both like a user and an API key: a current user or key that holds those reads stores the script again. " +
+                    "Owner 'anonymous' that is also an API key label: have an administrator change the tap's owner." +
                     (if (unreadable.isEmpty) "" else " " + unreadableFix)
             val row = if (refused.nonEmpty) error(detail(names = true), fix) else warn(detail(names = true), fix)
             row.copy(namelessDetail = detail(names = false))
@@ -712,15 +716,15 @@ object DoctorService {
             TapOwnerScopeScan.OwnerUnresolved ->
                 "taps whose owner no longer exists (a revoked key or a deleted user); a run that would feed the target is refused before its script runs, and callback reads stay in the tap's own catalog",
             TapOwnerScopeScan.ReadsNarrowed ->
-                "taps whose script reads through the callback while their owner or last editor is limited or lacks a read the callback offers; their reads are held to the owner's access narrowed by the last editor's, and reads outside it are refused (callback use is known only for taps run since the upgrade that added this check)",
+                "taps whose script reads through the callback while their owner or last script editor (whoever last changed the script) is limited or lacks a read the callback offers; each tap says which; their reads are held to the owner's access narrowed by the last script editor's, and reads outside it are refused (callback use is known only for taps run since the upgrade that added this check)",
             TapOwnerScopeScan.TargetMissing ->
                 "taps of a limited owner whose target pipeline does not exist; their runs fail when they feed, a save by an API key whose loads are checked is refused until the pipeline exists, and once it exists runs feed it only if the owner may load into it",
             TapOwnerScopeScan.FeedOutsideLoadChecked ->
                 "taps owned by an API key whose loads are checked but which is not limited to a catalog, and which may not load into the target pipeline; they still feed it in this release, and the next release refuses their runs",
             TapOwnerScopeScan.EditorUnresolved ->
-                "taps whose script reads through the callback and whose last editor no longer exists (a deleted user or a revoked key); the next release holds their callback reads to the tap's own catalog until a current user or key saves the tap again",
+                "taps whose script reads through the callback and whose last script editor no longer exists (a deleted user or a revoked key); the next release holds their callback reads to the tap's own catalog until a current user or key changes the script",
             TapOwnerScopeScan.EditorSharedName ->
-                "taps whose script reads through the callback and whose last editor's name is both a user and an API key that reads less; the next release holds their reads to both",
+                "taps whose script reads through the callback and whose last script editor's name is both a user and an API key that reads less; the next release holds their reads to both",
             TapOwnerScopeScan.ReservedLabelKey ->
                 "taps whose owner 'anonymous' or last editor 'system' or 'agent' is also the label of an API key that reads or loads less; the next release resolves such a label to that key"
         )

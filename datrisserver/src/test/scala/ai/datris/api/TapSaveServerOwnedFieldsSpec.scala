@@ -250,13 +250,18 @@ class TapSaveServerOwnedFieldsSpec extends AnyFunSuite with BeforeAndAfterEach {
         assertServerOwnedFrom(stored(n).copy(lastRunStatus = "failure", lastRunError = "boom"), after, "an MCP update body clears nothing")
     }
 
-    test("a save that validated before an owner change stores the new owner") {
+    // Whole-branch review A2 (lead ruling 3, 2026-12-01): the save's access
+    // rules were decided on the tap before the owner change, so it is no
+    // longer written over the new owner; it answers 409 and the owner change
+    // stands (it was "stores the new owner" before).
+    test("a save that validated before an owner change is not written, and the new owner stays") {
         val n = "sof-owner-change"
         val s = new SaveStore(stored(n))
         s.duringValidation = () => s.edit(n)(_.copy(createdByKeyLabel = "new-owner"))
-        val after = savedOk(s, uiEcho(stored(n), "edited"))
-        assert(after.createdByKeyLabel == "new-owner", "the owner change is not undone by the save: " + after.createdByKeyLabel)
-        assert(after.description == "edited")
+        val r = save(s, uiEcho(stored(n), "edited"))
+        assert(r.isLeft && r.left.get.getStatusCode.value == 409, r.toString)
+        assert(s.writes.isEmpty, s.writes.toString)
+        assert(s.taps(n).createdByKeyLabel == "new-owner", "the owner change is not undone by the save: " + s.taps(n).createdByKeyLabel)
     }
 
     test("a save that validated before a run started stores the run's status, and the UI's stale list copy changes no run or test field") {
@@ -400,12 +405,14 @@ class TapSaveServerOwnedFieldsSpec extends AnyFunSuite with BeforeAndAfterEach {
     test("a script repoint after a description edit keeps the edit and points the tap at the new script") {
         val n = "sof-store-vs-edit"
         val w = new UploadWorld(repoTap(n))
-        w.repo.onStore = () => w.edit(n)(_.copy(description = "edited during the commit", createdByKeyLabel = "new-owner", lastRunStatus = "running"))
+        // An owner change meanwhile is no longer part of this edit: it answers
+        // 409 since whole-branch review A2 (TapWritesFreshAccessSpec).
+        w.repo.onStore = () => w.edit(n)(_.copy(description = "edited during the commit", lastRunStatus = "running"))
         val r = upload(w, n)
         assert(r.getStatusCode.value == 200, r.getBody)
         val after = w.taps(n)
         assert(after.scriptCommitSha == "new1sha", "the tap points at the new commit: " + after)
-        assert(after.description == "edited during the commit" && after.createdByKeyLabel == "new-owner" && after.lastRunStatus == "running", after.toString)
+        assert(after.description == "edited during the commit" && after.lastRunStatus == "running", after.toString)
     }
 
     test("a script store with no other writer is as on v1.64.0 (pin)") {
