@@ -60,8 +60,8 @@ export class TapService {
    *  `takeOverScript`, which writes a tap version naming the caller as the
    *  tap's last script editor. An explicit action only (the Change owner
    *  dialog); never sent by an ordinary save. */
-  takeOverScript(tapName: string, script: string): Observable<any> {
-    return this.http.post<any>('/api/v1/tap/script', { tapName, script, takeOverScript: true });
+  takeOverScript(tapName: string): Observable<any> {
+    return this.http.post<any>('/api/v1/tap/script', { tapName, takeOverScript: true });
   }
 
   testTap(config: any): Observable<any> {

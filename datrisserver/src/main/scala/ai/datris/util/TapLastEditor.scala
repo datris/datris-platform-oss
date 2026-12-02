@@ -34,10 +34,14 @@ import java.util.concurrent.ConcurrentHashMap
   *  - the first stored version counts only when it is the tap's version 1
   *    (its creation); an older history that was pruned does not establish
   *    an author;
-  *  - at most [[Window]] versions are examined; when they do not establish
-  *    who changed the script last, the run is held to EVERY distinct
-  *    non-platform author examined (review of 87381b69, finding 2); with
-  *    none, there is no last editor (it narrows nothing).
+  *  - an explicit take-over ([[TakeOverNote]]: a version of the unchanged
+  *    tap, server-only note) counts as a script change by its author;
+  *  - at most [[Window]] versions are examined. When they reach version 1
+  *    and none qualifies (the script dates from a platform creation or
+  *    backfill), there is no last script editor. When the history in view is
+  *    incomplete (the window ends before version 1, or older versions were
+  *    pruned) and none qualifies, the run is held to EVERY distinct
+  *    non-platform author examined.
   *
   * Cost: each lookup reads the newest version (one document, three fields),
   * as the run did before; the history (at most `Window + 1` documents) is read
@@ -49,6 +53,11 @@ object TapLastEditor {
 
     /** How many versions are examined at most. */
     val Window: Int = 25
+
+    /** The change note of an explicit take-over (`POST /tap/script` with
+      * `takeOverScript` and the same content): a version of the unchanged tap
+      * that counts as a script change by its author. Server-only. */
+    val TakeOverNote = "script taken over (same content)"
 
     /** The change note a storage move writes (`CodeRepoAPIController.migrateStorageWith`). */
     val StorageMoveNotePrefix = "moved script storage to "
@@ -81,7 +90,10 @@ object TapLastEditor {
       * move's own note is marked as a note, so no save can pass for a storage
       * move. Null stays null. */
     def userNote(note: String): String =
-        if (note != null && note.startsWith(StorageMoveNotePrefix)) "note: " + note else note
+        if (note != null && (note.startsWith(StorageMoveNotePrefix) || note.startsWith(TakeOverNotePrefix))) "note: " + note else note
+
+    /** What every take-over note starts with; no save may start a note so. */
+    private val TakeOverNotePrefix = "script taken over"
 
     private def packages(t: TapConfig): List[String] =
         Option(t.packages).map(p => scala.collection.JavaConverters.asScalaBuffer(p).toList).getOrElse(Nil)
@@ -91,7 +103,8 @@ object TapLastEditor {
     /** True when `v` runs other code than `before` (null: no version before
       * it is stored, so `v` counts). An unreadable config counts. */
     def scriptChanged(v: Snapshot, before: Snapshot): Boolean =
-        if (before == null || v.config == null || before.config == null) true
+        if (v.changeNote == TakeOverNote) true
+        else if (before == null || v.config == null || before.config == null) true
         else {
             val a = v.config
             val b = before.config
@@ -124,12 +137,14 @@ object TapLastEditor {
       * first). `List(author)` when the script's author is established: the
       * newest examined non-platform version whose script changed against the
       * version after it in the list; a version with none after it counts
-      * only when it is the tap's first version (number 1: its creation). When
-      * it is not established (no examined version qualifies, the history
-      * was pruned or runs past the window), EVERY distinct non-platform
-      * author examined, newest first: the run is held to all of them, the
-      * most restrictive outcome (review of 87381b69, finding 2). Nil when
-      * every examined version is the platform's. Pure. */
+      * only when it is the tap's first version (number 1: its creation); a
+      * take-over version ([[TakeOverNote]]) counts. When the examined
+      * versions reach version 1 (the whole history is in view) and none
+      * qualifies: Nil, the script dates from a platform creation or backfill.
+      * When the history is incomplete (the window ends before version 1, or
+      * older versions were pruned) and none qualifies: EVERY distinct
+      * non-platform author examined, newest first; the run is held to all of
+      * them, the most restrictive outcome. Pure. */
     def pick(newestFirst: List[Snapshot], window: Int = Window): List[String] = {
         val all = Option(newestFirst).getOrElse(Nil).filter(_ != null)
         val examined = all.take(window)
@@ -142,8 +157,13 @@ object TapLastEditor {
                     case None => v.version == 1
                 }
         }
+        // The whole history is in view when the examined versions reach
+        // version 1 (round 2, finding 5): then no code change by a person or
+        // key means the script dates from a platform creation or backfill,
+        // and there is no last script editor.
+        val complete = examined.nonEmpty && examined.last.version == 1
         examined.indices.collectFirst { case i if qualifies(i) => List(examined(i).createdBy) }
-            .getOrElse(examined.map(_.createdBy).filterNot(platform).distinct)
+            .getOrElse(if (complete) Nil else examined.map(_.createdBy).filterNot(platform).distinct)
     }
 
     /** The last script editor of each tap over `store`, cached per tap by its

@@ -86,9 +86,17 @@ class TapCodeChangeVersionedSpec extends AnyFunSuite {
 
     private val PlainWrite = """TapConfigIO\.write\(|TapConfigIO\.updateStored\(|TapConfigIO\.updateRunState\(|TapConfigIO\.writeRunState\(|\bio\.write\(""".r
 
-    test("tripwire: the plain tap-write call sites are exactly the reviewed ones") {
-        val found = Allowed.keys.map(f => f -> PlainWrite.findAllIn(source(f)).size).toMap
-        assert(found == Allowed, "plain tap writes changed; review each new one against the rule, then update this list: " + found)
+    test("tripwire: the plain tap-write call sites in ALL of src/main/scala (but TapConfigIO) are exactly the reviewed ones") {
+        val root = Seq(java.nio.file.Paths.get("src/main/scala"), java.nio.file.Paths.get("datrisserver/src/main/scala"))
+            .find(java.nio.file.Files.isDirectory(_)).getOrElse(fail("src/main/scala not found")).toAbsolutePath
+        val base = root.getParent.getParent.getParent
+        val files = scala.collection.JavaConverters.asScalaIterator(java.nio.file.Files.walk(root).iterator()).toList
+            .filter(p => p.toString.endsWith(".scala") && !p.toString.endsWith("util/TapConfigIO.scala"))
+        val found = files.flatMap { p =>
+            val n = PlainWrite.findAllIn(new String(java.nio.file.Files.readAllBytes(p), java.nio.charset.StandardCharsets.UTF_8)).size
+            if (n == 0) None else Some(base.relativize(p).toString.replace('\\', '/') -> n)
+        }.toMap
+        assert(found == Allowed.filter(_._2 > 0), "plain tap writes changed; review each new one against the rule, then update this list: " + found)
     }
 
     test("the AI repoint and the upload write a same-code tap only through the sameCode guard (source)") {

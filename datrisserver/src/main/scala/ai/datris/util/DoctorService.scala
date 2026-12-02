@@ -688,10 +688,10 @@ object DoctorService {
                     "when the owner narrows, have an administrator change the tap's owner (Catalog, the tap's Change owner action, or POST /api/v1/tap/owner) " +
                     "to a user or key that holds those reads; when the last script editor (whoever last changed the script) narrows, changing the owner does not lift it: " +
                     "a user or key that holds those reads changes the script or its packages, or takes the script over unchanged: with user sign-in on, " +
-                    "an administrator uses Take over the script in the tap's Change owner dialog; otherwise POST /api/v1/tap/script with the tap's script and " +
-                    "takeOverScript: true, with an API key that holds the reads. Saving the tap unchanged does not, nor does storing the same script without " +
+                    "an administrator uses Take over the script in the tap's Change owner dialog; otherwise POST /api/v1/tap/script with the tap's name and " +
+                    "takeOverScript: true (no script needed), with an API key that holds the reads. Saving the tap unchanged does not, nor does storing the same script without " +
                     "takeOverScript, an enable or a schedule change; with API keys on and user sign-in off, changes made in the UI are not attributed to a person " +
-                    "and neither set nor lift it. A tap whose script's author is not established from its last 25 versions is held to every author of them. " +
+                    "and neither set nor lift it. A tap created or backfilled by the platform whose code no person or key changed has no last script editor; when older versions are out of view (more than 25, or pruned) and none in view changed the code, the tap is held to every author of the versions in view. " +
                     "Last script editor no longer exists, or named both like a user and an API key: a current user or key that holds those reads changes the script or takes it over. " +
                     "Owner 'anonymous' that is also an API key label: have an administrator change the tap's owner." +
                     (if (unreadable.isEmpty) "" else " " + unreadableFix)
@@ -806,7 +806,7 @@ object DoctorService {
                     "path prefix the code repository used before, record that earlier prefix on the code repository settings (earlierPathPrefixes); " +
                     "otherwise move the tap's script to built-in storage and back. Script shared across catalogs or owners: give each tap its own copy, " +
                     "on built-in storage by storing the script again under that tap's name, in a code repository by moving the tap's script to built-in " +
-                    "storage and back. Secret outside the owner's access: use a tap secret the owner may read, or have an administrator change the " +
+                    "storage and back (whoever stores the copy becomes that tap's last script editor). Secret outside the owner's access: use a tap secret the owner may read, or have an administrator change the " +
                     "tap's owner (Catalog, the tap's Change owner action, or POST /api/v1/tap/owner) to a user or key whose tap access covers the secret." +
                     (if (unreadable.isEmpty) "" else " " + unreadableFix)
             val row = if (refused.nonEmpty) error(detail(names = true), fix) else warn(detail(names = true), fix)

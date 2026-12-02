@@ -89,14 +89,14 @@
           <div class="owner-takeover-box" *ngIf="heldBy.length > 0">
             <ng-container *ngIf="signedInAs">
               <p class="owner-hint">
-                To have the tap's reads held to you instead, take over its script: it is stored again unchanged, as a new version
-                naming you as its last script editor.
+                To have the tap's reads held to you instead, take over its script: the tap is left as it is and a new version
+                names you as its last script editor.
               </p>
               <button class="btn-secondary owner-takeover" (click)="takeOver()" [disabled]="takeOverBusy || !!takeOverDone">Take over the script as {{ signedInAs }}</button>
             </ng-container>
             <p class="owner-hint" *ngIf="!signedInAs">
               With user sign-in off, changes made in this UI are not attributed to a person, so they cannot take over the script.
-              To take it over, call POST /api/v1/tap/script with the tap's current script and takeOverScript: true, using an API key that holds the reads the script makes.
+              To take it over, call POST /api/v1/tap/script with the tap's name and takeOverScript: true, using an API key that holds the reads the script makes.
             </p>
             <p class="owner-success" *ngIf="takeOverDone">{{ takeOverDone }}</p>
             <div class="owner-error" *ngIf="takeOverError">{{ takeOverError }}</div>

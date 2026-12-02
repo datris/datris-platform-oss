@@ -357,7 +357,8 @@ object TapConfigIO {
             // or script cleanup still drops it. Plain `write` (test stamps, status
             // churn) must NOT drop, or a test followed by propose_pipeline_schema
             // would never reuse.
-            TapTestPreviewCache.drop(tapConfig.name)
+            // A take-over (TapLastEditor.TakeOverNote) changes no definition.
+            if (changeNote != TapLastEditor.TakeOverNote) TapTestPreviewCache.drop(tapConfig.name)
             append(
                 EntityVersion(
                     key = EntityVersionIO.docKey(tapConfig.name, nextVersion),

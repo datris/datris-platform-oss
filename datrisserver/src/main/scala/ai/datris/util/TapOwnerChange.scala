@@ -174,8 +174,8 @@ object TapOwnerChange {
     /** What lifts a last script editor's hold. */
     val Remedy: String =
         "To lift it, a user or key that holds those reads takes the script over: as a signed-in administrator, Take over the script " +
-            "in the Change owner dialog; otherwise POST /api/v1/tap/script with the tap's script and takeOverScript: true, with an API key " +
-            "that holds the reads. A real change of the script or its packages by such a user or key also lifts it. Saving the tap unchanged does not."
+            "in the Change owner dialog; otherwise POST /api/v1/tap/script with the tap's name and takeOverScript: true, with an API key " +
+            "that holds the reads (a take-over writes one version of the unchanged tap; nothing is stored). A real change of the script or its packages by such a user or key also lifts it. Saving the tap unchanged does not."
 
     /** The owner-change warning for last script editors that narrow reads
       * (`who`: the subject with the authors and why). */

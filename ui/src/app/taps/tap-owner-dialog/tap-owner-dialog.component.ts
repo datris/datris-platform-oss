@@ -175,30 +175,22 @@ export class TapOwnerDialogComponent implements OnInit {
     return this.auth.current()?.username || '';
   }
 
-  /** Re-store the tap's current script with `takeOverScript`: the signed-in
-   *  user becomes its last script editor. Shows who that is now, or the
-   *  server's refusal verbatim. */
+  /** Take over the tap's script (`takeOverScript`, no script sent): the
+   *  signed-in user becomes its last script editor with one version of the
+   *  unchanged tap. Shows who that is now, or the server's refusal verbatim. */
   takeOver(): void {
     if (this.takeOverBusy || !this.signedInAs) return;
     this.takeOverBusy = true;
     this.takeOverError = '';
     this.takeOverDone = '';
-    const fail = (err: any) => { this.takeOverBusy = false; this.takeOverError = httpErrorText(err, 'The script could not be taken over.'); };
-    this.tapService.getTap(this.name).subscribe({
-      next: (tap) => {
-        const script = tap && typeof tap.script === 'string' ? tap.script : '';
-        if (!script) { this.takeOverBusy = false; this.takeOverError = 'The tap has no stored script to take over.'; return; }
-        this.tapService.takeOverScript(this.name, script).subscribe({
-          next: (res) => {
-            this.takeOverBusy = false;
-            if (res && res.error) { this.takeOverError = String(res.error); return; }
-            const who = res?.scriptEditor ? ownerLabel(String(res.scriptEditor)) : ownerLabel('session:' + this.signedInAs);
-            this.takeOverDone = 'The last script editor is now ' + who + '.';
-          },
-          error: fail
-        });
+    this.tapService.takeOverScript(this.name).subscribe({
+      next: (res) => {
+        this.takeOverBusy = false;
+        if (res && res.error) { this.takeOverError = String(res.error); return; }
+        const who = res?.scriptEditor ? ownerLabel(String(res.scriptEditor)) : ownerLabel('session:' + this.signedInAs);
+        this.takeOverDone = 'The last script editor is now ' + who + '.';
       },
-      error: fail
+      error: (err) => { this.takeOverBusy = false; this.takeOverError = httpErrorText(err, 'The script could not be taken over.'); }
     });
   }
 

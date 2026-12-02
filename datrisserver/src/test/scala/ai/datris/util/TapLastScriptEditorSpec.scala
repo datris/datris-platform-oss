@@ -204,9 +204,11 @@ class TapLastScriptEditorSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(v.listed.forall(_ <= TapLastEditor.Window + 1), "read more than the window: " + v.listed)
         assert(answer.toSet == Set("session:ed", "session:vi") && answer.size == 2, answer.toString)
         // a pre-versioning seed (system) followed by edits that never touch the script
+        // (round 2, finding 5) a pre-versioning seed (system, version 1) followed by edits that never
+        // touch the script: the whole history is in view, so there is no last script editor
         val seeded =
             new Versions().add("system", "(seeded from pre-versioning state)", base).add("session:ed", "updated", base.copy(cronExpression = "0 0 * * * ?"))
-        assert(seeded.lookup.lastScriptAuthors(base.name) == List("session:ed"))
+        assert(seeded.lookup.lastScriptAuthors(base.name) == Nil)
     }
 
     test("the reviewer's sequence: a limited key's script change followed by 24 of its own description edits does not shed its hold") {
@@ -352,5 +354,33 @@ class TapLastScriptEditorSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(runner.contains("TapLastEditor.live.identities(tapName)"), "the run's last editor is not the script-editor lookup")
         assert(scan.contains("TapLastEditor.live.lastScriptAuthors(tapName)"), "the doctor scan's last editor is not the script-editor lookup")
         assert(!runner.contains("EntityVersionIO.latestAuthor") && !scan.contains("EntityVersionIO.latestAuthor"))
+    }
+
+    // ================================================================ round 2 of the fix round
+
+    test("finding 5: a complete history whose script dates from a platform creation or backfill, never changed since: no last script editor") {
+        val rita =
+            new Versions().add("system", "(seeded from pre-versioning state)", base).add("session:rita", "updated", base.copy(cronExpression = "0 0 * * * ?"))
+        assert(rita.lookup.lastScriptAuthors(base.name) == Nil, "a restricted editor who changed only the cron holds the tap")
+        val ui = new Versions().add("ui", "created", base).add("session:ed", "updated", base.copy(description = "x")).add(
+            "lim-l",
+            "updated",
+            base.copy(enabled = false)
+        )
+        assert(ui.lookup.lastScriptAuthors(base.name) == Nil)
+    }
+
+    test("finding 5: a limited author's code change pushed out of view (incomplete history): every author held, the limited one included") {
+        val v = new Versions().add("system", "(seeded from pre-versioning state)", base).add("lim-l", "script replaced", scriptEdit(base, 2))
+        for (i <- 1 to TapLastEditor.Window + 5) v.add(if (i % 3 == 0) "session:ada" else "lim-l", "updated", scriptEdit(base, 2).copy(description = "d" + i))
+        val answer = v.lookup.lastScriptAuthors(base.name)
+        assert(answer.toSet == Set("lim-l", "session:ada"), answer.toString)
+    }
+
+    test("finding 3: a take-over version (server-only note, same code) counts as a script change by its author; a save cannot carry that note") {
+        val v = created("rag-k").add("session:ada", TapLastEditor.TakeOverNote, base)
+        assert(v.lookup.lastScriptAuthors(base.name) == List("session:ada"))
+        assert(TapLastEditor.userNote(TapLastEditor.TakeOverNote) != TapLastEditor.TakeOverNote)
+        assert(!TapLastEditor.userNote("script taken over (same content) by me").startsWith("script taken over"))
     }
 }

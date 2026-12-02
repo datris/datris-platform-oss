@@ -279,9 +279,10 @@ class TapOwnerChangeLastEditorSpec extends AnyFunSuite with BeforeAndAfterEach {
         val r = store(w, n, adminRequest("/api/v1/tap/script"), takeOver = true) // the same bytes
         assert(r.getStatusCode.value == 200, r.getBody)
         assert(JsonParser.parseString(r.getBody).getAsJsonObject.get("scriptEditor").getAsString == "session:ada", r.getBody)
-        assert(w.tap(n).scriptPath != tapOfK(n).scriptPath, "the tap points at the new stored object")
+        // round 2, finding 3: a take-over of the same content stores nothing and leaves the tap on its script
+        assert(w.tap(n).scriptPath == tapOfK(n).scriptPath && w.stores == 0, "something was stored")
         assert(w.versions.size == 2, "storing the script again minted no version: " + w.versions.map(_.changeNote))
-        assert(w.versions.last.createdBy == "session:ada" && w.versions.last.changeNote == TapScriptStoreVersioning.ScriptStoredAgain, w.versions.last.toString)
+        assert(w.versions.last.createdBy == "session:ada" && w.versions.last.changeNote == TapLastEditor.TakeOverNote, w.versions.last.toString)
         assert(w.lookup.lastScriptAuthors(n) == List("session:ada"))
         assert(queries(w.callback(n)), "the next run reads as the administrator")
     }

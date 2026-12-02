@@ -2495,7 +2495,8 @@ class TapAPIController {
         request: HttpServletRequest,
         note: String,
         io: TapAPIController.TapAiIO,
-        logOnlyAsBefore: Boolean = false
+        logOnlyAsBefore: Boolean = false,
+        kept: java.util.concurrent.atomic.AtomicReference[String] = null
     ): Option[String] =
         if (!logOnlyAsBefore && !TapAPIController.mayWriteStoredTap(request, existing)) {
             logger.info("Not repointing tap '" + LogSafe.text(existing.name) + "': the caller may not update it")
@@ -2507,7 +2508,10 @@ class TapAPIController {
                 val identities = new TapScriptIdentities(t => TapScriptIdentity.of(t, io.readScript))
                 def plan(base: TapConfig, idOf: TapConfig => Option[String]): (TapConfig, Option[String]) = {
                     val repointed = base.copy(scriptPath = newScriptPath)
-                    (repointed, TapScriptStoreVersioning.decide(base, repointed, incidentHeader(request), idOf, note))
+                    // A tap that does not run its own file gets its own copy, with a
+                    // version naming the caller, even for the same content.
+                    val own = TapScriptOwnership.ownBuiltIn(base.name, base.scriptPath)
+                    (repointed, TapScriptStoreVersioning.decide(base, repointed, incidentHeader(request), idOf, note, storedAgainCounts = !own))
                 }
                 // Decided on the tap as read (its script read here, outside the
                 // tap's lock), then applied to the tap read again under its lock:
@@ -2536,7 +2540,10 @@ class TapAPIController {
                                     // bytes at a new path leave the tap where it is.
                                     case (repointed, None) if TapLastEditor.sameCode(fresh, repointed) => io.write(repointed); None
                                     case _ =>
+                                        // The same content: the tap stays on its own script, and
+                                        // the answer names that reference, not the new object.
                                         logger.info("Tap '" + existing.name + "': the new script has the same content; the tap stays on its script")
+                                        if (kept != null) kept.set(fresh.scriptPath)
                                         None
                                 }
                         }
@@ -2586,15 +2593,16 @@ class TapAPIController {
             val script = body.get("script")
             val requestedStorage = body.get("storage")
             val baseCommitSha = body.get("baseCommitSha")
-            // The explicit take-over (review of 87381b69, finding 1): store the
-            // script as a version naming the caller even when it is unchanged,
-            // so the caller becomes the tap's last script editor. Never implied
-            // by an ordinary store.
+            // The explicit take-over: the caller becomes the tap's last script
+            // editor. With the same content (or no script), one version of
+            // the unchanged tap and nothing stored; with other content, an
+            // ordinary replacement. Never implied by an ordinary store.
             val takeOver = "true".equalsIgnoreCase(String.valueOf(body.get("takeOverScript")).trim)
+            val noScript = script == null || script.isEmpty
 
             if (tapName == null || tapName.isEmpty)
                 throw new DatrisException("tapName is required")
-            if (script == null || script.isEmpty)
+            if (noScript && !takeOver)
                 throw new DatrisException("script is required")
             // Every caller, before anything is read or written: a name whose
             // script path would have an empty, `.` or `..` segment is a 400.
@@ -2602,20 +2610,54 @@ class TapAPIController {
 
             TapAPIController.restrictedRefusal(request, tapName, "update", io.readTap).foreach(return _)
             val existing = io.readTap(tapName)
-
-            // Test-before-cron, evaluated BEFORE any bytes are written: a script
-            // edit on a SCHEDULED tap is refused up front, so nothing is committed
-            // to the repo (or MinIO) that the tap will not be repointed at. The
-            // remedy clears the cron first, after which the store is allowed.
-            TapCronGate.checkScriptStore(existing, script, t => io.readScript(t)) match {
-                case Some(msg) =>
-                    return ResponseEntity.status(HttpStatus.CONFLICT).body[String]("{\"error\": \"" + msg.replace("\"", "'") + "\"}")
-                case None =>
-            }
+            if (noScript && existing == null)
+                throw new DatrisException("script is required: there is no stored tap '" + tapName + "' to take over")
 
             // Backend resolution: explicit request > the tap's current backend
             // (existing taps never switch silently) > tenant default.
             val store = io.storeFor(requestedStorage, existing)
+
+            // Whether `script` is the content the store already holds for the
+            // stored tap, by the store's own notion of the same bytes (review
+            // round 2, finding 1): built-in storage reads back with lines joined
+            // by "\n" and no final newline, so its identity (TapScriptIdentity.ofText)
+            // decides; a repository holds the exact text. Read at most once.
+            lazy val storeSame: Boolean =
+                existing != null && !existing.isHttp && !noScript && store.storage == io.storeFor(null, existing).storage && {
+                    val current =
+                        try io.readScript(existing)
+                        catch { case scala.util.control.NonFatal(_) => None }
+                    current.exists(c =>
+                        if (store.storage == "github") c == script else TapScriptIdentity.ofText(c) == TapScriptIdentity.ofText(script)
+                    )
+                }
+            // A take-over of the content the tap already runs (or with no
+            // script; an HTTP tap has none): one version, nothing stored.
+            lazy val takeOverSame: Boolean = takeOver && existing != null && (existing.isHttp || noScript || storeSame)
+            // The stored reference is the tap's own file (review round 2,
+            // finding 2): only then is the same content left where it is.
+            lazy val ownFile: Boolean =
+                existing != null && !existing.isHttp && (
+                    // Settings that cannot be read: not known to be its own
+                    // file, so it is stored as before.
+                    if (store.storage == "github")
+                        scala.util.Try(
+                            TapScriptOwnership.ownRepo(tapName, existing.scriptRepoPath, TapScriptOwnership.prefixesOf(io.repoConfig().orNull))
+                        ).getOrElse(false)
+                    else TapScriptOwnership.ownBuiltIn(tapName, existing.scriptPath)
+                )
+
+            // Test-before-cron, evaluated BEFORE any bytes are written: a script
+            // edit on a SCHEDULED tap is refused up front, so nothing is committed
+            // to the repo (or MinIO) that the tap will not be repointed at. The
+            // remedy clears the cron first, after which the store is allowed. A
+            // take-over of the same content changes no code and is not gated.
+            if (!takeOverSame)
+                TapCronGate.checkScriptStore(existing, script, t => io.readScript(t)) match {
+                    case Some(msg) =>
+                        return ResponseEntity.status(HttpStatus.CONFLICT).body[String]("{\"error\": \"" + msg.replace("\"", "'") + "\"}")
+                    case None =>
+                }
 
             // Rule S2: a write with no repository reference of this tap behind
             // it never replaces the file another stored tap runs from.
@@ -2640,24 +2682,40 @@ class TapAPIController {
                     )
                 )
 
-            // The same script as the stored tap's, on the same storage, and no
-            // take-over: nothing is stored or written (no version, the existing
-            // reference is returned), as on v1.64.0's version history. A script
-            // the store does not read (outside the tap script area) is stored
-            // again as before.
-            if (existing != null && !takeOver && store.storage == io.storeFor(null, existing).storage) {
-                val current =
-                    try io.readScript(existing)
-                    catch { case scala.util.control.NonFatal(_) => None }
-                if (current.contains(script)) {
-                    val same = new java.util.HashMap[String, String]()
-                    same.put("scriptPath", existing.scriptPath)
-                    same.put("storage", store.storage)
-                    same.put("scriptRepoPath", existing.scriptRepoPath)
-                    same.put("scriptCommitSha", existing.scriptCommitSha)
-                    return new ResponseEntity[String](new Gson().toJson(same), HttpStatus.OK)
+            def existingReference(extra: (String, String)*): ResponseEntity[String] = {
+                val same = new java.util.HashMap[String, String]()
+                same.put("scriptPath", existing.scriptPath)
+                same.put("storage", if (existing.scriptStorage == "github") "github" else store.storage)
+                same.put("scriptRepoPath", existing.scriptRepoPath)
+                same.put("scriptCommitSha", existing.scriptCommitSha)
+                extra.foreach { case (k, v) => same.put(k, v) }
+                new ResponseEntity[String](new Gson().toJson(same), HttpStatus.OK)
+            }
+
+            // The take-over of the same content: one version of the unchanged
+            // tap naming the caller, under the tap's lock; nothing stored, no
+            // commit, no repoint, no gate, no test stamp change.
+            if (takeOverSame) {
+                val actor = VersionActor.resolve(request)
+                val outcome: Either[ResponseEntity[String], TapConfig] = TapConfigIO.withTapLock(tapName) {
+                    val fresh = io.readTap(tapName)
+                    if (fresh == null || !TapConfigIO.sameTap(existing, fresh)) Left(TapAPIController.tapReplacedDuringSave(tapName))
+                    else if (TapAPIController.accessChanged(existing, fresh) || !TapLastEditor.sameCode(existing, fresh))
+                        Left(TapAPIController.tapChangedDuringWrite(tapName))
+                    else Right(io.writeVersioned(fresh, TapLastEditor.TakeOverNote, actor))
+                }
+                outcome match {
+                    case Left(refused) => return refused
+                    case Right(_) => return existingReference("scriptEditor" -> actor)
                 }
             }
+
+            // The same content as the tap's own stored file, and no take-over:
+            // nothing is stored or written (no version; the existing reference
+            // is returned), as on v1.64.0's version history. A tap that runs
+            // another file, or a script the store does not read (outside the
+            // tap script area), is stored again as before.
+            if (!takeOver && storeSame && ownFile) return existingReference()
 
             // The editor sends the commit sha it opened against so a concurrent
             // external commit to the same file is a conflict, not an overwrite.
@@ -2711,7 +2769,10 @@ class TapAPIController {
                             // at a new reference are a version too, naming who
                             // stored them: the tap's last script editor
                             // (TapLastEditor). A stamp-only move stays a plain write.
-                            Right((stamped, TapScriptStoreVersioning.decide(base, stamped, incidentHeader(request), idOf, storedAgainCounts = takeOver)))
+                            Right((
+                                stamped,
+                                TapScriptStoreVersioning.decide(base, stamped, incidentHeader(request), idOf, storedAgainCounts = storeSame && !ownFile)
+                            ))
                     }
                 }
                 // Decided first on the tap as read (the identities and the
@@ -2737,6 +2798,7 @@ class TapAPIController {
                         val actor = VersionActor.resolve(request)
                         val accessMoved = new java.util.concurrent.atomic.AtomicBoolean(false)
                         val written = new java.util.concurrent.atomic.AtomicBoolean(false)
+                        val sameKept = new java.util.concurrent.atomic.AtomicBoolean(false)
                         TapScriptIdentities.underTapLock(tapName) {
                             val fresh = io.readTap(tapName)
                             if (fresh == null || !TapConfigIO.sameTap(existing, fresh)) Some("the tap was deleted or replaced while its script was stored")
@@ -2751,7 +2813,9 @@ class TapAPIController {
                                     // A plain write only when the code is the same (a
                                     // stamp); never another reference without a version.
                                     case Right((toWrite, None)) if TapLastEditor.sameCode(fresh, toWrite) => io.write(toWrite); None
-                                    case Right(_) => Some("the new script has the same content as the tap's; the tap stays on its script")
+                                    case Right(_) =>
+                                        sameKept.set(true)
+                                        Some("the new script has the same content as the tap's; the tap stays on its script")
                                 }
                         } match {
                             case None =>
@@ -2761,6 +2825,17 @@ class TapAPIController {
                                 notRepointed = Some("Tap '" + tapName + "' was not repointed at the stored script: " + why + ".")
                                 logger.info("POST /tap/script: not repointing tap '" + tapName + "': " + why)
                                 if (accessMoved.get) return TapAPIController.tapChangedDuringWrite(tapName)
+                                // The same content kept the tap on its script: answer its
+                                // reference and drop the duplicate object just stored.
+                                if (sameKept.get) {
+                                    if (stored.storage != "github" && stored.scriptPath != null && stored.scriptPath != existing.scriptPath)
+                                        try store.deleteScript(existing.copy(scriptStorage = stored.storage, scriptPath = stored.scriptPath))
+                                        catch {
+                                            case scala.util.control.NonFatal(e) =>
+                                                logger.warn("POST /tap/script: duplicate script not removed: " + e.getMessage)
+                                        }
+                                    return existingReference()
+                                }
                             case Some(None) => if (written.get) versionedBy = Some(actor)
                         }
                 }
@@ -3113,6 +3188,7 @@ class TapAPIController {
 
             // Update scriptPath in MongoDB if tap already exists
             val existing = if (named) io.readTap(tapName) else null
+            val kept = new java.util.concurrent.atomic.AtomicReference[String]()
             val gateMsg =
                 if (existing != null)
                     repointUnlessGated(
@@ -3121,7 +3197,8 @@ class TapAPIController {
                         request,
                         TapScriptStoreVersioning.ScriptGenerated,
                         io,
-                        TapAPIController.passedGateOnlyInLogOnly(request)
+                        TapAPIController.passedGateOnlyInLogOnly(request),
+                        kept
                     )
                 else None
 
@@ -3129,7 +3206,7 @@ class TapAPIController {
             val response = new java.util.HashMap[String, Any]()
             response.put("script", result.script)
             response.put("packages", result.packages)
-            response.put("scriptPath", result.scriptPath)
+            response.put("scriptPath", Option(kept.get).getOrElse(result.scriptPath))
             response.put("injectedPrompts", result.injectedPrompts)
             response.put("provider", result.provider)
             response.put("model", result.model)
@@ -3225,6 +3302,7 @@ class TapAPIController {
 
             // Update scriptPath in MongoDB if tap already exists
             val existingTap = if (named) io.readTap(tapName) else null
+            val kept = new java.util.concurrent.atomic.AtomicReference[String]()
             val gateMsg =
                 if (existingTap != null)
                     repointUnlessGated(
@@ -3233,7 +3311,8 @@ class TapAPIController {
                         request,
                         TapScriptStoreVersioning.ScriptFixed,
                         io,
-                        TapAPIController.passedGateOnlyInLogOnly(request)
+                        TapAPIController.passedGateOnlyInLogOnly(request),
+                        kept
                     )
                 else None
 
@@ -3241,7 +3320,7 @@ class TapAPIController {
             val response = new java.util.HashMap[String, Any]()
             response.put("script", result.script)
             response.put("packages", result.packages)
-            response.put("scriptPath", result.scriptPath)
+            response.put("scriptPath", Option(kept.get).getOrElse(result.scriptPath))
             gateMsg.foreach(response.put("error", _))
             new ResponseEntity[String](gson.toJson(response), HttpStatus.OK)
         } catch {
@@ -3313,6 +3392,7 @@ class TapAPIController {
             val result = io.review(tapName, script, recordCount, durationMs, logs, oldScriptPath, priorIterations)
 
             // Persist the new scriptPath onto the TapConfig if the tap already exists.
+            val kept = new java.util.concurrent.atomic.AtomicReference[String]()
             val gateMsg =
                 if (result.rewritten) {
                     val existingTap = io.readTap(tapName)
@@ -3323,7 +3403,8 @@ class TapAPIController {
                             request,
                             TapScriptStoreVersioning.ScriptReviewed,
                             io,
-                            TapAPIController.reviewPassedGateOnlyInLogOnlyBefore(request)
+                            TapAPIController.reviewPassedGateOnlyInLogOnlyBefore(request),
+                            kept
                         )
                     else None
                 } else None
@@ -3332,7 +3413,7 @@ class TapAPIController {
             val response = new java.util.HashMap[String, Any]()
             response.put("script", result.script)
             response.put("packages", result.packages)
-            response.put("scriptPath", result.scriptPath)
+            response.put("scriptPath", Option(kept.get).getOrElse(result.scriptPath))
             response.put("changes", result.changes)
             response.put("rewritten", Boolean.box(result.rewritten))
             gateMsg.foreach(response.put("error", _))
@@ -3399,6 +3480,7 @@ class TapAPIController {
             val opt = io.optimize(tapName, script, recordCount, durationMs, logs, oldScriptPath, priorIterations)
 
             val existingTap = if (named) io.readTap(tapName) else null
+            val kept = new java.util.concurrent.atomic.AtomicReference[String]()
             val gateMsg =
                 if (existingTap != null && opt.scriptPath != null && opt.scriptPath != oldScriptPath)
                     repointUnlessGated(
@@ -3407,7 +3489,8 @@ class TapAPIController {
                         request,
                         TapScriptStoreVersioning.ScriptOptimized,
                         io,
-                        TapAPIController.passedGateOnlyInLogOnly(request)
+                        TapAPIController.passedGateOnlyInLogOnly(request),
+                        kept
                     )
                 else None
 
@@ -3415,7 +3498,7 @@ class TapAPIController {
             val response = new java.util.HashMap[String, Any]()
             response.put("script", opt.script)
             response.put("packages", opt.packages)
-            response.put("scriptPath", opt.scriptPath)
+            response.put("scriptPath", Option(kept.get).getOrElse(opt.scriptPath))
             response.put("changes", opt.changes)
             gateMsg.foreach(response.put("error", _))
             new ResponseEntity[String](gson.toJson(response), HttpStatus.OK)

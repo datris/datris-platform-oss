@@ -371,7 +371,8 @@ class TapWritesFreshAccessSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     // ================================================================ review of 87381b69, findings 3 and 6
 
-    test("finding 3: an AI fix that returns the same bytes at a new path does not repoint the tap; the response still returns the new path") {
+    // Round 2 of the fix round (finding 1, lead's rule): the answer names the tap's own reference, not the new object.
+    test("finding 3: an AI fix that returns the same bytes at a new path does not repoint the tap, and answers the tap's own reference") {
         val n = "fa-fix-same-bytes"
         val w = new AiWorld(stored(n).copy(lastRunStatus = "failure"))
         val io = w.io.copy(fix = (name, _, _, _, _, _, _) => {
@@ -388,7 +389,7 @@ class TapWritesFreshAccessSpec extends AnyFunSuite with BeforeAndAfterEach {
         body.put("priorIterations", "[]")
         val r = new TapAPIController().fixScriptWith(body, authOff("/api/v1/tap/fix"), io)
         assert(r.getStatusCode.value == 200, r.getBody)
-        assert(r.getBody.contains("_5a3eb17e.py"), r.getBody)
+        assert(r.getBody.contains(stored(n).scriptPath) && !r.getBody.contains("_5a3eb17e.py"), r.getBody)
         assert(w.writes.isEmpty, "the tap was moved to another reference with no version: " + w.writes)
         assert(w.taps(n).scriptPath == stored(n).scriptPath)
     }

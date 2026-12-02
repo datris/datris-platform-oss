@@ -194,7 +194,8 @@ curl -s -X POST http://localhost:8080/api/v1/tap/owner \
   "owner": "sales-agent",
   "previousOwner": "session:ada",
   "changed": true,
-  "warnings": []
+  "warnings": [],
+  "lastScriptEditors": []
 }
 ```
 
@@ -205,6 +206,8 @@ curl -s -X POST http://localhost:8080/api/v1/tap/owner \
 - it may not load into the tap's target pipeline.
 
 Grant the new owner what it lacks, point the tap at a pipeline it may load into, or pick another owner. Findings that `datris doctor` reports but that do not decide this change are returned in `warnings`, in the words of the [`tap.owner_scope` and `tap.references` rows](/doctor#the-checks), and the owner is still changed: a target pipeline that does not exist yet, callback reads the new owner's access narrows, callback reads that stay held to the tap's last script editor (whoever last changed its script; the change of owner does not lift that hold, whoever the new owner is), and a tap secret outside the new owner's tap access.
+
+`lastScriptEditors` (array of strings, always present when the owner was changed, possibly empty) names the last script editors that still hold the tap's callback reads after the change: the one user or key that last changed its script, or every author of the versions in view when that is not established, each only when it narrows reads and is not the new owner. The Change owner dialog offers **Take over the script** for them.
 
 **Other answers.** `400` when the body names both or neither of `user` and `key`, an unknown user, an unknown, revoked or reserved key, or a catalog placeholder. `404` (`Tap: <name> not found`) for a missing tap. `409` (`Tap '<name>' changed while its owner was being changed; nothing was changed. Try again.`) when the tap was moved to another catalog or pointed at another pipeline while the change was being checked.
 
@@ -385,11 +388,11 @@ Stores a (typically hand-edited) Python script and, when the tap already exists,
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `tapName` | string | Yes | Tap identifier. The tap does not have to exist yet; storing for a new name only writes the script and returns its reference. |
-| `script` | string | Yes | Python script body to store. |
+| `script` | string | Yes, unless `takeOverScript` is `true` | Python script body to store. |
 | `storage` | string | No | Explicit backend: `minio` (built-in object storage) or `github` (code repository). |
 | `baseCommitSha` | string | No | Repository storage only — the commit the editor loaded the script at. If the file changed in the repository since, the write is refused with **HTTP 409** instead of overwriting it. |
 | `oldScriptPath` | string | No | Ignored. An existing tap's previous object is replaced from the tap's stored script reference. |
-| `takeOverScript` | boolean | No | Take over the stored tap's script: store it as a new definition version naming you even when it is unchanged, so you become the tap's last script editor, whose access its callback reads are held to (see [Who a tap runs as](/taps#who-a-tap-runs-as)). An explicit action: no ordinary store, save or agent tool sends it. Refused with **HTTP 400** for a request made as the platform's own identity (the UI with user sign-in off), with nothing stored. |
+| `takeOverScript` | boolean | No | Take over the stored tap's script: you become its last script editor, whose access its callback reads are held to (see [Who a tap runs as](/taps#who-a-tap-runs-as)). With the same content as the tap runs, or with no `script` at all (and always for an HTTP tap), one definition version of the unchanged tap is written naming you: nothing is stored or committed, and the schedule and test status are kept. With other content it is an ordinary replacement. An explicit action: no ordinary store, save or agent tool sends it. Refused with **HTTP 400** for a request made as the platform's own identity (the UI with user sign-in off), with nothing written. |
 
 **Response:**
 ```json
@@ -401,7 +404,7 @@ Stores a (typically hand-edited) Python script and, when the tap already exists,
 }
 ```
 
-`scriptPath` is set for built-in storage; `scriptRepoPath` and `scriptCommitSha` for the repository. Replacing an existing tap's script is a definition edit and lands as a new definition version (`GET /api/v1/tap/versions`) naming who made it. Storing the same script as the stored tap's (on the same storage) writes nothing: no new object, no version; the existing reference is returned. With `takeOverScript: true` the script is stored again and the tap repointed with a version naming you; the response then carries `scriptEditor` (you), or `error` saying why the tap was not repointed (for example it was deleted, kept changing, or is scheduled and the stored bytes have not passed a test). A 200 can also leave an existing tap on its script without `takeOverScript`, for the same reasons; read the tap to see which script it runs.
+`scriptPath` is set for built-in storage; `scriptRepoPath` and `scriptCommitSha` for the repository. Replacing an existing tap's script is a definition edit and lands as a new definition version (`GET /api/v1/tap/versions`) naming who made it. Storing the same script as the tap's own stored file (on the same storage; on built-in storage line endings and a final newline do not count) writes nothing: no new object, no version; the existing reference is returned. A tap that runs another file (for example another tap's) gets its own copy instead, as a version naming you, and you become its last script editor. With `takeOverScript: true` the response carries `scriptEditor` (you), or `error` saying why nothing was taken over (for example the tap is scheduled and the different content has not passed a test). A 200 can also leave an existing tap on its script without `takeOverScript` (it was deleted, kept changing, or is scheduled and the new bytes have not passed a test); read the tap to see which script it runs.
 
 **Errors:** **HTTP 409** when `baseCommitSha` is stale (pull the latest, reapply the edit, retry), or when the tap carries a `cronExpression` and the new bytes have not passed a `mode=test` run — the test-before-cron rule, evaluated before anything is written (see [Create or Update Tap](#create-or-update-tap)). **HTTP 409** also when the script would be written to the code repository at `<path prefix><tapName>.py` for a name with no repository script of its own yet (a new name, or a tap moving into the repository with `storage: "github"`) and another tap already runs its script from that file: nothing is written, and the other tap's script is never replaced; use another tap name. A user limited to catalogs, or a key limited to a catalog or to what it created, gets in that case the answer a refused script reference gives on save (`403` naming `tap:read` for a key, `404` for a user). A tap that already stores its script in the repository at its own path keeps storing it there, except for a user limited to catalogs, or an API key whose tap access is limited (it cannot read every tap, or its `tap:update` is limited to a catalog or to what it created): such a caller's upload to the tap's own file is refused the same way, with the same answer, when another tap also runs its script from that file, in any spelling of its path; nothing is written and the refusal is recorded in the [audit log](/audit-log#what-is-recorded) each time. When the tap list cannot be read, such an upload answers **HTTP 503** and writes nothing. **HTTP 409** also when a user limited to catalogs, or an API key whose tap access is limited (it cannot read every tap, or its `tap:update` is limited to a catalog or to what it created) uploads the script of a tap stored in the repository whose stored path is not its own file (see below): nothing is written, and the message names only that tap and asks for an administrator to move the script to the tap's own path. **HTTP 503**, with nothing written, when such a caller uploads the script of a tap stored in the repository and the code repository settings cannot be read; try again. **HTTP 500** when `tapName` or `script` is missing.
 

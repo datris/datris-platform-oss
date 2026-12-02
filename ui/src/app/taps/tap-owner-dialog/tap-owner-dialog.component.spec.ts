@@ -326,8 +326,8 @@ describe('TapOwnerDialogComponent', () => {
   it('with sign-in on and reads still held to the last script editor, offers "Take over the script as <user>"', () => {
     auth.userAuthEnabled = true;
     heldAnswer();
-    tapSvc.getTap = jasmine.createSpy('getTap').and.returnValue(of({ name: 'tap_one', script: 'def fetch():\n    return []' }));
-    tapSvc.takeOverScript = jasmine.createSpy('takeOverScript').and.returnValue(of({ scriptPath: 'p2', storage: 'minio', scriptEditor: 'session:admin' }));
+    tapSvc.getTap = jasmine.createSpy('getTap');
+    tapSvc.takeOverScript = jasmine.createSpy('takeOverScript').and.returnValue(of({ scriptPath: 'p1', storage: 'minio', scriptEditor: 'session:admin' }));
     open('rag-k');
     pickSide('key');
     changeTo('ci-bot');
@@ -336,15 +336,15 @@ describe('TapOwnerDialogComponent', () => {
     expect((b?.textContent || '').trim()).toBe('Take over the script as admin');
     expect(tapSvc.takeOverScript).not.toHaveBeenCalled();
     click('.owner-takeover');
-    expect(tapSvc.getTap).toHaveBeenCalledWith('tap_one');
-    expect(tapSvc.takeOverScript).toHaveBeenCalledWith('tap_one', 'def fetch():\n    return []');
+    // round 2, finding 3: the take-over sends the field alone; the script is not re-read or re-sent
+    expect(tapSvc.getTap).not.toHaveBeenCalled();
+    expect(tapSvc.takeOverScript).toHaveBeenCalledWith('tap_one');
     expect(text()).toContain('The last script editor is now admin (user).');
   });
 
   it('shows the server\'s refusal of the take-over verbatim', () => {
     auth.userAuthEnabled = true;
     heldAnswer();
-    tapSvc.getTap = jasmine.createSpy('getTap').and.returnValue(of({ name: 'tap_one', script: 'x' }));
     tapSvc.takeOverScript = jasmine.createSpy('takeOverScript').and.returnValue(
       throwError(() => new HttpErrorResponse({ status: 409, error: { error: 'Tap \'tap_one\' kept changing while it was being saved; nothing was saved. Try again.' } })));
     open('rag-k');

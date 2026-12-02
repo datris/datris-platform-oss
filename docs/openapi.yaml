@@ -5594,29 +5594,35 @@ paths:
         tap, save it with a target in scope first (`POST /api/v1/tap`), then
         upload the script.
 
-        Storing the same script as the stored tap's (same storage) writes
-        nothing: no version, no new object; the existing reference is returned.
-        With `takeOverScript: true`, the script is stored again as a new
-        object even when unchanged and the tap is repointed at it with a tap
-        version naming the caller, who becomes the tap's last script editor,
-        whose access the tap's callback reads are held to. The answer then
-        carries `scriptEditor` (the caller), or `error` saying why the tap was
-        not repointed. A request made as the platform's own identity (the UI
-        with user sign-in off) is refused with 400. Saving the tap unchanged
-        never changes the last script editor.
+        Storing the same script as the stored tap's own file (same storage;
+        on built-in storage line endings and a final newline do not count)
+        writes nothing: no version, no new object; the existing reference is
+        returned. A tap that runs another file (for example another tap's)
+        gets its own copy, as a version naming the caller, who becomes its
+        last script editor. With `takeOverScript: true` and the same content
+        (or no `script` at all, and for an HTTP tap), one version of the
+        unchanged tap is written naming the caller, who becomes the tap's
+        last script editor; nothing is stored or committed, and the schedule
+        and test status are kept. With `takeOverScript: true` and other
+        content, the script is stored as an ordinary replacement. The
+        take-over answer carries `scriptEditor` (the caller), or `error`
+        saying why the tap was not repointed. A request made as the
+        platform's own identity (the UI with user sign-in off) is refused
+        with 400. Saving the tap unchanged never changes the last script
+        editor.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [tapName, script]
+              required: [tapName]
               properties:
                 tapName:
                   type: string
                 script:
                   type: string
-                  description: Python script body to store
+                  description: Python script body to store. Required unless takeOverScript is true.
                 oldScriptPath:
                   type: string
                   description: Ignored. The previous object of an existing tap is replaced from the tap's stored script reference.
@@ -5627,12 +5633,13 @@ paths:
                 takeOverScript:
                   type: boolean
                   description: >-
-                    Take over the stored tap's script: store it as a tap
-                    version naming the caller even when it is unchanged, so
-                    the caller becomes the tap's last script editor. An
-                    explicit action; an ordinary store never sends it.
-                    Refused (400) for a request made as the platform's own
-                    identity.
+                    Take over the stored tap's script: the caller becomes the
+                    tap's last script editor. With the same content, or with
+                    no script (then `script` may be omitted), one version of
+                    the unchanged tap and nothing stored; with other content,
+                    an ordinary replacement. An explicit action; an ordinary
+                    store never sends it. Refused (400) for a request made as
+                    the platform's own identity.
                 baseCommitSha:
                   type: string
                   description: >-
@@ -6312,6 +6319,17 @@ paths:
                     example: session:ada
                   changed:
                     type: boolean
+                  lastScriptEditors:
+                    type: array
+                    description: >-
+                      The last script editors that still hold the tap's
+                      callback reads after the change (the one that last
+                      changed its script, or every author of the versions in
+                      view when that is not established), each only when it
+                      narrows reads and is not the new owner. Empty when
+                      none; absent when nothing was changed.
+                    items:
+                      type: string
                   warnings:
                     type: array
                     description: >-
