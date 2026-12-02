@@ -106,8 +106,39 @@ class TapLastScriptEditorSpec extends AnyFunSuite with BeforeAndAfterEach {
             .add("session:ed", "enabled in order", k.copy(catalog = "Revenue", enabled = true))
             .add("session:ed", "updated", k.copy(catalog = "Revenue", cronExpression = "0 0 * * * ?"))
             .add("session:ed", "updated", k.copy(catalog = "Revenue", cronExpression = "0 0 * * * ?", targetPipeline = "rev-orders", description = "x"))
-            .add("session:ed", "updated", k.copy(catalog = "Revenue", cronExpression = "0 0 * * * ?", targetPipeline = "rev-orders", packages = jl("pandas")))
+            .add(
+                "session:ed",
+                "updated",
+                k.copy(catalog = "Revenue", cronExpression = "0 0 * * * ?", targetPipeline = "rev-orders", secretName = "s", tags = jl("t"))
+            )
         assert(v.lookup.lastScriptAuthor(base.name).contains("rag-k"))
+    }
+
+    // Coordinator ruling on 87381b69: a package runs code at install and import,
+    // so a change of the package list is a change of the code a run executes.
+    test("a package edit by an editor makes that editor the last script editor") {
+        val k = scriptEdit(base, 2)
+        val added = created("session:ada").add("rag-k", "script replaced", k).add("session:ed", "updated", k.copy(packages = jl("pandas")))
+        assert(added.lookup.lastScriptAuthor(base.name).contains("session:ed"))
+        val changed = created("session:ada")
+            .add("rag-k", "script replaced", k.copy(packages = jl("pandas")))
+            .add("session:ed", "updated", k.copy(packages = jl("pandas==2.2")))
+        assert(changed.lookup.lastScriptAuthor(base.name).contains("session:ed"))
+        val removed = created("session:ada")
+            .add("rag-k", "script replaced", k.copy(packages = jl("pandas")))
+            .add("session:ed", "updated", k.copy(packages = null))
+        assert(removed.lookup.lastScriptAuthor(base.name).contains("session:ed"))
+        // null and an empty list are the same list (no change)
+        val same = created("session:ada").add("rag-k", "script replaced", k).add("session:ed", "updated", k.copy(packages = jl()))
+        assert(same.lookup.lastScriptAuthor(base.name).contains("rag-k"))
+    }
+
+    test("a package edit by a platform identity is skipped") {
+        val k = scriptEdit(base, 2)
+        for (platform <- Seq("recovery-agent", "ui", "system", "agent", "anonymous")) {
+            val v = created("session:ada").add("rag-k", "script replaced", k).add(platform, "script fixed", k.copy(packages = jl("requests")))
+            assert(v.lookup.lastScriptAuthor(base.name).contains("rag-k"), platform)
+        }
     }
 
     test("a restricted user's ordered enable is not the last editor") {

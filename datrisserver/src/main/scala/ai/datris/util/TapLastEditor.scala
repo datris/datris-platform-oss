@@ -20,9 +20,9 @@ import java.util.concurrent.ConcurrentHashMap
   *  - the last editor is the author of the newest tap version in which the
   *    executed code changed compared with the version before it: the script
   *    kind, the HTTP endpoint, the storage, the stored object, the repository
-  *    path or the commit ([[scriptChanged]]). A rename, a catalog move, an
-  *    enable or disable, a cron, target, package or description edit changes
-  *    no code; a drift pull (a new commit) and a script stored again (a new
+  *    path, the commit, or the package list the runner installs
+  *    ([[scriptChanged]]). A rename, a catalog move, an enable or disable, a
+  *    cron, target, secret, tag or description edit changes no code; a drift pull (a new commit) and a script stored again (a new
   *    object, even with the same bytes) do;
   *  - a storage move of the same bytes (the server's own note
   *    [[StorageMoveNotePrefix]] on a version whose storage changed) is not a
@@ -78,6 +78,9 @@ object TapLastEditor {
     def userNote(note: String): String =
         if (note != null && note.startsWith(StorageMoveNotePrefix)) "note: " + note else note
 
+    private def packages(t: TapConfig): List[String] =
+        Option(t.packages).map(p => scala.collection.JavaConverters.asScalaBuffer(p).toList).getOrElse(Nil)
+
     private def storage(t: TapConfig): String = Option(t.scriptStorage).filter(s => s.nonEmpty && s != "minio").getOrElse("minio")
 
     /** True when `v` runs other code than `before` (null: no version before
@@ -90,6 +93,9 @@ object TapLastEditor {
             if (a.isHttp != b.isHttp) true
             else if (a.isHttp) a.endpointUrl != b.endpointUrl
             else {
+                // A package runs code at install and import: a change of the
+                // package list (null and empty are the same) is a code change.
+                if (packages(a) != packages(b)) return true
                 val moved = storage(a) != storage(b)
                 val refChanged = moved || a.scriptPath != b.scriptPath || a.scriptRepoPath != b.scriptRepoPath || a.scriptCommitSha != b.scriptCommitSha
                 if (!refChanged) false
