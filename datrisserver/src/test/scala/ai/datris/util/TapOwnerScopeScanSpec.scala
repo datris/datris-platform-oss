@@ -556,4 +556,18 @@ class TapOwnerScopeScanSpec extends AnyFunSuite {
         )
         assert(r.unreadable == List("ada-x"), r.toString)
     }
+
+    // ================================================================ review of 87381b69, finding 2: every author named
+
+    test("an unestablished script author: the reason names each examined author that narrows, at most five, and how many more") {
+        val labels = List("monitor", "sales-agent", "own-agent", "session:rita") ++ (1 to 4).map("m" + _) :+ "session:ada"
+        val resolve: String => Resolution = l =>
+            if (l.startsWith("m") && l != "monitor") Resolved(monitorKey.copy(label = l)) else if (l == "monitor") Resolved(monitorKey) else resolveOwner(l)
+        val r = scan(List(tap("ada-many", "session:ada", "sales-orders", usedCallback = true)), readPipeline, resolve, _ => null, () => true, _ => labels)
+        val reason = r.findings.filter(_.group == ReadsNarrowed).map(_.reason)
+        assert(reason.size == 1, r.toString)
+        assert(reason.head.contains("could not be established") && reason.head.contains("'monitor'") && reason.head.contains("'sales-agent'"), reason.head)
+        assert(reason.head.contains("and 3 more"), reason.head)
+        assert(!reason.head.contains("'session:ada'"), "an author that does not narrow is not named: " + reason.head)
+    }
 }

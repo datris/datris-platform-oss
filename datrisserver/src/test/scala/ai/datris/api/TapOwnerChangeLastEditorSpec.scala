@@ -75,8 +75,21 @@ class TapOwnerChangeLastEditorSpec extends AnyFunSuite with BeforeAndAfterEach {
         "secret:read:_type=tap",
         "job:read"
     )
-    private val users = Map("ada" -> ada)
-    private val keys = Map("rag-k" -> ragK)
+
+    /** Limited to catalog Sales. */
+    private val rita = User(
+        "rita",
+        "h",
+        User.RoleEditor,
+        null,
+        null,
+        null,
+        restricted = true,
+        catalogGrants = { val m = new java.util.HashMap[String, String](); m.put("Sales", "edit"); m }
+    )
+    private val agentKey = ScopeDenialFixtures.key("mcp-agent", "*:*")
+    private val users = Map("ada" -> ada, "rita" -> rita)
+    private val keys = Map("rag-k" -> ragK, "mcp-agent" -> agentKey)
     private def findUser(n: String): Option[User] = users.get(UserStore.normalize(n))
 
     private val Script = "def fetch():\n    return [{'n': datris.query('select 1')}]"
@@ -105,7 +118,7 @@ class TapOwnerChangeLastEditorSpec extends AnyFunSuite with BeforeAndAfterEach {
         val taps: mutable.Map[String, TapConfig] = mutable.LinkedHashMap(initial.name -> initial)
         val versions: mutable.Buffer[TapLastEditor.Snapshot] = mutable.Buffer(TapLastEditor.Snapshot(1, "2026-01-01 00:00:00", "rag-k", "created", initial))
         val files: mutable.Map[String, String] = mutable.Map(initial.scriptPath -> Script)
-        private var stores = 0
+        var stores = 0
 
         def tap(n: String): TapConfig = taps.synchronized(taps.get(n).orNull)
 
@@ -129,7 +142,7 @@ class TapOwnerChangeLastEditorSpec extends AnyFunSuite with BeforeAndAfterEach {
             readPipeline = n => if (n == salesOrders.name) salesOrders else null,
             secretOwner = _ => None,
             writeVersioned = versioned,
-            lastEditor = n => lookup.lastScriptAuthor(n)
+            lastEditor = n => lookup.lastScriptAuthors(n)
         )
 
         private val builtIn = new CodeStore {
@@ -223,8 +236,9 @@ class TapOwnerChangeLastEditorSpec extends AnyFunSuite with BeforeAndAfterEach {
         val editor = ws.filter(_.contains("last script editor 'rag-k'"))
         assert(editor.size == 1, "the answer does not say reads stay held to the last script editor: " + ws)
         assert(editor.head.contains("cannot query data"), editor.head)
-        assert(editor.head.contains("store") && editor.head.contains("script"), "names the remedy: " + editor.head)
+        assert(editor.head.contains("takeOverScript") && editor.head.contains("Take over the script"), "names the remedy: " + editor.head)
         assert(editor.head.contains("unchanged does not"), "says an unchanged save does not count: " + editor.head)
+        assert(o.getAsJsonArray("lastScriptEditors").asScala.map(_.getAsString).toList == List("rag-k"), o.toString)
     }
 
     test("an unchanged save by the administrator mints no version and does not lift K's hold") {
@@ -234,7 +248,7 @@ class TapOwnerChangeLastEditorSpec extends AnyFunSuite with BeforeAndAfterEach {
         val r = new TapAPIController().saveTapInternalWith(w.tap(n), null, adminRequest("/api/v1/tap"), restored = false, w.saveIO)
         assert(r.isRight, r.left.toOption.map(_.getBody).toString)
         assert(w.versions.size == 1, "an unchanged save minted a version: " + w.versions.map(_.changeNote))
-        assert(w.lookup.lastScriptAuthor(n).contains("rag-k"))
+        assert(w.lookup.lastScriptAuthors(n) == List("rag-k"))
         assert(!queries(w.callback(n)))
     }
 
@@ -246,23 +260,29 @@ class TapOwnerChangeLastEditorSpec extends AnyFunSuite with BeforeAndAfterEach {
             new TapAPIController().saveTapInternalWith(w.tap(n).copy(description = "reviewed"), null, adminRequest("/api/v1/tap"), restored = false, w.saveIO)
         assert(r.isRight, r.left.toOption.map(_.getBody).toString)
         assert(w.versions.size == 2 && w.versions.last.createdBy == "session:ada")
-        assert(w.lookup.lastScriptAuthor(n).contains("rag-k"))
+        assert(w.lookup.lastScriptAuthors(n) == List("rag-k"))
         assert(!queries(w.callback(n)))
     }
 
-    test("the remedy: the administrator stores the same script again; it is a new version by the administrator, and runs read as the administrator") {
+    private def store(w: World, n: String, request: HttpServletRequest, script: String = Script, takeOver: Boolean = false) = {
+        val body = new java.util.HashMap[String, String]()
+        body.put("tapName", n)
+        body.put("script", script)
+        if (takeOver) body.put("takeOverScript", "true")
+        new TapAPIController().storeScriptWith(body, request, w.uploadIO)
+    }
+
+    test("the remedy: the administrator takes over the script (takeOverScript); it is a new version by the administrator, and runs read as the administrator") {
         val n = "olk-restore"
         val w = new World(tapOfK(n))
         changeOwnerToAda(w, n)
-        val body = new java.util.HashMap[String, String]()
-        body.put("tapName", n)
-        body.put("script", Script) // the same bytes
-        val r = new TapAPIController().storeScriptWith(body, adminRequest("/api/v1/tap/script"), w.uploadIO)
+        val r = store(w, n, adminRequest("/api/v1/tap/script"), takeOver = true) // the same bytes
         assert(r.getStatusCode.value == 200, r.getBody)
+        assert(JsonParser.parseString(r.getBody).getAsJsonObject.get("scriptEditor").getAsString == "session:ada", r.getBody)
         assert(w.tap(n).scriptPath != tapOfK(n).scriptPath, "the tap points at the new stored object")
         assert(w.versions.size == 2, "storing the script again minted no version: " + w.versions.map(_.changeNote))
         assert(w.versions.last.createdBy == "session:ada" && w.versions.last.changeNote == TapScriptStoreVersioning.ScriptStoredAgain, w.versions.last.toString)
-        assert(w.lookup.lastScriptAuthor(n).contains("session:ada"))
+        assert(w.lookup.lastScriptAuthors(n) == List("session:ada"))
         assert(queries(w.callback(n)), "the next run reads as the administrator")
     }
 
@@ -275,5 +295,93 @@ class TapOwnerChangeLastEditorSpec extends AnyFunSuite with BeforeAndAfterEach {
         w2.versions.clear()
         w2.versions += TapLastEditor.Snapshot(1, "2026-01-01 00:00:00", "session:ada", "created", tapOfK(m))
         assert(warnings(changeOwnerToAda(w2, m)).isEmpty)
+    }
+
+    // ================================================================ review of 87381b69, finding 1: "stored again" is explicit
+
+    private def limitedRequest(path: String) = ScopeDenialFixtures.request(APIKeyValidator.resolveFromSession(rita), "POST", path)._1
+    private def keyRequest(path: String) = ScopeDenialFixtures.request(agentKey, "POST", path)._1
+
+    for (
+        (who, req) <- Seq[(String, String => HttpServletRequest)](
+            "a user limited to Sales (tap editor Save)" -> limitedRequest,
+            "an MCP key (create_tap / update_tap with the script)" -> keyRequest
+        )
+    )
+        test("an unchanged script stored and the tap saved by " + who + ": no write, no version, the last script editor unchanged") {
+            val n = "olk-unchanged-" + who.take(8).replace(' ', '-')
+            val w = new World(tapOfK(n).copy(createdByKeyLabel = "session:ada"))
+            val before = w.tap(n)
+            val r = store(w, n, req("/api/v1/tap/script"))
+            assert(r.getStatusCode.value == 200, r.getBody)
+            val ref = JsonParser.parseString(r.getBody).getAsJsonObject
+            assert(ref.get("scriptPath").getAsString == before.scriptPath, "the existing reference is returned: " + r.getBody)
+            assert(!ref.has("scriptEditor"), r.getBody)
+            assert(w.stores == 0, "a duplicate object was stored")
+            assert(w.tap(n) eq before, "the tap was written")
+            val saved = new TapAPIController().saveTapInternalWith(w.tap(n), null, req("/api/v1/tap"), restored = false, w.saveIO)
+            assert(saved.isRight, saved.left.toOption.map(_.getBody).toString)
+            assert(w.versions.size == 1, "a version was minted: " + w.versions.map(v => v.createdBy + " " + v.changeNote))
+            assert(w.lookup.lastScriptAuthors(n) == List("rag-k"))
+        }
+
+    test("sequence B: an administrator's description edit through the editor (unchanged script stored, then saved) does not lift K's hold") {
+        val n = "olk-seq-b"
+        val w = new World(tapOfK(n))
+        changeOwnerToAda(w, n)
+        assert(store(w, n, adminRequest("/api/v1/tap/script")).getStatusCode.value == 200)
+        val r = new TapAPIController().saveTapInternalWith(w.tap(n).copy(description = "x"), null, adminRequest("/api/v1/tap"), restored = false, w.saveIO)
+        assert(r.isRight)
+        assert(w.versions.size == 2 && w.versions.last.changeNote == "updated", w.versions.map(_.changeNote).toString)
+        assert(w.lookup.lastScriptAuthors(n) == List("rag-k"))
+        assert(!queries(w.callback(n)))
+    }
+
+    test("a changed script stored without the field is a script change by the caller, as on v1.64.0 (pin)") {
+        val n = "olk-changed"
+        val w = new World(tapOfK(n))
+        val r = store(w, n, adminRequest("/api/v1/tap/script"), script = Script + "\n# reviewed\n")
+        assert(r.getStatusCode.value == 200, r.getBody)
+        assert(w.versions.size == 2 && w.versions.last.changeNote == TapScriptStoreVersioning.ScriptReplaced && w.versions.last.createdBy == "session:ada")
+    }
+
+    test("takeOverScript from the platform's own key (the UI with sign-in off) is refused: 400, nothing stored") {
+        val n = "olk-ui-takeover"
+        val w = new World(tapOfK(n))
+        val ui = ScopeDenialFixtures.request(ScopeDenialFixtures.key("ui", "*:*"), "POST", "/api/v1/tap/script")._1
+        val r = store(w, n, ui, takeOver = true)
+        assert(r.getStatusCode.value == 400, r.getStatusCode + " " + r.getBody)
+        assert(r.getBody.contains("takeOverScript"), r.getBody)
+        assert(w.stores == 0 && w.versions.size == 1)
+    }
+
+    // ================================================================ findings 2 and 8: every author named; log-only qualified
+
+    test("an unestablished script author: the answer names every examined author that narrows") {
+        val n = "olk-many"
+        val w = new World(tapOfK(n))
+        w.versions.clear()
+        for (i <- 1 to TapLastEditor.Window + 2)
+            w.versions += TapLastEditor.Snapshot(
+                i + 3,
+                "2026-12-01 10:00:00",
+                if (i % 2 == 0) "rag-k" else "session:ada",
+                "updated",
+                tapOfK(n).copy(description = "d" + i)
+            )
+        val o = changeOwnerToAda(w, n)
+        assert(o.getAsJsonArray("lastScriptEditors").asScala.map(_.getAsString).toList == List("rag-k"), o.toString)
+        assert(warnings(o).exists(_.contains("'rag-k'")), warnings(o).toString)
+    }
+
+    test("under CAPABILITY_ENFORCEMENT=log-only, an editor that narrows only by a missing capability is reported as logged, not applied") {
+        val n = "olk-log-only"
+        val w = new World(tapOfK(n))
+        ai.datris.config.CapabilityInterceptor.enforceOverride = Some(false)
+        try {
+            val ws = warnings(changeOwnerToAda(w, n))
+            assert(ws.exists(x => x.contains("'rag-k'") && x.contains("log-only")), ws.toString)
+            assert(!ws.exists(_.startsWith("Callback reads are still held")), ws.toString)
+        } finally ai.datris.config.CapabilityInterceptor.enforceOverride = None
     }
 }

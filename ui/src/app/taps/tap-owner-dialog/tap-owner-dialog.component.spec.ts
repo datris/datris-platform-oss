@@ -313,6 +313,65 @@ describe('TapOwnerDialogComponent', () => {
     expect(t).toContain('Changing the owner does not change who last changed the script.');
   });
 
+  // Review of 87381b69, findings 1 and 4: the take-over is an explicit, named
+  // action offered only where it can work (user sign-in on).
+  const HELD = 'Callback reads are still held to the tap\'s last script editor \'rag-k\' (it cannot query data).';
+
+  function heldAnswer(): void {
+    tapSvc.changeTapOwner.and.returnValue(of({
+      name: 'tap_one', owner: 'session:admin', previousOwner: 'rag-k', changed: true, warnings: [HELD], lastScriptEditors: ['rag-k']
+    }));
+  }
+
+  it('with sign-in on and reads still held to the last script editor, offers "Take over the script as <user>"', () => {
+    auth.userAuthEnabled = true;
+    heldAnswer();
+    tapSvc.getTap = jasmine.createSpy('getTap').and.returnValue(of({ name: 'tap_one', script: 'def fetch():\n    return []' }));
+    tapSvc.takeOverScript = jasmine.createSpy('takeOverScript').and.returnValue(of({ scriptPath: 'p2', storage: 'minio', scriptEditor: 'session:admin' }));
+    open('rag-k');
+    pickSide('key');
+    changeTo('ci-bot');
+    const b = el.querySelector('.owner-takeover') as HTMLButtonElement | null;
+    expect(b).withContext('take-over button').not.toBeNull();
+    expect((b?.textContent || '').trim()).toBe('Take over the script as admin');
+    expect(tapSvc.takeOverScript).not.toHaveBeenCalled();
+    click('.owner-takeover');
+    expect(tapSvc.getTap).toHaveBeenCalledWith('tap_one');
+    expect(tapSvc.takeOverScript).toHaveBeenCalledWith('tap_one', 'def fetch():\n    return []');
+    expect(text()).toContain('The last script editor is now admin (user).');
+  });
+
+  it('shows the server\'s refusal of the take-over verbatim', () => {
+    auth.userAuthEnabled = true;
+    heldAnswer();
+    tapSvc.getTap = jasmine.createSpy('getTap').and.returnValue(of({ name: 'tap_one', script: 'x' }));
+    tapSvc.takeOverScript = jasmine.createSpy('takeOverScript').and.returnValue(
+      throwError(() => new HttpErrorResponse({ status: 409, error: { error: 'Tap \'tap_one\' kept changing while it was being saved; nothing was saved. Try again.' } })));
+    open('rag-k');
+    pickSide('key');
+    changeTo('ci-bot');
+    click('.owner-takeover');
+    expect(text()).toContain("Tap 'tap_one' kept changing while it was being saved; nothing was saved. Try again.");
+  });
+
+  it('with sign-in off, offers no take-over button and says how to take the script over through the API', () => {
+    heldAnswer();
+    tapSvc.takeOverScript = jasmine.createSpy('takeOverScript');
+    open('rag-k');
+    changeTo('ci-bot');
+    expect(el.querySelector('.owner-takeover')).toBeNull();
+    expect(text()).toContain('takeOverScript');
+    expect(text()).toContain('API key that holds');
+  });
+
+  it('offers no take-over when the answer names no last script editor', () => {
+    auth.userAuthEnabled = true;
+    open('session:ed');
+    pickSide('key');
+    changeTo('ci-bot');
+    expect(el.querySelector('.owner-takeover')).toBeNull();
+  });
+
   it('after a change with no warnings says the self-check has nothing to report', () => {
     open('session:ed');
     changeTo('ci-bot');

@@ -21,26 +21,31 @@ import java.util.concurrent.ConcurrentHashMap
   *    executed code changed compared with the version before it: the script
   *    kind, the HTTP endpoint, the storage, the stored object, the repository
   *    path, the commit, or the package list the runner installs
-  *    ([[scriptChanged]]). A rename, a catalog move, an enable or disable, a
-  *    cron, target, secret, tag or description edit changes no code; a drift pull (a new commit) and a script stored again (a new
-  *    object, even with the same bytes) do;
+  *    ([[scriptChanged]]). A catalog move, an enable or disable, a cron, target,
+  *    secret, tag or description edit changes no code; a drift pull (a new
+  *    commit) and an explicit take-over (`takeOverScript`: the same bytes as
+  *    a new object) do;
   *  - a storage move of the same bytes (the server's own note
   *    [[StorageMoveNotePrefix]] on a version whose storage changed) is not a
   *    script change; a save cannot carry that note ([[userNote]]);
   *  - versions authored by platform identities ([[PlatformAuthors]]: the
   *    recovery agent, `ui`, `system`, `agent`, `anonymous`) are skipped, so an
   *    automatic fix cannot widen what a tap may read;
-  *  - the first stored version (creation, or the oldest one kept) counts as a
-  *    script change by its author;
-  *  - at most [[Window]] versions are examined; when none of them qualifies,
-  *    the oldest examined non-platform author is used; with none, there is no
-  *    last editor (it narrows nothing).
+  *  - the first stored version counts only when it is the tap's version 1
+  *    (its creation); an older history that was pruned does not establish
+  *    an author;
+  *  - at most [[Window]] versions are examined; when they do not establish
+  *    who changed the script last, the run is held to EVERY distinct
+  *    non-platform author examined (review of 87381b69, finding 2); with
+  *    none, there is no last editor (it narrows nothing).
   *
   * Cost: each lookup reads the newest version (one document, three fields),
   * as the run did before; the history (at most `Window + 1` documents) is read
   * only when the newest version differs from the one the cached answer was
   * computed on. A store failure throws (never "no last editor"). */
 object TapLastEditor {
+
+    private val logger = org.slf4j.LoggerFactory.getLogger(getClass)
 
     /** How many versions are examined at most. */
     val Window: Int = 25
@@ -103,32 +108,57 @@ object TapLastEditor {
             }
         }
 
+    /** The fields that decide what code a run executes: the kind, the HTTP
+      * endpoint, the storage, the stored object, the repository path and
+      * commit, and the package list (null and empty are the same). */
+    private def codeOf(t: TapConfig): (Boolean, String, String, String, String, String, List[String]) =
+        if (t.isHttp) (true, t.endpointUrl, null, null, null, null, Nil)
+        else (false, null, storage(t), t.scriptPath, t.scriptRepoPath, t.scriptCommitSha, packages(t))
+
+    /** True when `a` and `b` run the same code ([[codeOf]]). A write that
+      * changes none of it may be a plain write; any other must be a version
+      * naming the caller. Pure. */
+    def sameCode(a: TapConfig, b: TapConfig): Boolean = a != null && b != null && codeOf(a) == codeOf(b)
+
     /** The rule over `newestFirst` (up to `window + 1` versions, newest
-      * first): the author of the newest examined non-platform version whose
-      * script changed against the version after it in the list; else the
-      * oldest examined non-platform author; else None. Pure. */
-    def pick(newestFirst: List[Snapshot], window: Int = Window): Option[String] = {
+      * first). `List(author)` when the script's author is established: the
+      * newest examined non-platform version whose script changed against the
+      * version after it in the list; a version with none after it counts
+      * only when it is the tap's first version (number 1: its creation). When
+      * it is not established (no examined version qualifies, the history
+      * was pruned or runs past the window), EVERY distinct non-platform
+      * author examined, newest first: the run is held to all of them, the
+      * most restrictive outcome (review of 87381b69, finding 2). Nil when
+      * every examined version is the platform's. Pure. */
+    def pick(newestFirst: List[Snapshot], window: Int = Window): List[String] = {
         val all = Option(newestFirst).getOrElse(Nil).filter(_ != null)
         val examined = all.take(window)
-        examined.indices
-            .collectFirst {
-                case i if !platform(examined(i).createdBy) && scriptChanged(examined(i), all.lift(i + 1).orNull) => examined(i).createdBy
-            }
-            .orElse(examined.reverse.find(s => !platform(s.createdBy)).map(_.createdBy))
+        def qualifies(i: Int): Boolean = {
+            val v = examined(i)
+            if (platform(v.createdBy)) false
+            else
+                all.lift(i + 1) match {
+                    case Some(before) => scriptChanged(v, before)
+                    case None => v.version == 1
+                }
+        }
+        examined.indices.collectFirst { case i if qualifies(i) => List(examined(i).createdBy) }
+            .getOrElse(examined.map(_.createdBy).filterNot(platform).distinct)
     }
 
     /** The last script editor of each tap over `store`, cached per tap by its
       * newest version. */
     class Lookup(store: Store) {
-        private val cache = new ConcurrentHashMap[String, (Head, Option[String])]()
+        private val cache = new ConcurrentHashMap[String, (Head, List[String])]()
 
-        /** The raw author (`createdBy`) of the tap's last script change, or
-          * None. Throws on a store failure. */
-        def lastScriptAuthor(tapName: String): Option[String] =
+        /** The raw authors (`createdBy`) the tap's script is held to ([[pick]]):
+          * one when its last script change is established, every examined
+          * author otherwise; Nil when none. Throws on a store failure. */
+        def lastScriptAuthors(tapName: String): List[String] =
             store.head(tapName) match {
                 case None =>
                     cache.remove(String.valueOf(tapName))
-                    None
+                    Nil
                 case Some(head) =>
                     val key = String.valueOf(tapName)
                     val held = cache.get(key)
@@ -142,19 +172,65 @@ object TapLastEditor {
                     }
             }
 
-        /** The identities the last script editor stands for, as a run is held
-          * to it ([[TapPrincipal.editorEnforcedWith]]). Throws on a store failure. */
+        /** The identities the last script editors stand for, as a run is held
+          * to them ([[TapPrincipal.editorEnforcedWith]] of each). Throws on a
+          * store failure. */
         def identitiesWith(
             tapName: String,
             findUser: String => Option[User],
             keyByLabel: String => Option[ResolvedKey]
         ): List[TapPrincipal.Resolution] =
-            TapPrincipal.editorEnforcedWith(lastScriptAuthor(tapName).orNull, findUser, keyByLabel)
+            lastScriptAuthors(tapName).flatMap(a => TapPrincipal.editorEnforcedWith(a, findUser, keyByLabel))
 
         /** Live [[identitiesWith]]. */
         def identities(tapName: String): List[TapPrincipal.Resolution] =
             identitiesWith(tapName, UserStore.find, APIKeyValidator.resolveByLabel)
     }
+
+    // ---------------------------------------------------------------- the version index
+
+    /** The index the lookup reads by: `entityName` ascending, `version` descending. */
+    private[util] val VersionIndexKeys: Seq[(String, Int)] = Seq("entityName" -> 1, "version" -> -1)
+
+    private val versionIndexRequested = ConcurrentHashMap.newKeySet[String]()
+
+    private lazy val indexExecutor = java.util.concurrent.Executors.newSingleThreadExecutor((r: Runnable) => {
+        val t = new Thread(r, "tap-version-index")
+        t.setDaemon(true)
+        t
+    })
+
+    /** Ensure the (`entityName`, `version` desc) index on tap version table
+      * `table`, once per table per process, on a background thread. Mongo
+      * store only. Never throws: a failure is logged and the next call tries
+      * again. Called at start and on the live lookup's first read. */
+    def ensureVersionIndex(table: String): Unit =
+        NoSQLDbUtil match {
+            case m: MongoDBUtil => ensureVersionIndex(table, (t, keys) => m.ensureCompoundIndex(t, keys), r => { indexExecutor.submit(r); () })
+            case _ =>
+        }
+
+    /** [[ensureVersionIndex]] with the build and the way it is run given. */
+    private[util] def ensureVersionIndex(table: String, build: (String, Seq[(String, Int)]) => Unit, submit: Runnable => Unit): Unit =
+        if (table != null && versionIndexRequested.add(table))
+            try
+                submit(new Runnable {
+                    def run(): Unit =
+                        try {
+                            build(table, VersionIndexKeys)
+                            logger.info("Ensured index (entityName, version desc) on " + table)
+                        } catch {
+                            case e: Exception =>
+                                versionIndexRequested.remove(table)
+                                logger.warn("Could not create the version index on " + table + " (continuing): " + e.getClass.getSimpleName +
+                                    MongoDBUtil.mongoErrorCode(e))
+                        }
+                })
+            catch {
+                case e: Exception =>
+                    versionIndexRequested.remove(table)
+                    logger.warn("Could not schedule the version index on " + table + " (continuing): " + e.getMessage)
+            }
 
     /** The version store of the current environment. */
     object LiveStore extends Store {
@@ -164,11 +240,13 @@ object TapLastEditor {
         private def int(o: com.google.gson.JsonObject, f: String): Int =
             if (o.has(f) && o.get(f).isJsonPrimitive && o.get(f).getAsJsonPrimitive.isNumber) o.get(f).getAsInt else 0
 
-        def head(tapName: String): Option[Head] =
+        def head(tapName: String): Option[Head] = {
+            ensureVersionIndex(table)
             NoSQLDbUtil.getNewestItemByKeyAsJSON(table, "entityName", tapName, "version", Seq("version", "createdAt", "createdBy")).map { json =>
                 val o = JsonParser.parseString(json).getAsJsonObject
                 Head(int(o, "version"), str(o, "createdAt"), str(o, "createdBy"))
             }
+        }
 
         def newest(tapName: String, limit: Int): List[Snapshot] =
             NoSQLDbUtil.getNewestItemsByKeyAsJSON(

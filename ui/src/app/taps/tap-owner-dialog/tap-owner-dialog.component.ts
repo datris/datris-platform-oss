@@ -159,6 +159,49 @@ export class TapOwnerDialogComponent implements OnInit {
     });
   }
 
+  takeOverBusy = false;
+  takeOverDone = '';
+  takeOverError = '';
+
+  /** The last script editors the change answer says still hold the tap's reads. */
+  get heldBy(): string[] {
+    const h = this.result?.lastScriptEditors;
+    return Array.isArray(h) ? h.map((x: any) => String(x)) : [];
+  }
+
+  /** The signed-in user's name, or '' with sign-in off. */
+  get signedInAs(): string {
+    if (!this.auth.userAuthEnabled) return '';
+    return this.auth.current()?.username || '';
+  }
+
+  /** Re-store the tap's current script with `takeOverScript`: the signed-in
+   *  user becomes its last script editor. Shows who that is now, or the
+   *  server's refusal verbatim. */
+  takeOver(): void {
+    if (this.takeOverBusy || !this.signedInAs) return;
+    this.takeOverBusy = true;
+    this.takeOverError = '';
+    this.takeOverDone = '';
+    const fail = (err: any) => { this.takeOverBusy = false; this.takeOverError = httpErrorText(err, 'The script could not be taken over.'); };
+    this.tapService.getTap(this.name).subscribe({
+      next: (tap) => {
+        const script = tap && typeof tap.script === 'string' ? tap.script : '';
+        if (!script) { this.takeOverBusy = false; this.takeOverError = 'The tap has no stored script to take over.'; return; }
+        this.tapService.takeOverScript(this.name, script).subscribe({
+          next: (res) => {
+            this.takeOverBusy = false;
+            if (res && res.error) { this.takeOverError = String(res.error); return; }
+            const who = res?.scriptEditor ? ownerLabel(String(res.scriptEditor)) : ownerLabel('session:' + this.signedInAs);
+            this.takeOverDone = 'The last script editor is now ' + who + '.';
+          },
+          error: fail
+        });
+      },
+      error: fail
+    });
+  }
+
   get warnings(): string[] {
     const w = this.result?.warnings;
     return Array.isArray(w) ? w.map((x: any) => String(x)) : [];
@@ -170,7 +213,7 @@ export class TapOwnerDialogComponent implements OnInit {
   onEscape(): void { this.close(); }
 
   close(): void {
-    if (this.busy) return;
+    if (this.busy || this.takeOverBusy) return;
     this.closed.emit();
   }
 }

@@ -17,7 +17,8 @@ import com.google.gson.{Gson, JsonObject}
   *    tap it is a definition edit and must land as a new version; the first
   *    upload for a not-yet-saved tap and a write that only moves the test
   *    stamp stay plain writes, and so does an identical re-store by an AI
-  *    lane (the store lane versions one: [[ScriptStoredAgain]]).
+  *    lane or by the store lane without `takeOverScript` (with it, the store
+  *    lane versions one: [[ScriptStoredAgain]]).
   *  - [[sameDefinition]]: the config lane (`POST /tap`) skips minting a version
   *    when the incoming config equals the stored one, so a store followed by
   *    an unchanged config save (MCP `create_tap` over an existing tap) records
@@ -30,9 +31,9 @@ object TapScriptStoreVersioning {
     val ScriptReviewed = "script reviewed"
     val ScriptOptimized = "script optimized"
 
-    /** The script store lane (`POST /tap/script`) put the same bytes at a new
-      * reference: a version naming who stored them, who becomes the tap's
-      * last script editor ([[TapLastEditor]]). */
+    /** The script store lane (`POST /tap/script`) with `takeOverScript` put
+      * the same bytes at a new reference: a version naming who stored them,
+      * who becomes the tap's last script editor ([[TapLastEditor]]). */
     val ScriptStoredAgain = "script stored again (same content)"
 
     /** Some(change note) when `repointed` replaces the script of `existing`

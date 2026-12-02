@@ -257,6 +257,8 @@ class CodeRepoAPIController {
             val outcome: Either[ResponseEntity[String], ai.datris.model.TapConfig] = TapConfigIO.withTapLock(tapName) {
                 val fresh = io.readTap(tapName)
                 if (fresh == null || !TapConfigIO.sameTap(tap, fresh)) Left(TapAPIController.tapReplacedDuringSave(tapName))
+                // The access rules were decided on `tap` (review of 87381b69, finding 6).
+                else if (TapAPIController.accessChanged(tap, fresh)) Left(TapAPIController.tapChangedDuringWrite(tapName))
                 else if (
                     fresh.scriptStorage != tap.scriptStorage || fresh.scriptPath != tap.scriptPath || fresh.scriptRepoPath != tap.scriptRepoPath ||
                     fresh.scriptCommitSha != tap.scriptCommitSha

@@ -687,9 +687,12 @@ object DoctorService {
                     "give that user access to what the script reads; API keys cannot be edited, so for a key: " +
                     "when the owner narrows, have an administrator change the tap's owner (Catalog, the tap's Change owner action, or POST /api/v1/tap/owner) " +
                     "to a user or key that holds those reads; when the last script editor (whoever last changed the script) narrows, changing the owner does not lift it: " +
-                    "a user or key that holds those reads changes the script, for example by storing it again from the tap's script editor or with " +
-                    "POST /api/v1/tap/script (storing the same script counts); saving the tap unchanged does not, nor does a rename, an enable or a schedule change. " +
-                    "Last script editor no longer exists, or named both like a user and an API key: a current user or key that holds those reads stores the script again. " +
+                    "a user or key that holds those reads changes the script or its packages, or takes the script over unchanged: with user sign-in on, " +
+                    "an administrator uses Take over the script in the tap's Change owner dialog; otherwise POST /api/v1/tap/script with the tap's script and " +
+                    "takeOverScript: true, with an API key that holds the reads. Saving the tap unchanged does not, nor does storing the same script without " +
+                    "takeOverScript, an enable or a schedule change; with API keys on and user sign-in off, changes made in the UI are not attributed to a person " +
+                    "and neither set nor lift it. A tap whose script's author is not established from its last 25 versions is held to every author of them. " +
+                    "Last script editor no longer exists, or named both like a user and an API key: a current user or key that holds those reads changes the script or takes it over. " +
                     "Owner 'anonymous' that is also an API key label: have an administrator change the tap's owner." +
                     (if (unreadable.isEmpty) "" else " " + unreadableFix)
             val row = if (refused.nonEmpty) error(detail(names = true), fix) else warn(detail(names = true), fix)

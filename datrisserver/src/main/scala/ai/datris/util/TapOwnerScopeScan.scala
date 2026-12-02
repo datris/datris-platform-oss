@@ -248,6 +248,9 @@ object TapOwnerScopeScan {
 
     // ------------------------------------------------------------ the scan
 
+    /** Authors named in a reads finding before "and N more". */
+    val EditorsNamed = 5
+
     private def notNull[T](what: String, v: T): Try[T] =
         if (v == null) Failure(new IllegalStateException(what + " read answered nothing")) else Success(v)
 
@@ -276,8 +279,13 @@ object TapOwnerScopeScan {
         readPipeline: String => PipelineConfig,
         resolveOwner: String => TapPrincipal.Resolution,
         lastEditor: String => String,
-        narrowingPossible: () => Boolean = () => true
+        narrowingPossible: () => Boolean = () => true,
+        lastEditors: String => List[String] = null
     ): Result = {
+        // Several labels: the script's author was not established and the run
+        // is held to each ([[TapLastEditor.pick]]).
+        val editorsOf: String => List[String] =
+            if (lastEditors != null) lastEditors else (n: String) => Option(lastEditor(n)).toList
         val labels = mutable.HashMap[Option[String], Try[Resolution]]()
         val pipelines = mutable.HashMap[String, Try[Option[PipelineConfig]]]()
         lazy val anyNarrowing: Boolean = Try(narrowingPossible()).getOrElse(true)
@@ -315,11 +323,31 @@ object TapOwnerScopeScan {
                     val editorPart: Try[Option[(String, Boolean)]] =
                         if (!t.lastRunUsedCallback || !(ownerWords.isDefined || anyNarrowing)) Success(None)
                         else
-                            Try(lastEditor(t.name)).flatMap { label =>
-                                principal(label).map {
-                                    case r @ Resolved(rk) if narrowsReads(rk) =>
-                                        Some(("its last script editor " + q(label) + " " + narrowingWords(rk).getOrElse(""), limited(r)))
-                                    case _ => None
+                            Try(Option(editorsOf(t.name)).getOrElse(Nil).filter(_ != null)).flatMap { labels =>
+                                val resolved = labels.map(l => principal(l).map(r => (l, r)))
+                                resolved.collectFirst { case Failure(e) => e } match {
+                                    case Some(e) => Failure(e)
+                                    case None =>
+                                        val narrowing = resolved.collect { case Success((l, r @ Resolved(rk))) if narrowsReads(rk) => (l, rk, limited(r)) }
+                                        if (narrowing.isEmpty) Success(None)
+                                        else if (labels.size == 1)
+                                            Success(Some((
+                                                "its last script editor " + q(narrowing.head._1) + " " + narrowingWords(narrowing.head._2).getOrElse(""),
+                                                narrowing.head._3
+                                            )))
+                                        else {
+                                            val named = narrowing.take(EditorsNamed).map { case (l, rk, _) => q(l) + " " + narrowingWords(rk).getOrElse("") }
+                                            val more = if (narrowing.size > EditorsNamed) " and " + (narrowing.size - EditorsNamed) + " more" else ""
+                                            Success(
+                                                Some(
+                                                    (
+                                                        "who last changed its script could not be established from its last " + TapLastEditor.Window +
+                                                            " versions, so its reads are held to each author of them: " + named.mkString("; ") + more,
+                                                        narrowing.exists(_._3)
+                                                    )
+                                                )
+                                            )
+                                        }
                                 }
                             }
                     val reads: Try[List[Finding]] =
@@ -367,6 +395,10 @@ object TapOwnerScopeScan {
           * authors skipped ([[TapLastEditor]], the lookup runs use); None: no
           * such version. */
         def latestAuthor(tapName: String): Option[String]
+
+        /** Every author the run is held to ([[TapLastEditor.pick]]); by
+          * default the one [[latestAuthor]]. */
+        def lastScriptAuthors(tapName: String): List[String] = latestAuthor(tapName).toList
     }
 
     object LiveStores extends Stores {
@@ -375,7 +407,8 @@ object TapOwnerScopeScan {
         def users(): List[User] = UserStore.list()
         def keys(): APIKeyValidator.KeyDirectory = APIKeyValidator.keyDirectory()
         def readPipeline(name: String): PipelineConfig = PipelineConfigIO.read(env.pipelineTableName, name)
-        def latestAuthor(tapName: String): Option[String] = TapLastEditor.live.lastScriptAuthor(tapName)
+        def latestAuthor(tapName: String): Option[String] = lastScriptAuthors(tapName).headOption
+        override def lastScriptAuthors(tapName: String): List[String] = TapLastEditor.live.lastScriptAuthors(tapName)
     }
 
     /** Scan every stored tap. Listing the taps throws (the doctor check turns
@@ -403,14 +436,16 @@ object TapOwnerScopeScan {
         def narrowingPossible(): Boolean =
             users.values.exists(u => narrowsReads(APIKeyValidator.resolveFromSession(u))) || keys.all().exists(narrowsReads)
         // The newest author of each tap, read at most once per scan (a failure is kept).
-        val authors = mutable.HashMap[String, Try[Option[String]]]()
-        def author(name: String): Option[String] = authors.getOrElseUpdate(name, Try(stores.latestAuthor(name))).get
+        val authors = mutable.HashMap[String, Try[List[String]]]()
+        def author(name: String): List[String] = authors.getOrElseUpdate(name, Try(stores.lastScriptAuthors(name))).get
+        def labels(name: String): List[String] = author(name).map(a => editorLabel(a, n => users.contains(UserStore.normalize(n)))).filter(_ != null)
         val enforced = scan(
             taps,
             stores.readPipeline,
             label => TapPrincipal.resolveEnforcedWith(label, findUser, keys.byLabel),
-            name => author(name).map(a => editorLabel(a, n => users.contains(UserStore.normalize(n)))).orNull,
-            () => narrowingPossible()
+            name => labels(name).headOption.orNull,
+            () => narrowingPossible(),
+            name => labels(name)
         )
         val later = nextReleaseFindings(taps, enforced, stores.readPipeline, findUser, keys.byLabel, author)
         val order = Option(taps).getOrElse(Nil).filter(_ != null).map(_.name).zipWithIndex.toMap
@@ -438,7 +473,7 @@ object TapOwnerScopeScan {
         readPipeline: String => PipelineConfig,
         findUser: String => Option[User],
         keyByLabel: String => Option[ResolvedKey],
-        author: String => Option[String]
+        authors: String => List[String]
     ): Result = {
         val held = enforced.findings.filter(f => f.group == OwnerUnresolved || f.group == ReadsNarrowed).map(_.tap).toSet
         val skip = enforced.unreadable.toSet ++ held
@@ -466,22 +501,30 @@ object TapOwnerScopeScan {
                 val editor: List[Finding] =
                     if (!t.lastRunUsedCallback) Nil
                     else {
-                        val a = author(t.name).orNull
-                        val rs = TapPrincipal.editorWith(a, findUser, keyByLabel)
-                        if (rs.contains(Unresolved))
-                            List(finding(EditorUnresolved, "its last editor " + q(a) + " no longer exists"))
-                        else if (rs.size > 1)
-                            rs.collectFirst { case Resolved(rk) if rk.label == a && narrowsReads(rk) => rk }.toList.map { rk =>
-                                finding(
-                                    EditorSharedName,
-                                    "its last editor " + q(a) + " is both a user and an API key, and the key " + narrowingWords(rk).getOrElse("")
-                                )
-                            }
-                        else if (a != null && TapPrincipal.NoIdentityAuthors.contains(a))
-                            rs.collectFirst { case Resolved(rk) if narrowsReads(rk) => rk }.toList.map { rk =>
-                                finding(ReservedLabelKey, "its last editor " + q(a) + " is also an API key label; that key " + narrowingWords(rk).getOrElse(""))
-                            }
-                        else Nil
+                        // Each author the run is held to; one finding per group.
+                        val per = Option(authors(t.name)).getOrElse(Nil).flatMap { a =>
+                            val rs = TapPrincipal.editorWith(a, findUser, keyByLabel)
+                            if (rs.contains(Unresolved))
+                                List(finding(EditorUnresolved, "its last script editor " + q(a) + " no longer exists"))
+                            else if (rs.size > 1)
+                                rs.collectFirst { case Resolved(rk) if rk.label == a && narrowsReads(rk) => rk }.toList.map { rk =>
+                                    finding(
+                                        EditorSharedName,
+                                        "its last script editor " + q(a) + " is both a user and an API key, and the key " + narrowingWords(rk).getOrElse("")
+                                    )
+                                }
+                            else if (a != null && TapPrincipal.NoIdentityAuthors.contains(a))
+                                rs.collectFirst { case Resolved(rk) if narrowsReads(rk) => rk }.toList.map { rk =>
+                                    finding(
+                                        ReservedLabelKey,
+                                        "its last editor " + q(a) + " is also an API key label; that key " + narrowingWords(rk).getOrElse("")
+                                    )
+                                }
+                            else Nil
+                        }
+                        per.groupBy(_.group).toList.sortBy { case (g, _) => per.indexWhere(_.group == g) }.map { case (_, fs) =>
+                            if (fs.size == 1) fs.head else fs.head.copy(reason = fs.map(_.reason).mkString("; "))
+                        }
                     }
                 owner ++ editor
             }

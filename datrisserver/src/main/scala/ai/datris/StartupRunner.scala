@@ -356,6 +356,9 @@ class StartupRunner extends ApplicationRunner {
         // thread (a large collection takes a while); a failure is logged only.
         try ai.datris.util.PipelineStatusUtil.ensureSummaryPipelineIndex(DatrisEnvironment.values.pipelineStatusSummaryTableName)
         catch { case e: Exception => logger.warn("Pipeline-name index not scheduled (continuing): " + e.getMessage) }
+        // Index the tap last-script-editor lookup reads by (entityName, version desc).
+        try ai.datris.util.TapLastEditor.ensureVersionIndex(DatrisEnvironment.values.tapVersionTableName)
+        catch { case e: Exception => logger.warn("Tap version index not scheduled (continuing): " + e.getMessage) }
         // Seed v1 definition snapshots for any pre-versioning taps/pipelines so
         // their version history isn't empty. Idempotent — skips entities that
         // already have version records.

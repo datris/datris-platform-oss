@@ -5594,12 +5594,16 @@ paths:
         tap, save it with a target in scope first (`POST /api/v1/tap`), then
         upload the script.
 
-        Storing the script of an existing tap writes a tap version naming the
-        caller, also when the script is unchanged (a new stored object): the
-        caller becomes the tap's last script editor, whose access the tap's
-        callback reads are held to. This is how a user or key that holds the
-        reads takes over a script whose last editor narrows them; saving the
-        tap unchanged does not.
+        Storing the same script as the stored tap's (same storage) writes
+        nothing: no version, no new object; the existing reference is returned.
+        With `takeOverScript: true`, the script is stored again as a new
+        object even when unchanged and the tap is repointed at it with a tap
+        version naming the caller, who becomes the tap's last script editor,
+        whose access the tap's callback reads are held to. The answer then
+        carries `scriptEditor` (the caller), or `error` saying why the tap was
+        not repointed. A request made as the platform's own identity (the UI
+        with user sign-in off) is refused with 400. Saving the tap unchanged
+        never changes the last script editor.
       requestBody:
         required: true
         content:
@@ -5620,6 +5624,15 @@ paths:
                   type: string
                   enum: [minio, github]
                   description: Explicit storage backend override
+                takeOverScript:
+                  type: boolean
+                  description: >-
+                    Take over the stored tap's script: store it as a tap
+                    version naming the caller even when it is unchanged, so
+                    the caller becomes the tap's last script editor. An
+                    explicit action; an ordinary store never sends it.
+                    Refused (400) for a request made as the platform's own
+                    identity.
                 baseCommitSha:
                   type: string
                   description: >-
@@ -5652,6 +5665,14 @@ paths:
                   scriptCommitSha:
                     type: string
                     nullable: true
+                  scriptEditor:
+                    type: string
+                    description: With takeOverScript, the tap's last script editor now (the caller).
+                  error:
+                    type: string
+                    description: With takeOverScript, why the tap was not repointed (nothing was taken over).
+        '400':
+          description: takeOverScript in a request made as the platform's own identity (the UI with user sign-in off); nothing is stored.
         '409':
           description: >-
             The script changed in the repository since `baseCommitSha` (pull the

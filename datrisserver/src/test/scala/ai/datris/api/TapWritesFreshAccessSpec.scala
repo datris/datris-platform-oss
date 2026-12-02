@@ -368,4 +368,61 @@ class TapWritesFreshAccessSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(r.getStatusCode.value == 200, r.getBody)
         assert(w.taps(n).scriptPath != stored(n).scriptPath && w.taps(n).description == "edited meanwhile", w.taps(n).toString)
     }
+
+    // ================================================================ review of 87381b69, findings 3 and 6
+
+    test("finding 3: an AI fix that returns the same bytes at a new path does not repoint the tap; the response still returns the new path") {
+        val n = "fa-fix-same-bytes"
+        val w = new AiWorld(stored(n).copy(lastRunStatus = "failure"))
+        val io = w.io.copy(fix = (name, _, _, _, _, _, _) => {
+            w.scripts("tap-scripts/" + name + "_5a3eb17e.py") = Script // the same bytes
+            TapFixResult(Script, jl("requests"), "tap-scripts/" + name + "_5a3eb17e.py")
+        })
+        val body = new java.util.HashMap[String, String]()
+        body.put("tapName", n)
+        body.put("script", Script)
+        body.put("diagnosis", "d")
+        body.put("logs", "l")
+        body.put("error", "e")
+        body.put("oldScriptPath", stored(n).scriptPath)
+        body.put("priorIterations", "[]")
+        val r = new TapAPIController().fixScriptWith(body, authOff("/api/v1/tap/fix"), io)
+        assert(r.getStatusCode.value == 200, r.getBody)
+        assert(r.getBody.contains("_5a3eb17e.py"), r.getBody)
+        assert(w.writes.isEmpty, "the tap was moved to another reference with no version: " + w.writes)
+        assert(w.taps(n).scriptPath == stored(n).scriptPath)
+    }
+
+    private class RepoStore extends CodeStore {
+        val storage = "github"
+        @volatile var onStore: () => Unit = () => ()
+        override def readScript(ref: ScriptRef): Option[String] = Some(Script)
+        override def storeScript(name: String, script: String, prior: ScriptRef, actor: String): StoredScript = {
+            onStore()
+            StoredScript("github", scriptRepoPath = "datris-taps/" + name + ".py", scriptCommitSha = "c0ffee1")
+        }
+        override def deleteScript(ref: ScriptRef): Unit = ()
+        override def scriptExists(ref: ScriptRef): Boolean = true
+    }
+
+    for (
+        (what, change) <- Seq[(String, TapConfig => TapConfig)](
+            "given another owner" -> (_.copy(createdByKeyLabel = "session:ada")),
+            "moved to another catalog" -> (_.copy(catalog = "Finance"))
+        )
+    )
+        test("finding 6: a storage move whose tap was " + what + " while the script was copied answers 409 and does not move it") {
+            val n = "fa-move-" + what.replace(' ', '-')
+            val w = new UploadWorld(stored(n))
+            val repo = new RepoStore
+            repo.onStore = () => w.edit(n)(change)
+            val io = w.io.copy(storeFor = (storage, existing) => if (storage == "github") adapter(repo) else adapter(w.builtIn))
+            val body = new java.util.HashMap[String, String]()
+            body.put("tapName", n)
+            body.put("target", "github")
+            val r = new CodeRepoAPIController().migrateStorageWith(body, authOff("/api/v1/tap/migrate-storage"), io)
+            assertChanged409(r, n)
+            assert(w.tapWrites.isEmpty, w.tapWrites.toString)
+            assert(w.taps(n).scriptStorage == null)
+        }
 }
