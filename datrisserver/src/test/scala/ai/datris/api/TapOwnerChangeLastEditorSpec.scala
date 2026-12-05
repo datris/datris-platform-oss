@@ -16,6 +16,7 @@ import ai.datris.util.{
     StoredScript,
     TapCodeStore,
     TapLastEditor,
+    TapOwnerChange,
     TapRunner,
     TapScriptStoreVersioning,
     TapState,
@@ -384,5 +385,41 @@ class TapOwnerChangeLastEditorSpec extends AnyFunSuite with BeforeAndAfterEach {
             assert(ws.exists(x => x.contains("'rag-k'") && x.contains("log-only")), ws.toString)
             assert(!ws.exists(_.startsWith("Callback reads are still held")), ws.toString)
         } finally ai.datris.config.CapabilityInterceptor.enforceOverride = None
+    }
+
+    // ================================================================ round 3: an author not in the history, or never recorded
+
+    private def ioWith(w: World): TapAPIController.TapOwnerChangeIO = w.ownerIO.copy(authorOutcome = n => w.lookup.outcome(n))
+
+    private def changeWith(w: World, n: String): List[String] = {
+        val body = new java.util.HashMap[String, String]()
+        body.put("name", n)
+        body.put("user", "ada")
+        val r = new TapAPIController().changeTapOwnerWith(body, adminRequest("/api/v1/tap/owner"), ioWith(w))
+        assert(r.getStatusCode.value == 200, r.getBody)
+        warnings(JsonParser.parseString(r.getBody).getAsJsonObject)
+    }
+
+    test("round 3: the owner-change answer says when the script's last author is no longer in the tap's history") {
+        val n = "olk-unknown"
+        val w = new World(tapOfK(n))
+        w.versions.clear()
+        for (i <- 30 to 35) w.versions += TapLastEditor.Snapshot(i, "t", "ui", "updated", tapOfK(n).copy(description = "d" + i))
+        val ws = changeWith(w, n)
+        assert(ws.exists(x => x.contains("no longer in the tap's history") && x.contains("Take over the script")), ws.toString)
+    }
+
+    test("round 3, finding 4: the owner-change answer says the script's author is not recorded for a tap whose history starts with a seed") {
+        val n = "olk-seed"
+        val w = new World(tapOfK(n))
+        w.versions.clear()
+        w.versions += TapLastEditor.Snapshot(1, "t", "system", "(seeded from pre-versioning state)", tapOfK(n))
+        val ws = changeWith(w, n)
+        assert(ws.exists(x => x.contains("not recorded") && x.contains("Take over the script")), ws.toString)
+    }
+
+    test("round 3, finding 2: the remedy says any user or key that may update the tap can take it over, and to read the script first") {
+        assert(TapOwnerChange.Remedy.contains("Any user or key that may update the tap can take its script over"), TapOwnerChange.Remedy)
+        assert(TapOwnerChange.Remedy.contains("read the script first"), TapOwnerChange.Remedy)
     }
 }

@@ -68,6 +68,10 @@ object TapOwnerScopeScan {
       * into the target (E7 b, the key-store-first lookup). */
     val ReservedLabelKey = "reservedLabelKey"
 
+    /** Warned only: the tap's script's last author is no longer in its kept
+      * history (pruned), so its reads are held to nobody but the owner. */
+    val ScriptAuthorUnknown = "scriptAuthorUnknown"
+
     /** The groups this release reports and does not enforce yet. */
     val NextRelease: Set[String] = Set(FeedOutsideLoadChecked, EditorUnresolved, EditorSharedName, ReservedLabelKey)
 
@@ -399,6 +403,12 @@ object TapOwnerScopeScan {
         /** Every author the run is held to ([[TapLastEditor.pick]]); by
           * default the one [[latestAuthor]]. */
         def lastScriptAuthors(tapName: String): List[String] = latestAuthor(tapName).toList
+
+        /** What the last-script-editor lookup found ([[TapLastEditor.Outcome]]). */
+        def scriptAuthorOutcome(tapName: String): TapLastEditor.Outcome = {
+            val a = lastScriptAuthors(tapName)
+            if (a.isEmpty) TapLastEditor.NoEditor(false) else TapLastEditor.Authors(a, a.size == 1)
+        }
     }
 
     object LiveStores extends Stores {
@@ -409,6 +419,7 @@ object TapOwnerScopeScan {
         def readPipeline(name: String): PipelineConfig = PipelineConfigIO.read(env.pipelineTableName, name)
         def latestAuthor(tapName: String): Option[String] = lastScriptAuthors(tapName).headOption
         override def lastScriptAuthors(tapName: String): List[String] = TapLastEditor.live.lastScriptAuthors(tapName)
+        override def scriptAuthorOutcome(tapName: String): TapLastEditor.Outcome = TapLastEditor.live.outcome(tapName)
     }
 
     /** Scan every stored tap. Listing the taps throws (the doctor check turns
@@ -436,8 +447,9 @@ object TapOwnerScopeScan {
         def narrowingPossible(): Boolean =
             users.values.exists(u => narrowsReads(APIKeyValidator.resolveFromSession(u))) || keys.all().exists(narrowsReads)
         // The newest author of each tap, read at most once per scan (a failure is kept).
-        val authors = mutable.HashMap[String, Try[List[String]]]()
-        def author(name: String): List[String] = authors.getOrElseUpdate(name, Try(stores.lastScriptAuthors(name))).get
+        val outcomes = mutable.HashMap[String, Try[TapLastEditor.Outcome]]()
+        def outcome(name: String): TapLastEditor.Outcome = outcomes.getOrElseUpdate(name, Try(stores.scriptAuthorOutcome(name))).get
+        def author(name: String): List[String] = Option(outcome(name)).map(_.authors).getOrElse(Nil)
         def labels(name: String): List[String] = author(name).map(a => editorLabel(a, n => users.contains(UserStore.normalize(n)))).filter(_ != null)
         val enforced = scan(
             taps,
@@ -447,7 +459,17 @@ object TapOwnerScopeScan {
             () => narrowingPossible(),
             name => labels(name)
         )
-        val later = nextReleaseFindings(taps, enforced, stores.readPipeline, findUser, keys.byLabel, author)
+        val later0 = nextReleaseFindings(taps, enforced, stores.readPipeline, findUser, keys.byLabel, author)
+        // Round 3: a callback tap whose script's last author is no longer in
+        // its kept history (warned; narrows nothing this release).
+        val skip = (enforced.unreadable ++ later0.unreadable).toSet
+        val unknownTry = Option(taps).getOrElse(Nil).filter(t => t != null && !placeholder(t) && t.lastRunUsedCallback && !skip.contains(t.name)).map { t =>
+            t -> Try(outcome(t.name))
+        }
+        val unknown = unknownTry.collect { case (t, scala.util.Success(TapLastEditor.Unknown)) =>
+            Finding(ScriptAuthorUnknown, t.name, t.targetPipeline, t.createdByKeyLabel, "its script's last author is no longer in its kept version history")
+        }
+        val later = Result(later0.findings ++ unknown, later0.unreadable ++ unknownTry.collect { case (t, scala.util.Failure(_)) => t.name })
         val order = Option(taps).getOrElse(Nil).filter(_ != null).map(_.name).zipWithIndex.toMap
         Result(
             (enforced.findings ++ later.findings).zipWithIndex.sortBy { case (f, i) => (order.getOrElse(f.tap, Int.MaxValue), i) }.map(_._1),

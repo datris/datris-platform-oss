@@ -92,11 +92,12 @@ object TapOwnerChange {
         resolution: TapPrincipal.Resolution,
         storedTarget: PipelineConfig,
         secretOwner: String => Option[Option[String]],
-        lastEditor: () => List[(String, List[TapPrincipal.Resolution])] = () => Nil
+        lastEditor: () => List[(String, List[TapPrincipal.Resolution])] = () => Nil,
+        authorOutcome: () => TapLastEditor.Outcome = () => null
     ): Decision =
         resolution match {
-            case Full => Accepted(editorWarnings(tap, newLabel, lastEditor))
-            case Resolved(rk) if rk == null || rk.isFullAccess => Accepted(editorWarnings(tap, newLabel, lastEditor))
+            case Full => Accepted(editorWarnings(tap, newLabel, lastEditor) ++ authorWarnings(tap, authorOutcome))
+            case Resolved(rk) if rk == null || rk.isFullAccess => Accepted(editorWarnings(tap, newLabel, lastEditor) ++ authorWarnings(tap, authorOutcome))
             case Unresolved => Refused("The new owner does not exist (an unknown or revoked key, or a deleted user); pick another owner.")
             case Resolved(rk) =>
                 val asOwned = tap.copy(createdByKeyLabel = newLabel)
@@ -113,7 +114,10 @@ object TapOwnerChange {
                             "administrator or a full-access key can always own a tap."
                     )
                 else
-                    Accepted(scopeWarnings(asOwned, resolution, storedTarget) ++ editorWarnings(tap, newLabel, lastEditor) ++ secretWarnings(
+                    Accepted(scopeWarnings(asOwned, resolution, storedTarget) ++ editorWarnings(tap, newLabel, lastEditor) ++ authorWarnings(
+                        tap,
+                        authorOutcome
+                    ) ++ secretWarnings(
                         asOwned,
                         rk,
                         secretOwner
@@ -171,11 +175,43 @@ object TapOwnerChange {
         }
     }
 
+    /** Who may take a script over, and what it means. */
+    val TakeOverNote: String =
+        "Any user or key that may update the tap can take its script over; doing so replaces the previous last script editor's " +
+            "limits with yours, so read the script first."
+
+    private val TakeOverHow: String =
+        "Take the script over to record who vouches for it: Take over the script in the Change owner dialog with user sign-in on, " +
+            "or POST /api/v1/tap/script with the tap's name and takeOverScript: true. " + TakeOverNote
+
+    /** Warnings for a tap with no last script editor to hold its reads (round
+      * 3): its last author is no longer in its history, or it was never
+      * recorded (a seed or platform creation). Only while API keys are on, for
+      * a tap whose last run read through the callback. A throw propagates. */
+    private def authorWarnings(tap: TapConfig, authorOutcome: () => TapLastEditor.Outcome): List[String] = {
+        val keysOn = Option(ai.datris.model.DatrisEnvironment.values).exists(_.useApiKeys)
+        if (!keysOn || tap == null || !tap.lastRunUsedCallback) Nil
+        else
+            Option(authorOutcome()) match {
+                case Some(TapLastEditor.Unknown) =>
+                    List(
+                        "The script's last author is no longer in the tap's history (every version naming a person or key was pruned), so its " +
+                            "callback reads are held to its owner only. " + TakeOverHow
+                    )
+                case Some(TapLastEditor.NoEditor(true)) =>
+                    List(
+                        "The script's author is not recorded (the tap predates version history, or was created by the platform), so its " +
+                            "callback reads are held to its owner only. " + TakeOverHow
+                    )
+                case _ => Nil
+            }
+    }
+
     /** What lifts a last script editor's hold. */
     val Remedy: String =
         "To lift it, a user or key that holds those reads takes the script over: as a signed-in administrator, Take over the script " +
             "in the Change owner dialog; otherwise POST /api/v1/tap/script with the tap's name and takeOverScript: true, with an API key " +
-            "that holds the reads (a take-over writes one version of the unchanged tap; nothing is stored). A real change of the script or its packages by such a user or key also lifts it. Saving the tap unchanged does not."
+            "that holds the reads (a take-over writes one version of the unchanged tap; nothing is stored). A real change of the script or its packages by such a user or key also lifts it. Saving the tap unchanged does not. " + TakeOverNote
 
     /** The owner-change warning for last script editors that narrow reads
       * (`who`: the subject with the authors and why). */

@@ -296,4 +296,20 @@ class TapOwnerScopeDoctorEnforcedSpec extends AnyFunSuite with BeforeAndAfterEac
         assert(r.remediation.contains("unchanged does not"), r.remediation)
         assert(!r.remediation.contains("saves the tap again"), "a save is not a remedy: " + r.remediation)
     }
+
+    // ================================================================ round 3: the script's author is no longer in the history
+
+    test("round 3: a tap whose script's last author was pruned from its history is listed as a warning with the take-over remedy") {
+        val t = tap("pruned-author", "session:ada", "sales-orders", used = true)
+        val stores = new Stores(List(t), List(ada), Nil, Map.empty) {
+            override def scriptAuthorOutcome(tapName: String): TapLastEditor.Outcome = TapLastEditor.Unknown
+        }
+        val res = TapOwnerScopeScan.scanWith(stores)
+        assert(res.findings.map(f => (f.tap, f.group)) == List(("pruned-author", ScriptAuthorUnknown)), res.toString)
+        val text = TapOwnerScopeCheck.Groups.toMap.getOrElse(ScriptAuthorUnknown, fail("no doctor text"))
+        assert(text.contains("no longer in the tap's history"), text)
+        val r = row(res)
+        assert(r.status == "warn" && r.detail.contains("pruned-author"), r.toString)
+        assert(r.remediation.contains("takeOverScript") || r.remediation.contains("Take over the script"), r.remediation)
+    }
 }

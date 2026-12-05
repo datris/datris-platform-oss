@@ -691,7 +691,7 @@ object DoctorService {
                     "an administrator uses Take over the script in the tap's Change owner dialog; otherwise POST /api/v1/tap/script with the tap's name and " +
                     "takeOverScript: true (no script needed), with an API key that holds the reads. Saving the tap unchanged does not, nor does storing the same script without " +
                     "takeOverScript, an enable or a schedule change; with API keys on and user sign-in off, changes made in the UI are not attributed to a person " +
-                    "and neither set nor lift it. A tap created or backfilled by the platform whose code no person or key changed has no last script editor; when older versions are out of view (more than 25, or pruned) and none in view changed the code, the tap is held to every author of the versions in view. " +
+                    "and neither set nor lift it. Versions written by the platform (the recovery agent, the platform's own key, system, agent) neither set nor lift the hold while a script change by a person or key is still in the tap's kept history (the kept-version cap, 50 versions by default). A tap created or backfilled by the platform whose code no person or key changed has no last script editor; when more than 25 versions by people or keys follow the last code change, or it was pruned, the tap is held to every person or key in view; when no version naming a person or key is left at all, the script's last author is no longer in its history: take the script over to record who vouches for it. " +
                     "Last script editor no longer exists, or named both like a user and an API key: a current user or key that holds those reads changes the script or takes it over. " +
                     "Owner 'anonymous' that is also an API key label: have an administrator change the tap's owner." +
                     (if (unreadable.isEmpty) "" else " " + unreadableFix)
@@ -728,6 +728,8 @@ object DoctorService {
                 "taps whose script reads through the callback and whose last script editor no longer exists (a deleted user or a revoked key); the next release holds their callback reads to the tap's own catalog until a current user or key changes the script",
             TapOwnerScopeScan.EditorSharedName ->
                 "taps whose script reads through the callback and whose last script editor's name is both a user and an API key that reads less; the next release holds their reads to both",
+            TapOwnerScopeScan.ScriptAuthorUnknown ->
+                "taps whose script reads through the callback and whose script's last author is no longer in the tap's history (every version naming a person or key was pruned, past the kept-version cap); their reads are held to the owner only; take the script over to record who vouches for it",
             TapOwnerScopeScan.ReservedLabelKey ->
                 "taps whose owner 'anonymous' or last editor 'system' or 'agent' is also the label of an API key that reads or loads less; the next release resolves such a label to that key"
         )

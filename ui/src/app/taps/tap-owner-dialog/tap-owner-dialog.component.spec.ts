@@ -334,6 +334,8 @@ describe('TapOwnerDialogComponent', () => {
     const b = el.querySelector('.owner-takeover') as HTMLButtonElement | null;
     expect(b).withContext('take-over button').not.toBeNull();
     expect((b?.textContent || '').trim()).toBe('Take over the script as admin');
+    // round 3, finding 2: the button says what a take-over means
+    expect(text()).toContain('replaces the previous last script editor\'s limits with yours, so read the script first');
     expect(tapSvc.takeOverScript).not.toHaveBeenCalled();
     click('.owner-takeover');
     // round 2, finding 3: the take-over sends the field alone; the script is not re-read or re-sent

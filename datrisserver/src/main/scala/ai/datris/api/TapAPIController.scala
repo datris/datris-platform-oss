@@ -1115,7 +1115,9 @@ object TapAPIController {
         // The author of the tap's last script change ([[TapLastEditor]]);
         // None: none. May throw. Read only for a tap whose last run used the
         // callback, while API keys are on.
-        lastEditor: String => List[String] = _ => Nil
+        lastEditor: String => List[String] = _ => Nil,
+        // What the last-script-editor lookup found; null: derived from `lastEditor`.
+        authorOutcome: String => TapLastEditor.Outcome = null
     )
 
     private[datris] lazy val ProductionOwnerChangeIO: TapOwnerChangeIO = TapOwnerChangeIO(
@@ -1126,7 +1128,8 @@ object TapAPIController {
         readPipeline = readPipelineForSave,
         secretOwner = n => liveSecretOwner(n),
         writeVersioned = (t, note, actor) => TapConfigIO.writeVersioned(t, note, actor),
-        lastEditor = n => TapLastEditor.live.lastScriptAuthors(n)
+        lastEditor = n => TapLastEditor.live.lastScriptAuthors(n),
+        authorOutcome = n => TapLastEditor.live.outcome(n)
     )
 
     /** The one refusal of `POST /tap/owner` for a caller that is neither an
@@ -2610,8 +2613,9 @@ class TapAPIController {
 
             TapAPIController.restrictedRefusal(request, tapName, "update", io.readTap).foreach(return _)
             val existing = io.readTap(tapName)
-            if (noScript && existing == null)
-                throw new DatrisException("script is required: there is no stored tap '" + tapName + "' to take over")
+            // A take-over needs a stored tap: 404 as for any missing tap (a
+            // tap hidden from a restricted session was answered above).
+            if (takeOver && existing == null) return TapAPIController.tapNotFound(tapName)
 
             // Backend resolution: explicit request > the tap's current backend
             // (existing taps never switch silently) > tenant default.
@@ -2682,12 +2686,13 @@ class TapAPIController {
                     )
                 )
 
-            def existingReference(extra: (String, String)*): ResponseEntity[String] = {
+            def existingReference(extra: (String, String)*): ResponseEntity[String] = referenceOf(existing, extra: _*)
+            def referenceOf(t: TapConfig, extra: (String, String)*): ResponseEntity[String] = {
                 val same = new java.util.HashMap[String, String]()
-                same.put("scriptPath", existing.scriptPath)
-                same.put("storage", if (existing.scriptStorage == "github") "github" else store.storage)
-                same.put("scriptRepoPath", existing.scriptRepoPath)
-                same.put("scriptCommitSha", existing.scriptCommitSha)
+                same.put("scriptPath", t.scriptPath)
+                same.put("storage", if (t.scriptStorage == "github") "github" else store.storage)
+                same.put("scriptRepoPath", t.scriptRepoPath)
+                same.put("scriptCommitSha", t.scriptCommitSha)
                 extra.foreach { case (k, v) => same.put(k, v) }
                 new ResponseEntity[String](new Gson().toJson(same), HttpStatus.OK)
             }
@@ -2799,6 +2804,7 @@ class TapAPIController {
                         val accessMoved = new java.util.concurrent.atomic.AtomicBoolean(false)
                         val written = new java.util.concurrent.atomic.AtomicBoolean(false)
                         val sameKept = new java.util.concurrent.atomic.AtomicBoolean(false)
+                        val freshSeen = new java.util.concurrent.atomic.AtomicReference[TapConfig]()
                         TapScriptIdentities.underTapLock(tapName) {
                             val fresh = io.readTap(tapName)
                             if (fresh == null || !TapConfigIO.sameTap(existing, fresh)) Some("the tap was deleted or replaced while its script was stored")
@@ -2815,6 +2821,7 @@ class TapAPIController {
                                     case Right((toWrite, None)) if TapLastEditor.sameCode(fresh, toWrite) => io.write(toWrite); None
                                     case Right(_) =>
                                         sameKept.set(true)
+                                        freshSeen.set(fresh)
                                         Some("the new script has the same content as the tap's; the tap stays on its script")
                                 }
                         } match {
@@ -2828,13 +2835,14 @@ class TapAPIController {
                                 // The same content kept the tap on its script: answer its
                                 // reference and drop the duplicate object just stored.
                                 if (sameKept.get) {
-                                    if (stored.storage != "github" && stored.scriptPath != null && stored.scriptPath != existing.scriptPath)
-                                        try store.deleteScript(existing.copy(scriptStorage = stored.storage, scriptPath = stored.scriptPath))
+                                    val kept = Option(freshSeen.get).getOrElse(existing)
+                                    if (stored.storage != "github" && stored.scriptPath != null && stored.scriptPath != kept.scriptPath)
+                                        try store.deleteScript(kept.copy(scriptStorage = stored.storage, scriptPath = stored.scriptPath))
                                         catch {
                                             case scala.util.control.NonFatal(e) =>
                                                 logger.warn("POST /tap/script: duplicate script not removed: " + e.getMessage)
                                         }
-                                    return existingReference()
+                                    return referenceOf(kept)
                                 }
                             case Some(None) => if (written.get) versionedBy = Some(actor)
                         }
@@ -2977,7 +2985,10 @@ class TapAPIController {
                 editorsRead.get
             }
             heldByNow = TapOwnerChange.heldBy(tap, newLabel, lastEditor).map(_._1)
-            val warnings = TapOwnerChange.decide(tap, newLabel, resolution, storedTarget, io.secretOwner, lastEditor) match {
+            val authorOutcome = () =>
+                if (io.authorOutcome != null) io.authorOutcome(name)
+                else null
+            val warnings = TapOwnerChange.decide(tap, newLabel, resolution, storedTarget, io.secretOwner, lastEditor, authorOutcome) match {
                 case TapOwnerChange.Refused(reason) => return answer(HttpStatus.CONFLICT, reason)
                 case TapOwnerChange.Accepted(w) => w
             }

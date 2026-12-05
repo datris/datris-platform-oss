@@ -298,9 +298,14 @@ object TapRunTokens {
       * capability; otherwise those limited to catalogs or to what they
       * created. Plain words, no names. */
     private[auth] def refusalWhy(h: HeldTo, required: Option[(String, String)], hidden: Boolean): String = {
-        val lacking = required.toSeq.flatMap { case (r, a) =>
-            h.narrowingReads.filterNot(rk => CallerVisibility.holdsAny(rk, r, a)).map(rk => (rk, r + ":" + a))
-        }
+        // Under CAPABILITY_ENFORCEMENT=log-only a missing capability is logged
+        // and answered, so a refused read was refused by a limit (round 3, B).
+        val lacking =
+            if (!ai.datris.config.CapabilityInterceptor.enforcing) Nil
+            else
+                required.toSeq.flatMap { case (r, a) =>
+                    h.narrowingReads.filterNot(rk => CallerVisibility.holdsAny(rk, r, a)).map(rk => (rk, r + ":" + a))
+                }
         if (lacking.nonEmpty)
             lacking.map { case (rk, cap) => "the tap's " + h.kindOf(rk) + " does not hold " + cap }.distinct.mkString("; ")
         else {

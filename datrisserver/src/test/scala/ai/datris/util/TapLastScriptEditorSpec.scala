@@ -201,7 +201,8 @@ class TapLastScriptEditorSpec extends AnyFunSuite with BeforeAndAfterEach {
         val v = created("rag-k")
         for (i <- 1 to TapLastEditor.Window + 10) v.add(if (i % 2 == 0) "session:ed" else "session:vi", "updated", base.copy(description = "d" + i))
         val answer = v.lookup.lastScriptAuthors(base.name)
-        assert(v.listed.forall(_ <= TapLastEditor.Window + 1), "read more than the window: " + v.listed)
+        // round 3: one read of at most the kept-version cap + 1; at most Window people's versions are examined
+        assert(v.listed.forall(_ <= TapLastEditor.MaxRead + 1), "read more than the cap: " + v.listed)
         assert(answer.toSet == Set("session:ed", "session:vi") && answer.size == 2, answer.toString)
         // a pre-versioning seed (system) followed by edits that never touch the script
         // (round 2, finding 5) a pre-versioning seed (system, version 1) followed by edits that never
@@ -382,5 +383,55 @@ class TapLastScriptEditorSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(v.lookup.lastScriptAuthors(base.name) == List("session:ada"))
         assert(TapLastEditor.userNote(TapLastEditor.TakeOverNote) != TapLastEditor.TakeOverNote)
         assert(!TapLastEditor.userNote("script taken over (same content) by me").startsWith("script taken over"))
+    }
+
+    // ================================================================ round 3 of the fix round (owner: bounded fix)
+
+    private def kChangedThen(after: Int, by: String, changeCode: Boolean): Versions = {
+        val v = new Versions().add("ui", "created", base).add("finance-key", "script replaced", scriptEdit(base, 2))
+        for (i <- 1 to after) v.add(
+            by,
+            if (changeCode) "script fixed (incident i)" else "updated",
+            if (changeCode) scriptEdit(base, 2 + i) else scriptEdit(base, 2).copy(description = "d" + i)
+        )
+        v
+    }
+
+    test("R3-W1: a limited key's script change followed by 24 or 25 (or more) versions by the platform's own key 'ui': still held to the key") {
+        for (n <- Seq(24, 25, 40)) {
+            val v = kChangedThen(n, "ui", changeCode = false)
+            assert(v.lookup.lastScriptAuthors(base.name) == List("finance-key"), n + " ui versions after it")
+        }
+    }
+
+    test("R3-W2: a limited key's script change followed by 25 recovery-agent fixes: still held to the key") {
+        val v = kChangedThen(25, "recovery-agent", changeCode = true)
+        assert(v.lookup.lastScriptAuthors(base.name) == List("finance-key"))
+    }
+
+    test("round 3: platform versions do not use up the window; the read stays bounded by the kept-version cap (one read on a cache miss)") {
+        val v = kChangedThen(45, "ui", changeCode = false)
+        assert(v.lookup.lastScriptAuthors(base.name) == List("finance-key"))
+        assert(v.listReads.get == 1, "more than one history read on a miss: " + v.listReads.get)
+        assert(v.listed.forall(_ <= TapLastEditor.MaxRead + 1), v.listed.toString)
+        assert(TapLastEditor.MaxRead >= 50)
+    }
+
+    test("round 3: a history pruned of every person or key version is 'unknown' (narrows nothing this release), not 'no editor'") {
+        val v = new Versions()
+        for (n <- 30 to 40)
+            v.rows += TapLastEditor.Snapshot(n, "2026-11-01 10:00:00", if (n % 2 == 0) "ui" else "recovery-agent", "updated", scriptEdit(base, n))
+        assert(v.lookup.outcome(base.name) == TapLastEditor.Unknown)
+        assert(v.lookup.lastScriptAuthors(base.name) == Nil)
+    }
+
+    test("round 3: a seed (any version number) or platform creation starts the history: no editor, recorded as unrecorded") {
+        val seed7 = new Versions()
+        seed7.rows += TapLastEditor.Snapshot(7, "t7", "system", "(seeded from pre-versioning state)", base)
+        seed7.rows += TapLastEditor.Snapshot(8, "t8", "session:rita", "updated", base.copy(description = "x"))
+        assert(seed7.lookup.outcome(base.name) == TapLastEditor.NoEditor(true), seed7.lookup.outcome(base.name).toString)
+        val ui1 = new Versions().add("ui", "created", base).add("session:rita", "updated", base.copy(description = "x"))
+        assert(ui1.lookup.outcome(base.name) == TapLastEditor.NoEditor(true))
+        assert(created("rag-k").lookup.outcome(base.name) == TapLastEditor.Authors(List("rag-k"), true))
     }
 }

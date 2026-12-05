@@ -74,6 +74,7 @@ class TapScriptSameContentSpec extends AnyFunSuite with BeforeAndAfterEach {
         val files: mutable.Map[String, String] = mutable.Map()
         val deleted: mutable.Buffer[String] = mutable.Buffer()
         var stores = 0
+        @volatile var onStore: () => Unit = () => ()
         def tap(n: String): TapConfig = taps.synchronized(taps.get(n).orNull)
         private def versioned(t: TapConfig, note: String, actor: String): TapConfig = {
             val v = t.copy(version = versions.size + 1)
@@ -89,6 +90,7 @@ class TapScriptSameContentSpec extends AnyFunSuite with BeforeAndAfterEach {
             val storage = "minio"
             override def readScript(ref: ScriptRef): Option[String] = Option(ref).flatMap(r => Option(r.scriptPath)).flatMap(files.get).map(asMinioReads)
             override def storeScript(name: String, script: String, prior: ScriptRef, actor: String): StoredScript = {
+                onStore()
                 stores += 1
                 val key = "tap-scripts/" + name + "_" + "%08x".format(0xb0 + stores) + ".py"
                 files(key) = script
@@ -311,5 +313,25 @@ class TapScriptSameContentSpec extends AnyFunSuite with BeforeAndAfterEach {
         val w = new World(tapOf(n))
         val r = store(w, n, adminReq("/api/v1/tap/script"), null)
         assert(r.getStatusCode.value != 200, r.getBody)
+    }
+
+    // ================================================================ round 3, findings 3 and 6
+
+    test("round 3, finding 3: takeOverScript for a tap that does not exist answers 404") {
+        val w = new World(tapOf("sc-exists"))
+        val r = store(w, "sc-missing", adminReq("/api/v1/tap/script"), null, takeOver = true)
+        assert(r.getStatusCode.value == 404, r.getStatusCode + " " + r.getBody)
+    }
+
+    test("round 3, finding 6: a race that leaves the tap on another object with the same content answers the fresh tap's reference") {
+        val n = "sc-race"
+        val w = new World(tapOf(n))
+        w.files(tapOf(n).scriptPath) = Script + "\n"
+        val newer = "tap-scripts/" + n + "_cccccccc.py"
+        val sent = Script + "\n# v2\n"
+        w.onStore = () => { w.files(newer) = sent; w.taps.synchronized(w.taps(n) = w.taps(n).copy(scriptPath = newer)) }
+        val r = store(w, n, adminReq("/api/v1/tap/script"), sent)
+        assert(r.getStatusCode.value == 200, r.getBody)
+        assert(str(r, "scriptPath") == newer, r.getBody)
     }
 }

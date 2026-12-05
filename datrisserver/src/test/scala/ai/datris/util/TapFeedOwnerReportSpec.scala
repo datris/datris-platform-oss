@@ -451,4 +451,20 @@ class TapFeedOwnerReportSpec extends AnyFunSuite with BeforeAndAfterEach {
         assertRefused(fx, r, t)
         assert(ownerRows(t.name).map(_.action) == List("owner-unresolved"), ownerRows(t.name).toString)
     }
+
+    // ================================================================ end-to-end oddity A (round 3): the scheduler's audit row
+
+    test("a scheduled run refused at the feed check is not audited as a successful run") {
+        val t = tapNamed("refused-cron", "session:rita")
+        val fx = new FakeEffects(ritaOwns)
+        val savedEffects = TapRunner.effects
+        val savedExec = TapScriptRunner.executeOverride
+        TapRunner.effects = fx
+        TapScriptRunner.executeOverride = (_: TapConfig, _: String, _: String) => { fx.scriptRuns.incrementAndGet(); stagedResult() }
+        try TapScheduler.cronRunAudited(t)
+        finally { TapRunner.effects = savedEffects; TapScriptRunner.executeOverride = savedExec }
+        val runRows = audit.synchronized(audit.toList).filter(e => e.category == "tap" && e.action == "run" && e.resourceName.contains(t.name))
+        assert(runRows.nonEmpty && runRows.forall(_.outcome == "failure"), runRows.map(r => r.outcome + " " + r.errorMessage).toString)
+        assert(runRows.exists(r => r.errorMessage.exists(_.contains("was not run"))), runRows.toString)
+    }
 }

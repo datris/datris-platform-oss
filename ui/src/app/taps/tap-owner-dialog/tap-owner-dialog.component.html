@@ -90,7 +90,7 @@
             <ng-container *ngIf="signedInAs">
               <p class="owner-hint">
                 To have the tap's reads held to you instead, take over its script: the tap is left as it is and a new version
-                names you as its last script editor.
+                names you as its last script editor. Taking it over replaces the previous last script editor's limits with yours, so read the script first.
               </p>
               <button class="btn-secondary owner-takeover" (click)="takeOver()" [disabled]="takeOverBusy || !!takeOverDone">Take over the script as {{ signedInAs }}</button>
             </ng-container>

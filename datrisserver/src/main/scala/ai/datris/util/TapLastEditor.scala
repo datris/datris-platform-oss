@@ -44,15 +44,25 @@ import java.util.concurrent.ConcurrentHashMap
   *    non-platform author examined.
   *
   * Cost: each lookup reads the newest version (one document, three fields),
-  * as the run did before; the history (at most `Window + 1` documents) is read
-  * only when the newest version differs from the one the cached answer was
-  * computed on. A store failure throws (never "no last editor"). */
+  * as the run did before; the history (at most `MaxRead + 1` documents: the
+  * kept-version cap plus one, 51 by default) is read once, and only when the
+  * newest version differs from the one the cached answer was computed on. A store failure throws (never "no last editor"). */
 object TapLastEditor {
 
     private val logger = org.slf4j.LoggerFactory.getLogger(getClass)
 
     /** How many versions are examined at most. */
     val Window: Int = 25
+
+    /** The most versions one history read examines (round 3): the kept-version
+      * cap (`versionCap`, 50 by default), at least [[Window]]. A cache miss
+      * reads at most `MaxRead + 1` version documents, newest first. */
+    def MaxRead: Int = {
+        val cap = scala.util.Try(DatrisEnvironment.current.versionCap).toOption.filter(_ > 0).getOrElse(50)
+        math.max(Window, cap)
+    }
+
+    private def isSeed(v: Snapshot): Boolean = platform(v.createdBy) && v.changeNote != null && v.changeNote.startsWith("(seeded")
 
     /** The change note of an explicit take-over (`POST /tap/script` with
       * `takeOverScript` and the same content): a version of the unchanged tap
@@ -145,9 +155,28 @@ object TapLastEditor {
       * older versions were pruned) and none qualifies: EVERY distinct
       * non-platform author examined, newest first; the run is held to all of
       * them, the most restrictive outcome. Pure. */
-    def pick(newestFirst: List[Snapshot], window: Int = Window): List[String] = {
+    def pick(newestFirst: List[Snapshot], window: Int = Window): List[String] = decide(newestFirst, window).authors
+
+    /** The rule as an [[Outcome]] over `newestFirst` (newest first; the last
+      * element is read only as the predecessor of the one before it when the
+      * read was full). Platform versions do not use up the window: versions
+      * are examined until a qualifying one, the start of the history, or
+      * `window` versions by a person or key (round 3, finding 1). */
+    def decide(newestFirst: List[Snapshot], window: Int = Window, maxRead: Int = -1): Outcome = {
         val all = Option(newestFirst).getOrElse(Nil).filter(_ != null)
-        val examined = all.take(window)
+        val limit = if (maxRead > 0) math.min(all.size, maxRead) else all.size
+        val examined = {
+            val b = List.newBuilder[Snapshot]
+            var people = 0
+            var i = 0
+            while (i < limit && people < window) {
+                val v = all(i)
+                b += v
+                if (!platform(v.createdBy)) people += 1
+                i += 1
+            }
+            b.result()
+        }
         def qualifies(i: Int): Boolean = {
             val v = examined(i)
             if (platform(v.createdBy)) false
@@ -157,40 +186,62 @@ object TapLastEditor {
                     case None => v.version == 1
                 }
         }
-        // The whole history is in view when the examined versions reach
-        // version 1 (round 2, finding 5): then no code change by a person or
-        // key means the script dates from a platform creation or backfill,
-        // and there is no last script editor.
-        val complete = examined.nonEmpty && examined.last.version == 1
-        examined.indices.collectFirst { case i if qualifies(i) => List(examined(i).createdBy) }
-            .getOrElse(if (complete) Nil else examined.map(_.createdBy).filterNot(platform).distinct)
+        // The history starts in view at version 1 or at a platform seed.
+        val complete = examined.nonEmpty && (examined.last.version == 1 || isSeed(examined.last))
+        examined.indices.collectFirst { case i if qualifies(i) => Authors(List(examined(i).createdBy), established = true): Outcome }.getOrElse {
+            val people = examined.map(_.createdBy).filterNot(platform).distinct
+            if (complete) NoEditor(unrecorded = platform(examined.last.createdBy))
+            else if (people.nonEmpty) Authors(people, established = false)
+            else Unknown
+        }
     }
+
+    /** What the lookup found about who last changed a tap's script. */
+    sealed trait Outcome { def authors: List[String] }
+
+    /** `authors` hold the run: one when established, else every author in view. */
+    final case class Authors(authors: List[String], established: Boolean) extends Outcome
+
+    /** The whole history is in view and no person or key changed the code;
+      * `unrecorded`: the history starts with a platform seed or creation. */
+    final case class NoEditor(unrecorded: Boolean) extends Outcome { def authors: List[String] = Nil }
+
+    /** The history in view is incomplete and holds no person or key: the
+      * script's last author is no longer in the tap's history. */
+    case object Unknown extends Outcome { def authors: List[String] = Nil }
 
     /** The last script editor of each tap over `store`, cached per tap by its
       * newest version. */
     class Lookup(store: Store) {
-        private val cache = new ConcurrentHashMap[String, (Head, List[String])]()
 
-        /** The raw authors (`createdBy`) the tap's script is held to ([[pick]]):
-          * one when its last script change is established, every examined
-          * author otherwise; Nil when none. Throws on a store failure. */
-        def lastScriptAuthors(tapName: String): List[String] =
+        /** What the lookup found ([[decide]]): one history read of at most
+          * `MaxRead + 1` documents on a cache miss, none on a hit. Throws on a
+          * store failure. */
+        def outcome(tapName: String): Outcome =
             store.head(tapName) match {
                 case None =>
                     cache.remove(String.valueOf(tapName))
-                    Nil
+                    NoEditor(unrecorded = false)
                 case Some(head) =>
                     val key = String.valueOf(tapName)
                     val held = cache.get(key)
                     if (held != null && held._1 == head) held._2
                     else {
-                        val versions = store.newest(tapName, Window + 1)
-                        val answer = pick(versions)
+                        val max = MaxRead
+                        val versions = store.newest(tapName, max + 1)
+                        val answer = decide(versions, Window, max)
                         if (cache.size > 10000) cache.clear()
                         cache.put(key, (versions.headOption.map(_.head).getOrElse(head), answer))
                         answer
                     }
             }
+
+        private val cache = new ConcurrentHashMap[String, (Head, Outcome)]()
+
+        /** The raw authors (`createdBy`) the tap's script is held to ([[pick]]):
+          * one when its last script change is established, every examined
+          * author otherwise; Nil when none. Throws on a store failure. */
+        def lastScriptAuthors(tapName: String): List[String] = outcome(tapName).authors
 
         /** The identities the last script editors stand for, as a run is held
           * to them ([[TapPrincipal.editorEnforcedWith]] of each). Throws on a

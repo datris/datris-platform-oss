@@ -5680,6 +5680,8 @@ paths:
                     description: With takeOverScript, why the tap was not repointed (nothing was taken over).
         '400':
           description: takeOverScript in a request made as the platform's own identity (the UI with user sign-in off); nothing is stored.
+        '404':
+          description: takeOverScript for a tap that does not exist (or that a user limited to catalogs may not see); nothing is written.
         '409':
           description: >-
             The script changed in the repository since `baseCommitSha` (pull the
