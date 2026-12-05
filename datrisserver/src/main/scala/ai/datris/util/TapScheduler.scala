@@ -106,6 +106,9 @@ object TapScheduler {
         while (names.hasNext) if (!present.contains(names.next())) names.remove()
     }
 
+    /** The run a cron tick makes (a seam for specs). */
+    @volatile private[util] var cronRunner: TapConfig => TapScriptResult = t => TapRunner.run(t, mode = "run", trigger = "cron", actingAs = None)
+
     /** One cron run of `tap` and its `tap` / `run` audit row (actor: the system). */
     private[util] def cronRunAudited(tap: TapConfig): Unit = {
         val md = new com.google.gson.JsonObject()
@@ -114,11 +117,22 @@ object TapScheduler {
         if (tap.retryCount > 0) md.addProperty("retryAttempt", tap.retryCount)
         try {
             // Unattended: held to the tap's owner and last editor.
-            val result = TapRunner.run(tap, mode = "run", trigger = "cron", actingAs = None)
+            val result = cronRunner(tap)
             // A run that failed or was refused is not audited as a success.
-            val failed = Option(result).flatMap(r => Option(r.error)).filter(_.nonEmpty)
+            // The error text is the one stored on the tap as its last-run error
+            // (secret values already masked by the script runner), bounded.
+            val failed = Option(result).flatMap(r => Option(r.error))
             if (failed.isEmpty) ai.datris.audit.AuditLog.system("tap", "run", "tap", tap.name, md)
-            else ai.datris.audit.AuditLog.system("tap", "run", "tap", tap.name, md, outcome = "failure", errorMessage = failed.get.take(500))
+            else
+                ai.datris.audit.AuditLog.system(
+                    "tap",
+                    "run",
+                    "tap",
+                    tap.name,
+                    md,
+                    outcome = "failure",
+                    errorMessage = Option(failed.get).filter(_.nonEmpty).getOrElse("the run failed").take(500)
+                )
         } catch {
             case e: Exception =>
                 logger.error("TapScheduler: error running tap: " + tap.name, e)

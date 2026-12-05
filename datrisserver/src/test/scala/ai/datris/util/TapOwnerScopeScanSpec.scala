@@ -70,6 +70,15 @@ class TapOwnerScopeScanSpec extends AnyFunSuite {
 
     import TapOwnerScopeScan._
 
+    /** The live-wiring scan with API keys on (round 4: with keys off the scan
+      * reads no version history, so these cases are about keys on). */
+    private def scanWith(stores: TapOwnerScopeScan.Stores): Result = {
+        val saved = ai.datris.model.DatrisEnvironment.values
+        ScopeDenialFixtures.install(ScopeDenialFixtures.auditEnv())
+        try TapOwnerScopeScan.scanWith(stores)
+        finally ScopeDenialFixtures.install(saved)
+    }
+
     // ---------------------------------------------------------------- identities
 
     private def key(label: String, caps: String*): ResolvedKey =

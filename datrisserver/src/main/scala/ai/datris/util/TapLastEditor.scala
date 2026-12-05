@@ -58,11 +58,18 @@ object TapLastEditor {
       * cap (`versionCap`, 50 by default), at least [[Window]]. A cache miss
       * reads at most `MaxRead + 1` version documents, newest first. */
     def MaxRead: Int = {
-        val cap = scala.util.Try(DatrisEnvironment.current.versionCap).toOption.filter(_ > 0).getOrElse(50)
-        math.max(Window, cap)
+        val cap = scala.util.Try(DatrisEnvironment.current.versionCap).toOption.getOrElse(50)
+        // versionCap <= 0 keeps every version: read back as far as a hard bound.
+        if (cap <= 0) NeverPrunedRead else math.max(Window, cap)
     }
 
-    private def isSeed(v: Snapshot): Boolean = platform(v.createdBy) && v.changeNote != null && v.changeNote.startsWith("(seeded")
+    /** How far back a history that is never pruned (`versionCap` <= 0) is read. */
+    val NeverPrunedRead: Int = 200
+
+    /** The note the platform's seed of a pre-versioning tap carries. */
+    val SeedNote = "(seeded from pre-versioning state)"
+
+    private def isSeed(v: Snapshot): Boolean = v.createdBy == "system" && v.changeNote == SeedNote
 
     /** The change note of an explicit take-over (`POST /tap/script` with
       * `takeOverScript` and the same content): a version of the unchanged tap
@@ -100,7 +107,8 @@ object TapLastEditor {
       * move's own note is marked as a note, so no save can pass for a storage
       * move. Null stays null. */
     def userNote(note: String): String =
-        if (note != null && (note.startsWith(StorageMoveNotePrefix) || note.startsWith(TakeOverNotePrefix))) "note: " + note else note
+        if (note != null && (note.startsWith(StorageMoveNotePrefix) || note.startsWith(TakeOverNotePrefix) || note.startsWith("(seeded"))) "note: " + note
+        else note
 
     /** What every take-over note starts with; no save may start a note so. */
     private val TakeOverNotePrefix = "script taken over"
@@ -229,6 +237,9 @@ object TapLastEditor {
                     else {
                         val max = MaxRead
                         val versions = store.newest(tapName, max + 1)
+                        // A head with no history read (a lagging read): fail closed, cache nothing.
+                        if (versions.isEmpty)
+                            throw new IllegalStateException("tap '" + tapName + "': its newest version was found but its history read nothing")
                         val answer = decide(versions, Window, max)
                         if (cache.size > 10000) cache.clear()
                         cache.put(key, (versions.headOption.map(_.head).getOrElse(head), answer))

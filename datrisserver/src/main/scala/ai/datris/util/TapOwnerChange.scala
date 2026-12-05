@@ -195,7 +195,9 @@ object TapOwnerChange {
             Option(authorOutcome()) match {
                 case Some(TapLastEditor.Unknown) =>
                     List(
-                        "The script's last author is no longer in the tap's history (every version naming a person or key was pruned), so its " +
+                        "The script's last author is no longer in the tap's history as kept or read (no version naming a person or key is in it: older " +
+                            "versions were pruned past the kept-version cap or not read, or every change was made as the platform's own identity, " +
+                            "such as the UI with user sign-in off), so its " +
                             "callback reads are held to its owner only. " + TakeOverHow
                     )
                 case Some(TapLastEditor.NoEditor(true)) =>

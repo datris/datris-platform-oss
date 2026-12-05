@@ -307,9 +307,35 @@ class TapOwnerScopeDoctorEnforcedSpec extends AnyFunSuite with BeforeAndAfterEac
         val res = TapOwnerScopeScan.scanWith(stores)
         assert(res.findings.map(f => (f.tap, f.group)) == List(("pruned-author", ScriptAuthorUnknown)), res.toString)
         val text = TapOwnerScopeCheck.Groups.toMap.getOrElse(ScriptAuthorUnknown, fail("no doctor text"))
-        assert(text.contains("no longer in the tap's history"), text)
+        // reworded in round 4 (finding 1): what is true, not "pruned"
+        assert(text.contains("no version naming a person or key"), text)
         val r = row(res)
         assert(r.status == "warn" && r.detail.contains("pruned-author"), r.toString)
         assert(r.remediation.contains("takeOverScript") || r.remediation.contains("Take over the script"), r.remediation)
+    }
+
+    // ================================================================ round 4, finding 1: keys off reads no history and warns of nothing
+
+    test("round 4: with API keys off, an 'unknown' script author gives no finding, an ok row, and no version-history read") {
+        ScopeDenialFixtures.install(ScopeDenialFixtures.auditEnv().copy(useApiKeys = false))
+        val t = tap("keys-off-busy", "session:ada", "sales-orders", used = true)
+        var historyReads = 0
+        val stores = new Stores(List(t), List(ada), Nil, Map.empty) {
+            override def latestAuthor(tapName: String): Option[String] = { historyReads += 1; None }
+            override def lastScriptAuthors(tapName: String): List[String] = { historyReads += 1; Nil }
+            override def scriptAuthorOutcome(tapName: String): TapLastEditor.Outcome = { historyReads += 1; TapLastEditor.Unknown }
+        }
+        val res = TapOwnerScopeScan.scanWith(stores)
+        assert(res.findings.isEmpty && res.unreadable.isEmpty, res.toString)
+        assert(historyReads == 0, "version history read with API keys off: " + historyReads)
+        assert(row(res, Map("USE_USER_AUTH" -> false, "USE_API_KEYS" -> false)).status == "ok")
+    }
+
+    test("round 4: the 'unknown author' group says what is true: no person or key version in the kept history, and the API-key take-over") {
+        val text = TapOwnerScopeCheck.Groups.toMap.apply(ScriptAuthorUnknown)
+        assert(text.contains("no version naming a person or key is in the tap's kept history"), text)
+        assert(text.contains("the platform's own identity"), text)
+        assert(text.contains("API key"), text)
+        assert(!text.contains("was pruned"), text)
     }
 }

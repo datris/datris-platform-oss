@@ -516,6 +516,8 @@ object TapRunner {
             case e: Exception =>
                 val durationMs = System.currentTimeMillis() - startMs
                 logger.error("TapRunner failed for tap: " + tapConfig.name, e)
+                // An exception with no message still names what failed (round 4).
+                val failure = Option(e.getMessage).filter(_.nonEmpty).getOrElse(e.getClass.getSimpleName)
                 if (push) {
                     // Retry-safe only if the exception fired before the first
                     // pipeline submission; a mid-feed failure (e.g. a document
@@ -524,7 +526,7 @@ object TapRunner {
                         lastRunStatus = "failure",
                         lastRunTime = now,
                         lastRunRecordCount = 0,
-                        lastRunError = e.getMessage,
+                        lastRunError = failure,
                         lastRunTrigger = trigger,
                         lastRunRetrySafe = !feedStarted,
                         lastRunUsedCallback = scriptResult != null && scriptResult.usedCallback
@@ -538,13 +540,13 @@ object TapRunner {
                     0,
                     null,
                     null,
-                    e.getMessage,
+                    failure,
                     mode,
                     durationMs,
                     scriptCommitSha = tapConfig.scriptCommitSha,
                     queuedMs = Option(scriptResult).map(_.queuedMs).getOrElse(0L)
                 )
-                TapScriptResult(null, 0, e.getMessage)
+                TapScriptResult(null, 0, failure)
         } finally {
             // Real and scratch runs: every StreamNotifier hand-off has adopted
             // (moved) what it needs out of the tap's staging directory, so drop

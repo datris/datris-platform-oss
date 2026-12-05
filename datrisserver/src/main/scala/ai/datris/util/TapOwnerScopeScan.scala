@@ -448,7 +448,11 @@ object TapOwnerScopeScan {
             users.values.exists(u => narrowsReads(APIKeyValidator.resolveFromSession(u))) || keys.all().exists(narrowsReads)
         // The newest author of each tap, read at most once per scan (a failure is kept).
         val outcomes = mutable.HashMap[String, Try[TapLastEditor.Outcome]]()
-        def outcome(name: String): TapLastEditor.Outcome = outcomes.getOrElseUpdate(name, Try(stores.scriptAuthorOutcome(name))).get
+        // With API keys off no run is held to a script editor: no history is read (round 4).
+        val keysOn = Option(DatrisEnvironment.values).exists(_.useApiKeys)
+        def outcome(name: String): TapLastEditor.Outcome =
+            if (!keysOn) TapLastEditor.NoEditor(unrecorded = false)
+            else outcomes.getOrElseUpdate(name, Try(stores.scriptAuthorOutcome(name))).get
         def author(name: String): List[String] = Option(outcome(name)).map(_.authors).getOrElse(Nil)
         def labels(name: String): List[String] = author(name).map(a => editorLabel(a, n => users.contains(UserStore.normalize(n)))).filter(_ != null)
         val enforced = scan(
@@ -463,11 +467,12 @@ object TapOwnerScopeScan {
         // Round 3: a callback tap whose script's last author is no longer in
         // its kept history (warned; narrows nothing this release).
         val skip = (enforced.unreadable ++ later0.unreadable).toSet
-        val unknownTry = Option(taps).getOrElse(Nil).filter(t => t != null && !placeholder(t) && t.lastRunUsedCallback && !skip.contains(t.name)).map { t =>
-            t -> Try(outcome(t.name))
-        }
+        val unknownTry =
+            Option(taps).getOrElse(Nil).filter(t => keysOn && t != null && !placeholder(t) && t.lastRunUsedCallback && !skip.contains(t.name)).map { t =>
+                t -> Try(outcome(t.name))
+            }
         val unknown = unknownTry.collect { case (t, scala.util.Success(TapLastEditor.Unknown)) =>
-            Finding(ScriptAuthorUnknown, t.name, t.targetPipeline, t.createdByKeyLabel, "its script's last author is no longer in its kept version history")
+            Finding(ScriptAuthorUnknown, t.name, t.targetPipeline, t.createdByKeyLabel, "no version naming a person or key is in its kept history")
         }
         val later = Result(later0.findings ++ unknown, later0.unreadable ++ unknownTry.collect { case (t, scala.util.Failure(_)) => t.name })
         val order = Option(taps).getOrElse(Nil).filter(_ != null).map(_.name).zipWithIndex.toMap

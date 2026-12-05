@@ -434,4 +434,65 @@ class TapLastScriptEditorSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(ui1.lookup.outcome(base.name) == TapLastEditor.NoEditor(true))
         assert(created("rag-k").lookup.outcome(base.name) == TapLastEditor.Authors(List("rag-k"), true))
     }
+
+    // ================================================================ round 4 of the fix round
+
+    /** A version store that prunes oldest-first to `cap` after each append (cap <= 0: never). */
+    private class Pruning(cap: Int) {
+        val v = new Versions()
+        def add(by: String, note: String, c: TapConfig): Pruning = {
+            v.add(by, note, c)
+            if (cap > 0 && v.rows.size > cap) v.rows.remove(0, v.rows.size - cap)
+            this
+        }
+    }
+
+    private def withCap[T](cap: Int)(body: => T): T = {
+        ScopeDenialFixtures.install(ScopeDenialFixtures.auditEnv().copy(versionCap = cap))
+        try body
+        finally ScopeDenialFixtures.install(keysOn)
+    }
+
+    private def kThenPlatform(cap: Int, n: Int): Pruning = {
+        val p = new Pruning(cap).add("session:ada", "created", base).add("finance-key", "script replaced", scriptEdit(base, 2))
+        for (i <- 1 to n) p.add("ui", "updated", scriptEdit(base, 2).copy(description = "d" + i))
+        p
+    }
+
+    test("round 4, finding 2: with pruning at the cap, a key's hold lasts until its version leaves the kept history (caps 50, 10, 30)") {
+        for (cap <- Seq(50, 10, 30)) withCap(cap) {
+            assert(kThenPlatform(cap, cap - 1).v.lookup.lastScriptAuthors(base.name) == List("finance-key"), "cap " + cap + ": " + (cap - 1) + " after")
+            assert(kThenPlatform(cap, cap).v.lookup.outcome(base.name) == TapLastEditor.Unknown, "cap " + cap + ": " + cap + " after")
+        }
+    }
+
+    test("round 4, finding 2: with versionCap 0 (never prunes) a stored version is found behind up to 199 platform versions (read bound 200)") {
+        withCap(0) {
+            for (n <- Seq(49, 50, 150, 198)) {
+                val p = kThenPlatform(0, n)
+                assert(p.v.lookup.outcome(base.name) == TapLastEditor.Authors(List("finance-key"), established = true), n + " after")
+                assert(p.v.listed.forall(_ <= 201), p.v.listed.toString)
+            }
+        }
+    }
+
+    test("round 4, finding 4: a seed is the 'system' author with the exact seed note; a forged note neither starts the history nor passes a save") {
+        val forged = new Versions()
+        forged.rows += TapLastEditor.Snapshot(7, "t7", "ui", "(seeded from pre-versioning state)", base)
+        forged.rows += TapLastEditor.Snapshot(8, "t8", "session:rita", "updated", base.copy(description = "x"))
+        assert(forged.lookup.outcome(base.name) == TapLastEditor.Authors(List("session:rita"), established = false), forged.lookup.outcome(base.name).toString)
+        assert(TapLastEditor.userNote("(seeded from pre-versioning state)") != "(seeded from pre-versioning state)")
+    }
+
+    test("round 4, finding 5: a head with an empty history read fails closed and is not cached") {
+        val v = created("rag-k")
+        var empty = true
+        val lookup = new TapLastEditor.Lookup(new TapLastEditor.Store {
+            def head(tapName: String): Option[TapLastEditor.Head] = v.rows.lastOption.map(_.head)
+            def newest(tapName: String, limit: Int): List[TapLastEditor.Snapshot] = if (empty) Nil else v.rows.reverse.take(limit).toList
+        })
+        intercept[IllegalStateException](lookup.outcome(base.name))
+        empty = false
+        assert(lookup.lastScriptAuthors(base.name) == List("rag-k"))
+    }
 }
