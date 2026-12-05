@@ -106,6 +106,12 @@ object TapScheduler {
         while (names.hasNext) if (!present.contains(names.next())) names.remove()
     }
 
+    /** `text` cut to at most `max` UTF-16 units, never ending in half a surrogate pair. */
+    private[util] def bounded(text: String, max: Int): String = {
+        val cut = text.take(max)
+        if (cut.nonEmpty && cut.length < text.length && Character.isHighSurrogate(cut.last)) cut.dropRight(1) else cut
+    }
+
     /** The run a cron tick makes (a seam for specs). */
     @volatile private[util] var cronRunner: TapConfig => TapScriptResult = t => TapRunner.run(t, mode = "run", trigger = "cron", actingAs = None)
 
@@ -121,7 +127,7 @@ object TapScheduler {
             // A run that failed or was refused is not audited as a success.
             // The error text is the one stored on the tap as its last-run error
             // (secret values already masked by the script runner), bounded.
-            val failed = Option(result).flatMap(r => Option(r.error))
+            val failed = if (result == null) Some("the run returned no result") else Option(result.error)
             if (failed.isEmpty) ai.datris.audit.AuditLog.system("tap", "run", "tap", tap.name, md)
             else
                 ai.datris.audit.AuditLog.system(
@@ -131,7 +137,7 @@ object TapScheduler {
                     tap.name,
                     md,
                     outcome = "failure",
-                    errorMessage = Option(failed.get).filter(_.nonEmpty).getOrElse("the run failed").take(500)
+                    errorMessage = TapScheduler.bounded(Option(failed.get).filter(_.nonEmpty).getOrElse("the run failed"), 500)
                 )
         } catch {
             case e: Exception =>
@@ -143,7 +149,7 @@ object TapScheduler {
                     tap.name,
                     md,
                     outcome = "failure",
-                    errorMessage = Option(e.getMessage).map(_.take(500)).orNull
+                    errorMessage = Option(e.getMessage).map(TapScheduler.bounded(_, 500)).orNull
                 )
         }
     }
@@ -267,7 +273,7 @@ object TapScheduler {
         // RECOVERY_AGENT_ENABLED and the recovery mode allows it).
         val trigger = new com.google.gson.JsonObject()
         trigger.addProperty("runTime", tap.lastRunTime)
-        Option(tap.lastRunError).foreach(e => trigger.addProperty("error", e.take(500)))
+        Option(tap.lastRunError).foreach(e => trigger.addProperty("error", TapScheduler.bounded(e, 500)))
         trigger.addProperty("aiSummary", fix.summary)
         trigger.addProperty("retryCount", tap.retryCount)
         ai.datris.incident.IncidentRunner.open(ai.datris.incident.Incident.KindTapFailure, "tap", tap.name, trigger)

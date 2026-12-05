@@ -117,4 +117,20 @@ class TapSchedulerAuditSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(stamped.lastRunError == "EOFException", String.valueOf(stamped.lastRunError))
         assert(row.outcome == "failure" && row.errorMessage.contains("EOFException"), row.toString)
     }
+
+    test("follow-up 5: a run that returns no result is audited as a failure") {
+        val sr = TapScheduler.cronRunner
+        TapScheduler.cronRunner = _ => null
+        try TapScheduler.cronRunAudited(tap("sa-null"))
+        finally TapScheduler.cronRunner = sr
+        val rows = audit.synchronized(audit.toList).filter(e => e.action == "run" && e.resourceName.contains("sa-null"))
+        assert(rows.size == 1 && rows.head.outcome == "failure", rows.toString)
+    }
+
+    test("follow-up 3: the audited error text never ends in half a surrogate pair") {
+        val text = ("a" * 499) + "\uD83D\uDE00" + "tail"
+        val (row, _) = run(tap("sa-surrogate"), () => staged(0, text))
+        val e = row.errorMessage.get
+        assert(e.length <= 500 && !Character.isHighSurrogate(e.last), e.takeRight(3))
+    }
 }

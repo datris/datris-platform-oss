@@ -1301,12 +1301,12 @@ object TapScriptRunner {
                 // masked at throw time (executeWithTimeout). Re-mask defensively in case a
                 // future code path forgets — maskSecrets is a no-op when the input has no
                 // secret substrings.
-                val masked = if (secretValuesForMasking.nonEmpty) maskSecrets(e.getMessage, secretValuesForMasking) else e.getMessage
+                val masked = failureText(e, secretValuesForMasking)
                 logger.error("TapScriptRunner failed: " + masked)
                 TapScriptResult(null, 0, masked, queuedMs = queuedMs)
             case e: Exception =>
                 logger.error("TapScriptRunner failed", e)
-                val masked = if (secretValuesForMasking.nonEmpty) maskSecrets(e.getMessage, secretValuesForMasking) else e.getMessage
+                val masked = failureText(e, secretValuesForMasking)
                 TapScriptResult(null, 0, masked, queuedMs = queuedMs)
         } finally {
             val (used, refused) = ai.datris.auth.TapRunTokens.revokeWithRefusals(platformToken)
@@ -2378,6 +2378,14 @@ object TapScriptRunner {
         s = s.stripPrefix("_").stripSuffix("_")
         s = s.toLowerCase
         if (s.isEmpty) "col" else s
+    }
+
+    /** A failed run's error text: the exception's message masked against the
+      * tap's secret values. */
+    private[util] def failureText(e: Throwable, secretValues: Seq[String]): String = {
+        // An exception with no message is named by its class, as in TapRunner.
+        val text = Option(e.getMessage).filter(_.nonEmpty).getOrElse(e.getClass.getSimpleName)
+        if (secretValues.nonEmpty) maskSecrets(text, secretValues) else text
     }
 
     private def maskSecrets(text: String, secretValues: Seq[String]): String = {

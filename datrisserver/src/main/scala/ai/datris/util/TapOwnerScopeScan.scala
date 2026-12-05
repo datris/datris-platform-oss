@@ -429,10 +429,11 @@ object TapOwnerScopeScan {
       * the API key store and its metadata (one read each, on the first key
       * label or the first last-editor lookup, [[APIKeyValidator.keyDirectory]]);
       * each distinct target of a tap whose owner is limited or load-checked;
-      * and the last script editor ([[TapLastEditor]]: the newest version,
-      * one document, plus at most `Window + 1` versions when that newest
-      * version changed since it was last asked) of each tap whose last run
-      * used the callback. The next-release groups
+      * and, only while API keys are on, the last script editor
+      * ([[TapLastEditor]]: the newest version, one document, plus at most
+      * `MaxRead + 1` versions when that newest version changed since it was
+      * last asked) of each tap whose last run used the callback. With API
+      * keys off no version history is read. The next-release groups
       * ([[NextRelease]]) are added by [[nextReleaseFindings]]. */
     def liveScan(): Result = scanWith(LiveStores)
 
@@ -472,7 +473,7 @@ object TapOwnerScopeScan {
                 t -> Try(outcome(t.name))
             }
         val unknown = unknownTry.collect { case (t, scala.util.Success(TapLastEditor.Unknown)) =>
-            Finding(ScriptAuthorUnknown, t.name, t.targetPipeline, t.createdByKeyLabel, "no version naming a person or key is in its kept history")
+            Finding(ScriptAuthorUnknown, t.name, t.targetPipeline, t.createdByKeyLabel, "no version naming a person or key is in its kept or read history")
         }
         val later = Result(later0.findings ++ unknown, later0.unreadable ++ unknownTry.collect { case (t, scala.util.Failure(_)) => t.name })
         val order = Option(taps).getOrElse(Nil).filter(_ != null).map(_.name).zipWithIndex.toMap
