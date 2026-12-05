@@ -50,7 +50,7 @@ services:
     # what Docker resolves. To bump MinIO: run the mirror-image workflow, then
     # update the tag and digest here, in minio-init below, and in
     # deploy/docker-compose.prod.yml.
-    image: datrisai/minio:RELEASE.2026-11-16@sha256:59953701f8f8d0de81aab456f0b0b6c0a1804119415559bf7ede79d944108879
+    image: datrisai/minio:RELEASE.2026-11-23@sha256:7cba7a29c46ea160cf4680fec4071732fb46837c2ef403bd322cd8ed8a7c2589
     container_name: minio
     # The image runs as uid 65532; existing installs' data dir is root-owned
     # (the previous image ran as root), so keep root to stay writable.
@@ -779,7 +779,7 @@ services:
   minio-init:
     # Same image as the minio service: it bundles mc and bash. (Chainguard's
     # separate minio-client image has no shell, so it cannot run this script.)
-    image: datrisai/minio:RELEASE.2026-11-16@sha256:59953701f8f8d0de81aab456f0b0b6c0a1804119415559bf7ede79d944108879
+    image: datrisai/minio:RELEASE.2026-11-23@sha256:7cba7a29c46ea160cf4680fec4071732fb46837c2ef403bd322cd8ed8a7c2589
     container_name: minio-init
     depends_on:
       minio:
