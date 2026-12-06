@@ -1,27 +1,28 @@
 # Release Notes
 
-## v1.64.0 — November 30, 2026
+## v1.65.0 — December 6, 2026
 
-**Loads that are refused change nothing, overlapping runs keep every new column, and messages that say what is true.**
+**Row functions keep values in their own columns, the tap access rules `datris doctor` has been reporting are now enforced, and changes to one tap at the same time no longer undo each other.**
 
-- **A refused run changes nothing.** When a file is missing a required column, the whole run is refused before any destination is written and before the stored schema is touched. Before, one destination could load while another refused, and a new column could be kept from a file that was then refused.
-- **Overlapping runs keep every new column.** Two runs of the same pipeline that each add a column both keep theirs in the stored schema.
-- **Object store pipelines accept columns in a different order.** A file is matched to the destination by column name when every source column is a destination column and no name repeats. When it cannot be, the message says why.
-- **A byte-order mark is no longer part of the first column's name.** CSV files saved with one now load their first column correctly.
-- **Object store queries skip stray files.** A location that also holds a README or other non-data file answers with the data and a count of the files left out.
-- **Pipeline editors can upload validation schema files.** Uploading JavaScript still needs the configuration permission.
-- **Changing a pipeline's destination tells you what is left behind.** The save succeeds with a warning naming the earlier table or location, which is not deleted.
-- **Clearer partition messages.** The messages for adding and removing partitioning were swapped and are corrected. Editing the partition columns saves with a warning that existing data keeps the partitioning it already has.
-- **Job status by pipeline name is exact.** Asking for one pipeline's jobs returns only that pipeline's jobs, and is faster on large histories.
-- **Destination types are not offered where they cannot apply.** A pipeline that also writes to an object store shares its schema with it, so typed destination columns are refused with that reason.
-- **Shorter error messages.** Upload and query errors no longer include long internal traces.
+- **Row functions keep values in their own columns.** When a pipeline's source and destination list columns in a different order, or the destination has a column the file does not, each value now lands in its own column. Loads that put values in the wrong column, or failed, now load correctly.
+- **Change a tap's owner from the UI.** Administrators get a Change owner action on each tap. The result shows whose access the tap's runs are held to, and offers "Take over the script" when the previous script editor's limits would still apply.
+- **The tap rules `datris doctor` has been reporting are now enforced.** A tap's script must be in the tap script area. A user or key limited to some catalogs can point a tap only at its own script or one it can read, and can use only the secrets its access covers. A run is refused before the script starts when the tap's owner may not load into the target pipeline, or no longer exists.
+- **A tap script reads only what the people behind the tap may read.** With API keys on, what a script reads through the platform is held to the tap's owner and whoever last edited its script. A test is held to whoever runs it.
+- **AI script review needs permission to change the tap.**
+- **Changes to one tap at the same time no longer undo each other.** A run that ends during a save, a delete or an owner change leaves the other change in place, and edits made during a run survive it. A change that would collide is refused with a message asking you to retry, and nothing is written.
+- **Failed scheduled tap runs are recorded as failures in the audit log.** They were recorded as successful before.
+- **`datris doctor` warns earlier.** New warnings list approvals given by users limited to some catalogs, and tap ownership conditions that the next release will enforce.
+- **Security hardening.** Several fixes tighten what limited users and API keys can do with taps, and the base images and the bundled object store image are updated. We recommend upgrading.
 
-**Upgrading:** update the CLI first (`pip install -U datris-mcp-server` or `brew upgrade datris`) and run `datris doctor --pre-upgrade`, then `docker compose pull && docker compose up -d`; the server, UI and MCP server images changed. Nothing is migrated; one index is added to the job status history at startup. Things to check:
+**Upgrading:** update the CLI first (`pip install -U datris-mcp-server` or `brew upgrade datris`) and run `datris doctor --pre-upgrade`, then `docker compose pull && docker compose up -d`; the server, UI, MCP server and tap runner images changed, and the compose file moves to a newer object store image. Nothing is migrated; one index is added to the tap version history at startup. Things to check:
 
-- **Pipelines with more than one destination.** A file missing a column one destination requires now loads nowhere. Before, the other destination could load.
-- **Job status filtered by pipeline name** matches the name exactly, including letter case.
-- **CSV files with a byte-order mark.** If an earlier load added a second copy of the first column (same name, loaded from marked files), new loads fill the real column and leave that copy empty. Remove the copy from the pipeline's schema when convenient.
-- **Scripts that read warning or error text.** Partition messages, upload refusals and query errors have new wording.
-- **Destination types on a pipeline that also writes to an object store** are refused.
+- **Taps listed by `datris doctor`.** A tap the tap checks report as an error is refused after the upgrade: it will not save, test or run until it is fixed. The message for each tap says what to do, usually change its owner or store its script again.
+- **`datris doctor` in scripts.** The tap checks now report errors, so a run that exited 1 for them exits 2.
+- **Taps owned or last edited by a limited key.** With API keys on, their scripts read less through the platform than before. An administrator can change the owner, or take the script over, to replace those limits. With API keys off nothing is narrowed.
+- **Audit log reports.** Scheduled tap runs that fail now count as failures, so failure counts can rise without anything new going wrong.
+- **Automation that saves taps.** A save no longer changes a tap's run status, test status or owner, whatever the request says. A save that collides with another change is refused and can be retried. When an access check cannot be completed the request is refused, not let through.
+- **A tap left marked as running after a restart** is not scheduled until you run it once by hand.
+- **Row-function pipelines.** When source and destination columns differ, records sent to REST and message destinations change shape to match the destination. A column the function returns for only some rows loads empty in the others. A run fails, naming the columns, when a key, merge or partition column that only the function provides has no value in some row.
+- **New API keys cannot be labelled `anonymous`, `recovery-agent`, `system` or `agent`.** Existing keys keep working.
 
-Agents using the published skill get the updated guidance with skill 1.7.27.
+Agents using the published skill get the updated guidance with skill 1.7.31.
