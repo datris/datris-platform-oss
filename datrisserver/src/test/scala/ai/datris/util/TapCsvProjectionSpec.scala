@@ -55,7 +55,6 @@ class TapCsvProjectionSpec extends AnyFunSuite with BeforeAndAfterAll {
         milvusSecretName = null,
         chromaSecretName = null,
         pgvectorSecretName = null,
-        multiTenant = false,
         tapScriptTimeoutSeconds = 30,
         tempDir = root.toString
     )

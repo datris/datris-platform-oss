@@ -40,7 +40,9 @@ class TapTestPreviewCache(clock: () => Long = () => System.currentTimeMillis()) 
         recordsTruncated: Boolean,
         testLimit: Int,
         dataType: String = "json",
-        scriptId: Option[String] = None
+        scriptId: Option[String] = None,
+        tester: Option[ai.datris.model.ResolvedKey] = None,
+        usedCallback: Boolean = false
     ): Unit = {
         if (tap == null || tap.name == null || records == null || records.size() == 0) return
         if (records.toString.getBytes(StandardCharsets.UTF_8).length > MaxPreviewBytes) {
@@ -64,7 +66,9 @@ class TapTestPreviewCache(clock: () => Long = () => System.currentTimeMillis()) 
             scriptId = id,
             testLimit = testLimit,
             capturedAtMs = clock(),
-            dataType = dataType
+            dataType = dataType,
+            tester = tester.flatMap(identityOf),
+            usedCallback = usedCallback
         )
         val k = key(tap.name)
         val now = held.capturedAtMs
@@ -100,6 +104,17 @@ class TapTestPreviewCache(clock: () => Long = () => System.currentTimeMillis()) 
         }
     }
 
+    /** [[get]] for the caller of the request (review round 1, finding 2): a
+      * held test whose script read platform data through the callback read it
+      * under its tester's held token, so it is reused only for that same
+      * identity ([[identityOf]]: kind, label and key id). A test that did not
+      * use the callback is reused for any caller, as before. None (declined)
+      * means the caller runs a fresh test under its own token. */
+    def getFor(tap: TapConfig, requestedTestLimit: Int, caller: Option[ai.datris.model.ResolvedKey]): Option[Held] =
+        get(tap, requestedTestLimit).filter { h =>
+            !h.usedCallback || (h.tester.isDefined && h.tester == caller.flatMap(identityOf))
+        }
+
     def drop(tapName: String): Unit = {
         if (tapName == null) return
         val k = key(tapName)
@@ -118,6 +133,21 @@ object TapTestPreviewCache extends TapTestPreviewCache(() => System.currentTimeM
     /** A preview whose JSON exceeds this is not held. */
     val MaxPreviewBytes: Int = 4 * 1024 * 1024
 
+    /** Who ran a test, and with what access: kind, label and key id (a user
+      * and a key of the same name differ, and so do two issues of one key
+      * label), plus a hash of the capabilities that grant, the inert ones,
+      * full access and `restrictedSession` (review round 2, finding 3), so the
+      * same identity whose grants, role or key changed within the hold window
+      * does not reuse rows its earlier access read. */
+    def identityOf(rk: ai.datris.model.ResolvedKey): Option[String] =
+        Option(rk).map { k =>
+            val kind = if (k.label != null && k.label.startsWith("session:")) "user" else if (ai.datris.auth.TapRunTokens.isTapLabel(k.label)) "tap" else "key"
+            val access = (k.capabilities.map(_.raw).sorted.mkString(",") + "|" + k.inertCapabilities.map(_.raw).sorted.mkString(",") + "|" +
+                k.isLegacyFullAccess + "|" + k.restrictedSession)
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(access.getBytes(StandardCharsets.UTF_8)).map("%02x".format(_)).mkString
+            kind + "|" + k.label + "|" + k.keyId.getOrElse("") + "|" + digest
+        }
+
     case class Held(
         records: JsonArray,
         columns: java.util.List[String],
@@ -126,6 +156,10 @@ object TapTestPreviewCache extends TapTestPreviewCache(() => System.currentTimeM
         scriptId: String,
         testLimit: Int,
         capturedAtMs: Long,
-        dataType: String = "json"
+        dataType: String = "json",
+        // Who ran the test ([[identityOf]]) and whether its script read
+        // through the callback (review round 1, finding 2).
+        tester: Option[String] = None,
+        usedCallback: Boolean = false
     )
 }

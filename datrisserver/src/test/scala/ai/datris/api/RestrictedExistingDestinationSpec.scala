@@ -74,7 +74,7 @@ class RestrictedExistingDestinationSpec extends AnyFunSuite {
             isLegacyFullAccess = false
         )
 
-    private val env = SharedDatasets.Env(defaultBucket = "dev-data", tenantDatabase = None, pgvectorDatabase = Some("datris"))
+    private val env = SharedDatasets.Env(defaultBucket = "dev-data", pgvectorDatabase = Some("datris"))
 
     // ------------------------------------------------------------ helpers
 

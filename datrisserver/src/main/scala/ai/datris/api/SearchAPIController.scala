@@ -229,7 +229,7 @@ class SearchAPIController {
                 case Right(w) => w
             }
             // Always use the server's secret names — the client may have stale/incorrect
-            // names, and in multi-tenant mode this enforces tenant isolation.
+            // names.
             val embeddingSecretName = DatrisEnvironment.current.embeddingSecretName
             val secretName = util.tenantSecretName
             val topK = optInt(body, "topK", 5)
@@ -282,7 +282,6 @@ class SearchAPIController {
         Option(body.get(key)).map(_.toString).getOrElse(default)
     }
 
-    /** In multi-tenant mode, always use DatrisEnvironment.current secret names to ensure tenant isolation */
     /** Always use the server's secret name — the client may have stale/incorrect names */
     private def tenantSecretName(clientValue: String, tenantValue: String): String = {
         tenantValue

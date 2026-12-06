@@ -124,26 +124,21 @@ class MCPActivityAPIController {
         }
     }
 
-    /** Attach human-readable identifiers to each call/session:
-      *   - multi-tenant: api_key_hint → tenant (via the api-key-mappings secret)
-      *   - single-tenant: api_key_hint → key_name (via the oss/api-keys secret, which maps
-      *     friendly-name → key; reversed to key-prefix → friendly-name)
-      * The UI chooses among these using its label priority chain. */
+    /** Attach human-readable identifiers to each call/session: api_key_hint →
+      * key_name (via the oss/api-keys secret, which maps friendly-name → key;
+      * reversed to key-prefix → friendly-name). The UI chooses among these
+      * using its label priority chain. */
     private def enrichWithTenantNames(body: String): String = {
         try {
             val env = DatrisEnvironment.values
-            val hintToTenant: Map[String, String] =
-                if (env.multiTenant) loadHintMap("api-key-mappings") else Map.empty
             val hintToKeyName: Map[String, String] =
-                if (!env.multiTenant && env.useApiKeys) {
+                if (env.useApiKeys) {
                     loadHintMap(env.apiKeysSecretName, reverseNameKey = true)
                 } else Map.empty
 
-            if (hintToTenant.isEmpty && hintToKeyName.isEmpty) return body
+            if (hintToKeyName.isEmpty) return body
 
             val json = JsonParser.parseString(body).getAsJsonObject
-            addLookupField(json, "sessions", hintToTenant, "tenant")
-            addLookupField(json, "calls", hintToTenant, "tenant")
             addLookupField(json, "sessions", hintToKeyName, "key_name")
             addLookupField(json, "calls", hintToKeyName, "key_name")
             new Gson().toJson(json)

@@ -24,8 +24,7 @@ object DatrisEnvironment {
 
     /** Resolve which AIConfig to use for code-generation tasks (tap scripts, AI DQ,
       * AI transformations, schema generation, NL→SQL). Falls back to the main aiConfig
-      * when no codegen config has been configured. Reads `.current` so multi-tenant
-      * resolution happens automatically per request. */
+      * when no codegen config has been configured. Reads `.current`. */
     def aiConfigForCodegen: AIConfig = {
         val env = current
         env.codegenAiConfig.getOrElse(env.aiConfig)
@@ -36,66 +35,8 @@ object DatrisEnvironment {
       * conversational — while artifact generation (tap scripts, NL→SQL, AI
       * DQ/transform, schema gen) uses [[aiConfigForCodegen]]. Kept as a separate
       * accessor so the two can diverge (e.g. a future dedicated `ai.chat` slot)
-      * without touching every chat controller. Reads `.current` for per-request
-      * tenant resolution. */
+      * without touching every chat controller. Reads `.current`. */
     def aiConfigForChat: AIConfig = current.aiConfig
-
-    /** Build a tenant-specific environment by replacing the environment string
-      * and all derived names, while keeping global infrastructure config.
-      *
-      * Per-tenant AI overrides live at fixed paths that mirror the global slots:
-      *   {env}/ai-primary, {env}/codegen, {env}/embedding, {env}/web-search
-      * Each is fully self-describing — provider/endpoint/model/apiKey are read from
-      * the secret itself, no path derivation. */
-    def forEnvironment(env: String): DatrisEnvironment = {
-        val tenantAiConfig = loadTenantAiConfig(env + "/ai-primary").getOrElse(values.aiConfig)
-        val tenantCodegenAiConfig: Option[AIConfig] =
-            loadTenantAiConfig(env + "/codegen").orElse(values.codegenAiConfig)
-        val tenantWebSearchConfig: Option[WebSearchConfig] =
-            loadTenantWebSearchConfig(env + "/web-search").orElse(values.webSearchConfig)
-        // Embedding secret falls through to the global default when no per-tenant
-        // override exists, matching the AI primary/codegen fallback behavior. Trial
-        // provisioning intentionally does not seed {env}/embedding so the Configuration
-        // UI can detect "Datris-managed (default)" by the absence of the override.
-        val tenantEmbeddingSecretName =
-            if (ai.datris.util.SecretsUtil.getSecretMap(env + "/embedding").isDefined) env + "/embedding"
-            else values.embeddingSecretName
-
-        values.copy(
-            environment = env,
-            fileNotifierQueue = env + "-file-notifier",
-            pipelineTableName = env + "-pipeline",
-            archivedMetadataTableName = env + "-archived-metadata",
-            pipelineStatusTableName = env + "-pipeline-status",
-            fileNotifierMessageTableName = env + "-file-notifier-message",
-            dataPullTableName = env + "-data-pull",
-            pipelineTopic = if (values.pipelineTopic != null) "VirtualTopic." + env + "-pipeline-notification" else null,
-            apiKeysSecretName = env + "/api-keys",
-            postgresSecretName = env + "/postgres",
-            mongoDbSecretName = env + "/mongodb",
-            kafkaProducerSecretName = env + "/kafka-producer",
-            embeddingSecretName = tenantEmbeddingSecretName,
-            qdrantSecretName = env + "/qdrant",
-            weaviateSecretName = env + "/weaviate",
-            milvusSecretName = env + "/milvus",
-            chromaSecretName = env + "/chroma",
-            pgvectorSecretName = env + "/pgvector",
-            aiConfig = tenantAiConfig,
-            codegenAiConfig = tenantCodegenAiConfig,
-            webSearchConfig = tenantWebSearchConfig,
-            tapTableName = env + "-tap",
-            tapLogTableName = env + "-tap-log",
-            tapLedgerTableName = env + "-tap-ledger",
-            tapPromptTableName = env + "-tap-prompt",
-            userTableName = env + "-user",
-            userSessionTableName = env + "-user-session",
-            auditLogTableName = env + "-audit-log",
-            agentPolicyTableName = env + "-agent-policy",
-            pendingActionTableName = env + "-pending-action",
-            incidentTableName = env + "-incident",
-            postgresDatabase = env
-        )
-    }
 
     /** Reload AI configuration from Vault without restarting.
       * Called after the UI saves new AI secrets. */
@@ -109,8 +50,7 @@ object DatrisEnvironment {
 
     /** Load a tenant AI override from a self-describing Vault secret.
       * Returns None when the secret doesn't exist or has an empty apiKey (zombie record).
-      * apiKey resolves through `AIUtil.resolveApiKey`, which adds env-var fallback for
-      * single-tenant deployments only — multi-tenant tenants must have their own keys. */
+      * apiKey resolves through `AIUtil.resolveApiKey`, which adds the env-var fallback. */
     private def loadTenantAiConfig(path: String): Option[AIConfig] = {
         try {
             ai.datris.util.SecretsUtil.getSecretMap(path).flatMap { s =>
@@ -125,7 +65,7 @@ object DatrisEnvironment {
                 val keylessProviders = Set("ollama", "bedrock")
                 val apiKey =
                     if (keylessProviders.contains(provider.toLowerCase)) rawKey
-                    else ai.datris.util.AIUtil.resolveApiKey(rawKey, provider, values.multiTenant, path.takeWhile(_ != '/'))
+                    else ai.datris.util.AIUtil.resolveApiKey(rawKey, provider, path.takeWhile(_ != '/'))
                 if (
                     provider.isEmpty ||
                     (endpoint.isEmpty && provider.toLowerCase != "bedrock") ||
@@ -149,7 +89,7 @@ object DatrisEnvironment {
     /** Load the web-search override from a self-describing Vault secret. Mirrors
       * the embedding loader — the secret carries its own provider/endpoint/model/apiKey
       * so it can stand alone independent of AI Primary. apiKey resolution mirrors
-      * loadTenantAiConfig (env-var fallback for single-tenant). */
+      * loadTenantAiConfig (env-var fallback). */
     private def loadTenantWebSearchConfig(path: String): Option[WebSearchConfig] = {
         try {
             ai.datris.util.SecretsUtil.getSecretMap(path).flatMap { s =>
@@ -170,7 +110,7 @@ object DatrisEnvironment {
                                 logger.debug("Invalid maxUses in web-search secret " + path + ", defaulting to 3", e)
                                 3
                         }
-                    val apiKey = ai.datris.util.AIUtil.resolveApiKey(rawKey, provider, values.multiTenant, path.takeWhile(_ != '/'))
+                    val apiKey = ai.datris.util.AIUtil.resolveApiKey(rawKey, provider, path.takeWhile(_ != '/'))
                     Some(WebSearchConfig(enabled, provider, endpoint, model, apiKey, version, maxUses))
                 }
             }
@@ -210,7 +150,6 @@ case class DatrisEnvironment(
     milvusSecretName: String,
     chromaSecretName: String,
     pgvectorSecretName: String,
-    multiTenant: Boolean,
     tapTableName: String = null,
     tapLogTableName: String = null,
     tapLedgerTableName: String = null,
@@ -305,9 +244,9 @@ case class DatrisEnvironment(
 ) {
 
     /** Append-only definition-version collections. Derived from the live table
-      * names so they track per-tenant naming automatically (`<env>-tap-version`,
-      * `<env>-pipeline-version`) without separate wiring in StartupRunner /
-      * forEnvironment. */
+      * names so they track the environment's naming automatically
+      * (`<env>-tap-version`, `<env>-pipeline-version`) without separate wiring
+      * in StartupRunner. */
     def tapVersionTableName: String = tapTableName + "-version"
     def codeRepoTableName: String = environment + "-code-repo"
     def pipelineVersionTableName: String = pipelineTableName + "-version"

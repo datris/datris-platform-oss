@@ -171,7 +171,9 @@ object CapabilityRoutes {
         Route("POST", "/api/v1/tap/generate", "tap", "create"),
         Route("GET", "/api/v1/tap/generate/status", "tap", "read"),
         Route("POST", "/api/v1/tap/fix", "tap", "update"),
-        Route("POST", "/api/v1/tap/review", "tap", "read"),
+        // Review can rewrite the stored tap's script: tap update (not create),
+        // plans/stories/tap-save-references-in-scope-enforced.md rule 4.
+        Route("POST", "/api/v1/tap/review", "tap", "update"),
         Route("POST", "/api/v1/tap/optimize", "tap", "update"),
         Route("POST", "/api/v1/tap/brainstorm", "tap", "read"),
         Route("GET", "/api/v1/tap/ledger", "tap", "read"),

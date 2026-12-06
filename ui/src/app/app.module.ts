@@ -22,6 +22,7 @@ import { ConfigurationComponent } from './configuration/configuration.component'
 import { DataSourcesComponent } from './configuration/data-sources/data-sources.component';
 import { CodeRepoComponent } from './configuration/code-repo/code-repo.component';
 import { TapsComponent } from './taps/taps.component';
+import { TapOwnerDialogComponent } from './taps/tap-owner-dialog/tap-owner-dialog.component';
 import { TapCreateComponent } from './tap-create/tap-create.component';
 import { TapRunComponent } from './tap-run/tap-run.component';
 import { DataCatalogComponent } from './data-catalog/data-catalog.component';
@@ -72,6 +73,7 @@ import { NgxEchartsModule } from 'ngx-echarts';
     DataSourcesComponent,
     CodeRepoComponent,
     TapsComponent,
+    TapOwnerDialogComponent,
     TapCreateComponent,
     TapRunComponent,
     RecoveryModeRowComponent,

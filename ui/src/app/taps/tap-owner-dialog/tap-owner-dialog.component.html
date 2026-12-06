@@ -1,0 +1,125 @@
+<div class="modal-overlay" (click)="close()">
+  <div class="owner-modal" role="dialog" aria-modal="true" [attr.aria-label]="'Change owner of tap ' + name" (click)="$event.stopPropagation()">
+    <div class="modal-header">
+      <h2 class="modal-title">Change owner: {{ name }}</h2>
+      <button class="modal-close" (click)="close()" [disabled]="busy" title="Close">
+        <span class="material-icons">close</span>
+      </button>
+    </div>
+
+    <div class="modal-body">
+      <p class="owner-current">Owner: <strong>{{ result?.changed === true ? label(result.owner) : currentLabel }}</strong></p>
+      <p class="owner-note" *ngIf="step !== 'done'">
+        A tap's runs feed only where its owner may load. With API keys on, its script's reads are held to the access
+        of its owner and of whoever last changed its script. Changing the owner does not change who last changed the script.
+        Pick the user or API key that should own this tap.
+      </p>
+
+      <!-- Server refusals, shown verbatim -->
+      <div class="owner-error" *ngIf="error">{{ error }}</div>
+
+      <!-- Step 1: pick -->
+      <ng-container *ngIf="step === 'pick'">
+        <div class="owner-side" *ngIf="usersOffered">
+          <label class="owner-side-opt">
+            <input type="radio" [name]="radioName" value="user" [checked]="side === 'user'" (change)="setSide('user')" [disabled]="busy">
+            User
+          </label>
+          <label class="owner-side-opt">
+            <input type="radio" [name]="radioName" value="key" [checked]="side === 'key'" (change)="setSide('key')" [disabled]="busy">
+            API key
+          </label>
+        </div>
+
+        <ng-container *ngIf="side === 'user'">
+          <div class="owner-loading" *ngIf="usersLoading">Loading users...</div>
+          <ng-container *ngIf="!usersLoading && !usersError">
+            <select class="owner-select" aria-label="New owner" (change)="setUser($any($event.target).value)">
+              <option value="" [selected]="!selectedUser">Choose a user...</option>
+              <option *ngFor="let u of users" [value]="u.username" [selected]="u.username === selectedUser">{{ userOptionText(u) }}</option>
+            </select>
+          </ng-container>
+          <ng-container *ngIf="!usersLoading && usersError">
+            <p class="owner-fallback-note">The user list could not be loaded ({{ usersError }}); type the username.</p>
+            <input type="text" class="owner-input" aria-label="New owner" placeholder="username" [value]="selectedUser" (input)="setUser($any($event.target).value)">
+          </ng-container>
+        </ng-container>
+
+        <ng-container *ngIf="side === 'key'">
+          <div class="owner-loading" *ngIf="keysLoading">Loading API keys...</div>
+          <ng-container *ngIf="!keysLoading && !keysError">
+            <select class="owner-select" aria-label="New owner" (change)="setKey($any($event.target).value)">
+              <option value="" [selected]="!selectedKey">Choose an API key...</option>
+              <option *ngFor="let k of keys" [value]="k.label" [selected]="k.label === selectedKey">{{ keyOptionText(k) }}</option>
+            </select>
+            <p class="owner-hint" *ngIf="keys.length === 0">No API key can own a tap (revoked keys and reserved labels are not listed).</p>
+          </ng-container>
+          <ng-container *ngIf="!keysLoading && keysError">
+            <p class="owner-fallback-note">The API key list could not be loaded ({{ keysError }}); type the key label.</p>
+            <input type="text" class="owner-input" aria-label="New owner" placeholder="key label" [value]="selectedKey" (input)="setKey($any($event.target).value)">
+          </ng-container>
+        </ng-container>
+
+        <p class="owner-hint">
+          Any owner other than an administrator or a full-access key is refused if it could not edit this tap where it is or load into its target pipeline.
+        </p>
+      </ng-container>
+
+      <!-- Step 2: confirm -->
+      <div class="owner-confirm-text" *ngIf="step === 'confirm'">
+        <p><strong>Hand tap {{ name }} from {{ currentLabel }} to {{ pendingLabel }}?</strong></p>
+        <p>
+          Its versions, schedule, sync state and run history are kept.
+          A run in progress finishes as it started; the next run uses the new owner.
+          Keys limited to their own taps gain or lose this tap immediately.
+        </p>
+      </div>
+
+      <!-- Step 3: result -->
+      <div class="owner-result" *ngIf="step === 'done' && result">
+        <ng-container *ngIf="result.changed === true">
+          <p class="owner-success">Owner changed from {{ label(result.previousOwner) }} to {{ label(result.owner) }}.</p>
+          <ng-container *ngIf="warnings.length > 0">
+            <p class="owner-warn-head">The tap self-check will report:</p>
+            <ul class="owner-warnings">
+              <li *ngFor="let w of warnings">{{ w }}</li>
+            </ul>
+          </ng-container>
+          <p class="owner-hint" *ngIf="warnings.length === 0">The tap self-check has nothing to report for this owner.</p>
+          <div class="owner-takeover-box" *ngIf="heldBy.length > 0">
+            <ng-container *ngIf="signedInAs">
+              <p class="owner-hint">
+                To have the tap's reads held to you instead, take over its script: the tap is left as it is and a new version
+                names you as its last script editor. Taking it over replaces the previous last script editor's limits with yours, so read the script first.
+              </p>
+              <button class="btn-secondary owner-takeover" (click)="takeOver()" [disabled]="takeOverBusy || !!takeOverDone">Take over the script as {{ signedInAs }}</button>
+            </ng-container>
+            <p class="owner-hint" *ngIf="!signedInAs">
+              With user sign-in off, changes made in this UI are not attributed to a person, so they cannot take over the script.
+              To take it over, call POST /api/v1/tap/script with the tap's name and takeOverScript: true, using an API key that holds the reads the script makes.
+            </p>
+            <p class="owner-success" *ngIf="takeOverDone">{{ takeOverDone }}</p>
+            <div class="owner-error" *ngIf="takeOverError">{{ takeOverError }}</div>
+          </div>
+        </ng-container>
+        <p class="owner-success" *ngIf="result.changed !== true">{{ label(result.owner) }} already owns this tap; nothing was changed.</p>
+      </div>
+    </div>
+
+    <div class="modal-footer">
+      <ng-container *ngIf="step === 'pick'">
+        <button class="btn-secondary" (click)="close()" [disabled]="busy">Cancel</button>
+        <button class="btn-primary owner-next" (click)="next()" [disabled]="!pending || busy">Next</button>
+      </ng-container>
+      <ng-container *ngIf="step === 'confirm'">
+        <button class="btn-secondary" (click)="back()" [disabled]="busy">Back</button>
+        <button class="btn-primary owner-confirm" (click)="confirm()" [disabled]="busy">
+          {{ busy ? 'Changing...' : 'Change owner' }}
+        </button>
+      </ng-container>
+      <ng-container *ngIf="step === 'done'">
+        <button class="btn-primary" (click)="close()">Close</button>
+      </ng-container>
+    </div>
+  </div>
+</div>

@@ -46,6 +46,26 @@ object TapRunner {
         def writeTap(tap: TapConfig): Unit
         def readState(tapName: String): String
         def commitState(state: TapState): Unit
+
+        /** A run's status write: `delta` sets the run's own fields
+          * ([[TapConfigIO.runFieldsOf]] of the run's copy) on the stored tap.
+          * Production: [[TapConfigIO.updateRunState]] (edits made during the
+          * run are kept; a deleted or recreated tap is not written). The
+          * default hands the run's whole copy to [[writeTap]], so a fake that
+          * overrides only `writeTap` sees exactly what it saw before. */
+        def updateRunState(tap: TapConfig, delta: TapConfig => TapConfig): Unit = writeTap(delta(tap))
+
+        /** The state row read once at run start; its `state` is the blob the
+          * run injects. Default over [[readState]] (no time or author). */
+        def readStateRow(tapName: String): TapState = {
+            val s = readState(tapName)
+            if (s == null) null else TapState(tapName, s)
+        }
+
+        /** Commit `next` only when the stored row is still `expected` and the
+          * tap is still `tap`; true when committed. Production:
+          * [[TapStateIO.commitIfUnchanged]]. Default: a blind [[commitState]]. */
+        def commitStateIfUnchanged(expected: TapState, next: TapState, tap: TapConfig): Boolean = { commitState(next); true }
         def writeRunLog(log: TapRunLog): Unit
         def readPipeline(name: String): PipelineConfig
 
@@ -61,21 +81,127 @@ object TapRunner {
             configOverride: PipelineConfig
         ): String
 
-        /** The tap owner's identity, for the feed report of a scheduled run.
-          * Called on the report's own thread, never on the run's:
-          * [[TapOwnerScopeReport.afterScheduledFeed]] only queues the report,
-          * so the run neither waits on nor fails by this lookup. A null owner
-          * is full access with no store read. May throw (the report is then
-          * skipped for that tap for the rest of the UTC day). */
+        /** The tap owner's identity, for the feed rule ([[feedRefusal]])
+          * and for who the run's callback reads are held to ([[heldTo]]): read
+          * on the run thread, at most once per run, before the script runs. A
+          * null owner is full access with no store read. May throw: the run
+          * then fails before anything runs or is fed. */
         def resolveOwner(label: String): ai.datris.auth.TapPrincipal.Resolution = ai.datris.auth.TapPrincipal.resolve(label)
+
+        /** The identities the tap's last script editor stands for, as a run
+          * is held to it in this release ([[ai.datris.auth.TapPrincipal.editorEnforcedWith]]
+          * over the author of the newest version that changed the script,
+          * platform authors skipped: [[TapLastEditor]]; Nil when there is
+          * none). May throw. */
+        def resolveLastEditor(tapName: String): List[ai.datris.auth.TapPrincipal.Resolution] =
+            TapLastEditor.live.identities(tapName)
+    }
+
+    private def ownerUncheckable(tap: TapConfig, why: String): DatrisException =
+        new DatrisException("Tap '" + tap.name + "' was not run: its owner could not be checked (" + why + ")")
+
+    /** The owner through `fx`, or a [[DatrisException]] naming the tap: a
+      * store failure, or a lookup that answers nothing. */
+    private def ownerOf(tap: TapConfig, fx: Effects): ai.datris.auth.TapPrincipal.Resolution = {
+        val owner =
+            try fx.resolveOwner(tap.createdByKeyLabel)
+            catch { case e: Exception => throw ownerUncheckable(tap, e.getMessage) }
+        if (owner == null) throw ownerUncheckable(tap, "the lookup answered nothing")
+        owner
+    }
+
+    /** The feed rule for a push run of the stored `tap`, decided before its
+      * script runs: Some((audit action, run error)) when the run is refused,
+      * None when it may go on. Only a tap with a target is checked; a catalog
+      * placeholder tap never is. The owner is resolved once
+      * ([[Effects.resolveOwner]]); the target is read once, and only for a
+      * limited owner whose loads are checked. Refused: an owner that no longer
+      * exists ([[TapOwnerScopeScan.ownerUnresolved]], E10), and a limited
+      * owner that may not load into the stored target
+      * ([[TapOwnerScopeScan.feedOutsideOwner]], the predicate the doctor row
+      * uses). A target not stored is left to the feed. A store failure, or a
+      * lookup that answers nothing, throws. */
+    private[util] def feedRefusal(tap: TapConfig, fx: Effects): Option[(String, String)] = feedRefusalWith(tap, () => ownerOf(tap, fx), fx)
+
+    private def feedRefusalWith(tap: TapConfig, owner: () => ai.datris.auth.TapPrincipal.Resolution, fx: Effects): Option[(String, String)] = {
+        if (tap == null || tap.targetPipeline == null || tap.targetPipeline.trim.isEmpty || TapOwnerScopeScan.placeholder(tap)) return None
+        owner() match {
+            case o if TapOwnerScopeScan.ownerUnresolved(o) =>
+                Some(TapOwnerScopeReport.OwnerUnresolvedAction -> TapOwnerScopeReport.ownerUnresolvedError(tap))
+            case o @ ai.datris.auth.TapPrincipal.Resolved(rk)
+                if rk != null && ai.datris.auth.CallerVisibility.limited(rk) && ai.datris.auth.CallerVisibility.loadChecked(rk) =>
+                val target = fx.readPipeline(tap.targetPipeline)
+                if (TapOwnerScopeScan.feedOutsideOwner(o, target))
+                    Some(TapOwnerScopeReport.FeedOutsideOwnerAction -> TapOwnerScopeReport.feedOutsideOwnerError(tap))
+                else None
+            case _ => None
+        }
+    }
+
+    /** Kind words the run log and the refusal record use. */
+    val OwnerKind = "owner"
+    val EditorKind = "last editor"
+    val CallerKind = "caller"
+    val GoneOwnerKind = "owner (it no longer exists, so reads stay in the tap's own catalog)"
+
+    /** Who a run of `tap` in `mode` is held to on the callback
+      * (plans/stories/tap-runs-hold-owner-scope-enforced.md, E1 a, E1b, E2-E5,
+      * E10; lead rulings 1 and 2). `actingAs` None = unattended (scheduler,
+      * retry, recovery rehearsal).
+      *  - API keys off (E3), or a genuine catalog placeholder
+      *    ([[ai.datris.api.TapReferenceRules.genuinePlaceholder]], E5): today's
+      *    bundle, nothing read.
+      *  - test: the caller only (capabilities and limits); owner and last
+      *    editor are not read.
+      *  - any other run of a stored tap: the owner and the last editor
+      *    ([[Effects.resolveLastEditor]]); an owner that no longer exists holds
+      *    reads to the tap's own catalog; a last editor that no longer exists
+      *    narrows nothing in this release; a manual run adds the caller's
+      *    catalog and ownership limits, never its missing capabilities.
+      * Capability narrowing under `CAPABILITY_ENFORCEMENT=log-only` (E2) is
+      * decided by the route gate, which lets it through as would-deny.
+      * A store failure throws. */
+    def heldTo(tap: TapConfig, mode: String, actingAs: Option[ai.datris.model.ResolvedKey], fx: Effects): ai.datris.auth.TapRunTokens.HeldTo =
+        heldToWith(tap, mode, actingAs, () => ownerOf(tap, fx), () => fx.resolveLastEditor(tap.name))
+
+    private def heldToWith(
+        tap: TapConfig,
+        mode: String,
+        actingAs: Option[ai.datris.model.ResolvedKey],
+        owner: () => ai.datris.auth.TapPrincipal.Resolution,
+        editor: () => List[ai.datris.auth.TapPrincipal.Resolution]
+    ): ai.datris.auth.TapRunTokens.HeldTo = {
+        import ai.datris.auth.TapPrincipal.{Resolved, Unresolved}
+        import ai.datris.auth.TapRunTokens.HeldTo
+        val keysOn = Option(DatrisEnvironment.values).exists(_.useApiKeys)
+        if (!keysOn || tap == null || ai.datris.api.TapReferenceRules.genuinePlaceholder(tap)) return HeldTo()
+        val caller = actingAs.filter(_ != null)
+        if (mode == "test") return HeldTo(reads = caller.toSeq, kinds = caller.map(_.label -> CallerKind).toMap)
+        val o = owner()
+        val ownerKey = o match { case Resolved(rk) if rk != null => Seq(rk); case _ => Nil }
+        val gone = if (o == Unresolved) Seq(ai.datris.auth.TapRunTokens.ownCatalog(tap.catalog)) else Nil
+        val editors =
+            try Option(editor()).getOrElse(Nil).collect { case Resolved(rk) if rk != null => rk }
+            catch {
+                case e: Exception =>
+                    throw new DatrisException("Tap '" + tap.name + "' was not run: its last editor could not be checked (" + e.getMessage + ")")
+            }
+        // A label held in two roles keeps the first kind named.
+        val kinds = (caller.toSeq.map(_.label -> CallerKind) ++ gone.map(_.label -> GoneOwnerKind) ++ editors.map(_.label -> EditorKind) ++
+            ownerKey.map(_.label -> OwnerKind)).toMap
+        HeldTo(reads = ownerKey ++ editors, limits = gone ++ caller.toSeq, kinds = kinds)
     }
 
     object ProductionEffects extends Effects {
-        // A run writes the tap it was handed at its start; the stored owner is
-        // kept, so an owner changed during the run is not put back.
+        // A run's status writes are deltas of its own fields (updateRunState);
+        // writeTap stays for callers that hand a whole status copy.
         override def writeTap(tap: TapConfig): Unit = TapConfigIO.writeRunState(tap)
         override def readState(tapName: String): String = TapStateIO.readStateJson(tapName)
         override def commitState(state: TapState): Unit = TapStateIO.write(state)
+        override def updateRunState(tap: TapConfig, delta: TapConfig => TapConfig): Unit = TapConfigIO.updateRunState(tap)(delta)
+        override def readStateRow(tapName: String): TapState = TapStateIO.read(tapName)
+        override def commitStateIfUnchanged(expected: TapState, next: TapState, tap: TapConfig): Boolean =
+            TapStateIO.commitIfUnchanged(expected, next, tap)
         override def writeRunLog(log: TapRunLog): Unit = {
             val key = log.tapName + "|" + log.runTime
             // Stamp top-level created_at so the Ops activity dashboard can do an
@@ -127,7 +253,8 @@ object TapRunner {
         testLimit: Int = 0,
         params: Map[String, String] = Map.empty,
         trigger: String = "manual",
-        scriptOverride: String = null
+        scriptOverride: String = null,
+        actingAs: Option[ai.datris.model.ResolvedKey] = None
     ): TapScriptResult = {
         val push = mode == "run"
         // Scratch never stamps or commits (push stays false) but does feed the
@@ -151,25 +278,66 @@ object TapRunner {
         // Only update status in DB for real runs, not tests
         if (push) {
             val runningConfig = tapConfig.copy(lastRunStatus = "running", lastRunTime = now, lastRunError = null, lastRunTrigger = trigger)
-            fx.writeTap(runningConfig)
+            fx.updateRunState(tapConfig, TapConfigIO.runFieldsOf(runningConfig))
         }
 
         try {
+            // The feed rule (plans/stories/tap-runs-hold-owner-scope-enforced.md,
+            // E9 b, E10): a push run of a stored tap whose owner no longer
+            // exists, or whose limited owner may not load into the target, is
+            // refused before its script runs. A store failure throws (the run
+            // fails, retry-safe, nothing fed).
+            // The owner is read at most once per run, shared by the feed rule
+            // and by who the callback reads are held to.
+            var ownerRead: Option[ai.datris.auth.TapPrincipal.Resolution] = None
+            val owner = () => { if (ownerRead.isEmpty) ownerRead = Some(ownerOf(tapConfig, fx)); ownerRead.get }
+            val refused = if (push) feedRefusalWith(tapConfig, owner, fx) else None
+            if (refused.isDefined) {
+                val (action, msg) = refused.get
+                val durationMs = System.currentTimeMillis() - startMs
+                // Structural: a retry hits the same wall, so it is not retry-safe.
+                fx.updateRunState(
+                    tapConfig,
+                    TapConfigIO.runFieldsOf(
+                        tapConfig.copy(
+                            lastRunStatus = "failure",
+                            lastRunTime = now,
+                            lastRunRecordCount = 0,
+                            lastRunError = msg,
+                            lastRunTrigger = trigger,
+                            // the script did not run: the last run's callback mark is kept
+                            lastRunRetrySafe = false
+                        )
+                    )
+                )
+                writeRunLog(tapConfig.name, now, "failure", 0, null, null, msg, mode, durationMs, scriptCommitSha = tapConfig.scriptCommitSha)
+                TapOwnerScopeReport.feedRefused(tapConfig, action, trigger, msg, actingAs)
+                return TapScriptResult(null, 0, msg)
+            }
+
+            // Who the callback reads are held to (E1 a, E1b): decided before the
+            // script runs; a failed lookup fails the run here.
+            val held = heldToWith(tapConfig, mode, actingAs, owner, () => fx.resolveLastEditor(tapConfig.name))
+
             // Incremental-sync state from the last committed run (null on first run /
             // non-incremental taps). Read for test runs too — a test should exercise
             // the same window a real run would — but only real successful runs commit.
-            val previousState: String =
-                try fx.readState(tapConfig.name)
+            // The row is kept: the commit below writes only when the stored row
+            // is still this one (a manual edit or reset made during the run wins).
+            val stateRow: Option[TapState] =
+                try Some(fx.readStateRow(tapConfig.name))
                 catch {
                     case e: Exception =>
                         logger.warn("TapRunner: state read failed for tap: " + tapConfig.name + " — running without state: " + e.getMessage)
-                        null
+                        None
                 }
+            val previousState: String = stateRow.flatMap(Option(_)).map(_.state).orNull
 
             // `mode` (not testLimit) picks the wall-clock ceiling: a UI test with
             // the sample checkbox off has testLimit = 0, and MCP test_tap sends none.
-            val result = TapScriptRunner.run(tapConfig, testLimit, params, previousState, mode, scriptOverride)
+            val result = withRefusalNote(tapConfig, TapScriptRunner.run(tapConfig, testLimit, params, previousState, mode, scriptOverride, held))
             scriptResult = result
+            if (result.callbackRefusals.nonEmpty) TapOwnerScopeReport.callbackRefused(tapConfig, mode, trigger, actingAs, result.callbackRefusals)
             val durationMs = System.currentTimeMillis() - startMs
 
             if (result.error != null) {
@@ -188,7 +356,7 @@ object TapRunner {
                         lastRunRetrySafe = true,
                         lastRunUsedCallback = result.usedCallback
                     )
-                    fx.writeTap(failedConfig)
+                    fx.updateRunState(tapConfig, TapConfigIO.runFieldsOf(failedConfig))
                 }
                 writeRunLog(
                     tapConfig.name,
@@ -231,7 +399,7 @@ object TapRunner {
                             lastRunRetrySafe = false,
                             lastRunUsedCallback = result.usedCallback
                         )
-                        fx.writeTap(failedConfig)
+                        fx.updateRunState(tapConfig, TapConfigIO.runFieldsOf(failedConfig))
                     }
                     writeRunLog(
                         tapConfig.name,
@@ -267,11 +435,11 @@ object TapRunner {
                         lastRunUsedCallback = result.usedCallback,
                         retryCount = 0
                     )
-                    fx.writeTap(noRecordsConfig)
+                    fx.updateRunState(tapConfig, TapConfigIO.runFieldsOf(noRecordsConfig))
                     // "Caught up, nothing new" is a legitimate cursor advance (e.g. a
                     // checked-through timestamp). A script that emitted no state simply
                     // leaves the bookmark where it was.
-                    commitState(tapConfig, result, now)
+                    commitState(fx, tapConfig, stateRow, result, now)
                 }
                 writeRunLog(
                     tapConfig.name,
@@ -319,12 +487,12 @@ object TapRunner {
                     lastRunUsedCallback = result.usedCallback,
                     retryCount = 0
                 )
-                fx.writeTap(successConfig)
+                fx.updateRunState(tapConfig, TapConfigIO.runFieldsOf(successConfig))
                 // Commit point for incremental state: the feed was accepted. Failure
                 // paths never reach here, so a failed run leaves the old cursor and
                 // the retry ladder re-fetches the same window (at-least-once; upsert
                 // destinations absorb the overlap).
-                commitState(tapConfig, result, now)
+                commitState(fx, tapConfig, stateRow, result, now)
             }
 
             val tokensOut = if (pipelineTokens.isEmpty) null else pipelineTokens
@@ -343,18 +511,13 @@ object TapRunner {
                 scriptCommitSha = tapConfig.scriptCommitSha,
                 queuedMs = result.queuedMs
             )
-            // Report only (plans/stories/tap-runs-hold-owner-scope.md, rules 3
-            // and 4): after a scheduled run's feed was handed off and the run
-            // is stamped and logged, the report is offered to its own thread's
-            // queue (dropped when full); nothing is read here. Never throws; the
-            // run's result is as before.
-            if (push && trigger == "cron" && tokensOut != null)
-                TapOwnerScopeReport.afterScheduledFeed(tapConfig, fx.resolveOwner, fx.readPipeline)
             result.copy(publisherToken = pubOut, pipelineTokens = tokensOut)
         } catch {
             case e: Exception =>
                 val durationMs = System.currentTimeMillis() - startMs
                 logger.error("TapRunner failed for tap: " + tapConfig.name, e)
+                // An exception with no message still names what failed (round 4).
+                val failure = Option(e.getMessage).filter(_.nonEmpty).getOrElse(e.getClass.getSimpleName)
                 if (push) {
                     // Retry-safe only if the exception fired before the first
                     // pipeline submission; a mid-feed failure (e.g. a document
@@ -363,12 +526,12 @@ object TapRunner {
                         lastRunStatus = "failure",
                         lastRunTime = now,
                         lastRunRecordCount = 0,
-                        lastRunError = e.getMessage,
+                        lastRunError = failure,
                         lastRunTrigger = trigger,
                         lastRunRetrySafe = !feedStarted,
                         lastRunUsedCallback = scriptResult != null && scriptResult.usedCallback
                     )
-                    fx.writeTap(failedConfig)
+                    fx.updateRunState(tapConfig, TapConfigIO.runFieldsOf(failedConfig))
                 }
                 writeRunLog(
                     tapConfig.name,
@@ -377,13 +540,13 @@ object TapRunner {
                     0,
                     null,
                     null,
-                    e.getMessage,
+                    failure,
                     mode,
                     durationMs,
                     scriptCommitSha = tapConfig.scriptCommitSha,
                     queuedMs = Option(scriptResult).map(_.queuedMs).getOrElse(0L)
                 )
-                TapScriptResult(null, 0, e.getMessage)
+                TapScriptResult(null, 0, failure)
         } finally {
             // Real and scratch runs: every StreamNotifier hand-off has adopted
             // (moved) what it needs out of the tap's staging directory, so drop
@@ -391,6 +554,17 @@ object TapRunner {
             if (push || scratch) TapScriptRunner.release(scriptResult)
         }
     }
+
+    /** The script's logs with the callback reads its held token refused
+      * appended (lead ruling 5): method, route pattern, status, and which
+      * identity kind refused it; no item names. */
+    private[util] def withRefusalNote(tap: TapConfig, result: TapScriptResult): TapScriptResult =
+        if (result == null || result.callbackRefusals.isEmpty) result
+        else {
+            val note = "[datris] Platform reads refused for this run (its reads are held to the access of the tap's owner, last editor or caller):\n" +
+                result.callbackRefusals.map("  - " + _).mkString("\n")
+            result.copy(logs = Option(result.logs).filter(_.nonEmpty).map(_ + "\n" + note).getOrElse(note))
+        }
 
     /** Release the tap run's staging directory (test-mode callers, after the preview). */
     def release(result: TapScriptResult): Unit = TapScriptRunner.release(result)
@@ -428,13 +602,24 @@ object TapRunner {
 
     /** Persist the state blob a run emitted. Only called from the success and
       * no_records paths of real runs (push) — the commit-on-success rule that
-      * makes incremental sync hole-free. Best-effort: the data already fed, so a
-      * failed commit must not fail the run; the next run just re-fetches. */
-    private def commitState(tapConfig: TapConfig, result: TapScriptResult, runTime: String): Unit = {
+      * makes incremental sync hole-free. Committed only when the stored row is
+      * still the one the run read at its start (`startRow`) and the tap is
+      * still the same tap ([[Effects.commitStateIfUnchanged]]): a manual edit
+      * or reset made during the run is kept, and a run ending after its tap
+      * was deleted leaves no row. When the start read failed (`startRow`
+      * None) the commit is a plain put, as before. Best-effort: the data
+      * already fed, so a failed commit must not fail the run; the next run
+      * just re-fetches. */
+    private def commitState(fx: Effects, tapConfig: TapConfig, startRow: Option[TapState], result: TapScriptResult, runTime: String): Unit = {
         if (result.newState == null) return
         try {
-            effects.commitState(TapState(tapConfig.name, result.newState, runTime, tapConfig.name + "|" + runTime))
-            logger.info("TapRunner: committed incremental state for tap: " + tapConfig.name)
+            val next = TapState(tapConfig.name, result.newState, runTime, tapConfig.name + "|" + runTime)
+            val committed = startRow match {
+                case Some(expected) => fx.commitStateIfUnchanged(expected, next, tapConfig)
+                case None => fx.commitState(next); true
+            }
+            if (committed) logger.info("TapRunner: committed incremental state for tap: " + tapConfig.name)
+            else logger.info("TapRunner: incremental state of this run not committed for tap: " + tapConfig.name + " (see the line above)")
         } catch {
             case e: Exception =>
                 logger.warn("TapRunner: state commit failed for tap: " + tapConfig.name +

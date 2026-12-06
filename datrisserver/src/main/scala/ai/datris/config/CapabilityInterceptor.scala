@@ -35,6 +35,10 @@ object CapabilityInterceptor {
       * mode (true = enforce) instead of `CAPABILITY_ENFORCEMENT`. */
     @volatile private[datris] var enforceOverride: Option[Boolean] = None
 
+    /** True when the route gate refuses (`CAPABILITY_ENFORCEMENT` other than
+      * `log-only`, the default), as the gate decides it at construction. */
+    def enforcing: Boolean = enforceOverride.getOrElse(!sys.env.getOrElse("CAPABILITY_ENFORCEMENT", "enforce").equalsIgnoreCase("log-only"))
+
     /** Body returned when a presented x-api-key failed resolution. */
     val RejectedKeyBody: String = "{\"error\":\"API key is revoked or invalid\"}"
 
@@ -130,8 +134,7 @@ class CapabilityInterceptor extends HandlerInterceptor {
     // available as an opt-in trial mode for iterating on a new scope policy
     // without rejecting traffic: set CAPABILITY_ENFORCEMENT=log-only in .env.
     // Legacy `*:*` keys are unaffected either way — they pass everything.
-    private val enforce: Boolean =
-        CapabilityInterceptor.enforceOverride.getOrElse(!sys.env.getOrElse("CAPABILITY_ENFORCEMENT", "enforce").equalsIgnoreCase("log-only"))
+    private val enforce: Boolean = CapabilityInterceptor.enforcing
 
     logger.info(
         "CapabilityInterceptor active: mode={}",

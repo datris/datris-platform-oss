@@ -377,8 +377,8 @@ object DestinationProbe {
       * materialized view, foreign or partitioned table) answers non-null. */
     private[util] val PostgresExistsSql: String = "SELECT CASE WHEN to_regclass(CAST(? AS text)) IS NULL THEN 0 ELSE 1 END"
 
-    /** The platform Postgres destination: the key's database (the tenant
-      * database in multi-tenant mode, else `dbName`, as the loader), schema
+    /** The platform Postgres destination: the key's database (`dbName`, as
+      * the loader), schema
       * and table. Opened with the platform secret and the probe's timeouts,
       * read-only, outside the pool. */
     private def postgres(t: DestinationTargets.Target, seconds: Int): Boolean = {
@@ -435,20 +435,15 @@ object DestinationProbe {
         if (envSecretName != null) envSecretName else Option(c.destination.pgvector).map(_.postgresSecretName).orNull
 
     /** The JDBC URL the pgvector loader and the delete's DROP connect to: the
-      * secret's `jdbcUrl` as is, or with its last path segment replaced by the
-      * tenant database in multi-tenant mode. */
-    private[util] def pgvectorJdbcUrl(rawJdbcUrl: String, tenantDatabase: Option[String]): String =
-        tenantDatabase match {
-            case Some(db) => rawJdbcUrl.replaceFirst("/[^/]*$", "/" + db)
-            case None => rawJdbcUrl
-        }
+      * secret's `jdbcUrl` as is. */
+    private[util] def pgvectorJdbcUrl(rawJdbcUrl: String): String = rawJdbcUrl
 
     def vectorTableExists(c: PipelineConfig, t: DestinationTargets.Target): Boolean = vectorTableExists(c, t, DefaultDeadline)
 
     /** Does the candidate's pgvector table (a
       * `DestinationTargets.vectorTableTargets` target) already exist where
       * the pgvector loader writes and the delete drops it: the pgvector
-      * secret's database (the tenant database in multi-tenant mode), the
+      * secret's database, the
       * schema and table of the target's `exact`, `to_regclass` of the quoted
       * name. A missing secret or `jdbcUrl` throws (the save answers 500). */
     def vectorTableExists(c: PipelineConfig, t: DestinationTargets.Target, timeout: FiniteDuration): Boolean = {
@@ -462,11 +457,10 @@ object DestinationProbe {
         require(!blank(rawUrl), "pgvector secret without jdbcUrl")
         val username = Option(secret.get("username")).getOrElse("postgres")
         val password = Option(secret.get("password")).getOrElse("")
-        val tenant = if (env.multiTenant) Option(env.environment) else None
         Class.forName("org.postgresql.Driver")
         vectorTableWith(
             t,
-            pgvectorJdbcUrl(rawUrl, tenant),
+            pgvectorJdbcUrl(rawUrl),
             seconds,
             url => {
                 val props = new java.util.Properties()
@@ -504,8 +498,7 @@ object DestinationProbe {
     // ------------------------------------------------------------ MongoDB
 
     /** The databases a MongoDB destination is addressed as: the loader's
-      * `dbName` and the key's database (the tenant database in multi-tenant
-      * mode), distinct, blanks dropped. */
+      * `dbName` and the key's database, distinct, blanks dropped. */
     private[util] def mongoDatabases(c: PipelineConfig, t: DestinationTargets.Target): Seq[String] =
         (Seq(t.key.parts.headOption.orNull) ++ Option(c.destination.database).map(_.dbName).toSeq).filterNot(blank).distinct
 

@@ -189,6 +189,23 @@ class ScopedKeyWriteScopeReviewSpec extends AnyFunSuite {
 
     // ------------------------------------------------------------ finding 6: /tap/test
 
+    /** What `POST /tap/test` checks before anything runs: [[TapAPIController.testRefusal]] (the stored
+      * tap), then the one script reference and secret rule at site Test, which took over
+      * `testRefusal`'s secret half (plans/stories/tap-save-references-in-scope-enforced.md). The
+      * stored tap is read as `testTap` reads it: for a caller whose tap read is scoped naming a secret. */
+    private def testCheck(
+        r: HttpServletRequest,
+        b: TapConfig,
+        read: String => TapConfig,
+        secretOwner: String => Option[Option[String]]
+    ): Option[ResponseEntity[String]] =
+        TapAPIController.testRefusal(r, b, read, secretOwner).orElse {
+            val rk = ai.datris.auth.CapabilityCheck.resolvedKey(r).orNull
+            val hasSecret = b.secretName != null && b.secretName.trim.nonEmpty
+            val stored = if (hasSecret && TapReferenceRules.scopedTapRead(rk)) read(b.name) else null
+            TapAPIController.referenceRefusal(r, TapReferenceRules.Test, b, stored, TapReferenceRules.Lookups(() => Nil, secretOwner, () => ""))
+        }
+
     test("/tap/test: a stored tap outside scope is refused (session 404, key 403); the secret owner is checked as the story words it") {
         val hr = tap("hr_feed", "HR")
         val read: String => TapConfig = Map("hr_feed" -> hr).getOrElse(_, null)
@@ -197,46 +214,47 @@ class ScopedKeyWriteScopeReviewSpec extends AnyFunSuite {
 
         // restricted session (D4): hidden stored tap -> the tap's 404; granted -> passes
         val session = restricted("Sales" -> "edit")
-        val s = TapAPIController.testRefusal(req(session), body("hr_feed", "Sales", null), read, noSecret)
+        val s = testCheck(req(session), body("hr_feed", "Sales", null), read, noSecret)
         assert(s.exists(r => r.getStatusCode.value == 404 && r.getBody == TapAPIController.tapNotFound("hr_feed").getBody), s.map(_.getBody))
-        assert(TapAPIController.testRefusal(req(session), body("new_feed", "Sales", null), read, noSecret).isEmpty)
+        assert(testCheck(req(session), body("new_feed", "Sales", null), read, noSecret).isEmpty)
         // session, secret: the tap as tested must be in its grants
-        assert(TapAPIController.testRefusal(req(session), body("new_feed", "HR", "creds"), read, _ => Some(Some("x"))).exists(_.getStatusCode.value == 404))
+        assert(testCheck(req(session), body("new_feed", "HR", "creds"), read, _ => Some(Some("x"))).exists(_.getStatusCode.value == 404))
 
         // catalog-scoped key: stored tap outside scope -> 403 on tap:read
         val caps = Seq("tap:read:catalog=Sales", "tap:run:catalog=Sales")
         val k = key("tester", caps: _*)
         val kr = req(k, uri = "/api/v1/tap/test")
-        assertDenied(TapAPIController.testRefusal(kr, body("hr_feed", "Sales", null), read, noSecret), "tester", "tap", "read", caps, Seq("HR", "someone"))
+        assertDenied(testCheck(kr, body("hr_feed", "Sales", null), read, noSecret), "tester", "tap", "read", caps, Seq("HR", "someone"))
         assert(AuditLog.scopeDenials(kr).nonEmpty)
-        assert(TapAPIController.testRefusal(req(k), body("new_feed", "Sales", "creds"), read, _ => Some(Some("anyone"))).isEmpty)
+        assert(testCheck(req(k), body("new_feed", "Sales", "creds"), read, _ => Some(Some("anyone"))).isEmpty)
 
         // owner=self key: a secret another key created is refused; its own, or no such secret, passes
         val ownCaps = Seq("tap:read:owner=self", "tap:run:owner=self")
         val own = key("own", ownCaps: _*)
         assertDenied(
-            TapAPIController.testRefusal(req(own), body("new_feed", null, "creds"), read, _ => Some(Some("other-key"))),
+            testCheck(req(own), body("new_feed", null, "creds"), read, _ => Some(Some("other-key"))),
             "own",
             "tap",
             "read",
             ownCaps,
             Seq("other-key")
         )
-        assert(TapAPIController.testRefusal(req(own), body("new_feed", null, "creds"), read, _ => Some(Some("own"))).isEmpty)
-        assert(TapAPIController.testRefusal(req(own), body("new_feed", null, "creds"), read, noSecret).isEmpty)
+        assert(testCheck(req(own), body("new_feed", null, "creds"), read, _ => Some(Some("own"))).isEmpty)
+        assert(testCheck(req(own), body("new_feed", null, "creds"), read, noSecret).isEmpty)
 
-        // a failed secret-store read refuses (the exception reaches the handler's 500), never passes
-        intercept[IllegalStateException](
-            TapAPIController.testRefusal(req(own), body("new_feed", null, "creds"), read, _ => throw new IllegalStateException("vault down"))
+        // a failed secret-store read refuses, never passes
+        // (since the enforcement story: a 503 saying the check could not be completed; nothing runs)
+        assert(
+            testCheck(req(own), body("new_feed", null, "creds"), read, _ => throw new IllegalStateException("vault down")).exists(_.getStatusCode.value == 503)
         )
 
         // unchanged callers: nothing read, no refusal
         val unchanged =
             Seq(full, editor, key("rb", KeyTemplatesForSpecs.capabilities("rag-builder"): _*), key("ops", KeyTemplatesForSpecs.capabilities("ops"): _*))
         unchanged.foreach(rk =>
-            assert(TapAPIController.testRefusal(req(rk), body("hr_feed", "HR", "creds"), failRead, _ => fail("secret read")).isEmpty, rk.label)
+            assert(testCheck(req(rk), body("hr_feed", "HR", "creds"), failRead, _ => fail("secret read")).isEmpty, rk.label)
         )
-        assert(TapAPIController.testRefusal(null, body("hr_feed", "HR", "creds"), failRead, _ => fail("secret read")).isEmpty, "no request")
+        assert(testCheck(null, body("hr_feed", "HR", "creds"), failRead, _ => fail("secret read")).isEmpty, "no request")
     }
 
     // ------------------------------------------------------------ finding 6: targetPipelineRefusal key branch
@@ -268,9 +286,9 @@ class ScopedKeyWriteScopeReviewSpec extends AnyFunSuite {
             Seq("HR")
         )
         assert(TapAPIController.targetPipelineRefusal(req(runner), tap("t", "Sales", target = "orders"), pipelines).isEmpty)
-        // no target, a target not stored yet: as today
+        // no target: as today; a target not stored yet is refused (plans/stories/tap-runs-hold-owner-scope-enforced.md, rule 5)
         assert(TapAPIController.targetPipelineRefusal(req(reader), tap("t", "Sales"), failPipeline).isEmpty)
-        assert(TapAPIController.targetPipelineRefusal(req(reader), tap("t", "Sales", target = "not_yet"), pipelines).isEmpty)
+        assert(TapAPIController.targetPipelineRefusal(req(reader), tap("t", "Sales", target = "not_yet"), pipelines).exists(_.getStatusCode.value == 404))
         // keys not limited for pipelines: unchanged, nothing read (a key holding
         // only tap capabilities is checked since the owner closed finding 3:
         // see "tap target, owner decision" below)
@@ -413,13 +431,14 @@ class ScopedKeyWriteScopeReviewSpec extends AnyFunSuite {
         val withRunRead = key("own", (withRunCaps :+ "pipeline:read:owner=self"): _*)
         assert(TapAPIController.targetPipelineRefusal(req(withRunRead), tap("t", "HR", owner = "own", target = "mine"), pipelines).isEmpty)
         assert(CatalogAPIController.enableOrderedRefusal(req(withRunRead), members.map(_.copy(targetPipeline = "mine")), pipelines).isEmpty)
-        // as today: no target, a target not stored yet, keys not limited, rag-builder, no request
+        // as today: no target, keys not limited, rag-builder, no request; a target not stored yet is
+        // refused for a key whose loads are checked (plans/stories/tap-runs-hold-owner-scope-enforced.md, rule 5)
         assert(TapAPIController.targetPipelineRefusal(req(tapOnly), tap("t", "HR"), failPipeline).isEmpty)
-        assert(TapAPIController.targetPipelineRefusal(req(tapOnly), tap("t", "HR", target = "not_yet"), pipelines).isEmpty)
+        assert(TapAPIController.targetPipelineRefusal(req(tapOnly), tap("t", "HR", target = "not_yet"), pipelines).isDefined)
         val rag = key("rb", KeyTemplatesForSpecs.capabilities("rag-builder"): _*)
         for (rk <- Seq(full, editor, key("monitor", "job:read", "tap:run"), key(RecoveryKey.Label, RecoveryKey.Capabilities: _*)))
             assert(TapAPIController.targetPipelineRefusal(req(rk), tap("t", "HR", target = "theirs"), failPipeline).isEmpty, rk.label)
-        // rag-builder: another key's pipeline is refused on run; a target it created, no target, or one not stored yet pass
+        // rag-builder: another key's pipeline is refused on run; a target it created and no target pass; one not stored yet is refused
         val ragCaps = KeyTemplatesForSpecs.capabilities("rag-builder")
         assertDenied(
             TapAPIController.targetPipelineRefusal(req(rag), tap("t", "HR", target = "theirs"), pipelines),
@@ -431,7 +450,9 @@ class ScopedKeyWriteScopeReviewSpec extends AnyFunSuite {
         )
         assert(TapAPIController.targetPipelineRefusal(req(rag), tap("t", "HR", target = "rb_docs"), _ => pg("rb_docs", "HR", owner = "rb")).isEmpty)
         assert(TapAPIController.targetPipelineRefusal(req(rag), tap("t", "HR"), failPipeline).isEmpty)
-        assert(TapAPIController.targetPipelineRefusal(req(rag), tap("t", "HR", target = "not_yet"), pipelines).isEmpty)
+        // a target that does not exist is refused for a key whose loads are checked
+        // (plans/stories/tap-runs-hold-owner-scope-enforced.md, rule 5)
+        assert(TapAPIController.targetPipelineRefusal(req(rag), tap("t", "HR", target = "not_yet"), pipelines).isDefined)
         assert(TapAPIController.targetPipelineRefusal(null, tap("t", "HR", target = "theirs"), failPipeline).isEmpty)
         assert(CatalogAPIController.enableOrderedRefusal(null, members, failPipeline).isEmpty, "the enable job and schedulers run with no request")
         // tap save, /tap/run mode=run and tap version restore all call this seam
@@ -553,7 +574,7 @@ class ScopedKeyWriteScopeReviewSpec extends AnyFunSuite {
         val caps = Seq("tap:read:owner=self", "tap:run:owner=self")
         val own = key("own", caps: _*)
         val body = TapConfig(name = "new_feed", description = "d", targetPipeline = null, secretName = "ui_made")
-        assertDenied(TapAPIController.testRefusal(req(own), body, _ => null, _ => Some(None)), "own", "tap", "read", caps, Nil)
+        assertDenied(testCheck(req(own), body, _ => null, _ => Some(None)), "own", "tap", "read", caps, Nil)
     }
 
     // ------------------------------------------------------------ round 4, finding 2: tap run modes

@@ -191,7 +191,13 @@ class TapScriptStoreOwnFileSpec extends AnyFunSuite with BeforeAndAfterEach {
             write = t => { tapWrites += t; taps(t.name) = t },
             writeVersioned = (t, _, _) => { tapWrites += t; taps(t.name) = t; t },
             loadAll = () => (taps.values.toSeq, Nil),
-            readPipeline = _ => null
+            // The taps here feed sales-orders, stored in Sales: since
+            // plans/stories/tap-runs-hold-owner-scope-enforced.md the upload checks
+            // the stored target (rule 6), and every caller here may load into it.
+            readPipeline = {
+                case "sales-orders" => PipelineConfig(name = "sales-orders", catalog = "Sales", createdByKeyLabel = "session:ada")
+                case _ => null
+            }
         )
         def nothingWritten(): Unit = {
             assert(repo.writes.isEmpty && builtIn.writes.isEmpty, "no script written: " + repo.writes + " " + builtIn.writes)

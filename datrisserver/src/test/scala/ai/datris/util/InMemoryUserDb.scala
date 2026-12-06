@@ -89,7 +89,6 @@ object InMemoryUserDb {
         milvusSecretName = null,
         chromaSecretName = null,
         pgvectorSecretName = null,
-        multiTenant = false,
         useUserAuth = true,
         userTableName = "test-user",
         useAuditLog = useAuditLog,

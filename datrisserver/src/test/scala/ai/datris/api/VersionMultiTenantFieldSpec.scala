@@ -22,7 +22,7 @@ import scala.collection.JavaConverters._
   */
 class VersionMultiTenantFieldSpec extends AnyFunSuite with BeforeAndAfterEach {
 
-    private def env(multiTenant: Boolean): DatrisEnvironment = DatrisEnvironment(
+    private def env(): DatrisEnvironment = DatrisEnvironment(
         initialized = true,
         environment = "test",
         fileNotifierQueue = null,
@@ -50,7 +50,6 @@ class VersionMultiTenantFieldSpec extends AnyFunSuite with BeforeAndAfterEach {
         milvusSecretName = null,
         chromaSecretName = null,
         pgvectorSecretName = null,
-        multiTenant = multiTenant,
         tapScriptTimeoutSeconds = 300,
         tapScriptTimeoutSecondsSet = false,
         tapRunTimeoutSeconds = 3600,
@@ -101,7 +100,7 @@ class VersionMultiTenantFieldSpec extends AnyFunSuite with BeforeAndAfterEach {
     )
 
     test("with the setting off, multiTenant is present and \"false\" and every other field is unchanged") {
-        val json = body(env(multiTenant = false))
+        val json = body(env())
         assert(json.get("multiTenant").contains("false"), json)
         assert((json.keySet - "environmentLabel") == fieldsWithTheSettingOff, json.keySet)
         assert(json.get("environment").contains("test"), json)
@@ -109,11 +108,5 @@ class VersionMultiTenantFieldSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(json.get("hosted").contains("false"), json)
         val raw = new Gson().toJson(json.asJava)
         assert(raw.contains("\"multiTenant\":\"false\""), "still a string: " + raw)
-    }
-
-    test("multiTenant is always \"false\", whatever the environment flag holds") {
-        val json = body(env(multiTenant = true))
-        assert(json.get("multiTenant").contains("false"), json)
-        assert((json.keySet - "environmentLabel") == fieldsWithTheSettingOff, json.keySet)
     }
 }

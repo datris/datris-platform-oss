@@ -16,7 +16,7 @@ import org.scalatest.funsuite.AnyFunSuite
   * `destination.database` rules (required fields, the identifier charset,
   * the `;` rule for `options`, exactly one engine) plus the 63-byte rule for
   * Postgres names, as a pure function. `same(a, b)` decides the
-  * grandfathering of a stored block. `postgresDropProblem(db, tenantDatabase)`
+  * grandfathering of a stored block. `postgresDropProblem(db)`
   * decides whether a delete may drop the table at all. */
 class DatabaseDestinationNamesSpec extends AnyFunSuite {
 
@@ -228,32 +228,22 @@ class DatabaseDestinationNamesSpec extends AnyFunSuite {
 
     // ---------------------------------------------------- postgresDropProblem
 
-    test("postgresDropProblem uses the tenant database when given and public for a null schema") {
+    test("postgresDropProblem uses dbName and public for a null schema") {
         // plain names: no problem
-        assert(DatabaseDestinationNames.postgresDropProblem(pgDb(), None).isEmpty, "plain")
+        assert(DatabaseDestinationNames.postgresDropProblem(pgDb()).isEmpty, "plain")
         // a null schema is public (as the delete and the loader address it)
-        assert(DatabaseDestinationNames.postgresDropProblem(pgDb(schema = null), None).isEmpty, "null schema")
-        // a failing dbName is a problem unless the tenant database replaces it
+        assert(DatabaseDestinationNames.postgresDropProblem(pgDb(schema = null)).isEmpty, "null schema")
+        // a failing dbName is a problem
         for (d <- Seq("datris?user=nobody", "a\"b", "a;b", "", null, "a" * 64)) {
-            assert(DatabaseDestinationNames.postgresDropProblem(pgDb(dbName = d), None).isDefined, "[" + d + "] dbName, no tenant")
-            assert(DatabaseDestinationNames.postgresDropProblem(pgDb(dbName = d), Some("datris")).isEmpty, "[" + d + "] dbName, tenant")
+            assert(DatabaseDestinationNames.postgresDropProblem(pgDb(dbName = d)).isDefined, "[" + d + "] dbName, no tenant")
         }
-        // the tenant database is percent-encoded into the URL and quoted in SQL (Decision 5):
-        // a hyphen or URL characters are no problem; only what neither can carry is
-        assert(DatabaseDestinationNames.postgresDropProblem(pgDb(), Some("acme-prod")).isEmpty, "hyphenated tenant database")
-        assert(DatabaseDestinationNames.postgresDropProblem(pgDb(), Some("t?user=nobody&sslmode=disable")).isEmpty, "tenant with URL characters")
-        assert(DatabaseDestinationNames.postgresDropProblem(pgDb(), Some("a\u0000b")).isDefined, "NUL tenant database")
-        assert(DatabaseDestinationNames.postgresDropProblem(pgDb(), Some("")).isDefined, "empty tenant database")
-        // schema and table: charset, empty and length, tenant or not
-        for (
-            v <- Seq("x\"; DROP TABLE public.canary; --", "a;b", "a b", "", "a" * 64);
-            tenant <- Seq(None, Some("datris"))
-        ) {
-            assert(DatabaseDestinationNames.postgresDropProblem(pgDb(schema = v), tenant).isDefined, "[" + v + "] schema " + tenant)
-            assert(DatabaseDestinationNames.postgresDropProblem(pgDb(table = v), tenant).isDefined, "[" + v + "] table " + tenant)
+        // schema and table: charset, empty and length
+        for (v <- Seq("x\"; DROP TABLE public.canary; --", "a;b", "a b", "", "a" * 64)) {
+            assert(DatabaseDestinationNames.postgresDropProblem(pgDb(schema = v)).isDefined, "[" + v + "] schema None")
+            assert(DatabaseDestinationNames.postgresDropProblem(pgDb(table = v)).isDefined, "[" + v + "] table None")
         }
-        assert(DatabaseDestinationNames.postgresDropProblem(pgDb(table = null), None).isDefined, "null table")
+        assert(DatabaseDestinationNames.postgresDropProblem(pgDb(table = null)).isDefined, "null table")
         // 63 bytes still drop
-        assert(DatabaseDestinationNames.postgresDropProblem(pgDb(dbName = "a" * 63, schema = "b" * 63, table = "c" * 63), None).isEmpty, "63 bytes")
+        assert(DatabaseDestinationNames.postgresDropProblem(pgDb(dbName = "a" * 63, schema = "b" * 63, table = "c" * 63)).isEmpty, "63 bytes")
     }
 }

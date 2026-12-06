@@ -163,12 +163,19 @@ class CodeRepoAPIController {
                     result.addProperty("pinnedCommitSha", tap.scriptCommitSha)
                     if (drifted) result.addProperty("script", content)
                     if (drifted && apply) {
-                        TapConfigIO.writeVersioned(
-                            tap.copy(scriptCommitSha = headSha),
-                            "pulled external repo edits (" + headSha.take(9) + ")",
-                            VersionActor.resolve(request)
-                        )
-                        result.addProperty("applied", true)
+                        // Only the pin moves, on the tap read under its lock: an
+                        // edit made during the repository reads is kept, and a
+                        // tap deleted (or replaced) meanwhile is not written.
+                        val applied = TapConfigIO
+                            .updateVersioned(tapName, "pulled external repo edits (" + headSha.take(9) + ")", VersionActor.resolve(request))(
+                                CodeRepoAPIController.driftPullDelta(tap, headSha)
+                            )
+                            .isDefined
+                        if (applied) result.addProperty("applied", true)
+                        else {
+                            logger.info("Drift pull of tap '" + tapName + "': the tap changed meanwhile; its pin was not moved")
+                            result.addProperty("applied", false)
+                        }
                     }
             }
             new ResponseEntity[String](new Gson().toJson(result), HttpStatus.OK)
@@ -241,17 +248,39 @@ class CodeRepoAPIController {
             TapAPIController.uploadTargetRefusal(request, tapName, targetStore, null, io).foreach(return _)
             val actor = ResolvedKeyAccess.keyLabel(request).orNull
             val stored = targetStore.storeScript(tapName, script, null, actor)
-            val migrated = io.writeVersioned(
-                tap.copy(
-                    scriptStorage = stored.storage,
-                    scriptPath = stored.scriptPath,
-                    scriptRepoPath = stored.scriptRepoPath,
-                    scriptCommitSha = stored.scriptCommitSha
-                ),
-                "moved script storage to " + target,
-                VersionActor.resolve(request)
-            )
-            new ResponseEntity[String](new Gson().toJson(migrated), HttpStatus.OK)
+            // Only the script reference changes, on the tap read again under
+            // its lock: an edit made while the script was copied is kept. A tap
+            // deleted or replaced meanwhile, or whose script was replaced
+            // meanwhile (the copy would put the old script back), is not
+            // written (409).
+            val versionActor = VersionActor.resolve(request)
+            val outcome: Either[ResponseEntity[String], ai.datris.model.TapConfig] = TapConfigIO.withTapLock(tapName) {
+                val fresh = io.readTap(tapName)
+                if (fresh == null || !TapConfigIO.sameTap(tap, fresh)) Left(TapAPIController.tapReplacedDuringSave(tapName))
+                // The access rules were decided on `tap` (review of 87381b69, finding 6).
+                else if (TapAPIController.accessChanged(tap, fresh)) Left(TapAPIController.tapChangedDuringWrite(tapName))
+                else if (
+                    fresh.scriptStorage != tap.scriptStorage || fresh.scriptPath != tap.scriptPath || fresh.scriptRepoPath != tap.scriptRepoPath ||
+                    fresh.scriptCommitSha != tap.scriptCommitSha
+                ) Left(TapAPIController.tapChangedDuringWrite(tapName))
+                else
+                    Right(
+                        io.writeVersioned(
+                            fresh.copy(
+                                scriptStorage = stored.storage,
+                                scriptPath = stored.scriptPath,
+                                scriptRepoPath = stored.scriptRepoPath,
+                                scriptCommitSha = stored.scriptCommitSha
+                            ),
+                            "moved script storage to " + target,
+                            versionActor
+                        )
+                    )
+            }
+            outcome match {
+                case Left(refused) => refused
+                case Right(migrated) => new ResponseEntity[String](new Gson().toJson(migrated), HttpStatus.OK)
+            }
         } catch {
             case e: DatrisException =>
                 ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String]("{\"error\": \"" + e.getMessage.replace("\"", "'") + "\"}")
@@ -263,6 +292,20 @@ class CodeRepoAPIController {
 }
 
 object CodeRepoAPIController {
+
+    /** The drift pull's change, applied to the tap read under its lock: the
+      * pin moves to `headSha` only while the stored tap is the same tap
+      * (`TapConfigIO.sameTap`) still on the repository reference the pull
+      * compared (`scriptStorage`, `scriptRepoPath`, `scriptCommitSha` of
+      * `read`). A script stored meanwhile (a newer commit) is never moved
+      * back; the tap is then returned unchanged and nothing is written. */
+    private[datris] def driftPullDelta(read: ai.datris.model.TapConfig, headSha: String): ai.datris.model.TapConfig => ai.datris.model.TapConfig =
+        fresh =>
+            if (
+                TapConfigIO.sameTap(read, fresh) && fresh.scriptStorage == "github" && fresh.scriptRepoPath == read.scriptRepoPath &&
+                fresh.scriptCommitSha == read.scriptCommitSha
+            ) fresh.copy(scriptCommitSha = headSha)
+            else fresh
 
     /** The `GET /code-repo` body for the `stored` configuration (the defaults
       * when none is stored). `earlierPathPrefixes` is always present: an

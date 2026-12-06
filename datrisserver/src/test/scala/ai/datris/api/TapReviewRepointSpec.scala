@@ -9,7 +9,7 @@ import ai.datris.audit.{AuditEntry, AuditLog}
 import ai.datris.auth.{CapabilityRoutes, RouteCheck, ScopeDenialFixtures}
 import ai.datris.config.CapabilityInterceptor
 import ai.datris.model._
-import ai.datris.util.{APIKeyValidator, SecretNames, TapCronGate, TapFixResult, TapGenerateResult, TapOptimizeResult, TapReviewResult, TapReviewAccessLog}
+import ai.datris.util.{APIKeyValidator, SecretNames, TapCronGate, TapFixResult, TapGenerateResult, TapOptimizeResult, TapReviewResult}
 import ai.datris.util.InMemoryUserDb.grants
 import ch.qos.logback.classic.Level
 import ch.qos.logback.classic.spi.ILoggingEvent
@@ -48,10 +48,13 @@ import scala.collection.mutable
   *    optimize fall back to the literal name `"tap"` and generate to
   *    `"tap-<millis>"`; tap names are not validated, so a real tap can be
   *    called `tap`. A request that sends `tapName: "tap"` names that tap.
-  *  - Rule 4 (reported only): a review by a caller that holds no `tap:update`
-  *    is answered exactly as rule 1 says, and is recorded in
-  *    `TapReviewAccessLog` with one WARN line (at most once per key and tap a
-  *    UTC day); the route row stays `tap:read`.
+  *  - Rule 4 (enforced since plans/stories/tap-save-references-in-scope-enforced.md,
+  *    owner ruling 2026-12-01: tap update only): the review route row is
+  *    `tap:update`; a caller that may not update the named tap gets 403
+  *    before the model, and a review naming no tap gets 400 (the tests below
+  *    that pinned the report-only answers are rewritten to the enforced
+  *    ones; `TapReviewAccessLog` is removed). Generate, fix and optimize are
+  *    unchanged.
   *
   * Seam the implementation must add (none exists: the routes call
   * `TapConfigIO`, the model and the script store directly):
@@ -80,12 +83,6 @@ import scala.collection.mutable
   *   private[api] def fixScriptWith(body: java.util.Map[String, String], request: HttpServletRequest, io: TapAiIO): ResponseEntity[String]
   *   private[api] def reviewScriptWith(body: java.util.Map[String, Object], request: HttpServletRequest, io: TapAiIO): ResponseEntity[String]
   *   private[api] def optimizeScriptWith(body: java.util.Map[String, Object], request: HttpServletRequest, io: TapAiIO): ResponseEntity[String]
-  * }
-  * object ai.datris.util.TapReviewAccessLog {
-  *   def record(label: String): Unit
-  *   def labels(): List[String]          // distinct, at most MaxLabels
-  *   def since: java.time.Instant        // the server start (or the first record)
-  *   val MaxLabels: Int
   * }
   * }}}
   * The route gate (CapabilityInterceptor) is not part of `*With`; which
@@ -360,11 +357,11 @@ class TapReviewRepointSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     // ================================================================ which callers reach each route (unchanged)
 
-    test("the route rows are unchanged: generate needs tap create, fix and optimize tap update, review tap read (rule 4 is reported only)") {
+    test("the route rows: generate needs tap create; fix, optimize and (rule 4, enforced) review need tap update") {
         assert(CapabilityRoutes.lookup("POST", "/api/v1/tap/generate") == RouteCheck.Require("tap", "create"))
         assert(CapabilityRoutes.lookup("POST", "/api/v1/tap/fix") == RouteCheck.Require("tap", "update"))
         assert(CapabilityRoutes.lookup("POST", "/api/v1/tap/optimize") == RouteCheck.Require("tap", "update"))
-        assert(CapabilityRoutes.lookup("POST", "/api/v1/tap/review") == RouteCheck.Require("tap", "read"))
+        assert(CapabilityRoutes.lookup("POST", "/api/v1/tap/review") == RouteCheck.Require("tap", "update"))
     }
 
     // ================================================================ rule 1: mayWriteStoredTap
@@ -390,43 +387,59 @@ class TapReviewRepointSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     // ================================================================ rule 1: review
 
-    test("rule 1, review: a caller who may update the tap changes it exactly as on v1.61.0") {
-        for (rk <- Seq(admin, editor, rita, fullKey, legacyKey, fullTemplateKey, salesKey, ragKey)) assertChangedAsToday("review", rk)
+    test("rule 1, review: a caller who may update the tap changes it exactly as on v1.61.0 (tap create alone no longer admits review: rule 4)") {
+        for (rk <- Seq(admin, editor, rita, fullKey, legacyKey, fullTemplateKey, salesKey)) assertChangedAsToday("review", rk)
+        assertReviewRefused(ragKey)
     }
 
     test("rule 1, review: with no identity (API keys off) the tap is changed exactly as on v1.61.0") {
         assertChangedAsToday("review", null)
     }
 
-    test("rule 1, review: a caller who may read but not update gets the same 200 and rewrite, the stored tap is left unchanged, and the response says so") {
-        for (rk <- Seq(readOnlyKey, reportingKey, opsKey, plainReadKey, viewer)) assertLeftUnchanged("review", rk)
+    /** Rule 4 enforced: 403 before the model; the stored tap, its versions and the script store are unchanged. */
+    private def assertReviewRefused(rk: ResolvedKey, w: World = new World(), request: HttpServletRequest = null): Unit = {
+        val r = call("review", rk, w, request = request)
+        assert(r.getStatusCode.value == 403, who(rk) + ": " + r.getStatusCode + " " + r.getBody)
+        assert(w.aiCalls.isEmpty, "no model call: " + w.aiCalls)
+        assert(w.plainWrites.isEmpty && w.versioned.isEmpty, "nothing written")
+        assert(w.scripts.toMap == Map(OldPath -> OldScript), "the script store is unchanged: " + w.scripts.keys)
+    }
+
+    test("rule 4, review: a caller who may read but not update the tap gets 403 before the model, and the stored tap is left unchanged") {
+        for (rk <- Seq(readOnlyKey, reportingKey, opsKey, plainReadKey, viewer)) {
+            val w = new World()
+            assertReviewRefused(rk, w)
+            w.untouched("sales-tap", salesTap)
+        }
     }
 
     test("rule 1, review: callers refused before the model on v1.61.0 keep that refusal (restricted viewer, keys whose update is limited to another catalog)") {
         for (rk <- Seq(ritaView, financeWriter, financeKey)) assertRefusedAsToday("review", rk)
     }
 
-    test("rule 1, review: on a scheduled tap a caller who may update gets today's schedule-gate message; one who may not gets the unchanged-tap message") {
+    test("rule 1, review: on a scheduled tap a caller who may update gets today's schedule-gate message; one who may not is refused 403 (rule 4)") {
         val scheduled = salesTap.copy(cronExpression = "0 0 * * * ?")
         val ok = new World(Seq(scheduled))
         val r = call("review", editor, ok)
         assert(json(r) == withError(todayBody("review", newPath("sales-tap")), TapCronGate.storeRefusal("sales-tap")), r.getBody)
         ok.untouched("sales-tap", scheduled)
         val ro = new World(Seq(scheduled))
-        val r2 = call("review", readOnlyKey, ro)
-        assert(json(r2) == withError(todayBody("review", newPath("sales-tap")), Rule1Message), r2.getBody)
+        assertReviewRefused(readOnlyKey, ro)
         ro.untouched("sales-tap", scheduled)
     }
 
-    test("rule 1, review: a review that does not rewrite answers exactly as on v1.61.0, with no message, for every caller") {
-        for (rk <- Seq(readOnlyKey, viewer, editor, admin)) {
+    test(
+        "rule 1, review: a review that does not rewrite answers exactly as on v1.61.0, with no message, for every caller that may still review (holds tap update); one who may not is refused"
+    ) {
+        for (rk <- Seq(admin, editor, rita, fullKey, legacyKey, fullTemplateKey, salesKey, null)) {
             val w = new World(rewritten = false)
             val r = call("review", rk, w)
             val o = json(r)
-            assert(!o.has("error"), rk.label + ": " + r.getBody)
+            assert(!o.has("error"), who(rk) + ": " + r.getBody)
             assert(o.get("rewritten").getAsBoolean == false && o.get("scriptPath").getAsString == OldPath, r.getBody)
             w.untouched("sales-tap", salesTap)
         }
+        for (rk <- Seq(readOnlyKey, viewer)) assertReviewRefused(rk, new World(rewritten = false))
     }
 
     // ================================================================ rule 1: generate, fix, optimize
@@ -458,24 +471,30 @@ class TapReviewRepointSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     private val tapNamedTap = salesTap.copy(name = "tap", scriptPath = OldPath)
 
+    /** Review with no tap name is a 400 since rule 4 is enforced; the other routes answer it as before. */
+    private def answersNoName(route: String): Int = if (route == "review") 400 else 200
+
     test("rule 2: a real tap can be called 'tap' (names are not validated); a request with no tap name never reads or writes it, for every caller") {
         for (route <- Routes; rk <- Seq(admin, editor, rita, fullKey, legacyKey, readOnlyKey, null)) {
             val w = new World(Seq(tapNamedTap, salesTap))
             val r = call(route, rk, w, tapName = None)
-            assert(r.getStatusCode.value == 200, route + " " + String.valueOf(rk) + ": " + r.getBody)
+            assert(r.getStatusCode.value == answersNoName(route), route + " " + String.valueOf(rk) + ": " + r.getBody)
             assert(w.reads.isEmpty, route + ": no stored tap is read: " + w.reads)
             assert(w.plainWrites.isEmpty && w.versioned.isEmpty, route + ": nothing written")
             assert(w.taps("tap") eq tapNamedTap)
-            assert(!json(r).has("error"), route + ": " + r.getBody)
-            assert(w.aiCalls.size == 1, "the model is still called: " + w.aiCalls)
+            if (route == "review") assert(w.aiCalls.isEmpty, "review naming no tap: no model call: " + w.aiCalls)
+            else {
+                assert(!json(r).has("error"), route + ": " + r.getBody)
+                assert(w.aiCalls.size == 1, "the model is still called: " + w.aiCalls)
+            }
         }
     }
 
-    test("rule 2: a blank tap name never reads or writes a stored tap") {
+    test("rule 2: a blank tap name never reads or writes a stored tap (review: 400)") {
         for (route <- Routes; blank <- Seq("", "   ")) {
             val w = new World(Seq(tapNamedTap, salesTap.copy(name = blank)))
             val r = call(route, admin, w, tapName = Some(blank))
-            assert(r.getStatusCode.value == 200, route + ": " + r.getBody)
+            assert(r.getStatusCode.value == answersNoName(route), route + ": " + r.getBody)
             assert(w.reads.isEmpty && w.plainWrites.isEmpty && w.versioned.isEmpty, route + " '" + blank + "': " + w.reads)
         }
     }
@@ -488,25 +507,31 @@ class TapReviewRepointSpec extends AnyFunSuite with BeforeAndAfterEach {
         }
     }
 
-    test("rule 2: a restricted session's review with no tap name is answered by the model, whatever a stored tap called 'tap' is") {
+    test("rule 2: a restricted session's optimize with no tap name is answered by the model, and its review gets 400, whatever a stored tap called 'tap' is") {
         // v1.61.0 looked up 'tap' for it: hidden -> 404, visible but not updatable -> 403
         val hiddenTap = tapNamedTap.copy(catalog = "Finance")
         for (route <- Seq("review", "optimize"); rk <- Seq(rita, ritaView)) {
             val w = new World(Seq(hiddenTap))
             val r = call(route, rk, w, tapName = None)
-            assert(r.getStatusCode.value == 200, route + " " + rk.label + ": " + r.getBody)
+            assert(r.getStatusCode.value == answersNoName(route), route + " " + rk.label + ": " + r.getBody)
             assert(!r.getBody.contains("Finance") && w.reads.isEmpty, r.getBody)
         }
     }
 
     // ================================================================ unchanged: the UI and the agents
 
-    test("unchanged: the tap wizard as a signed-in editor (unnamed draft, then the named tap) gets v1.61.0's answers on all four routes") {
+    test(
+        "unchanged: the tap wizard as a signed-in editor (unnamed draft, then the named tap) gets v1.61.0's answers on all four routes (review needs the name)"
+    ) {
         for (route <- Routes) {
-            // a draft the editor has not named yet: the wizard sends tapName ""
+            // a draft the editor has not named yet: the wizard sends tapName "". The wizard names the
+            // tap at its first step, before any test, so it never reviews an unnamed draft; such a
+            // review is a 400 since rule 4 is enforced.
             val draft = new World(Seq(salesTap))
             val d = call(route, editor, draft, tapName = Some(""))
-            assert(d.getStatusCode.value == 200 && !json(d).has("error") && draft.versioned.isEmpty && draft.plainWrites.isEmpty, route + ": " + d.getBody)
+            if (route == "review") assert(d.getStatusCode.value == 400 && draft.aiCalls.isEmpty, d.getBody)
+            else assert(d.getStatusCode.value == 200 && !json(d).has("error"), route + ": " + d.getBody)
+            assert(draft.versioned.isEmpty && draft.plainWrites.isEmpty, route + ": " + d.getBody)
             // the saved tap
             assertChangedAsToday(route, editor)
         }
@@ -537,74 +562,36 @@ class TapReviewRepointSpec extends AnyFunSuite with BeforeAndAfterEach {
         } finally rootLogger.detachAppender(appender)
     }
 
-    test("rule 4: a review by a key without tap update is recorded and logged once, and answered as rule 1 says") {
+    test("rule 4: a review by a key without tap update is refused 403 before the model (no report line, no review access log)") {
         val k = key("rule4-reader-" + System.nanoTime(), "tap:read")
-        val (r, warns) = withWarns(call("review", k, new World()))
-        assert(r.getStatusCode.value == 200 && json(r).get("script").getAsString == NewScript, r.getBody)
-        assert(TapReviewAccessLog.labels().contains(k.label), TapReviewAccessLog.labels().toString)
-        assert(warns.count(w => w.contains(k.label) && w.contains("sales-tap")) == 1, warns.mkString("\n"))
-        // the same key reviewing the same tap again the same day: no second line
-        val (_, again) = withWarns(call("review", k, new World()))
-        assert(!again.exists(w => w.contains(k.label) && w.contains("sales-tap")), again.mkString("\n"))
+        val (_, warns) = withWarns(assertReviewRefused(k))
+        assert(!warns.exists(w => w.contains(k.label) && w.contains("A later release")), warns.mkString("\n"))
     }
 
-    test("rule 4: the rag-builder template (tap create, no update) is recorded too: the next release requires tap update for review") {
+    test("rule 4: the rag-builder template (tap create, no update) is refused review (owner ruling: tap create does not admit review)") {
         val k = key("rule4-rag-" + System.nanoTime(), KeyTemplatesForSpecs.capabilities("rag-builder"): _*)
-        val (r, _) = withWarns(call("review", k, new World()))
-        assert(r.getStatusCode.value == 200)
-        assert(TapReviewAccessLog.labels().contains(k.label))
+        assertReviewRefused(k)
     }
 
-    test("rule 4: callers holding tap update, and requests with no identity, are not recorded or logged") {
+    test("rule 4: callers holding tap update, and requests with no identity, review as before") {
         val k = key("rule4-updater-" + System.nanoTime(), "tap:read", "tap:update")
-        val (_, warns) = withWarns(call("review", k, new World()))
-        assert(!TapReviewAccessLog.labels().contains(k.label))
-        assert(!warns.exists(_.contains(k.label)), warns.mkString("\n"))
-        val before = TapReviewAccessLog.labels()
-        call("review", null, new World())
-        call("review", editor, new World())
-        assert(!TapReviewAccessLog.labels().contains(editor.label))
-        assert(TapReviewAccessLog.labels().size == before.size)
-    }
-
-    test("rule 4: the review access log is bounded") {
-        for (i <- 1 to (TapReviewAccessLog.MaxLabels + 50)) TapReviewAccessLog.record("bounded-" + i)
-        assert(TapReviewAccessLog.labels().size <= TapReviewAccessLog.MaxLabels)
-        assert(TapReviewAccessLog.since != null)
+        assertChangedAsToday("review", k)
+        assertChangedAsToday("review", null)
+        assertChangedAsToday("review", editor)
     }
 
     private def reviewRows(label: String): List[AuditEntry] =
         audit.synchronized(audit.toList).filter(e => e.action == "reference-would-be-refused" && e.actor.label == label)
 
-    test("rule 4: a review without tap update also writes one durable audit row per caller a UTC day, keeping the request's own audit entry") {
+    test("rule 4: review writes no reference-would-be-refused row any more, refused or not (the refusal is the gate's or the handler's 403)") {
         val k = key("rule4-audit-" + System.nanoTime(), "tap:read")
         val (r1, attrs) = ScopeDenialFixtures.request(k, "POST", "/api/v1/tap/review")
         call("review", k, new World(), request = r1)
-        val other = salesTap.copy(name = "other-tap")
-        call("review", k, new World(Seq(other)), tapName = Some("other-tap"))
-        call("review", k, new World(), tapName = None)
-        val rows = reviewRows(k.label)
-        assert(rows.size == 1, rows.toString)
-        val row = rows.head
-        assert(row.category == "tap" && row.outcome == "warning" && row.resourceType.contains("tap") && row.resourceName.contains("sales-tap"), row.toString)
-        val md = row.metadata.getOrElse(fail("no metadata"))
-        assert(md.get("rule").getAsString == "4" && md.get("site").getAsString == "review" && !md.get("enforced").getAsBoolean, md.toString)
-        assert(!attrs.contains(AuditLog.RecordedAttr), "the request's own audit entry is kept")
-    }
-
-    test("rule 4: callers holding tap update write no review audit row") {
-        val k = key("rule4-updater-row-" + System.nanoTime(), "tap:read", "tap:update")
-        call("review", k, new World())
+        val u = key("rule4-updater-row-" + System.nanoTime(), "tap:read", "tap:update")
+        call("review", u, new World())
         call("review", editor, new World())
-        assert(reviewRows(k.label).isEmpty && reviewRows(editor.label).isEmpty)
-    }
-
-    test("rule 4: the review access log is kept per environment, as the doctor row that reads it is") {
-        val label = "rule4-env-" + System.nanoTime()
-        TapReviewAccessLog.record(label, "env-a")
-        assert(TapReviewAccessLog.labels("env-a").contains(label))
-        assert(!TapReviewAccessLog.labels("env-b").contains(label))
-        assert(!TapReviewAccessLog.labels().contains(label), "the current environment ('" + env.environment + "') does not list it")
+        assert(reviewRows(k.label).isEmpty && reviewRows(u.label).isEmpty && reviewRows(editor.label).isEmpty)
+        assert(!attrs.contains(AuditLog.RecordedAttr), "the request's own audit entry is kept")
     }
 
     // ================================================================ CAPABILITY_ENFORCEMENT=log-only
@@ -665,11 +652,17 @@ class TapReviewRepointSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(!TapAPIController.passedGateOnlyInLogOnly(null))
     }
 
-    test("review in both modes: a caller who holds tap read but may not update the tap leaves it unchanged") {
-        for (logOnly <- Seq(true, false); rk <- Seq(readOnlyKey, reportingKey, plainReadKey, viewer)) {
+    test("review: a caller who holds tap read but may not update the tap is refused at the gate in enforce mode; under log-only it is answered as on v1.64.0") {
+        for (rk <- Seq(readOnlyKey, reportingKey, plainReadKey, viewer)) {
+            // enforce: review's gate is tap update, which it does not hold; called past the gate, the handler refuses too
+            val (e, eAttrs) = ScopeDenialFixtures.request(rk, "POST", "/api/v1/tap/review")
+            assert(!gate(interceptor(logOnly = false), e), rk.label + ": refused at the review gate")
+            assert(!eAttrs.contains(CapabilityInterceptor.LogOnlyWouldDenyAttr))
+            assertReviewRefused(rk, request = e)
+            // log-only: a would-deny, then v1.64.0's answer for a tap reader: the rewrite, the stored tap left unchanged (rule 1)
             val (r, attrs) = ScopeDenialFixtures.request(rk, "POST", "/api/v1/tap/review")
-            assert(gate(interceptor(logOnly), r), rk.label + ": review's gate is tap read, which it holds")
-            assert(!attrs.contains(CapabilityInterceptor.LogOnlyWouldDenyAttr))
+            assert(gate(interceptor(logOnly = true), r), rk.label + ": log-only lets it through")
+            assert(attrs.contains(CapabilityInterceptor.LogOnlyWouldDenyAttr), rk.label + ": the gate notes the would-deny")
             assertLeftUnchanged("review", rk, r)
         }
     }
@@ -682,6 +675,7 @@ class TapReviewRepointSpec extends AnyFunSuite with BeforeAndAfterEach {
         val (e, eAttrs) = ScopeDenialFixtures.request(noTapRead, "POST", "/api/v1/tap/review")
         assert(!gate(interceptor(logOnly = false), e), "refused in enforce mode")
         assert(!eAttrs.contains(CapabilityInterceptor.LogOnlyWouldDenyAttr))
-        assertLeftUnchanged("review", noTapRead, e)
+        // called past the gate in enforce mode: the handler refuses it too (rule 4)
+        assertReviewRefused(noTapRead, request = e)
     }
 }

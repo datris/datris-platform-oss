@@ -10,11 +10,12 @@ import ai.datris.model.{Capability, ResolvedKey, TapConfig, User}
 import ai.datris.util.{APIKeyValidator, TapOwnerScopeScan}
 import org.scalatest.funsuite.AnyFunSuite
 
-/** Tap runs and owner access, report-only release, review follow-up: the
-  * next release gives a tap's run token only the reads its owning identity
-  * holds, so a tap owned by a key made from any shipped template
+/** Tap runs and owner access: a tap's run token holds only the reads its
+  * owning identity holds (plans/stories/tap-runs-hold-owner-scope-enforced.md,
+  * E1 a), so a tap owned by a key made from any shipped template
   * (KeysAPIController.Templates) that lacks a read the run token carries is
-  * reported when its last run used the callback, and never when it did not. */
+  * listed when its last run used the callback, and never when it did not;
+  * a test by the same key as caller gets a token narrower than today's. */
 class TapOwnerKeyTemplatesSpec extends AnyFunSuite {
 
     private def templateKey(name: String): ResolvedKey = {
@@ -48,6 +49,15 @@ class TapOwnerKeyTemplatesSpec extends AnyFunSuite {
         assert(KeysAPIController.Templates.map(_._1).toSet == expected.keySet)
     }
 
+    private def testToken(rk: ResolvedKey): ResolvedKey = {
+        val t = ai.datris.auth.TapRunTokens.issue("t-" + rk.label, None, 60, ai.datris.auth.TapRunTokens.HeldTo(reads = Seq(rk)))
+        try ai.datris.auth.TapRunTokens.resolve(t).get
+        finally ai.datris.auth.TapRunTokens.revoke(t)
+    }
+
+    private def todays(rk: ResolvedKey): ResolvedKey =
+        ResolvedKey(None, "tap:t-" + rk.label, ai.datris.auth.TapRunTokens.Capabilities, isLegacyFullAccess = false)
+
     for ((name, words) <- expected) {
         test("template " + name + " as tap owner, callback used: " + words.map("reported, its owner " + _).getOrElse("not reported")) {
             val rk = templateKey(name)
@@ -56,10 +66,10 @@ class TapOwnerKeyTemplatesSpec extends AnyFunSuite {
                 case Some(w) =>
                     assert(r.findings.map(_.group) == List(TapOwnerScopeScan.ReadsNarrowed), r.toString)
                     assert(r.findings.head.reason == "its owner " + w, r.findings.head.reason)
-                    assert(TapOwnerScopeScan.callerReadsNarrowed(Some(rk), usedCallback = true), "rule 1 for the same key as caller")
+                    assert(testToken(rk) != todays(rk), "rule 1 (enforced): a test by the same key as caller gets a narrower token")
                 case None =>
                     assert(r.findings.isEmpty, r.toString)
-                    assert(!TapOwnerScopeScan.callerReadsNarrowed(Some(rk), usedCallback = true))
+                    assert(testToken(rk) == todays(rk), "a test by a full-access key gets today's bundle")
             }
             // none of the templates is limited to catalogs or to what it created
             assert(TapOwnerScopeScan.limitedWords(rk).isEmpty, name)
@@ -68,7 +78,6 @@ class TapOwnerKeyTemplatesSpec extends AnyFunSuite {
         test("template " + name + " as tap owner, callback not used: not reported") {
             val rk = templateKey(name)
             assert(scanOwnedBy(rk, usedCallback = false).findings.isEmpty)
-            assert(!TapOwnerScopeScan.callerReadsNarrowed(Some(rk), usedCallback = false))
         }
     }
 

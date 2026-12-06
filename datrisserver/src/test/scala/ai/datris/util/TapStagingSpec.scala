@@ -108,7 +108,6 @@ class TapStagingSpec extends AnyFunSuite with BeforeAndAfterAll {
         milvusSecretName = null,
         chromaSecretName = null,
         pgvectorSecretName = null,
-        multiTenant = false,
         tapScriptTimeoutSeconds = 120,
         tapMaxOutputMB = tapMaxOutputMB,
         tempDir = root.toString,

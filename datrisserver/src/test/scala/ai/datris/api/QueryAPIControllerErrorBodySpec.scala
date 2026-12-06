@@ -192,7 +192,7 @@ class QueryAPIControllerErrorBodySpec extends AnyFunSuite {
     test("jsonError trims on a route: POST /query/objectstore answers a bad limit with 400 and a trimmed message") {
         val saved = ai.datris.model.DatrisEnvironment.values
         ai.datris.auth.ScopeDenialFixtures.install(
-            ai.datris.auth.ScopeDenialFixtures.auditEnv().copy(useApiKeys = false, useAuditLog = false, multiTenant = false)
+            ai.datris.auth.ScopeDenialFixtures.auditEnv().copy(useApiKeys = false, useAuditLog = false)
         )
         try {
             val c = new QueryAPIController()

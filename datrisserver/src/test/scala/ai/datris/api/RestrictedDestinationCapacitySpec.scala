@@ -45,7 +45,7 @@ class RestrictedDestinationCapacitySpec extends AnyFunSuite {
     private val salesKey: ResolvedKey =
         ResolvedKey(None, "sales-key", Capability.parseList(Seq("pipeline:read:catalog=Sales", "pipeline:create:catalog=Sales")), isLegacyFullAccess = false)
 
-    private val env = SharedDatasets.Env(defaultBucket = "dev-data", tenantDatabase = None, pgvectorDatabase = Some("datris"))
+    private val env = SharedDatasets.Env(defaultBucket = "dev-data", pgvectorDatabase = Some("datris"))
 
     private val TooManyText =
         "Another destination check of yours is still running; nothing was saved. Wait a moment and try again."

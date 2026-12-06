@@ -9,13 +9,14 @@ import ai.datris.auth.CallerVisibility
 import ai.datris.model.{ResolvedKey, TapConfig}
 import ai.datris.util.{CatalogOps, MinioCodeStore}
 
-import scala.util.Try
-
 /** The script reference and secret rules of a tap save, test, version
   * restore, run and script generation
-  * (plans/stories/tap-save-references-in-scope.md). Pure: every store read
-  * comes through [[Lookups]], each made at most once per [[judge]] call and
-  * only when a rule needs it.
+  * (plans/stories/tap-save-references-in-scope.md, made refusals by
+  * plans/stories/tap-save-references-in-scope-enforced.md). Pure: every
+  * store read comes through [[Lookups]], each made at most once per [[judge]]
+  * call and only when a rule needs it. Every finding refuses; a lookup a rule
+  * needs that fails is thrown (the request fails as a failed store read
+  * does).
   *
   * A "limited caller" is a restricted user's session or an API key limited
   * for taps ([[CallerVisibility.limitedTaps]]). A reference is "new or
@@ -40,34 +41,38 @@ import scala.util.Try
   * [[normalizedRef]] form, for both storage kinds, so two spellings of one
   * file compare equal.
   *
-  * Rules and where they apply:
+  * Rules and where they apply (rule 4, review needs tap update, is the route
+  * gate and `TapAPIController.reviewRefusal`):
   *  - 3: a limited caller's new or changed reference must be in the tap
   *    script area and must not be the current script of a tap the caller may
-  *    not read. [[Enforced]] on save and test; [[Reported]] on version
-  *    restore.
-  *  - 4: review by an identity holding no `tap:update`
-  *    ([[reviewWouldBeRefused]]; reported at the review route).
-  *  - 5: a limited caller's new or changed built-in reference names neither
-  *    this tap (`tap-scripts/<tap>_...`) nor a tap it may read, and is not the
-  *    current script of a tap it may read. Reported (save, test, restore).
+  *    not read (save, test, version restore).
+  *  - 5: a limited caller's new or changed built-in reference must be this
+  *    tap's own script as the store writes it (`tap-scripts/<tap>_<8 hex>.py`)
+  *    or that of a tap it may read, or be the current
+  *    script of a tap it may read (cloning) (save, test, version restore).
   *  - 6: any caller: the reference used (the candidate's, or the stored one
-  *    it keeps) is outside the tap script area. Reported (save, test,
-  *    restore, run); a repository reference only when the repository path
-  *    prefix was read for rule 3 (never at a run: the `tap.references`
-  *    doctor row lists those taps).
-  *  - 7: save and generate naming a secret that the caller's tap read does
-  *    not cover (`tap:read` on the tap's catalog with the secret's owner as
-  *    owner), for a caller whose tap read is scoped. Reported.
-  *  - 8: a limited caller's run of a stored tap whose secret its tap read does
-  *    not cover. Reported. */
+  *    it keeps) must be inside the tap script area (save, test, version
+  *    restore, run). A repository reference is judged against the enabled
+  *    code repository's path prefix, read only for a tap stored in a
+  *    repository.
+  *  - 7: save, test and generate naming a secret that the caller's tap read
+  *    does not cover (`tap:read` on the tap's catalog with the secret's owner
+  *    as owner), for a caller whose tap read is scoped.
+  *  - 8: a limited caller's run of a stored tap whose secret its tap read
+  *    does not cover. */
 object TapReferenceRules {
 
+    /** How a finding acts. Every finding refuses since the enforcement
+      * release; the mode is kept so a finding states it. */
     sealed trait Mode
     case object Enforced extends Mode
-    case object Reported extends Mode
 
-    /** One rule that would refuse: `reason` names nothing of another tap. */
-    case class Finding(rule: Int, mode: Mode, reason: String)
+    /** One rule that refuses: `reason` names nothing of another tap. `area`,
+      * for rule 6 only: where the reference had to sit (`tap-scripts/`, or
+      * the code repository's path prefix for a repository reference). */
+    case class Finding(rule: Int, mode: Mode, reason: String, area: String = null) {
+        def inRepository: Boolean = rule == 6 && area != TapArea
+    }
 
     /** `allTaps`: every stored tap (read only for a limited caller with a new
       * or changed reference). `secretOwner`: outer None = no such secret,
@@ -157,103 +162,115 @@ object TapReferenceRules {
     /** A restricted session, or an API key limited for taps. */
     def limited(rk: ResolvedKey): Boolean = rk != null && (rk.restrictedSession || CallerVisibility.limitedTaps(rk))
 
-    /** A caller whose tap read is scoped (the callers `POST /tap/test`
-      * checks a secret for): a restricted session, or an API key whose scope
-      * can refuse a tap read. */
+    /** A caller whose tap read is scoped (the callers a secret is checked
+      * for): a restricted session, or an API key whose scope can refuse a tap
+      * read. */
     def scopedTapRead(rk: ResolvedKey): Boolean =
         rk != null && (rk.restrictedSession || CallerVisibility.keyScopeApplies(rk, "tap", "read"))
-
-    /** Rule 4: an identity holding no `tap:update` anywhere. False for no identity. */
-    def reviewWouldBeRefused(caller: Option[ResolvedKey]): Boolean =
-        caller.exists(rk => rk != null && !CallerVisibility.holdsAny(rk, "tap", "update"))
 
     private def mayRead(rk: ResolvedKey, t: TapConfig): Boolean =
         CallerVisibility.mayReadStored(Option(rk), "tap", t.catalog, t.createdByKeyLabel)
 
-    private def namesTap(p: String, name: String): Boolean = name != null && name.nonEmpty && p.startsWith(TapArea + name + "_")
+    /** True when the built-in reference `p` is the tap `name`'s own script
+      * as the tap script store writes it: exactly `tap-scripts/<name>_` +
+      * eight hexadecimal characters + `.py`
+      * ([[ai.datris.util.TapScriptOwnership.ownBuiltIn]]), so neither a tap
+      * whose name extends `name` nor a file merely named after it matches. */
+    private def namesTap(p: String, name: String): Boolean =
+        name != null && name.nonEmpty && ai.datris.util.TapScriptOwnership.ownBuiltIn(name, p)
 
-    /** The findings for `candidate` (the tap as sent, after the save's
-      * catalog rules) over `stored` (the stored tap of that name, or null)
-      * at `site`. Placeholder taps have none. A lookup a [[Reported]]
-      * finding needs that fails drops that finding; a lookup rule 3 needs on
-      * save or test that fails is thrown (the request fails as a failed
-      * store read does). */
-    def judge(caller: Option[ResolvedKey], site: String, candidate: TapConfig, stored: TapConfig, lookups: Lookups): Seq[Finding] = {
-        if (candidate == null || CatalogOps.Placeholder.is(candidate.name)) return Nil
+    /** Whether `rk`'s tap read covers a secret created by `owner` for a tap
+      * in `catalog`. With no catalog (a tap not saved yet, none given) an API
+      * key is judged on the owner alone: covered when some catalog its tap
+      * read names, or none, grants it, but only when `ownerOnly` (a generate
+      * or test of a tap not saved yet with no usable catalog); a save or run
+      * of an uncataloged tap is judged strictly. A restricted session always
+      * gets a catalog from the caller (the one its save would assign). */
+    private def readCoversSecret(rk: ResolvedKey, catalog: String, owner: String, ownerOnly: Boolean): Boolean =
+        if (!ownerOnly || catalog != null || rk.restrictedSession) rk.grants("tap", "read", CatalogOps.scopeContext(catalog, owner))
+        else {
+            val catalogs = rk.effectiveCapabilities.filter(_.matchesResourceAction("tap", "read")).flatMap(_.scope.get("catalog")).distinct
+            (null +: catalogs).exists(c => rk.grants("tap", "read", CatalogOps.scopeContext(c, owner)))
+        }
+
+    /** A catalog placeholder: a `__catalog__` name with no script reference,
+      * no secret and not an HTTP tap. Only such a tap is exempt from the
+      * rules; any other tap whose name starts with `__catalog__` is judged
+      * as any tap. */
+    def genuinePlaceholder(t: TapConfig): Boolean =
+        t != null && CatalogOps.Placeholder.is(t.name) && !t.isHttp && nonEmpty(t.scriptPath).isEmpty &&
+            nonEmpty(t.scriptRepoPath).isEmpty && Option(t.secretName).forall(_.trim.isEmpty)
+
+    /** The finding for `candidate` (the tap as sent, after the save's catalog
+      * rules) over `stored` (the stored tap of that name, or null) at `site`:
+      * at most one, the first rule that refuses. Genuine catalog placeholders
+      * ([[genuinePlaceholder]]) have none. `ownerOnly`: see [[readCoversSecret]].
+      * A lookup a rule needs that fails is thrown. */
+    def judge(
+        caller: Option[ResolvedKey],
+        site: String,
+        candidate: TapConfig,
+        stored: TapConfig,
+        lookups: Lookups,
+        ownerOnly: Boolean = false
+    ): Seq[Finding] = {
+        if (candidate == null || genuinePlaceholder(candidate)) return Nil
         val rk = caller.orNull
         val isLimited = limited(rk)
         val sets = site == Save || site == Test || site == Restore
         val carries = nonEmpty(candidate.scriptPath).isEmpty && nonEmpty(candidate.scriptRepoPath).isEmpty
         lazy val taps: Seq[TapConfig] =
-            Option(lookups.allTaps()).getOrElse(Nil).filter(t => t != null && !CatalogOps.Placeholder.is(t.name))
-        // Read only when rule 3 needs it; rule 6 judges a repository script
-        // only once it has been read (no read of the repository
-        // configuration is added for rule 6 alone).
-        var prefixRead = false
-        lazy val prefix: String = {
-            val p = Option(lookups.repoPathPrefix()).getOrElse("")
-            prefixRead = true
-            p
-        }
-        val owners = scala.collection.mutable.HashMap[String, Option[Option[String]]]()
-        def ownerOf(secret: String): Option[Option[String]] = owners.getOrElseUpdate(secret, lookups.secretOwner(secret))
-        val out = scala.collection.mutable.ListBuffer[Finding]()
+            Option(lookups.allTaps()).getOrElse(Nil).filter(t => t != null && !genuinePlaceholder(t))
+        lazy val prefix: String = Option(lookups.repoPathPrefix()).getOrElse("")
 
         // Rules 3 and 5: a limited caller's new or changed reference.
         if (isLimited && sets && !candidate.isHttp && !carries) {
             val changedPath = nonEmpty(candidate.scriptPath).filter(p => stored == null || !nonEmpty(stored.scriptPath).contains(p))
             val changedRepo = nonEmpty(candidate.scriptRepoPath).filter(p => stored == null || !nonEmpty(stored.scriptRepoPath).contains(p))
             if (changedPath.isDefined || changedRepo.isDefined) {
-                val mode3 = if (site == Restore) Reported else Enforced
-                def outsideArea(): Boolean = changedPath.exists(p => !builtInInArea(p)) || changedRepo.exists(p => !repoInArea(p, prefix))
-                val outside = if (mode3 == Enforced) outsideArea() else Try(outsideArea()).getOrElse(false)
-                def sameRef(stored: String, p: String): Boolean = nonEmpty(stored).exists(s => normalizedRef(s) == normalizedRef(p))
-                def sameRepo(stored: String, p: String): Boolean = nonEmpty(stored).exists(s => sameRepoScript(s, p))
-                def hiddenScript(): Boolean =
-                    taps.exists { t =>
-                        !mayRead(rk, t) &&
-                        (changedPath.exists(p => sameRef(t.scriptPath, p)) || changedRepo.exists(p => sameRepo(t.scriptRepoPath, p)))
-                    }
-                val hidden =
-                    if (outside) false
-                    else if (mode3 == Enforced) hiddenScript()
-                    else Try(hiddenScript()).getOrElse(false)
-                if (outside)
-                    out += Finding(3, mode3, "a new script reference outside the tap script area, by a caller limited to a catalog or to what it created")
-                else if (hidden)
-                    out += Finding(3, mode3, "a new script reference to the current script of a tap the caller may not read")
-                else
-                    changedPath.foreach { p =>
-                        val known =
-                            Try(namesTap(p, candidate.name) || taps.exists(t => mayRead(rk, t) && (namesTap(p, t.name) || nonEmpty(t.scriptPath).contains(p))))
-                        if (known.isSuccess && !known.get)
-                            out += Finding(5, Reported, "a new script reference that names neither this tap nor a tap the caller may read")
-                    }
+                if (changedPath.exists(p => !builtInInArea(p)) || changedRepo.exists(p => !repoInArea(p, prefix)))
+                    return Seq(Finding(
+                        3,
+                        Enforced,
+                        "a new script reference outside the tap script area, by a caller limited to a catalog or to what it created"
+                    ))
+                def sameRef(s: String, p: String): Boolean = nonEmpty(s).exists(x => normalizedRef(x) == normalizedRef(p))
+                def sameRepo(s: String, p: String): Boolean = nonEmpty(s).exists(x => sameRepoScript(x, p))
+                val hidden = taps.exists { t =>
+                    !mayRead(rk, t) &&
+                    (changedPath.exists(p => sameRef(t.scriptPath, p)) || changedRepo.exists(p => sameRepo(t.scriptRepoPath, p)))
+                }
+                if (hidden) return Seq(Finding(3, Enforced, "a new script reference to the current script of a tap the caller may not read"))
+                val unknown = changedPath.exists { p =>
+                    !(namesTap(p, candidate.name) ||
+                        taps.exists(t => mayRead(rk, t) && (namesTap(p, t.name) || nonEmpty(t.scriptPath).contains(p))))
+                }
+                if (unknown) return Seq(Finding(5, Enforced, "a new script reference that names neither this tap nor a tap the caller may read"))
             }
         }
 
-        // Rule 6: the script used is outside the tap script area (a
-        // repository script only when the path prefix has been read above).
+        // Rule 6: the script used is outside the tap script area.
         if (sets || site == Run) {
             val source = if (carries && site != Restore) stored else candidate
-            val builtInOutside = effectiveBuiltIn(source).exists(p => !builtInInArea(p))
-            val repoOutside = prefixRead && effectiveRepo(source).exists(p => !repoInArea(p, prefix))
-            if ((builtInOutside || repoOutside) && !out.exists(_.mode == Enforced))
-                out += Finding(6, Reported, "a script outside the tap script area")
+            if (effectiveBuiltIn(source).exists(p => !builtInInArea(p)))
+                return Seq(Finding(6, Enforced, "a script outside the tap script area", TapArea))
+            if (effectiveRepo(source).exists(p => !repoInArea(p, prefix)))
+                return Seq(Finding(6, Enforced, "a script outside the tap script area", prefix))
         }
 
         // Rules 7 and 8: a secret the caller's tap read does not cover.
         val secret = Option(candidate.secretName).map(_.trim).filter(_.nonEmpty)
-        val secretSite = site == Save || site == Generate || (site == Run && isLimited)
+        val secretSite = site == Save || site == Generate || site == Test || (site == Run && isLimited)
         if (secret.isDefined && secretSite && scopedTapRead(rk)) {
             val catalog = nonEmpty(candidate.catalog).orElse(Option(stored).flatMap(s => nonEmpty(s.catalog))).orNull
-            Try(ownerOf(secret.get)).toOption.flatten.foreach { owner =>
-                if (!rk.grants("tap", "read", CatalogOps.scopeContext(catalog, owner.orNull))) {
-                    if (site == Run) out += Finding(8, Reported, "a run with a secret the caller's tap access does not cover")
-                    else out += Finding(7, Reported, "a secret the caller's tap access does not cover")
-                }
+            lookups.secretOwner(secret.get).foreach { owner =>
+                if (!readCoversSecret(rk, catalog, owner.orNull, ownerOnly && stored == null && (site == Generate || site == Test)))
+                    return Seq(
+                        if (site == Run) Finding(8, Enforced, "a run with a secret the caller's tap access does not cover")
+                        else Finding(7, Enforced, "a secret the caller's tap access does not cover")
+                    )
             }
         }
-        out.toList
+        Nil
     }
 }

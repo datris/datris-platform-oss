@@ -2388,6 +2388,11 @@ paths:
             type: string
           description: Catalog name. `Uncataloged` (any case) is refused.
       responses:
+        '503':
+          description: >-
+            A store read the tap script reference and secret rules need failed
+            (the tap list, the secret store or the code repository settings).
+            Fail closed; body `{"error": "The script reference and secret check for tap '<name>' could not be completed (a store read failed), so nothing was run or written. Try again later."}`.
         '202':
           description: The job started
           content:
@@ -5130,7 +5135,19 @@ paths:
         404. Moving a tap to Uncataloged is 400. A `targetPipeline` outside the
         user's grants answers the pipeline 404 (`{"error": "Pipeline: <name> is
         not configured in the NoSQL database"}`); one the user can view but
-        not run is 403.
+        not run is 403. An API key whose loads are checked (it holds a scoped
+        `pipeline:run`, or is limited to catalogs or to what it created) may not
+        name a `targetPipeline` that does not exist: 404 `{"error": "Target
+        pipeline '<name>' does not exist. ..."}`, recorded in the audit log
+        (`tap/target-missing`); create the pipeline first.
+
+        Server-owned fields: the run and test status fields (`lastRun*`,
+        `lastTestRun*`, `retryCount`), `createdByKeyLabel` and `createdAt` of an
+        existing tap are never taken from the body; they keep the values stored
+        when the save is written (a save of a running tap leaves it running; a
+        body that omits them clears nothing). An update whose tap is deleted, or
+        deleted and created again under the same name, while the save is in
+        progress writes nothing and answers 409.
 
         Script references: for a user limited to catalogs, or an API key limited
         to a catalog or to what it created, a new or changed `scriptPath` or
@@ -5141,8 +5158,7 @@ paths:
         written. Otherwise nothing is saved: 404
         `{"error":"Tap: <name> not found"}` for such a user, 403 naming
         `tap:read` for a key. A reference left as stored, or left out, is never
-        refused by this rule. A later release applies the tap script area to
-        every caller's references.
+        refused by this rule.
       parameters:
         - name: changeNote
           in: query
@@ -5157,6 +5173,11 @@ paths:
             schema:
               $ref: '#/components/schemas/TapConfig'
       responses:
+        '503':
+          description: >-
+            A store read the tap script reference and secret rules need failed
+            (the tap list, the secret store or the code repository settings).
+            Fail closed; body `{"error": "The script reference and secret check for tap '<name>' could not be completed (a store read failed), so nothing was run or written. Try again later."}`.
         '200':
           description: Saved tap configuration
           content:
@@ -5165,22 +5186,50 @@ paths:
                 $ref: '#/components/schemas/TapConfig'
         '400':
           description: >-
-            Validation error, including a malformed `cronExpression`. Body is
-            `{"error": "<tap name + the 6-field Quartz form to resend>"}`.
+            Validation error, including a malformed `cronExpression` (body
+            `{"error": "<tap name + the 6-field Quartz form to resend>"}`), or a
+            script reference (sent, or the stored one kept) outside the tap
+            script area (`tap-scripts/` with no empty, `.` or `..` segment; in a
+            code repository, under the path prefix outside its `pipelines/`
+            folder): `{"error": "The script of tap '<name>' is outside the tap
+            script area (tap-scripts/). ..."}`, the repository form also naming
+            the path prefix. The area answer is for a caller that holds
+            `tap:read` and may see the tap (a limited caller's new reference
+            outside the area is the 403 / 404 below), or with API keys off.
+            Nothing is written.
         '403':
           description: >-
-            An API key's scope refuses the tap, its target pipeline, or (for a key
-            limited to a catalog or to what it created) its new script reference.
-            Shared capability-denied body naming the capability, never the item.
+            An API key's scope refuses the tap or its target pipeline; or, for a
+            key limited to a catalog or to what it created, its script
+            reference (outside the tap script area, the current script of a tap
+            it cannot see, or a new reference naming neither this tap nor a tap
+            it may read) or its `secretName` (a secret its tap read does not
+            cover). Shared capability-denied body naming the capability, never
+            the item. Nothing is written.
         '404':
           description: >-
-            A restricted user's tap, catalog or script reference outside its
-            grants: `{"error":"Tap: <name> not found"}` (a target pipeline outside
-            the grants answers the pipeline 404).
+            A restricted user's tap, catalog, script reference or secret outside
+            its grants (the same cases as the 403): `{"error":"Tap: <name> not
+            found"}` (a target pipeline outside the grants answers the pipeline
+            404); or an API key whose loads are checked naming a target pipeline
+            that does not exist (`Target pipeline '<name>' does not exist. ...`).
+            Nothing is written.
         '409':
           description: >-
             Cron set on an untested script (test-before-cron). Body is
-            `{"error": "<tap name + remedy>"}`.
+            `{"error": "<tap name + remedy>"}`. Also an update whose tap was
+            deleted, or deleted and created again under the same name, while
+            the save was in progress: `{"error": "Tap '<name>' was deleted or
+            replaced while the save was in progress; nothing was saved. Reload
+            the tap and save again."}`; or a tap that changed in a way the
+            save may not write over while the save was in progress: it was
+            moved to another catalog or given another owner, its script
+            reference changed while the body named none (the body would have
+            carried the old one), or, rarely, its script kept changing:
+            `{"error": "Tap '<name>' kept changing while it was being saved;
+            nothing was saved. Try again."}`. Nothing is written. Tags, source
+            and dependsOn a body omits are taken from the tap as stored when
+            it is written.
     delete:
       tags: [Taps]
       summary: Delete a tap
@@ -5357,7 +5406,21 @@ paths:
                   enum: [structured, document]
                   default: structured
                   description: Selects the system prompt for the generated script.
+                catalog:
+                  type: string
+                  description: >-
+                    Optional. The catalog the tap will be saved in. The
+                    `secretName` is judged there, as the save would judge it;
+                    a catalog the caller may not create or update taps in is
+                    ignored. With none, a stored tap's catalog is used, else
+                    a restricted user's default catalog; an API key with
+                    neither is judged on the secret's creator alone.
       responses:
+        '503':
+          description: >-
+            A store read the tap script reference and secret rules need failed
+            (the tap list, the secret store or the code repository settings).
+            Fail closed; body `{"error": "The script reference and secret check for tap '<name>' could not be completed (a store read failed), so nothing was run or written. Try again later."}`.
         '200':
           description: Generated script
           content:
@@ -5396,6 +5459,18 @@ paths:
                       The script and `scriptPath` are still returned with 200 either way.
         '400':
           description: 'The named `secretName` may not be used by a tap (a server-managed or unsafe secret name, or a secret not tagged `_type=tap` while tap-secret scoping is enforced). Body: `{"error": ...}`'
+        '403':
+          description: >-
+            With a `tapName`: an API key whose tap read is scoped names a
+            `secretName` its tap read does not cover (`tap:read` on the tap's
+            catalog with the secret's creator as owner), refused before the
+            model is called; or its scope refuses the named stored tap. Shared
+            capability-denied body naming the capability. A request with no
+            `tapName` is not checked for the secret.
+        '404':
+          description: >-
+            The same secret case for a restricted user, or a named stored tap
+            outside its grants: `{"error":"Tap: <name> not found"}`.
         '500':
           description: Error (including a missing description)
 
@@ -5505,20 +5580,49 @@ paths:
         backend and, if the tap already exists, updates its script reference.
         Backend resolution: explicit `storage` in the body, else the existing
         tap's backend, else the tenant default (the code repository when one is
-        enabled, built-in storage otherwise).
+        enabled, built-in storage otherwise). For a stored tap with a target
+        pipeline, the caller must be one that may save the tap with that target:
+        a user limited to catalogs whose grants do not allow pipeline read and
+        run on the stored target (or whose target does not exist) gets the
+        pipeline 404, and an API key whose loads are checked gets 403 when it
+        may not load into the stored target (a target that does not exist is
+        left to the save); nothing is stored and the refusal is recorded
+        (`tap/script-target-refused`). That answer's JSON body carries
+        `"code": "tap_script_target_refused"` beside `error`, so a client can
+        tell it from the upload's other 403 / 404 answers without reading the
+        message. To repoint such a
+        tap, save it with a target in scope first (`POST /api/v1/tap`), then
+        upload the script.
+
+        Storing the same script as the stored tap's own file (same storage;
+        on built-in storage line endings and a final newline do not count)
+        writes nothing: no version, no new object; the existing reference is
+        returned. A tap that runs another file (for example another tap's)
+        gets its own copy, as a version naming the caller, who becomes its
+        last script editor. With `takeOverScript: true` and the same content
+        (or no `script` at all, and for an HTTP tap), one version of the
+        unchanged tap is written naming the caller, who becomes the tap's
+        last script editor; nothing is stored or committed, and the schedule
+        and test status are kept. With `takeOverScript: true` and other
+        content, the script is stored as an ordinary replacement. The
+        take-over answer carries `scriptEditor` (the caller), or `error`
+        saying why the tap was not repointed. A request made as the
+        platform's own identity (the UI with user sign-in off) is refused
+        with 400. Saving the tap unchanged never changes the last script
+        editor.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [tapName, script]
+              required: [tapName]
               properties:
                 tapName:
                   type: string
                 script:
                   type: string
-                  description: Python script body to store
+                  description: Python script body to store. Required unless takeOverScript is true.
                 oldScriptPath:
                   type: string
                   description: Ignored. The previous object of an existing tap is replaced from the tap's stored script reference.
@@ -5526,6 +5630,16 @@ paths:
                   type: string
                   enum: [minio, github]
                   description: Explicit storage backend override
+                takeOverScript:
+                  type: boolean
+                  description: >-
+                    Take over the stored tap's script: the caller becomes the
+                    tap's last script editor. With the same content, or with
+                    no script (then `script` may be omitted), one version of
+                    the unchanged tap and nothing stored; with other content,
+                    an ordinary replacement. An explicit action; an ordinary
+                    store never sends it. Refused (400) for a request made as
+                    the platform's own identity.
                 baseCommitSha:
                   type: string
                   description: >-
@@ -5534,7 +5648,13 @@ paths:
                     is rejected with 409 instead of overwriting.
       responses:
         '200':
-          description: Reference of the saved script (fields depend on the backend)
+          description: >-
+            Reference of the saved script (fields depend on the backend). The
+            script is stored, but a 200 can leave an existing tap NOT
+            repointed at it: when the tap was deleted or replaced while the
+            script was stored, when it kept changing under the write, or when
+            it is scheduled and the new script has not passed a test run. Read
+            the tap (`GET /api/v1/tap`) to see which script it runs.
           content:
             application/json:
               schema:
@@ -5552,6 +5672,16 @@ paths:
                   scriptCommitSha:
                     type: string
                     nullable: true
+                  scriptEditor:
+                    type: string
+                    description: With takeOverScript, the tap's last script editor now (the caller).
+                  error:
+                    type: string
+                    description: With takeOverScript, why the tap was not repointed (nothing was taken over).
+        '400':
+          description: takeOverScript in a request made as the platform's own identity (the UI with user sign-in off); nothing is stored.
+        '404':
+          description: takeOverScript for a tap that does not exist (or that a user limited to catalogs may not see); nothing is written.
         '409':
           description: >-
             The script changed in the repository since `baseCommitSha` (pull the
@@ -5577,7 +5707,11 @@ paths:
             administrator to move the script to the tap's own path. Other
             callers, including a key limited only for pipelines whose tap
             capabilities carry no limit, still have such a tap's script written
-            at its stored path.
+            at its stored path. Also 409 when, while the script was stored, the
+            tap was moved to another catalog, given another owner or pointed at
+            another target pipeline: the script is stored but the tap is not
+            repointed at it ("kept changing while it was being saved"); try
+            again.
         '500':
           description: Error (including missing tapName or script)
         '503':
@@ -5669,6 +5803,12 @@ paths:
             from `{pathPrefix}{tapName}.py`; nothing is written. A user or key
             limited to catalogs or to what it created gets the answer a refused
             script reference gives on save (403 for a key, 404 for a user).
+            Also 409 when, while the script was being copied, the tap was
+            deleted or deleted and created again (`{"error": "Tap '<name>' was
+            deleted or replaced while the save was in progress; ..."}`) or its
+            script was replaced (`{"error": "Tap '<name>' kept changing while it
+            was being saved; ..."}`): the tap is not changed, and the copied
+            script is left in the target store.
         '500':
           description: Error
 
@@ -5751,23 +5891,24 @@ paths:
       description: >-
         Uses AI to review a script after a successful test run — correctness,
         robustness, and adherence to tap conventions. May return the script
-        rewritten. When it rewrites, the request names the tap (`tapName` present
-        and not blank) and the caller may update that tap (`tap:update` or
-        `tap:create` on it), the tap's `scriptPath` is updated to the new object;
-        a caller that may only read the tap gets the same answer with `error`
-        saying the stored tap was left unchanged. A request with no `tapName`
-        changes no stored tap. This release needs only `tap:read`; a later release
-        requires `tap:update` for review.
+        rewritten. When it rewrites, the tap named by `tapName` has its
+        `scriptPath` updated to the new object (a scheduled tap is held to the
+        test-before-cron gate). Requires `tap:update` on the named tap;
+        `tap:create` does not admit review. Under
+        `CAPABILITY_ENFORCEMENT=log-only` a caller without `tap:update` gets
+        the earlier answer (the review, with the stored tap left unchanged when
+        it holds `tap:read`).
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [script]
+              required: [tapName, script]
               properties:
                 tapName:
                   type: string
+                  description: The tap to review. Required and not blank.
                 script:
                   type: string
                 recordCount:
@@ -5818,8 +5959,22 @@ paths:
                       new, untested script (the stored tap keeps its tested script until the
                       new one passes a `mode=test` run), or the caller may read the tap but
                       not update it (`The stored tap was left unchanged: this caller may not
-                      update it`; the tap, its versions and its test state are unchanged).
+                      update it`; only under log-only, see above).
                       The script and `scriptPath` are still returned with 200 either way.
+        '400':
+          description: >-
+            `tapName` is missing or blank (`tapName is required: review applies
+            to one named tap`), or the tap name would give its script path an
+            empty, `.` or `..` segment. Nothing is read and the model is not
+            called.
+        '403':
+          description: >-
+            Capability denied: the caller holds no `tap:update` (refused at the
+            route), or its `tap:update` does not cover the named tap (refused
+            before the model is called). Nothing is changed.
+        '404':
+          description: >-
+            A user limited to catalogs named a tap outside its grants.
         '500':
           description: Error (including missing script)
 
@@ -5898,6 +6053,11 @@ paths:
         Executes the tap script without sending data to a pipeline. Returns a preview of the
         records (the first `testLimit` of a record list, up to 500, or the first 20 when
         `testLimit` is absent or 0, with `recordsTruncated: true` when there were more), logs, and an AI-generated diagnosis if errors or zero records are detected.
+        With API keys on, the script's reads through the platform callback are held to the
+        caller's own access (capabilities and catalog or ownership limits): a read the caller
+        may not make gets the caller's own answer (403, or 404 for a user limited to
+        catalogs), and the logs end with a list of refused reads (method, route pattern,
+        status, which identity refused it).
 
         For a user limited to catalogs, or an API key limited to a catalog or to what
         it created, a new or changed script reference follows the save's rule (see
@@ -5918,6 +6078,11 @@ paths:
             schema:
               $ref: '#/components/schemas/TapConfig'
       responses:
+        '503':
+          description: >-
+            A store read the tap script reference and secret rules need failed
+            (the tap list, the secret store or the code repository settings).
+            Fail closed; body `{"error": "The script reference and secret check for tap '<name>' could not be completed (a store read failed), so nothing was run or written. Try again later."}`.
         '200':
           description: Test results
           content:
@@ -5947,12 +6112,19 @@ paths:
                     type: string
                   aiExplanation:
                     type: string
+        '400':
+          description: >-
+            The script reference is outside the tap script area, for a caller
+            that holds `tap:read` and may see the tap, or with API keys off
+            (a limited caller's new reference outside the area is the 403 / 404): `{"error": "The script of tap '<name>'
+            is outside the tap script area (tap-scripts/). ..."}`. Nothing runs.
         '403':
           description: >-
             An API key whose tap read is scoped tests under the name of a tap it may
             not read, with a secret its tap read does not cover, or (for a key limited
             to a catalog or to what it created) with a new script reference outside
-            the tap script area or to the current script of a tap it cannot see.
+            the tap script area, to the current script of a tap it cannot see, or
+            naming neither this tap nor a tap it may read.
             Shared capability-denied body naming `tap:read`, never the item.
         '404':
           description: >-
@@ -5963,7 +6135,7 @@ paths:
     post:
       tags: [Taps]
       summary: Run a tap
-      description: Executes a saved tap. Optionally sends data to the configured pipeline. For a restricted user, a tap outside its catalog grants is 404, and `mode=run` with a `targetPipeline` outside the grants answers the pipeline 404 (403 when the user can view but not run that pipeline).
+      description: "Executes a saved tap. Optionally sends data to the configured pipeline. For a restricted user, a tap outside its catalog grants is 404, and `mode=run` with a `targetPipeline` outside the grants answers the pipeline 404 (403 when the user can view but not run that pipeline); for an API key whose loads are checked, `mode=run` of a tap whose target pipeline does not exist is 404. A `mode=run` of a tap whose owner is limited to catalogs or to what it created and may not load into the target pipeline, or whose owner no longer exists (a revoked key or a deleted user), is refused before its script runs whoever runs it: 200 with `error` `Tap '<name>' was not run: its owner may not load into the target pipeline '<pipeline>'. ...` (or `... its owner '<label>' no longer exists ...`), nothing fed, the tap stamped `failure`. With API keys on, the script's reads through the platform callback are held to the caller's access on `mode=test`, and on `mode=run` to the access of the tap's owner and last editor plus the caller's catalog and ownership limits (not its missing capabilities); a refused read gets that identity's own answer and is listed at the end of the run's logs."
       requestBody:
         required: true
         content:
@@ -6001,7 +6173,9 @@ paths:
                     successful test when the server still holds it (in memory,
                     for 30 minutes, while the tap's script or endpoint is
                     unchanged, and when it previewed at least as many rows as
-                    testLimit asks for); the response then has `reused: true`
+                    testLimit asks for; a test whose script read platform data
+                    is reused only for the same user or key with unchanged
+                    access); the response then has `reused: true`
                     and the tap is not run. Otherwise the test runs as usual.
                     Ignored when `params` is sent and for mode=run. Used by
                     propose_pipeline_schema.
@@ -6020,6 +6194,11 @@ paths:
                     since: "2026-05-01"
                     until: "2026-05-02"
       responses:
+        '503':
+          description: >-
+            A store read the tap script reference and secret rules need failed
+            (the tap list, the secret store or the code repository settings).
+            Fail closed; body `{"error": "The script reference and secret check for tap '<name>' could not be completed (a store read failed), so nothing was run or written. Try again later."}`.
         '200':
           description: Run result
           content:
@@ -6027,7 +6206,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/TapRunResult'
         '400':
-          description: "A `mode` other than run or test: `{\"error\":\"Unknown mode '<mode>'. Valid values: run, test (default).\"}`"
+          description: "A `mode` other than run or test: `{\"error\":\"Unknown mode '<mode>'. Valid values: run, test (default).\"}`; or the stored tap's script sits outside the tap script area (for a caller that holds `tap:read` and may run the tap, or with API keys off): `{\"error\":\"The script of tap '<name>' is outside the tap script area (tap-scripts/). ...\"}`. Nothing runs."
           content:
             application/json:
               schema:
@@ -6035,8 +6214,14 @@ paths:
                 properties:
                   error:
                     type: string
+        '403':
+          description: >-
+            Capability denied: the caller's scope refuses running the tap or
+            loading into its target pipeline; or, for a key limited to a
+            catalog or to what it created, the stored tap's secret is one the key's tap read does
+            not cover (shared body naming `tap:read`). Nothing runs.
         '404':
-          description: 'No such tap: `{"error":"Tap: <name> not found"}`'
+          description: 'No such tap: `{"error":"Tap: <name> not found"}`. A restricted user gets the same 404 for a tap outside its grants, and for the 403 cases above.'
           content:
             application/json:
               schema:
@@ -6089,7 +6274,9 @@ paths:
         through the new owner: the new
         owning key may read and update it, the previous owning key may not.
         A run or test in progress finishes as it started; the next run reads
-        the new owner.
+        the new owner. The change does not change the tap's last script
+        editor (whoever last changed its script), so callback reads that its
+        access narrows stay narrowed; `warnings` says so.
       requestBody:
         required: true
         content:
@@ -6134,12 +6321,24 @@ paths:
                     example: session:ada
                   changed:
                     type: boolean
+                  lastScriptEditors:
+                    type: array
+                    description: >-
+                      The last script editors that still hold the tap's
+                      callback reads after the change (the one that last
+                      changed its script, or every author of the versions in
+                      view when that is not established), each only when it
+                      narrows reads and is not the new owner. Empty when
+                      none; absent when nothing was changed.
+                    items:
+                      type: string
                   warnings:
                     type: array
                     description: >-
                       Findings datris doctor reports that do not decide the
                       change (a target pipeline that does not exist, callback
-                      reads the new owner's access narrows, a tap secret
+                      reads the new owner's access narrows, callback reads
+                      still held to the tap's last script editor, a tap secret
                       outside the new owner's tap access), in the doctor
                       rows' words.
                     items:
@@ -6457,6 +6656,11 @@ paths:
           schema:
             type: integer
       responses:
+        '503':
+          description: >-
+            A store read the tap script reference and secret rules need failed
+            (the tap list, the secret store or the code repository settings).
+            Fail closed; body `{"error": "The script reference and secret check for tap '<name>' could not be completed (a store read failed), so nothing was run or written. Try again later."}`.
         '200':
           description: The restored tap configuration
           content:
@@ -6466,9 +6670,9 @@ paths:
         '400':
           description: 'The snapshot''s `secretName` may not be used by a tap (server-managed or unsafe name, or not tagged `_type=tap` while tap-secret scoping is enforced), or its `cronExpression` is invalid, or the version fails another check `POST /api/v1/tap` makes, with the same message (for example an unknown `scriptKind`, an HTTP tap without a valid `endpointUrl` or with script fields, `endpointUrl` on a script tap, a document tap whose target pipeline cannot take documents, a script that is no longer in its storage backend, or a changed `dependsOn` that names a tap that is not in the tap''s catalog). Nothing is restored. Body: `{"error": ...}`'
         '403':
-          description: Capability denied. A scoped key needs `tap:update` (or `tap:create`) and `tap:read` in scope for the tap (its live catalog and owner, or the newest stored version's when the tap was deleted), and, when it is checked on loads, the right to load into the tap's target pipeline with `pipeline:read` in scope. Restoring a version of a deleted tap re-creates it with the caller as owner, so every key also needs `tap:create` in scope on the tap as re-created (the version's catalog, the caller as owner), as `POST /api/v1/tap` requires for a new tap; a key without it, including one holding `tap:update` and no `tap:create` at all, gets the 403 naming `tap:create`. Restoring over a live tap needs no `tap:create`.
+          description: Capability denied. A scoped key needs `tap:update` (or `tap:create`) and `tap:read` in scope for the tap (its live catalog and owner, or the newest stored version's when the tap was deleted), and, when it is checked on loads, the right to load into the tap's target pipeline with `pipeline:read` in scope. Restoring a version of a deleted tap re-creates it with the caller as owner, so every key also needs `tap:create` in scope on the tap as re-created (the version's catalog, the caller as owner), as `POST /api/v1/tap` requires for a new tap; a key without it, including one holding `tap:update` and no `tap:create` at all, gets the 403 naming `tap:create`. Restoring over a live tap needs no `tap:create`. A key limited to a catalog or to what it created is also refused (403 naming `tap:read`) a version whose script reference is outside the tap script area, is the current script of a tap it cannot see, or (on built-in storage) is neither this tap's own script (`tap-scripts/<tap>_<8 hex>.py`) nor that of a tap it may read.
         '404':
-          description: No such version for this tap. A restricted user gets the same 404 when the tap is outside its catalog grants or has been deleted.
+          description: No such version for this tap. A restricted user gets the same 404 when the tap is outside its catalog grants or has been deleted, and the tap's 404 for the script reference cases of the 403.
         '409':
           description: >-
             The snapshot's script differs from the one that last passed a test while a
@@ -7654,7 +7858,11 @@ paths:
               properties:
                 label:
                   type: string
-                  description: 1-64 chars of lowercase letters, digits, dash, underscore
+                  description: >-
+                    1-64 chars of lowercase letters, digits, dash, underscore. The
+                    labels `anonymous`, `recovery-agent`, `system` and `agent` are
+                    kept for the platform's own identities and refused (400); keys
+                    already issued under them are left as they are.
                 capabilities:
                   type: array
                   items:
@@ -7686,7 +7894,8 @@ paths:
                     type: string
         '400':
           description: >-
-            Missing/invalid label, or a capability that may not be issued: an invalid
+            Missing/invalid label (including a reserved label: `label '<label>' is reserved
+            for the platform's own identities; choose another label`), or a capability that may not be issued: an invalid
             string, an unknown resource or action, a repeated scope key, or a scope the
             platform does not apply on that capability (only `catalog`/`owner` on
             `pipeline:*` and `tap:*`, `_type` on `secret:*`, `collection` on

@@ -40,7 +40,14 @@ object TapCronGate {
     /** `existing` is the STORED tap (null when the name is new); `incoming` is
       * the request body after script-reference preservation. Returns the 409
       * refusal message, or None to allow the save. */
-    def check(existing: TapConfig, incoming: TapConfig): Option[String] = {
+    def check(existing: TapConfig, incoming: TapConfig): Option[String] = checkWith(existing, incoming, t => TapScriptIdentity.of(t))
+
+    /** [[check]] with the script identities taken from `idOf` (production:
+      * `TapScriptIdentity.of`, which reads a built-in tap's script). A writer
+      * that re-checks under a tap's lock passes identities computed before it
+      * took the lock ([[TapScriptIdentities]]); the decision is otherwise
+      * the same. */
+    def checkWith(existing: TapConfig, incoming: TapConfig, idOf: TapConfig => Option[String]): Option[String] = {
         val incomingCron = blankToNull(incoming.cronExpression)
         if (incomingCron == null) return None
 
@@ -51,7 +58,7 @@ object TapCronGate {
         if (existing == null)
             return Some(refusal(name, "its script has never passed a test run"))
 
-        val incomingId = TapScriptIdentity.of(incoming)
+        val incomingId = idOf(incoming)
         val stamp = blankToNull(existing.lastTestRunScriptId)
         val testedGreen = "success".equalsIgnoreCase(existing.lastTestRunStatus)
 
@@ -64,7 +71,7 @@ object TapCronGate {
             else Some(refusal(name, "its script has never passed a test run"))
         } else {
             // Legacy / unstamped tap (pre-upgrade or never tested).
-            val existingId = TapScriptIdentity.of(existing)
+            val existingId = idOf(existing)
             val scriptUnchanged = incomingId.isDefined && incomingId == existingId
             // Unrelated edit (cron untouched) on a legacy tap whose script the
             // store cannot read right now: the reference itself is unchanged, so

@@ -35,12 +35,10 @@ class WebMvcConfig extends WebMvcConfigurer {
 
     override def addInterceptors(registry: InterceptorRegistry): Unit = {
         // Order matters:
-        //   1. TenantInterceptor — sets multi-tenant env from x-api-key, and
-        //      attaches a key-derived ResolvedKey when x-api-key is present.
+        //   1. TenantInterceptor — attaches a key-derived ResolvedKey when
+        //      x-api-key is present.
         //   2. SessionAuthenticator — reads the session cookie and populates
-        //      UserContext. Runs after TenantInterceptor so multi-tenant
-        //      session storage (which is per-tenant) is queried with the
-        //      right tenant context.
+        //      UserContext. Runs after TenantInterceptor.
         //   3. CapabilityInterceptor — reads the ResolvedKey for the
         //      capability check. If none was attached by TenantInterceptor
         //      (no x-api-key), falls back to deriving one from UserContext

@@ -33,7 +33,7 @@ import org.scalatest.funsuite.AnyFunSuite
   */
 class DestinationTargetsSpec extends AnyFunSuite {
 
-    private val env = SharedDatasets.Env(defaultBucket = "dev-data", tenantDatabase = None, pgvectorDatabase = Some("datris"))
+    private val env = SharedDatasets.Env(defaultBucket = "dev-data", pgvectorDatabase = Some("datris"))
 
     private def snow(
         name: String,

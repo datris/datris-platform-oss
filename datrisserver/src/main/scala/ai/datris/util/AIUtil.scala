@@ -32,8 +32,8 @@ object AIUtil {
 
     // ---------- Provider detection / keys / context sizing (aiutil.AIProviders) ----------
 
-    def resolveApiKey(rawKey: String, provider: String, multiTenant: Boolean, env: String): String =
-        aiutil.AIProviders.resolveApiKey(rawKey, provider, multiTenant, env)
+    def resolveApiKey(rawKey: String, provider: String, env: String): String =
+        aiutil.AIProviders.resolveApiKey(rawKey, provider, env)
 
     def providerKeyFromStore(env: String, provider: String): String =
         aiutil.AIProviders.providerKeyFromStore(env, provider)

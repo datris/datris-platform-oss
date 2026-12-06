@@ -64,9 +64,7 @@ object MongoReservedNames {
     def platformNames(env: DatrisEnvironment): Seq[String] =
         if (env == null) Nil else env.platformCollectionNames ++ env.legacyPlatformCollectionNames
 
-    /** The part after the environment prefix of each of [[platformNames]].
-      * The same for every tenant: each tenant's collections are
-      * `<tenant>-<part>`. */
+    /** The part after the environment prefix of each of [[platformNames]]. */
     def platformSuffixes(env: DatrisEnvironment): Seq[String] =
         if (env == null) Nil
         else {
@@ -74,15 +72,10 @@ object MongoReservedNames {
             platformNames(env).filter(_.startsWith(prefix)).map(_.stripPrefix(prefix)).filter(_.nonEmpty).distinct
         }
 
-    /** Whether `collection` is a platform collection. Single-tenant: exactly
-      * one of this environment's names ([[platformNames]]). Multi-tenant,
-      * where the internal database holds every tenant's collections: also any
-      * name ending in `-` and one of [[platformSuffixes]], whatever comes
-      * before. Exact, case-sensitive. */
+    /** Whether `collection` is a platform collection: exactly one of this
+      * environment's names ([[platformNames]]). Exact, case-sensitive. */
     def platformCollection(collection: String, env: DatrisEnvironment): Boolean =
-        collection != null && env != null &&
-            (platformNames(env).contains(collection) ||
-                (env.multiTenant && platformSuffixes(env).exists(s => collection.endsWith("-" + s))))
+        collection != null && env != null && platformNames(env).contains(collection)
 
     /** Whether `collection` in `dbName` is never read, listed or written: in a
       * system database, a `system.` collection, or a platform collection in
@@ -90,10 +83,9 @@ object MongoReservedNames {
     def protectedCollection(dbName: String, collection: String, env: DatrisEnvironment): Boolean =
         systemDatabase(dbName) || collectionReserved(collection) || (isInternal(dbName, env) && platformCollection(collection, env))
 
-    /** The install's data database: the tenant's own in a multi-tenant
-      * install, else `mongodb.database`. */
+    /** The install's data database: `mongodb.database`. */
     def dataDatabase(env: DatrisEnvironment): String =
-        if (env == null) null else if (env.multiTenant) env.environment else Option(env.mongoDbConfig).map(_.database).orNull
+        if (env == null) null else Option(env.mongoDbConfig).map(_.database).orNull
 
     /** Whether the install's data database is its internal database. */
     def dataDatabaseIsInternal(env: DatrisEnvironment): Boolean = isInternal(dataDatabase(env), env)
@@ -104,11 +96,10 @@ object MongoReservedNames {
     def loadDatabase(db: Database, env: DatrisEnvironment): String =
         if (db.dbName == null || db.dbName.isEmpty || db.dbName == "DATABASE_NAME") Option(env).map(_.postgresDatabase).orNull else db.dbName
 
-    /** The database a pipeline delete drops `db`'s collection from: the
-      * tenant's own database in a multi-tenant install, else `dbName`, else
-      * `datris`. */
+    /** The database a pipeline delete drops `db`'s collection from: its
+      * `dbName`, else `datris`. `env` is unused. */
     def deleteDatabase(db: Database, env: DatrisEnvironment): String =
-        if (env != null && env.multiTenant) env.environment else if (db.dbName != null) db.dbName else "datris"
+        if (db.dbName != null) db.dbName else "datris"
 
     /** [[DestinationRefusal]] when `db` is a MongoDB destination whose
       * collection is protected ([[protectedCollection]]) in the database it

@@ -356,6 +356,9 @@ class StartupRunner extends ApplicationRunner {
         // thread (a large collection takes a while); a failure is logged only.
         try ai.datris.util.PipelineStatusUtil.ensureSummaryPipelineIndex(DatrisEnvironment.values.pipelineStatusSummaryTableName)
         catch { case e: Exception => logger.warn("Pipeline-name index not scheduled (continuing): " + e.getMessage) }
+        // Index the tap last-script-editor lookup reads by (entityName, version desc).
+        try ai.datris.util.TapLastEditor.ensureVersionIndex(DatrisEnvironment.values.tapVersionTableName)
+        catch { case e: Exception => logger.warn("Tap version index not scheduled (continuing): " + e.getMessage) }
         // Seed v1 definition snapshots for any pre-versioning taps/pipelines so
         // their version history isn't empty. Idempotent — skips entities that
         // already have version records.
@@ -541,7 +544,6 @@ class StartupRunner extends ApplicationRunner {
             milvusSecretName,
             chromaSecretName,
             pgvectorSecretName,
-            multiTenant,
             tapTableName = environment + "-tap",
             tapLogTableName = environment + "-tap-log",
             tapLedgerTableName = environment + "-tap-ledger",
@@ -720,7 +722,7 @@ class StartupRunner extends ApplicationRunner {
                             logger.debug("Invalid maxUses in web search secret " + secretName + ", defaulting to 3", e)
                             3
                     }
-                val apiKey = ai.datris.util.AIUtil.resolveApiKey(rawKey, provider, DatrisEnvironment.values.multiTenant, DatrisEnvironment.values.environment)
+                val apiKey = ai.datris.util.AIUtil.resolveApiKey(rawKey, provider, DatrisEnvironment.values.environment)
                 if (apiKey != rawKey && apiKey.nonEmpty)
                     logger.info("Web search apiKey resolved from the shared key store or " + provider.toUpperCase + "_API_KEY env var (secret has no apiKey)")
                 Some(WebSearchConfig(enabled, provider, endpoint, model, apiKey, version, maxUses))
@@ -804,7 +806,7 @@ class StartupRunner extends ApplicationRunner {
         }
         val apiKey =
             if (keylessProviders.contains(provider.toLowerCase)) rawKey
-            else ai.datris.util.AIUtil.resolveApiKey(rawKey, provider, DatrisEnvironment.values.multiTenant, DatrisEnvironment.values.environment)
+            else ai.datris.util.AIUtil.resolveApiKey(rawKey, provider, DatrisEnvironment.values.environment)
         if (apiKey != rawKey && apiKey.nonEmpty)
             logger.info("AI " + label + " apiKey resolved from the shared key store or " + keyEnvVar + " env var (secret has no apiKey)")
         if (apiKey.isEmpty && !keyOptionalProviders.contains(provider.toLowerCase)) {

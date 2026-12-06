@@ -76,7 +76,6 @@ class VersionAPIControllerSpec extends AnyFunSuite with BeforeAndAfterEach {
         milvusSecretName = null,
         chromaSecretName = null,
         pgvectorSecretName = null,
-        multiTenant = false,
         tapScriptTimeoutSeconds = scriptTimeout,
         tapScriptTimeoutSecondsSet = scriptSet,
         tapRunTimeoutSeconds = runTimeout,

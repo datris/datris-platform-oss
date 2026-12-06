@@ -32,8 +32,10 @@ export class TapService {
     return this.http.post<any>('/api/v1/tap/brainstorm', { messages, currentDescription, tapType: tapType || 'structured' });
   }
 
-  generateScript(description: string, tapName: string, oldScriptPath?: string, secretName?: string, tapType?: string): Observable<any> {
-    return this.http.post<any>('/api/v1/tap/generate', { description, tapName, oldScriptPath: oldScriptPath || null, secretName: secretName || null, tapType: tapType || 'structured' });
+  /** `catalog`: the catalog the tap will be saved in; the server judges the
+   *  secret there (null: the catalog a save would assign). */
+  generateScript(description: string, tapName: string, oldScriptPath?: string, secretName?: string, tapType?: string, catalog?: string): Observable<any> {
+    return this.http.post<any>('/api/v1/tap/generate', { description, tapName, oldScriptPath: oldScriptPath || null, secretName: secretName || null, tapType: tapType || 'structured', catalog: catalog || null });
   }
 
   /** Live phase of an in-flight generateScript call for this tap — polled
@@ -52,6 +54,14 @@ export class TapService {
       storage: storage || null,
       baseCommitSha: baseCommitSha || null
     });
+  }
+
+  /** Take over a stored tap's script: store its current script again with
+   *  `takeOverScript`, which writes a tap version naming the caller as the
+   *  tap's last script editor. An explicit action only (the Change owner
+   *  dialog); never sent by an ordinary save. */
+  takeOverScript(tapName: string): Observable<any> {
+    return this.http.post<any>('/api/v1/tap/script', { tapName, takeOverScript: true });
   }
 
   testTap(config: any): Observable<any> {
@@ -138,5 +148,15 @@ export class TapService {
   restoreTapVersion(name: string, version: number): Observable<any> {
     return this.http.post<any>('/api/v1/tap/version/restore?name=' + encodeURIComponent(name) +
       '&version=' + version, {});
+  }
+
+  /** Hand a tap to another user or API key (administrators only; the server
+   *  decides). Exactly one of `user` and `key` is sent. The 200 body is
+   *  `{name, owner, previousOwner, changed, warnings}`. */
+  changeTapOwner(name: string, owner: { user?: string, key?: string }): Observable<any> {
+    const body: any = { name };
+    if (owner.user) body.user = owner.user;
+    else if (owner.key) body.key = owner.key;
+    return this.http.post<any>('/api/v1/tap/owner', body);
   }
 }

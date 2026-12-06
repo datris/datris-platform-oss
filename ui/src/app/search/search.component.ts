@@ -113,7 +113,6 @@ export class SearchComponent implements OnInit, OnDestroy {
   /** MongoDB: every document is flat (top-level scalars only), so it renders as a table. */
   mongoFlat = false;
 
-  isTrial = false;
   /** Catalog-scoped access: raw PostgreSQL / MongoDB queries and table
    *  metadata are refused for restricted users, so those modes are hidden.
    *  Pipeline-bound modes (object store, warehouses) and vector search stay. */
@@ -148,7 +147,6 @@ export class SearchComponent implements OnInit, OnDestroy {
 
     this.http.get<any>('/api/v1/version').subscribe({
       next: (data) => {
-        this.isTrial = data.multiTenant === 'true';
         // Canonical, server-chosen db names.
         this.pgDatabase = data.postgresDatabase || 'datris';
         this.mongoDatabase = data.mongodbDatabase || 'datris';

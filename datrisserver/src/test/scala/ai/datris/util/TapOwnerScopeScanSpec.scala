@@ -70,6 +70,15 @@ class TapOwnerScopeScanSpec extends AnyFunSuite {
 
     import TapOwnerScopeScan._
 
+    /** The live-wiring scan with API keys on (round 4: with keys off the scan
+      * reads no version history, so these cases are about keys on). */
+    private def scanWith(stores: TapOwnerScopeScan.Stores): Result = {
+        val saved = ai.datris.model.DatrisEnvironment.values
+        ScopeDenialFixtures.install(ScopeDenialFixtures.auditEnv())
+        try TapOwnerScopeScan.scanWith(stores)
+        finally ScopeDenialFixtures.install(saved)
+    }
+
     // ---------------------------------------------------------------- identities
 
     private def key(label: String, caps: String*): ResolvedKey =
@@ -313,7 +322,7 @@ class TapOwnerScopeScanSpec extends AnyFunSuite {
         assert(!saveTargetMissing(Some(salesKey), tap("t", "sales-agent", "  "), null), "a blank target")
     }
 
-    test("rule 6 (script upload): reported exactly when the save-time target rule (targetPipelineRefusal) would refuse the stored target") {
+    test("rule 6 (script upload): refused exactly when the save-time target rule (targetPipelineRefusal) refuses the stored target") {
         val cases: Seq[(Option[ResolvedKey], TapConfig, Boolean)] = Seq(
             (Some(salesKey), tap("t", "sales-agent", "finance-ledger"), true),
             (Some(ownKey), tap("t", "own-agent", "finance-ledger"), true),
@@ -323,7 +332,7 @@ class TapOwnerScopeScanSpec extends AnyFunSuite {
             (Some(salesKey), tap("t", "sales-agent", "sales-orders"), false),
             (Some(ownKey), tap("t", "own-agent", "own-pipe"), false),
             (Some(rita), tap("t", "session:rita", "sales-orders"), false),
-            (Some(salesKey), tap("t", "sales-agent", "not-created-yet"), false), // left to the save (rule 5)
+            (Some(salesKey), tap("t", "sales-agent", "not-created-yet"), false), // left to the save (rule 5), which refuses it
             (Some(fullKey), tap("t", "root", "finance-ledger"), false),
             (Some(editor), tap("t", "session:ed", "finance-ledger"), false),
             (None, tap("t", null, "finance-ledger"), false),
@@ -332,11 +341,17 @@ class TapOwnerScopeScanSpec extends AnyFunSuite {
         for ((caller, t, expected) <- cases) {
             val target = Option(t.targetPipeline).map(readPipeline).orNull
             assert(scriptTargetRefused(caller, t, target) == expected, s"${caller.map(_.label)} -> ${t.targetPipeline}")
-            // the same rule the save path applies today, so the next release's refusal is the one reported here
+            // the same rule the save path applies, so the script upload and the save cannot disagree;
+            // a key's target that does not exist is refused by the save (rule 5) and left to it by the upload
             val request = ScopeDenialFixtures.request(caller.orNull, "POST", "/api/v1/tap/script")._1
+            val keyMissing = caller.contains(salesKey) && t.targetPipeline == "not-created-yet"
             assert(
-                TapAPIController.targetPipelineRefusal(request, t, readPipeline).isDefined == expected,
+                TapAPIController.targetPipelineRefusal(request, t, readPipeline).isDefined == (expected || keyMissing),
                 s"targetPipelineRefusal ${caller.map(_.label)} -> ${t.targetPipeline}"
+            )
+            assert(
+                TapAPIController.scriptTargetRefusal(request, t, readPipeline).isDefined == expected,
+                s"scriptTargetRefusal ${caller.map(_.label)} -> ${t.targetPipeline}"
             )
         }
     }
@@ -398,7 +413,7 @@ class TapOwnerScopeScanSpec extends AnyFunSuite {
             _ => "monitor"
         )
         assert(groupOf(r, ReadsNarrowed).map(_._1) == List("ada-edited-by-monitor"), r.toString)
-        assert(r.findings.head.reason.startsWith("its last editor 'monitor' cannot query data"), r.findings.head.reason)
+        assert(r.findings.head.reason.startsWith("its last script editor 'monitor' cannot query data"), r.findings.head.reason)
     }
 
     test("tokenShortfall names what is missing in plain words, a partly held query with the kinds it lacks") {
@@ -414,6 +429,17 @@ class TapOwnerScopeScanSpec extends AnyFunSuite {
             "cannot read pipelines",
             "cannot read taps"
         ))
+    }
+
+    test("a tap named like a catalog placeholder that has a script, a secret or is an HTTP tap is listed like any tap") {
+        val named = CatalogOps.Placeholder.name("Sales")
+        for (
+            t <- Seq(
+                tap(named, "gone-agent", "sales-orders").copy(scriptPath = "tap-scripts/x_1a2b3c4d.py"),
+                tap(named, "gone-agent", "sales-orders").copy(secretName = "weather-api"),
+                tap(named, "gone-agent", "sales-orders").copy(scriptKind = "http", endpointUrl = "https://source.example/feed")
+            )
+        ) assert(scanOf(List(t)).findings.map(_.group) == List(OwnerUnresolved), t.toString)
     }
 
     test("a catalog placeholder tap is not listed, even when its creator was deleted") {
@@ -446,12 +472,14 @@ class TapOwnerScopeScanSpec extends AnyFunSuite {
     private val ritaUser = User("rita", "h", User.RoleEditor, null, null, null, restricted = true, catalogGrants = grants("Sales" -> "edit"))
     private val oldAgent = ResolvedKey(None, "old-agent", Seq(Capability.FullAccess), isLegacyFullAccess = true)
 
-    test("an install with only unrestricted identities makes zero version reads in a scan") {
+    test(
+        "an install with only unrestricted identities reads each callback tap's newest author once (a last editor that no longer exists is listed) and lists nothing else"
+    ) {
         val taps = (1 to 5).toList.map(i => tap("t" + i, if (i % 2 == 0) "session:ed" else "old-agent", "finance-ledger", usedCallback = true))
         val stores = new CountingStores(taps, List(adaUser, edUser), List(oldAgent))
         val r = scanWith(stores)
         assert(r.findings.isEmpty && r.unreadable.isEmpty, r.toString)
-        assert(stores.versionReads == 0, "no last editor can narrow anything: " + stores.versionReads)
+        assert(stores.versionReads == 5, "one author read per tap that used the callback: " + stores.versionReads)
         assert(stores.userReads == 1 && stores.keyListReads == 1, (stores.userReads, stores.keyListReads).toString)
     }
 
@@ -502,5 +530,53 @@ class TapOwnerScopeScanSpec extends AnyFunSuite {
         assert(editorLabel("rita", exists) == "session:rita")
         assert(editorLabel("sales-agent", exists) == "sales-agent")
         for (none <- Seq(null, "", "  ", "system", "agent")) assert(editorLabel(none, exists) == null, String.valueOf(none))
+    }
+
+    // ================================================================ whole-branch review A1/A4: which identity narrows
+
+    test("A1: owner and last script editor both narrow: the reason names both, the owner first") {
+        val r = scan(
+            List(tap("sales-edited-by-monitor", "sales-agent", "sales-orders", usedCallback = true)),
+            readPipeline,
+            l => if (l == "monitor") Resolved(monitorKey) else resolveOwner(l),
+            _ => "monitor"
+        )
+        val reason = r.findings.filter(_.group == ReadsNarrowed).map(_.reason)
+        assert(reason.size == 1, r.toString)
+        assert(reason.head.startsWith("its owner is limited to catalog Sales; its last script editor 'monitor' cannot query data"), reason.head)
+    }
+
+    test("A1: the owner is also the last script editor: both are named, so the row does not suggest an owner change alone") {
+        val r = scanOf(List(tap("sales-own", "sales-agent", "sales-orders", usedCallback = true)), Map("sales-own" -> "sales-agent"))
+        val reason = r.findings.filter(_.group == ReadsNarrowed).map(_.reason)
+        assert(reason == List("its owner is limited to catalog Sales; its last script editor 'sales-agent' is limited to catalog Sales"), reason.toString)
+    }
+
+    test("A1: an owner that narrows keeps its finding when the last script editor cannot be read; an owner that does not leaves the tap unreadable") {
+        val r = scan(
+            List(tap("sales-x", "sales-agent", "sales-orders", usedCallback = true), tap("ada-x", "session:ada", "sales-orders", usedCallback = true)),
+            readPipeline,
+            resolveOwner,
+            _ => throw new IllegalStateException("version store down")
+        )
+        assert(
+            r.findings.filter(_.group == ReadsNarrowed).map(f => (f.tap, f.reason)) == List(("sales-x", "its owner is limited to catalog Sales")),
+            r.toString
+        )
+        assert(r.unreadable == List("ada-x"), r.toString)
+    }
+
+    // ================================================================ review of 87381b69, finding 2: every author named
+
+    test("an unestablished script author: the reason names each examined author that narrows, at most five, and how many more") {
+        val labels = List("monitor", "sales-agent", "own-agent", "session:rita") ++ (1 to 4).map("m" + _) :+ "session:ada"
+        val resolve: String => Resolution = l =>
+            if (l.startsWith("m") && l != "monitor") Resolved(monitorKey.copy(label = l)) else if (l == "monitor") Resolved(monitorKey) else resolveOwner(l)
+        val r = scan(List(tap("ada-many", "session:ada", "sales-orders", usedCallback = true)), readPipeline, resolve, _ => null, () => true, _ => labels)
+        val reason = r.findings.filter(_.group == ReadsNarrowed).map(_.reason)
+        assert(reason.size == 1, r.toString)
+        assert(reason.head.contains("could not be established") && reason.head.contains("'monitor'") && reason.head.contains("'sales-agent'"), reason.head)
+        assert(reason.head.contains("and 3 more"), reason.head)
+        assert(!reason.head.contains("'session:ada'"), "an author that does not narrow is not named: " + reason.head)
     }
 }

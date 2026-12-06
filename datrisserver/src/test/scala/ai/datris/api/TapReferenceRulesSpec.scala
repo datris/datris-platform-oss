@@ -5,7 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
-import ai.datris.api.TapReferenceRules.{Enforced, Finding, Lookups, Reported}
+import ai.datris.api.TapReferenceRules.{Enforced, Finding, Lookups}
 import ai.datris.audit.{AuditEntry, AuditLog}
 import ai.datris.auth.{ScopeDenialFixtures, ScopeDenialWording}
 import ai.datris.model._
@@ -28,7 +28,11 @@ import scala.collection.JavaConverters._
 import scala.collection.mutable
 
 /** Story: Tap script, script reference and secret rules, first release
-  * (plans/stories/tap-save-references-in-scope.md), rules 3 and 5-8.
+  * (plans/stories/tap-save-references-in-scope.md), rules 3 and 5-8, as
+  * enforced by plans/stories/tap-save-references-in-scope-enforced.md: the
+  * cases this spec pinned as reported only (rule 3 at version restore, rules
+  * 5-8 everywhere) are rewritten, deliberately, to the refusals; the
+  * original first-release text follows for the rules' definitions.
   *
   * Required behaviour:
   *  - Rule 3 (enforced on save and test; reported only on version restore,
@@ -206,7 +210,7 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
         TapReferenceRules.judge(Option(rk), site, candidate, stored, c.lookups)
 
     private def enforced(fs: Seq[Finding]): Seq[Finding] = fs.filter(_.mode == Enforced)
-    private def reported(fs: Seq[Finding], rule: Int): Boolean = fs.exists(f => f.rule == rule && f.mode == Reported)
+    private def refusedBy(fs: Seq[Finding], rule: Int): Boolean = fs.exists(f => f.rule == rule && f.mode == Enforced)
 
     /** A new tap in the caller's own catalog. */
     private def newTap(name: String, path: String): TapConfig =
@@ -270,13 +274,11 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     private val Sites3 = Seq(TapReferenceRules.Save, TapReferenceRules.Test, TapReferenceRules.Restore)
 
-    /** Where rule 3 refuses in this release; at version restore it is reported only. */
-    private val EnforcedSites = Seq(TapReferenceRules.Save, TapReferenceRules.Test)
+    /** Where rule 3 refuses: save and test, and since the enforcement story version restore too. */
+    private val EnforcedSites = Sites3
 
-    /** Rule 3 as this release has it at `site`: enforced on save and test, reported (never enforced) on restore. */
-    private def rule3At(site: String, fs: Seq[Finding]): Boolean =
-        if (EnforcedSites.contains(site)) fs.exists(f => f.rule == 3 && f.mode == Enforced)
-        else fs.exists(f => f.rule == 3 && f.mode == Reported) && enforced(fs).isEmpty
+    /** Rule 3 refuses at `site` (save, test and restore). */
+    private def rule3At(site: String, fs: Seq[Finding]): Boolean = fs.exists(f => f.rule == 3 && f.mode == Enforced)
 
     // ================================================================ rule 3: the pure decision
 
@@ -290,7 +292,7 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
     }
 
     test(
-        "rule 3: a limited caller's new reference outside the tap script area is an enforced finding on save and test, reported on restore, in every form the store accepts"
+        "rule 3: a limited caller's new reference outside the tap script area is an enforced finding on save, test and restore, in every form the store accepts"
     ) {
         for (rk <- limited; site <- Sites3; p <- outsideForms("new-tap")) {
             val fs = judge(rk, site, newTap("new-tap", p), null)
@@ -303,7 +305,7 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
     }
 
     test(
-        "rule 3: a limited caller's new reference equal to the current script of a tap it cannot see is an enforced finding on save and test (reported on restore) naming nothing of that tap"
+        "rule 3: a limited caller's new reference equal to the current script of a tap it cannot see is an enforced finding on save, test and restore, naming nothing of that tap"
     ) {
         for (rk <- limited; site <- Sites3) {
             val fs = judge(rk, site, newTap("new-tap", hiddenScriptFor(rk)), null)
@@ -317,7 +319,7 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
         }
     }
 
-    test("rule 3: another spelling of a hidden tap's current script (an empty or dot segment) is an enforced finding on save and test, reported on restore") {
+    test("rule 3: another spelling of a hidden tap's current script (an empty or dot segment) is an enforced finding on save, test and restore") {
         for (rk <- limited; site <- Sites3; p <- otherSpellings(hiddenScriptFor(rk))) {
             val fs = judge(rk, site, newTap("new-tap", p), null)
             assert(rule3At(site, fs), rk.label + " " + site + " '" + p + "': " + fs)
@@ -405,8 +407,11 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(ai.datris.util.GithubClient.contentsUrl(cfg, RepoPrefix + "%2e%2e/x.py") == base + "datris-taps/%252e%252e/x.py")
         assert(ai.datris.util.GithubClient.contentsUrl(cfg, RepoPrefix + "a%2fb.py") == base + "datris-taps/a%252fb.py")
         // the rule judges such a reference as written: a file of that name, inside the area unless it is a hidden tap's
+        // (since rule 5 is enforced, a file that names no tap the caller may read is refused by rule 5, never rule 3)
         for (rk <- limited) {
-            assert(enforced(judge(rk, TapReferenceRules.Save, newTap("new-tap", "tap-scripts/%2e%2e%2fnew-tap_1.py"), null)).isEmpty, rk.label)
+            val literal = judge(rk, TapReferenceRules.Save, newTap("new-tap", "tap-scripts/%2e%2e%2fnew-tap_1.py"), null)
+            assert(!literal.exists(_.rule == 3), rk.label + ": " + literal)
+            assert(enforced(judge(rk, TapReferenceRules.Save, newTap("%2e%2e%2fnew-tap", "tap-scripts/%2e%2e%2fnew-tap_1a2b3c4d.py"), null)).isEmpty, rk.label)
             val hiddenLiteral = financeTap.copy(name = "finance-pct", scriptPath = "tap-scripts/finance%2dpct_1.py")
             val lk = Lookups(() => allTaps :+ hiddenLiteral, n => secretOwners.get(n), () => RepoPrefix)
             val fs = TapReferenceRules.judge(Some(rk), TapReferenceRules.Save, newTap("new-tap", hiddenLiteral.scriptPath), null, lk)
@@ -415,15 +420,16 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
     }
 
     test(
-        "rule 3: a changed reference on a stored tap is judged as a new one; the stored tap's own unchanged reference passes even when it would be refused as new"
+        "rule 3: a changed reference on a stored tap is judged as a new one; the stored tap's own unchanged reference is not judged by rule 3 (rule 6 refuses one outside the area)"
     ) {
         for (rk <- Seq(rita, salesKey)) {
-            // legacyTap's stored reference is outside the area: unchanged, it passes
+            // legacyTap's stored reference is outside the area: unchanged, rule 3 passes it; rule 6 (every caller) refuses it
             for (site <- Sites3) {
                 val same = judge(rk, site, legacyTap.copy(description = "changed"), legacyTap)
-                assert(enforced(same).isEmpty, rk.label + " " + site + ": " + same)
+                assert(!same.exists(_.rule == 3) && refusedBy(same, 6), rk.label + " " + site + ": " + same)
                 val omitted = judge(rk, site, legacyTap.copy(scriptPath = null, description = "changed"), legacyTap)
-                assert(enforced(omitted).isEmpty, "a body without a reference keeps the stored one: " + omitted)
+                assert(!omitted.exists(_.rule == 3), "a body without a reference keeps the stored one: " + omitted)
+                if (site != TapReferenceRules.Restore) assert(refusedBy(omitted, 6), "the stored reference kept is judged by rule 6: " + omitted)
             }
             // changed to another outside path: refused
             val moved = judge(rk, TapReferenceRules.Save, legacyTap.copy(scriptPath = "uploads/legacy/other.py"), legacyTap)
@@ -441,19 +447,24 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
         }
     }
 
-    test("rule 3: an unrestricted caller is never refused by this rule, whatever the reference") {
+    test("rule 3: an unrestricted caller is never refused by this rule, whatever the reference (rule 6 refuses one outside the area)") {
         val refs = outsideForms("admin-tap") ++ Seq(financeTap.scriptPath, salesTap.scriptPath, "tap-scripts/admin-tap_1a2b3c4d.py")
         for (rk <- unrestricted; site <- Sites3; p <- refs) {
             val fs = judge(rk, site, newTap("admin-tap", p), null)
-            assert(enforced(fs).isEmpty, String.valueOf(rk) + " " + site + " '" + p + "': " + fs)
+            assert(!fs.exists(_.rule == 3), String.valueOf(rk) + " " + site + " '" + p + "': " + fs)
+            assert(enforced(fs).isEmpty == TapReferenceRules.builtInInArea(p), String.valueOf(rk) + " " + site + " '" + p + "': " + fs)
         }
-        for (rk <- unrestricted; p <- outsideRepoForms("admin-tap"))
-            assert(enforced(judge(rk, TapReferenceRules.Save, newRepoTap("admin-tap", p), null)).isEmpty)
+        for (rk <- unrestricted; p <- outsideRepoForms("admin-tap")) {
+            val fs = judge(rk, TapReferenceRules.Save, newRepoTap("admin-tap", p), null)
+            assert(!fs.exists(_.rule == 3) && refusedBy(fs, 6), String.valueOf(rk) + " '" + p + "': " + fs)
+        }
     }
 
-    test("rule 3: a run or a generate is never refused by these rules, for any caller") {
+    test("rule 3: a run or a generate is never refused by rule 3, for any caller; a run of a script outside the area is refused by rule 6") {
         for (rk <- limited ++ unrestricted; t <- Seq(legacyTap, financeTap, salesTap.copy(scriptPath = "uploads/x.py"))) {
-            assert(enforced(judge(rk, TapReferenceRules.Run, t, t)).isEmpty, String.valueOf(rk) + " run " + t.name)
+            val run = judge(rk, TapReferenceRules.Run, t, t)
+            assert(!run.exists(_.rule == 3), String.valueOf(rk) + " run " + t.name)
+            assert(refusedBy(run, 6) == !TapReferenceRules.builtInInArea(t.scriptPath), String.valueOf(rk) + " run " + t.name + ": " + run)
             assert(enforced(judge(rk, TapReferenceRules.Generate, t, t)).isEmpty, String.valueOf(rk) + " generate " + t.name)
         }
     }
@@ -474,94 +485,102 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
         }
     }
 
-    // ================================================================ rules 5-8: reported only
+    // ================================================================ rules 5-8: enforced (were reported only in the first release)
 
-    test("rule 5: a limited caller's new reference naming no tap it may read is reported, never enforced") {
+    test("rule 5: a limited caller's new reference naming no tap it may read is refused (was: reported, never enforced)") {
         for (rk <- limited) {
             val fs = judge(rk, TapReferenceRules.Save, newTap("new-tap", "tap-scripts/unrelated-name_1a2b3c4d.py"), null)
-            assert(reported(fs, 5) && enforced(fs).isEmpty, rk.label + ": " + fs)
+            assert(refusedBy(fs, 5), rk.label + ": " + fs)
         }
     }
 
-    test("rule 5: this tap's own name, or a readable tap's current script, is not reported; unrestricted callers are never reported under rule 5") {
+    test("rule 5: this tap's own name, or a readable tap's current script, is not refused; unrestricted callers are never refused under rule 5") {
         for (rk <- limited) {
-            assert(!reported(judge(rk, TapReferenceRules.Save, newTap("new-tap", "tap-scripts/new-tap_1a2b3c4d.py"), null), 5), rk.label)
+            assert(!refusedBy(judge(rk, TapReferenceRules.Save, newTap("new-tap", "tap-scripts/new-tap_1a2b3c4d.py"), null), 5), rk.label)
             val readable = if (rk eq builder) builderTap else salesTap
-            assert(!reported(judge(rk, TapReferenceRules.Save, newTap("clone", readable.scriptPath), null), 5), rk.label)
-            assert(!reported(judge(rk, TapReferenceRules.Save, legacyTap.copy(description = "x"), legacyTap), 5), rk.label + ": unchanged")
+            assert(!refusedBy(judge(rk, TapReferenceRules.Save, newTap("clone", readable.scriptPath), null), 5), rk.label)
+            assert(!refusedBy(judge(rk, TapReferenceRules.Save, legacyTap.copy(description = "x"), legacyTap), 5), rk.label + ": unchanged")
         }
         for (rk <- unrestricted)
-            assert(!reported(judge(rk, TapReferenceRules.Save, newTap("new-tap", "tap-scripts/unrelated-name_1a2b3c4d.py"), null), 5))
+            assert(!refusedBy(judge(rk, TapReferenceRules.Save, newTap("new-tap", "tap-scripts/unrelated-name_1a2b3c4d.py"), null), 5))
     }
 
-    test("rule 6: a reference outside the tap script area is reported for every caller (never enforced for an unrestricted one), and on a run") {
+    test("rule 6: a reference outside the tap script area is refused for every caller (was: reported), and on a run") {
         for (rk <- unrestricted) {
             val fs = judge(rk, TapReferenceRules.Save, newTap("admin-tap", "uploads/legacy/sales-legacy.py"), null)
-            assert(reported(fs, 6) && enforced(fs).isEmpty, String.valueOf(rk) + ": " + fs)
+            assert(refusedBy(fs, 6), String.valueOf(rk) + ": " + fs)
             val run = judge(rk, TapReferenceRules.Run, legacyTap, legacyTap)
-            assert(reported(run, 6) && enforced(run).isEmpty, String.valueOf(rk) + " run: " + run)
+            assert(refusedBy(run, 6), String.valueOf(rk) + " run: " + run)
         }
-        // a limited caller's unchanged stored reference outside the area: reported, not refused
+        // a limited caller's unchanged stored reference outside the area: refused by rule 6
         for (rk <- Seq(rita, salesKey)) {
             val fs = judge(rk, TapReferenceRules.Save, legacyTap.copy(description = "x"), legacyTap)
-            assert(reported(fs, 6) && enforced(fs).isEmpty, rk.label + ": " + fs)
+            assert(refusedBy(fs, 6), rk.label + ": " + fs)
         }
     }
 
-    test("rule 6: a reference inside the tap script area is not reported") {
+    test("rule 6: a reference inside the tap script area is not refused") {
         for (rk <- unrestricted ++ limited) {
-            assert(!reported(judge(rk, TapReferenceRules.Save, newTap("new-tap", "tap-scripts/new-tap_1a2b3c4d.py"), null), 6))
-            assert(!reported(judge(rk, TapReferenceRules.Run, salesTap, salesTap), 6))
-            assert(!reported(judge(rk, TapReferenceRules.Save, newRepoTap("new-tap", RepoPrefix + "new-tap.py"), null), 6))
+            assert(!refusedBy(judge(rk, TapReferenceRules.Save, newTap("new-tap", "tap-scripts/new-tap_1a2b3c4d.py"), null), 6))
+            assert(!refusedBy(judge(rk, TapReferenceRules.Run, salesTap, salesTap), 6))
+            assert(!refusedBy(judge(rk, TapReferenceRules.Save, newRepoTap("new-tap", RepoPrefix + "new-tap.py"), null), 6))
         }
     }
 
-    test("rule 7: a save or generate naming a secret the caller's tap read does not cover is reported, never enforced") {
+    test("rule 7: a save or generate naming a secret the caller's tap read does not cover is refused (was: reported)") {
         val withSecret = builderTap.copy(secretName = "ada-weather")
         for (site <- Seq(TapReferenceRules.Save, TapReferenceRules.Generate)) {
             val fs = judge(builder, site, withSecret, builderTap)
-            assert(reported(fs, 7) && enforced(fs).isEmpty, site + ": " + fs)
+            assert(refusedBy(fs, 7), site + ": " + fs)
         }
     }
 
-    test("rule 7: not reported for a secret the caller's read covers, a missing secret, or a caller whose tap read is not scoped (who reads no secret)") {
-        assert(!reported(judge(builder, TapReferenceRules.Save, builderTap.copy(secretName = "builder-secret"), builderTap), 7))
-        assert(!reported(judge(builder, TapReferenceRules.Save, builderTap.copy(secretName = "no-such-secret"), builderTap), 7))
+    test("rule 7: not refused for a secret the caller's read covers, a missing secret, or a caller whose tap read is not scoped (who reads no secret)") {
+        assert(!refusedBy(judge(builder, TapReferenceRules.Save, builderTap.copy(secretName = "builder-secret"), builderTap), 7))
+        assert(!refusedBy(judge(builder, TapReferenceRules.Save, builderTap.copy(secretName = "no-such-secret"), builderTap), 7))
         // a restricted session's catalog grant covers any tap secret in its own catalog's taps
-        assert(!reported(judge(rita, TapReferenceRules.Save, salesTap.copy(secretName = "ada-weather"), salesTap), 7))
-        assert(!reported(judge(salesKey, TapReferenceRules.Save, salesTap.copy(secretName = "ada-weather"), salesTap), 7))
+        assert(!refusedBy(judge(rita, TapReferenceRules.Save, salesTap.copy(secretName = "ada-weather"), salesTap), 7))
+        assert(!refusedBy(judge(salesKey, TapReferenceRules.Save, salesTap.copy(secretName = "ada-weather"), salesTap), 7))
         for (rk <- unrestricted) {
             val c = new Counted
-            assert(!reported(judge(rk, TapReferenceRules.Save, salesTap.copy(secretName = "ada-weather"), salesTap, c), 7), String.valueOf(rk))
+            assert(!refusedBy(judge(rk, TapReferenceRules.Save, salesTap.copy(secretName = "ada-weather"), salesTap, c), 7), String.valueOf(rk))
             assert(c.secretsRead.get == 0, String.valueOf(rk) + ": no secret read")
         }
     }
 
-    test("rule 8: a limited caller's run of a stored tap it could not save with its secret is reported, never enforced") {
+    test("rule 8: a limited caller's run of a stored tap it could not save with its secret is refused (was: reported)") {
         val t = builderTap.copy(secretName = "ada-weather")
         val fs = judge(builder, TapReferenceRules.Run, t, t)
-        assert(reported(fs, 8) && enforced(fs).isEmpty, fs.toString)
-        // a limited caller's run of a tap whose script sits outside the area: reported (rule 6 or 8), never enforced
+        assert(refusedBy(fs, 8), fs.toString)
+        // a limited caller's run of a tap whose script sits outside the area: refused by rule 6
         val outside = judge(salesKey, TapReferenceRules.Run, legacyTap, legacyTap)
-        assert(outside.nonEmpty && enforced(outside).isEmpty && outside.forall(_.mode == Reported), outside.toString)
+        assert(refusedBy(outside, 6), outside.toString)
     }
 
-    test("rule 8: not reported for the caller's own secret, or for an unrestricted caller") {
+    test("rule 8: not refused for the caller's own secret, or for an unrestricted caller") {
         val own = builderTap.copy(secretName = "builder-secret")
-        assert(!reported(judge(builder, TapReferenceRules.Run, own, own), 8))
+        assert(!refusedBy(judge(builder, TapReferenceRules.Run, own, own), 8))
         val t = builderTap.copy(secretName = "ada-weather")
-        for (rk <- unrestricted) assert(!reported(judge(rk, TapReferenceRules.Run, t, t), 8), String.valueOf(rk))
+        for (rk <- unrestricted) assert(!refusedBy(judge(rk, TapReferenceRules.Run, t, t), 8), String.valueOf(rk))
     }
 
-    test("rule 4: review would be refused (next release) for an identity holding no tap update; not for one that holds it or for no identity") {
-        assert(TapReferenceRules.reviewWouldBeRefused(Some(key("ro", KeyTemplatesForSpecs.capabilities("read-only"): _*))))
-        assert(TapReferenceRules.reviewWouldBeRefused(Some(key("rag", KeyTemplatesForSpecs.capabilities("rag-builder"): _*))))
-        assert(TapReferenceRules.reviewWouldBeRefused(Some(session(User("vera", "h", User.RoleViewer, null, null, null)))))
-        assert(!TapReferenceRules.reviewWouldBeRefused(Some(editor)))
-        assert(!TapReferenceRules.reviewWouldBeRefused(Some(admin)))
-        assert(!TapReferenceRules.reviewWouldBeRefused(Some(salesKey)), "a scoped tap:update is held")
-        assert(!TapReferenceRules.reviewWouldBeRefused(Some(fullKey)))
-        assert(!TapReferenceRules.reviewWouldBeRefused(None))
+    test("rule 4: review is refused (403) for an identity holding no tap update on the tap (was: reported); not for one that holds it or for no identity") {
+        def refusal(rk: ResolvedKey) = TapAPIController.reviewRefusal(req(rk, "/api/v1/tap/review")._1, "sales-tap", _ => salesTap)
+        for (
+            rk <- Seq(
+                key("ro", KeyTemplatesForSpecs.capabilities("read-only"): _*),
+                key("rag", KeyTemplatesForSpecs.capabilities("rag-builder"): _*),
+                session(User("vera", "h", User.RoleViewer, null, null, null))
+            )
+        ) {
+            val r = refusal(rk)
+            assert(r.exists(_.getStatusCode.value == 403), rk.label + ": " + r)
+        }
+        assert(refusal(editor).isEmpty)
+        assert(refusal(admin).isEmpty)
+        assert(refusal(salesKey).isEmpty, "a scoped tap:update covering the tap is held")
+        assert(refusal(fullKey).isEmpty)
+        assert(refusal(null).isEmpty)
     }
 
     // ================================================================ the save core: rule 3 wiring
@@ -643,7 +662,9 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
         }
     }
 
-    test("rule 3 at POST /tap: inside the area, a readable tap's script, and an unchanged stored reference all save as before") {
+    test(
+        "rule 3 at POST /tap: inside the area and a readable tap's script save as before; an unchanged stored reference outside the area is refused 400 (rule 6)"
+    ) {
         for (rk <- limited) {
             val s1 = new Store()
             assert(save(rk, s1, newTap("new-tap", "tap-scripts/new-tap_1a2b3c4d.py")).isRight, rk.label)
@@ -652,33 +673,41 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
             val readable = if (rk eq builder) builderTap else salesTap
             assert(save(rk, s2, newTap("clone-tap", readable.scriptPath)).isRight, rk.label)
         }
-        for (rk <- Seq(rita, salesKey)) {
+        for (
+            rk <- Seq(rita, salesKey); body <- Seq(legacyTap.copy(description = "changed"), legacyTap.copy(description = "changed again", scriptPath = null))
+        ) {
             val s = new Store()
-            val out = save(rk, s, legacyTap.copy(description = "changed"))
-            assert(out.isRight && s.writes.size == 1 && s.writes.head.scriptPath == legacyTap.scriptPath, rk.label + ": " + out)
-            val omitted = new Store()
-            val out2 = save(rk, omitted, legacyTap.copy(description = "changed again", scriptPath = null))
-            assert(out2.isRight && omitted.writes.head.scriptPath == legacyTap.scriptPath, rk.label + ": " + out2)
+            val out = save(rk, s, body)
+            assert(out.isLeft, rk.label + ": " + out)
+            // the caller may read the tap, so it gets the 400 naming the area (review round 1, finding 5)
+            assert(out.left.get.getStatusCode.value == 400 && out.left.get.getBody.contains("tap-scripts/"), rk.label + ": " + out.left.get.getBody)
+            assert(s.writes.isEmpty, rk.label + ": " + s.writes)
         }
     }
 
-    test("unchanged: an unrestricted caller's save with any reference (outside the area, another tap's script) is written exactly as on v1.61.0") {
-        val bodies = Seq(
-            newTap("admin-tap", "uploads/legacy/sales-legacy.py"),
-            newTap("admin-tap-2", financeTap.scriptPath),
-            newRepoTap("admin-tap-3", "elsewhere/x.py")
-        )
+    test(
+        "an unrestricted caller's save: a reference inside the area (another tap's script included) is written as before; one outside is refused 400 naming the area"
+    ) {
         // the rag-builder key loads only into pipelines it created (pipeline:run:owner=self): its save of a tap
         // targeting another identity's pipeline is refused by the target rule, as on v1.61.0, so it is left out here
-        for (b <- bodies) {
-            val written = unrestricted.filterNot(_ eq ragKey).map { rk =>
-                val s = new Store()
-                val out = save(rk, s, b)
-                assert(out.isRight && s.writes.size == 1, String.valueOf(rk) + " " + b.name + ": " + out)
-                assert(s.scriptReads.get >= 1, "the script is read for dependency inference as today")
-                s.writes.head.copy(createdAt = null, updatedAt = null, createdByKeyLabel = null)
-            }
-            assert(written.distinct.size == 1, b.name + ": " + written)
+        val inside = newTap("admin-tap-2", financeTap.scriptPath)
+        val written = unrestricted.filterNot(_ eq ragKey).map { rk =>
+            val s = new Store()
+            val out = save(rk, s, inside)
+            assert(out.isRight && s.writes.size == 1, String.valueOf(rk) + ": " + out)
+            assert(s.scriptReads.get >= 1, "the script is read for dependency inference as today")
+            s.writes.head.copy(createdAt = null, updatedAt = null, createdByKeyLabel = null)
+        }
+        assert(written.distinct.size == 1, written.toString)
+        for (
+            rk <- unrestricted.filterNot(_ eq ragKey);
+            (b, area) <- Seq(newTap("admin-tap", "uploads/legacy/sales-legacy.py") -> "tap-scripts/", newRepoTap("admin-tap-3", "elsewhere/x.py") -> RepoPrefix)
+        ) {
+            val s = new Store()
+            val out = save(rk, s, b)
+            assert(out.isLeft && out.left.get.getStatusCode.value == 400, String.valueOf(rk) + " " + b.name + ": " + out)
+            assert(out.left.get.getBody.contains("tap-scripts/") && out.left.get.getBody.contains(area), out.left.get.getBody)
+            s.nothingDone()
         }
     }
 
@@ -697,23 +726,25 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
         )
 
     test(
-        "rule 3 at version restore (reported only in this release): a limited caller's version outside the area, or on a hidden tap's script, is restored exactly as on v1.61.0, with the report"
+        "rule 3 at version restore (was reported only): a limited caller's version outside the area, or on a hidden tap's script, is refused; nothing is written; one denied row"
     ) {
         for (rk <- Seq(rita, salesKey); snapPath <- Seq("uploads/legacy/old.py", financeTap.scriptPath)) {
-            // a tap name of its own, so the once-a-day bound of an earlier case does not hide this report
             val live = salesTap.copy(name = "restore-" + System.nanoTime())
             val s = new Store(allTaps :+ live)
             val (out, warns) = withWarns(restore(rk, s, snapPath, live))
-            assert(out.isRight, rk.label + " '" + snapPath + "': " + out)
-            assert(s.writes.size == 1 && s.writes.head.scriptPath == snapPath, rk.label + ": " + s.writes)
+            assert(out.isLeft, rk.label + " '" + snapPath + "': " + out)
+            assertRefusal(rk, live.name, out.left.get, hiddenNamesFor(rk))
+            assert(s.writes.isEmpty, rk.label + ": " + s.writes)
             assert(warns.exists(_.contains(live.name)), warns.mkString("\n"))
             val rule3 = rowsFor(live.name).filter(_.metadata.exists(md => md.get("rule").getAsString == "3"))
             assert(rule3.size == 1, rowsFor(live.name).toString)
-            assert(rule3.head.action == "reference-would-be-refused" && !rule3.head.metadata.get.get("enforced").getAsBoolean, rule3.head.toString)
+            assert(rule3.head.outcome == "denied" && rule3.head.metadata.get.get("enforced").getAsBoolean, rule3.head.toString)
         }
     }
 
-    test("rule 3 at version restore: a version on this tap's own earlier script restores as before, and unrestricted callers restore any version") {
+    test(
+        "rule 3 at version restore: a version on this tap's own earlier script restores as before; unrestricted callers restore any version inside the area, and one outside is refused 400"
+    ) {
         for (rk <- Seq(rita, salesKey)) {
             val s = new Store()
             assert(restore(rk, s, "tap-scripts/sales-tap_00000000.py", salesTap).isRight, rk.label)
@@ -721,7 +752,11 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
         }
         for (rk <- Seq(admin, editor, fullKey, legacyKey, null)) {
             val s = new Store()
-            assert(restore(rk, s, "uploads/legacy/old.py", salesTap).isRight, String.valueOf(rk))
+            assert(restore(rk, s, "tap-scripts/any-name_00000000.py", salesTap).isRight, String.valueOf(rk))
+            val o = new Store()
+            val out = restore(rk, o, "uploads/legacy/old.py", salesTap)
+            assert(out.isLeft && out.left.get.getStatusCode.value == 400 && out.left.get.getBody.contains("tap-scripts/"), String.valueOf(rk) + ": " + out)
+            assert(o.writes.isEmpty)
         }
     }
 
@@ -800,14 +835,16 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
         }
     }
 
-    test("rule 3 at version restore: an outside form or another spelling of a hidden tap's script is restored as before, with the rule 3 report") {
+    test(
+        "rule 3 at version restore: an outside form or another spelling of a hidden tap's script is refused (was: restored with the report); nothing is written"
+    ) {
         for (rk <- Seq(rita, salesKey); snapPath <- Seq("tap-scripts//x_1.py", "tap-scripts/./x_1.py", financeTap.scriptPath + "/")) {
             val live = salesTap.copy(name = "restore-sp-" + System.nanoTime())
             val s = new Store(allTaps :+ live)
             val out = restore(rk, s, snapPath, live)
-            assert(out.isRight && s.writes.size == 1 && s.writes.head.scriptPath == snapPath, rk.label + " '" + snapPath + "': " + out)
+            assert(out.isLeft && s.writes.isEmpty, rk.label + " '" + snapPath + "': " + out)
             val rule3 = rowsFor(live.name).filter(_.metadata.exists(md => md.get("rule").getAsString == "3"))
-            assert(rule3.size == 1 && !rule3.head.metadata.get.get("enforced").getAsBoolean, rowsFor(live.name).toString)
+            assert(rule3.size == 1 && rule3.head.metadata.get.get("enforced").getAsBoolean && rule3.head.outcome == "denied", rowsFor(live.name).toString)
         }
     }
 
@@ -819,29 +856,32 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
     }
 
     test(
-        "rule 6: a repository reference outside the current path prefix is reported where the prefix was already read for rule 3 (a limited caller's version restore)"
+        "rules 3 and 6: a limited caller's version restore of a repository reference outside the current path prefix is refused (was: reported); the prefix is read once"
     ) {
         val c = new CountedPrefix()
         val stored = newRepoTap("repo-tap", RepoPrefix + "repo-tap.py")
         val fs = TapReferenceRules.judge(Some(salesKey), TapReferenceRules.Restore, stored.copy(scriptRepoPath = "old-prefix/repo-tap.py"), stored, c.lookups)
-        assert(reported(fs, 3) && reported(fs, 6) && enforced(fs).isEmpty, fs.toString)
+        assert(refusedBy(fs, 3), fs.toString)
         assert(c.prefixReads.get == 1, c.prefixReads.get.toString)
     }
 
-    test("rule 6: no repository settings read is added for it: an unrestricted save, an unchanged reference and every run read none") {
+    test(
+        "rule 6: a repository reference is judged against the path prefix for every caller at save and run (was: no read added); the prefix is read at most once, and only for a repository tap"
+    ) {
         val stored = newRepoTap("repo-tap", "old-prefix/repo-tap.py")
-        for (rk <- unrestricted) {
+        for (rk <- unrestricted ++ limited) {
+            for (site <- Seq(TapReferenceRules.Save, TapReferenceRules.Run)) {
+                val c = new CountedPrefix()
+                val fs = TapReferenceRules.judge(Option(rk), site, stored.copy(description = "x"), stored, c.lookups)
+                assert(refusedBy(fs, 6), String.valueOf(rk) + " " + site + ": " + fs)
+                assert(c.prefixReads.get == 1, String.valueOf(rk) + " " + site + ": " + c.prefixReads.get)
+            }
+            val inside = newRepoTap("repo-tap", RepoPrefix + "repo-tap.py")
             val c = new CountedPrefix()
-            judge(rk, TapReferenceRules.Save, stored.copy(description = "x"), stored, new Counted)
-            TapReferenceRules.judge(Option(rk), TapReferenceRules.Save, newRepoTap("n", "elsewhere/n.py"), null, c.lookups)
-            TapReferenceRules.judge(Option(rk), TapReferenceRules.Run, stored, stored, c.lookups)
-            assert(c.prefixReads.get == 0, String.valueOf(rk))
-        }
-        for (rk <- limited) {
-            val c = new CountedPrefix()
-            TapReferenceRules.judge(Some(rk), TapReferenceRules.Save, stored.copy(description = "x"), stored, c.lookups)
-            val run = TapReferenceRules.judge(Some(rk), TapReferenceRules.Run, stored, stored, c.lookups)
-            assert(c.prefixReads.get == 0 && !reported(run, 6), rk.label + ": " + run)
+            assert(enforced(TapReferenceRules.judge(Option(rk), TapReferenceRules.Run, inside, inside, c.lookups)).isEmpty, String.valueOf(rk))
+            val builtIn = new CountedPrefix()
+            TapReferenceRules.judge(Option(rk), TapReferenceRules.Run, salesTap, salesTap, builtIn.lookups)
+            assert(builtIn.prefixReads.get == 0, String.valueOf(rk) + ": no read for a built-in tap")
         }
     }
 
@@ -863,7 +903,7 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
         optimize = (_, _, _, _, _, _, _) => fail("not called")
     )
 
-    test("rule 7 at POST /tap/generate: a request naming no tap is not reported, so it cannot repeat the report under a new name each time") {
+    test("rule 7 at POST /tap/generate: a request naming no tap is not refused or audited, as on v1.64.0 (known gap: its name is made up)") {
         for (blank <- Seq(None, Some(""), Some("   "))) {
             val seen = mutable.Buffer[String]()
             val b = new java.util.HashMap[String, String]()
@@ -888,96 +928,106 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(seen.toList == List("tap-1700000000000"), seen.toString)
     }
 
-    /** One WARN line naming the tap and one `reference-would-be-refused` row, the request's own audit entry kept. */
-    private def assertReportedOnce(name: String, rule: Int, warns: List[String], attrs: mutable.Map[String, AnyRef]): Unit = {
+    /** One WARN line naming the tap and one `reference-would-be-refused` row (outcome `denied`, `enforced: true`), the request's own audit entry kept. */
+    private def assertRefusedOnce(name: String, rule: Int, warns: List[String], attrs: mutable.Map[String, AnyRef]): Unit = {
         assert(warns.count(_.contains(name)) == 1, warns.mkString("\n"))
         val rows = rowsFor(name)
         assert(rows.size == 1, rows.toString)
         val row = rows.head
-        assert(row.category == "tap" && row.action == "reference-would-be-refused" && row.outcome == "warning", row.toString)
+        assert(row.category == "tap" && row.action == "reference-would-be-refused" && row.outcome == "denied", row.toString)
         assert(row.resourceType.contains("tap"))
         val md = row.metadata.getOrElse(fail("no metadata"))
-        assert(md.get("rule").getAsString == rule.toString && !md.get("enforced").getAsBoolean, md.toString)
+        assert(md.get("rule").getAsString == rule.toString && md.get("enforced").getAsBoolean, md.toString)
         assert(!attrs.contains(AuditLog.RecordedAttr), "the request's own audit entry is kept")
     }
 
-    test("rules 5-8 at the companion: nothing is refused; one WARN line and one audit row per tap and rule") {
+    test("rules 5-8 at the companion: each is refused (was: nothing refused), with one WARN line and one denied audit row per refusal") {
         val n5 = "r5-" + System.nanoTime()
         val ((a, at5), w5) = withWarns(refusal(rita, TapReferenceRules.Save, newTap(n5, "tap-scripts/unrelated-name_1a2b3c4d.py"), null))
-        assert(a.isEmpty)
-        assertReportedOnce(n5, 5, w5, at5)
+        assert(a.exists(_.getStatusCode.value == 404), a.toString)
+        assertRefusedOnce(n5, 5, w5, at5)
 
         val n6 = "r6-" + System.nanoTime()
         val ((b, at6), w6) = withWarns(refusal(admin, TapReferenceRules.Save, newTap(n6, "uploads/legacy/x.py"), null))
-        assert(b.isEmpty)
-        assertReportedOnce(n6, 6, w6, at6)
+        assert(b.exists(_.getStatusCode.value == 400), b.toString)
+        assertRefusedOnce(n6, 6, w6, at6)
 
         val n7 = "r7-" + System.nanoTime()
         val t7 = builderTap.copy(name = n7, secretName = "ada-weather", scriptPath = null)
         val ((c, at7), w7) = withWarns(refusal(builder, TapReferenceRules.Generate, t7, null))
-        assert(c.isEmpty)
-        assertReportedOnce(n7, 7, w7, at7)
+        assert(c.exists(_.getStatusCode.value == 403), c.toString)
+        assertRefusedOnce(n7, 7, w7, at7)
 
         val n8 = "r8-" + System.nanoTime()
         val t8 = builderTap.copy(name = n8, secretName = "ada-weather")
         val ((d, at8), w8) = withWarns(refusal(builder, TapReferenceRules.Run, t8, t8))
-        assert(d.isEmpty)
-        assertReportedOnce(n8, 8, w8, at8)
+        assert(d.exists(_.getStatusCode.value == 403), d.toString)
+        assertRefusedOnce(n8, 8, w8, at8)
     }
 
-    test("rules 5-8: a second identical report the same day writes no second line or row") {
+    test("rules 5-8: a second identical refusal the same day writes a second line and row (was: once a day)") {
         val n = "r6-twice-" + System.nanoTime()
         withWarns(refusal(admin, TapReferenceRules.Save, newTap(n, "uploads/legacy/x.py"), null))
         val (_, again) = withWarns(refusal(admin, TapReferenceRules.Save, newTap(n, "uploads/legacy/x.py"), null))
-        assert(!again.exists(_.contains(n)), again.mkString("\n"))
-        assert(rowsFor(n).size == 1)
+        assert(again.exists(_.contains(n)), again.mkString("\n"))
+        assert(rowsFor(n).size == 2)
     }
 
-    test("rules 5-8: nothing is reported when no rule would refuse") {
+    test("rules 5-8: nothing is refused or logged when no rule refuses") {
         val n = "quiet-" + System.nanoTime()
         for (rk <- limited ++ unrestricted) {
-            val (_, warns) = withWarns(refusal(rk, TapReferenceRules.Save, newTap(n, "tap-scripts/" + n + "_1a2b3c4d.py"), null))
+            val ((r, _), warns) = withWarns(refusal(rk, TapReferenceRules.Save, newTap(n, "tap-scripts/" + n + "_1a2b3c4d.py"), null))
+            assert(r.isEmpty, String.valueOf(rk) + ": " + r)
             assert(!warns.exists(_.contains(n)), String.valueOf(rk) + ": " + warns)
         }
         assert(rowsFor(n).isEmpty)
     }
 
-    test("the reports never throw, whatever they are given") {
+    test("a refusal's log and audit row never throw (the request is still refused); a lookup a rule needs that fails is a 503 (was: reports never throw)") {
         AuditLog.sinkOverride = (_: AuditEntry) => throw new IllegalStateException("audit sink down")
         assert(
-            TapAPIController.referenceRefusal(req(admin)._1, TapReferenceRules.Save, newTap("sink-down", "uploads/x.py"), null, new Counted().lookups).isEmpty
+            TapAPIController.referenceRefusal(req(admin)._1, TapReferenceRules.Save, newTap("sink-down", "uploads/x.py"), null, new Counted().lookups).isDefined
         )
         val failing = Lookups(() => throw new IllegalStateException("mongo down"), _ => throw new IllegalStateException("vault down"), () => RepoPrefix)
-        assert(
-            TapAPIController.referenceRefusal(req(builder)._1, TapReferenceRules.Run, builderTap.copy(secretName = "ada-weather"), builderTap, failing).isEmpty
-        )
+        // fail closed with a clear answer (review round 2): 503, nothing run or written
+        val failed = TapAPIController.referenceRefusal(req(builder)._1, TapReferenceRules.Run, builderTap.copy(secretName = "ada-weather"), builderTap, failing)
+        assert(failed.exists(_.getStatusCode.value == 503), failed.map(_.getBody))
     }
 
-    // ================================================================ rules 5-8 at the real entry points: v1.61.0's outcome
+    // ================================================================ rules 5-8 at the real entry points: refused (were: v1.61.0's outcome)
 
-    test("rules 5 and 6 at POST /tap: a limited caller's reference naming no readable tap, and an administrator's reference outside the area, still save") {
+    test(
+        "rules 5 and 6 at POST /tap: a limited caller's reference naming no readable tap, and an administrator's reference outside the area, are refused; nothing is written"
+    ) {
         val n5 = "save5-" + System.nanoTime()
         val s5 = new Store()
         val (o5, w5) = withWarns(save(rita, s5, newTap(n5, "tap-scripts/unrelated-name_1a2b3c4d.py")))
-        assert(o5.isRight && s5.writes.size == 1, o5.toString)
+        assert(o5.isLeft && s5.writes.isEmpty, o5.toString)
+        assertRefusal(rita, n5, o5.left.get, hiddenNamesFor(rita))
         assert(w5.exists(_.contains(n5)) && rowsFor(n5).size == 1, w5.mkString("\n"))
 
         val n6 = "save6-" + System.nanoTime()
         val s6 = new Store()
         val (o6, w6) = withWarns(save(admin, s6, newTap(n6, "uploads/legacy/sales-legacy.py")))
-        assert(o6.isRight && s6.writes.size == 1 && s6.scriptReads.get >= 1, o6.toString)
+        assert(o6.isLeft && o6.left.get.getStatusCode.value == 400 && s6.writes.isEmpty, o6.toString)
+        assert(
+            JsonParser.parseString(o6.left.get.getBody).getAsJsonObject.get("error").getAsString == TapAPIController.outsideAreaMessage(n6, None),
+            o6.left.get.getBody
+        )
+        s6.nothingDone()
         assert(w6.exists(_.contains(n6)) && rowsFor(n6).size == 1, w6.mkString("\n"))
     }
 
-    test("rule 7 at POST /tap: a key limited to what it created saves its tap with a secret another identity created, as on v1.61.0") {
+    test("rule 7 at POST /tap: a key limited to what it created saving its tap with a secret another identity created is refused (was: saved)") {
         val n = "save7-" + System.nanoTime()
         val s = new Store(allTaps :+ builderTap.copy(name = n))
         val (out, warns) = withWarns(save(builder, s, builderTap.copy(name = n, secretName = "ada-weather", description = "now with a secret")))
-        assert(out.isRight && s.writes.size == 1 && s.writes.head.secretName == "ada-weather", out.toString)
+        assert(out.isLeft && s.writes.isEmpty, out.toString)
+        assertRefusal(builder, n, out.left.get, Seq("session:ada"))
         assert(warns.exists(_.contains(n)) && rowsFor(n).size == 1, warns.mkString("\n"))
     }
 
-    test("rule 7 at POST /tap/generate: the same key generates with that secret, as on v1.61.0") {
+    test("rule 7 at POST /tap/generate: the same key generating with that secret is refused before the model (was: generated)") {
         val n = "gen7-" + System.nanoTime()
         val io = TapAPIController.TapAiIO(
             readTap = _ => null,
@@ -986,8 +1036,7 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
             writeVersioned = (_, _, _) => fail("no write"),
             secretType = _ => Some(Some(SecretNames.TapScopeTap)),
             secretOwner = nm => secretOwners.get(nm),
-            generate =
-                (_, nm, _, _, _) => TapGenerateResult("def fetch():\n    return []", new java.util.ArrayList[String](), "tap-scripts/" + nm + "_1a2b3c4d.py"),
+            generate = (_, _, _, _, _) => fail("no model call"),
             fix = (_, _, _, _, _, _, _) => fail("not called"),
             review = (_, _, _, _, _, _, _) => fail("not called"),
             optimize = (_, _, _, _, _, _, _) => fail("not called")
@@ -997,26 +1046,27 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
         b.put("tapName", n)
         b.put("secretName", "ada-weather")
         val (r, warns) = withWarns(new TapAPIController().generateScriptWith(b, req(builder, "/api/v1/tap/generate")._1, io))
-        assert(r.getStatusCode.value == 200, r.getBody)
-        assert(JsonParser.parseString(r.getBody).getAsJsonObject.get("scriptPath").getAsString == "tap-scripts/" + n + "_1a2b3c4d.py", r.getBody)
+        assertRefusal(builder, n, r, Seq("session:ada"))
         assert(warns.exists(_.contains(n)) && rowsFor(n).size == 1, warns.mkString("\n"))
     }
 
-    test("rule 6: the tap script store still reads a script outside its prefix, as on v1.61.0 (the read guard is the next release)") {
+    test("rule 6: the tap script store reads nothing outside its prefix (was: read as on v1.61.0)") {
         val objects = mock(classOf[ObjectStoreUtility])
         when(objects.readBucketObject(eqTo("test-config"), anyString())).thenReturn(Some("def fetch():\n    return []"))
         val store = new MinioScriptStore("tap-scripts/", objects)
-        assert(store.readScript(ScriptRef("sales-legacy", "minio", "uploads/legacy/sales-legacy.py")).isDefined)
+        assert(store.readScript(ScriptRef("sales-legacy", "minio", "uploads/legacy/sales-legacy.py")).isEmpty)
         assert(store.readScript(ScriptRef("sales-tap", "minio", "tap-scripts/sales-tap_11111111.py")).isDefined)
     }
 
-    test("unchanged: testRefusal's secret check is as on v1.61.0 (a key limited to what it created may not test with another identity's secret)") {
+    test("testRefusal no longer checks the secret; the one secret rule (referenceRefusal at test) gives the same 403 a key limited to what it created got") {
         val (r, _) = req(builder, "/api/v1/tap/test")
+        val read: String => TapConfig = n => allTaps.find(_.name == n).orNull
+        assert(TapAPIController.testRefusal(r, builderTap.copy(secretName = "ada-weather"), read, n => secretOwners.get(n)).isEmpty)
         val refused =
-            TapAPIController.testRefusal(r, builderTap.copy(secretName = "ada-weather"), n => allTaps.find(_.name == n).orNull, n => secretOwners.get(n))
+            TapAPIController.referenceRefusal(r, TapReferenceRules.Test, builderTap.copy(secretName = "ada-weather"), builderTap, new Counted().lookups)
         assert(refused.isDefined && refused.get.getStatusCode.value == 403)
         assert(
-            TapAPIController.testRefusal(r, builderTap.copy(secretName = "builder-secret"), n => allTaps.find(_.name == n).orNull, n => secretOwners.get(n)).isEmpty
+            TapAPIController.referenceRefusal(r, TapReferenceRules.Test, builderTap.copy(secretName = "builder-secret"), builderTap, new Counted().lookups).isEmpty
         )
     }
 
@@ -1100,15 +1150,15 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
         }
     }
 
-    test("rule 3 at version restore: a hidden tap's repository script is restored as before, with the rule 3 report; a path that only resembles it has none") {
+    test("rule 3 at version restore: a hidden tap's repository script is refused (was: restored with the report); a path that only resembles it is not") {
         for (rk <- Seq(rita, salesKey)) {
             val live = newRepoTap("restore-repo-" + System.nanoTime(), RepoPrefix + "own.py")
             val (r, _) = req(rk, "/api/v1/tap/version/restore")
             val out =
                 TapAPIController.referenceRefusal(r, TapReferenceRules.Restore, live.copy(scriptRepoPath = financeFolder.scriptRepoPath), live, folderLookups())
-            assert(out.isEmpty, rk.label)
+            assert(out.isDefined, rk.label)
             val rule3 = rowsFor(live.name).filter(_.metadata.exists(md => md.get("rule").getAsString == "3"))
-            assert(rule3.size == 1 && !rule3.head.metadata.get.get("enforced").getAsBoolean, rowsFor(live.name).toString)
+            assert(rule3.size == 1 && rule3.head.metadata.get.get("enforced").getAsBoolean, rowsFor(live.name).toString)
             val other = newRepoTap("restore-similar-" + System.nanoTime(), RepoPrefix + "own.py")
             val (r2, _) = req(rk, "/api/v1/tap/version/restore")
             assert(
@@ -1185,18 +1235,18 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
         } finally ScopeDenialFixtures.install(env)
     }
 
-    test("rules 5-8: the once-a-day bound is kept per environment") {
+    test("rules 5-8: every refusal is logged and audited, in each environment (was: once a day per environment)") {
         val n = "r6-env-" + System.nanoTime()
         val (_, first) = withWarns(refusal(admin, TapReferenceRules.Save, newTap(n, "uploads/legacy/x.py"), null))
         assert(first.exists(_.contains(n)), first.mkString("\n"))
         ScopeDenialFixtures.install(env.copy(environment = "test-other"))
         try {
             val (_, other) = withWarns(refusal(admin, TapReferenceRules.Save, newTap(n, "uploads/legacy/x.py"), null))
-            assert(other.exists(_.contains(n)), "another environment reports it too: " + other.mkString("\n"))
+            assert(other.exists(_.contains(n)), "another environment logs it too: " + other.mkString("\n"))
             val (_, again) = withWarns(refusal(admin, TapReferenceRules.Save, newTap(n, "uploads/legacy/x.py"), null))
-            assert(!again.exists(_.contains(n)), again.mkString("\n"))
+            assert(again.exists(_.contains(n)), again.mkString("\n"))
         } finally ScopeDenialFixtures.install(env)
-        assert(rowsFor(n).size == 2, rowsFor(n).toString)
+        assert(rowsFor(n).size == 3, rowsFor(n).toString)
     }
 
     // ================================================================ story: tap-script-store-writes-and-deletes-in-scope, rule S3
@@ -1213,7 +1263,7 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
         }
     }
 
-    test("S3: a limited caller's new reference to the pipelines folder name is refused at save and test, reported at restore") {
+    test("S3: a limited caller's new reference to the pipelines folder name is refused at save, test and restore") {
         for (rk <- limited; site <- Sites3)
             assert(rule3At(site, judge(rk, site, newRepoTap("new-tap", RepoPrefix + "pipelines"), null)), rk.label + " " + site)
         for (rk <- limited) {

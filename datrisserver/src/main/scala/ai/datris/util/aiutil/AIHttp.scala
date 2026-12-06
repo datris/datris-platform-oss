@@ -377,7 +377,7 @@ object AIHttp {
         // Anthropic Messages shape the caller already built.
         if (aiConfig.provider.toLowerCase == "bedrock") {
             val envValues = DatrisEnvironment.current
-            val creds = BedrockSupport.resolveCredentials(envValues.environment, envValues.multiTenant)
+            val creds = BedrockSupport.resolveCredentials(envValues.environment)
             val effectiveEndpoint = BedrockSupport.invokeEndpoint(aiConfig, creds.region)
             return BedrockSupport.signedPost(effectiveEndpoint, BedrockSupport.transformBodyForInvoke(jsonBody), creds)
         }
@@ -422,7 +422,7 @@ object AIHttp {
                 // ai-keys or the Azure default credential chain, and sends ONLY
                 // the Bearer header (api-key is what disableLocalAuth rejects).
                 val envValues = DatrisEnvironment.current
-                val auth = AzureEntraSupport.resolveAuth(aiConfig.apiKey, envValues.environment, envValues.multiTenant)
+                val auth = AzureEntraSupport.resolveAuth(aiConfig.apiKey, envValues.environment)
                 AzureEntraSupport.authHeaders(auth).foreach { case (name, value) => httpPost.addHeader(name, value) }
             case "ollama" =>
                 if (aiConfig.apiKey != null && aiConfig.apiKey.nonEmpty)
@@ -697,7 +697,7 @@ object AIHttp {
         val httpPost = new HttpPost(endpoint)
         if (provider.toLowerCase == "azure") {
             val envValues = DatrisEnvironment.current
-            val auth = AzureEntraSupport.resolveAuth(apiKey, envValues.environment, envValues.multiTenant)
+            val auth = AzureEntraSupport.resolveAuth(apiKey, envValues.environment)
             AzureEntraSupport.authHeaders(auth).foreach { case (name, value) => httpPost.addHeader(name, value) }
         } else if (apiKey != null && apiKey.nonEmpty)
             httpPost.addHeader(HttpHeaders.AUTHORIZATION, "Bearer " + apiKey)

@@ -70,16 +70,14 @@ object BedrockSupport {
       *   1. The shared key store `{env}/ai-keys` — fields `awsAccessKeyId`,
       *      `awsSecretAccessKey`, optional `awsSessionToken`, `awsRegion`.
       *   2. `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`
-      *      env vars — single-tenant only, matching resolveApiKey's contract.
-      *   3. The AWS default provider chain (instance role / IRSA / profile) —
-      *      also single-tenant only; a multi-tenant tenant must never ride the
-      *      platform's instance role.
+      *      env vars, matching resolveApiKey's contract.
+      *   3. The AWS default provider chain (instance role / IRSA / profile).
       *
       * Region resolves independently through the same tiers (`awsRegion` field,
       * `AWS_REGION`/`AWS_DEFAULT_REGION` env, default region chain). Throws a
       * DatrisException naming what's missing — a Bedrock call cannot proceed
       * without both an identity and a region. */
-    def resolveCredentials(env: String, multiTenant: Boolean): AwsCreds = {
+    def resolveCredentials(env: String): AwsCreds = {
         val store: Map[String, String] =
             try SecretsUtil.getSecretMap(env + "/ai-keys").map(_.asScala.toMap).getOrElse(Map.empty)
             catch {
@@ -92,9 +90,9 @@ object BedrockSupport {
         val region = {
             val fromStore = storeField("awsRegion")
             if (fromStore.nonEmpty) fromStore
-            else if (!multiTenant && sys.env.get("AWS_REGION").exists(_.nonEmpty)) sys.env("AWS_REGION")
-            else if (!multiTenant && sys.env.get("AWS_DEFAULT_REGION").exists(_.nonEmpty)) sys.env("AWS_DEFAULT_REGION")
-            else if (!multiTenant) {
+            else if (sys.env.get("AWS_REGION").exists(_.nonEmpty)) sys.env("AWS_REGION")
+            else if (sys.env.get("AWS_DEFAULT_REGION").exists(_.nonEmpty)) sys.env("AWS_DEFAULT_REGION")
+            else {
                 try defaultRegionChain.getRegion.id()
                 catch {
                     case _: Exception =>
@@ -103,7 +101,7 @@ object BedrockSupport {
                                 "via the AWS_REGION environment variable, or through the AWS default region chain."
                         )
                 }
-            } else throw new DatrisException("Bedrock requires an AWS region — set awsRegion in the AI key store.")
+            }
         }
 
         val ak = storeField("awsAccessKeyId")
@@ -117,7 +115,7 @@ object BedrockSupport {
                     "Bedrock AWS credentials are incomplete: both awsAccessKeyId and awsSecretAccessKey are required " +
                         "(or leave both blank to use the server's IAM role / default AWS credential chain)."
                 )
-            } else if (!multiTenant) {
+            } else {
                 // Blank store: env vars are part of the default chain, so a single
                 // resolveCredentials() covers env vars, ~/.aws, and IAM roles alike.
                 try defaultCredentialsProvider.resolveCredentials()
@@ -129,7 +127,7 @@ object BedrockSupport {
                                 "(" + e.getMessage + ")"
                         )
                 }
-            } else throw new DatrisException("Bedrock AWS credentials not found in the AI key store for this tenant.")
+            }
 
         AwsCreds(identity, region)
     }
@@ -236,8 +234,8 @@ object BedrockSupport {
       * modelId when the model supports ON_DEMAND inference, else the matching
       * cross-region inference-profile id (e.g. `us.anthropic....`). Models with
       * neither are dropped — offering them would just produce invoke errors. */
-    def listModels(env: String, multiTenant: Boolean): String = {
-        val creds = resolveCredentials(env, multiTenant)
+    def listModels(env: String): String = {
+        val creds = resolveCredentials(env)
         val base = "https://bedrock." + creds.region + ".amazonaws.com"
 
         val foundationModels = executeControlPlane(

@@ -78,22 +78,12 @@ object DatabaseDestinationNames {
         }
 
     /** Why a delete must not connect or drop for this Postgres block, or None
-      * when it may. The effective database is `tenantDatabase` when given
-      * (multi-tenant), else `dbName`; a null schema is `public`. Schema,
-      * table and a `dbName` must pass the identifier charset and the 63-byte
-      * limit. A tenant database is percent-encoded into the URL and quoted in
-      * SQL, so only what neither can carry (null, empty, NUL) and the
-      * 63-byte limit are refused for it. */
-    def postgresDropProblem(db: Database, tenantDatabase: Option[String]): Option[String] = {
+      * when it may. The database is `dbName`; a null schema is `public`.
+      * Database, schema and table must pass the identifier charset and the
+      * 63-byte limit. */
+    def postgresDropProblem(db: Database): Option[String] = {
         if (db == null) return Some("the pipeline has no 'destination.database' section")
-        val database = tenantDatabase match {
-            case Some(t) =>
-                if (t == null || t.isEmpty) Some("the tenant database name is empty")
-                else if (t.indexOf('\u0000') >= 0) Some("the tenant database name contains a NUL character")
-                else lengthProblem(t, "tenant database")
-            case None => nameProblem(db.dbName, "destination.database.dbName")
-        }
-        database
+        nameProblem(db.dbName, "destination.database.dbName")
             .orElse(nameProblem(Option(db.schema).getOrElse("public"), "destination.database.schema"))
             .orElse(nameProblem(db.table, "destination.database.table"))
     }

@@ -59,7 +59,6 @@ class UnityCatalogSearchDeadlineSpec extends AnyFunSuite {
             milvusSecretName = null,
             chromaSecretName = null,
             pgvectorSecretName = null,
-            multiTenant = false,
             tapTableName = null
         )
         TenantContext.set(env)

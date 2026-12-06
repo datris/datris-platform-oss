@@ -9,7 +9,7 @@ import com.google.common.base.Throwables
 import com.google.gson.{Gson, JsonArray, JsonObject, JsonParser}
 import ai.datris.auth.{CapabilityCheck, CapabilityDeniedException, ResolvedKeyAccess, VersionActor}
 import ai.datris.build.sbt.BuildInfo
-import ai.datris.model.{CodeGenScript, CodeRepoConfig, DatrisEnvironment, DatrisException, PipelineConfig, PipelineStatusRollup, TapConfig}
+import ai.datris.model.{CodeGenScript, CodeRepoConfig, DatrisEnvironment, DatrisException, PipelineConfig, PipelineStatusRollup, ResolvedKey, TapConfig}
 import ai.datris.util.{
     APIKeyValidator,
     CatalogArchive,
@@ -525,9 +525,22 @@ class CatalogAPIController {
             val warnings = mutable.ArrayBuffer.empty[String]
             val catalogTaps = withBackfill(members.taps, taps, pipelines, warnings)
             CatalogAPIController.enableOrderedRefusal(request, catalogTaps).foreach(r => return r)
+            // The script reference and secret rules a manual run applies
+            // (rules 6 and 8): nothing is started when any member is refused.
+            CatalogAPIController
+                .enableOrderedReferenceRefusal(
+                    request,
+                    catalogTaps,
+                    TapReferenceRules.Lookups(
+                        () => Nil,
+                        TapAPIController.liveSecretOwner,
+                        TapAPIController.once(() => TapAPIController.liveRepoPathPrefix())
+                    )
+                )
+                .foreach(r => return r)
             val plan = TapDependencies.order(catalogTaps)
             val actor = VersionActor.resolve(request)
-            CatalogEnableJob.start(name, actor, plan, CatalogAPIController.EnableDeps) match {
+            CatalogEnableJob.start(name, actor, plan, new CatalogAPIController.EnableDepsFor(CapabilityCheck.resolvedKey(request))) match {
                 case Left(err) =>
                     val o = new JsonObject
                     o.addProperty("error", err)
@@ -807,9 +820,9 @@ class CatalogAPIController {
                 //     every restored tap is in (no new version, like status
                 //     writes), then count the taps that read another
                 //     restored tap's tables.
-                //     Read-modify-write without a version compare: an edit made
-                //     between loadAll() and the write is overwritten (small window,
-                //     same convention as run-status writes).
+                //     Only the stamp is applied, to the tap read under its lock,
+                //     and only while it is the same tap with the script that was
+                //     analysed: an edit made since loadAll() is kept.
                 val dependentTaps =
                     try {
                         val (tapsNow, pipelinesNow) = loadAll()
@@ -818,7 +831,14 @@ class CatalogAPIController {
                             val restamped = scripts.get(t.name) match {
                                 case Some(script) if !t.isHttp =>
                                     val s = TapAPIController.stampInferredDependsOn(t, Some(script), pipelinesNow, tapsNow)
-                                    if (s.inferredDependsOn != t.inferredDependsOn) TapConfigIO.write(s)
+                                    if (s.inferredDependsOn != t.inferredDependsOn)
+                                        TapConfigIO.updateStored(t.name) { fresh =>
+                                            if (
+                                                TapConfigIO.sameTap(t, fresh) && fresh.scriptPath == t.scriptPath && fresh.scriptRepoPath == t.scriptRepoPath &&
+                                                fresh.scriptCommitSha == t.scriptCommitSha
+                                            ) fresh.copy(inferredDependsOn = s.inferredDependsOn)
+                                            else fresh
+                                        }
                                     s
                                 case _ => t
                             }
@@ -1830,6 +1850,18 @@ object CatalogAPIController {
         ScriptReport(imported.toList, regenerated.toList, kept.toList)
     }
 
+    /** Enable in order tests, runs and schedules every member tap as the
+      * caller, so each member is held to the script reference and secret
+      * rules `POST /tap/run` applies (plans/stories/tap-save-references-in-scope-enforced.md,
+      * rules 6 and 8): the first member refused gives the answer the run
+      * would give, and nothing is started. */
+    def enableOrderedReferenceRefusal(
+        request: HttpServletRequest,
+        taps: Seq[TapConfig],
+        lookups: TapReferenceRules.Lookups
+    ): Option[ResponseEntity[String]] =
+        taps.iterator.map(t => TapAPIController.referenceRefusal(request, TapReferenceRules.Run, t, t, lookups)).collectFirst { case Some(r) => r }
+
     /** The refusal `POST /catalog/{name}/enable-ordered` returns before a job
       * starts, or None. `taps` = the catalog's member taps (no placeholders).
       *  - 409 {"error", "cycles"} when TapDependencies.order has cycles;
@@ -1948,16 +1980,22 @@ object CatalogAPIController {
         o
     }
 
-    /** Production side effects of an ordered enable (see CatalogEnableJob.Deps). */
-    object EnableDeps extends CatalogEnableJob.Deps {
+    /** Production side effects of an ordered enable started by `startedBy`
+      * (the request's identity; see CatalogEnableJob.Deps): its tests are
+      * held to that caller, its runs to each tap's owner and last editor plus
+      * the caller's catalog and ownership limits
+      * (plans/stories/tap-runs-hold-owner-scope-enforced.md, E1b). */
+    class EnableDepsFor(startedBy: Option[ResolvedKey]) extends CatalogEnableJob.Deps {
         override def read(name: String): TapConfig = TapConfigIO.read(DatrisEnvironment.current.tapTableName, name)
 
         override def test(tap: TapConfig): TapScriptResult = {
-            val result = TapRunner.run(tap, mode = "test", testLimit = TapAPIController.resolveTestLimit("test", null))
+            val result = TapRunner.run(tap, mode = "test", testLimit = TapAPIController.resolveTestLimit("test", null), actingAs = startedBy)
             try {
-                // Status churn: plain write, no version minted (as POST /tap/run);
-                // the stored owner is kept (an owner changed during the test stays).
-                TapConfigIO.writeRunState(TapAPIController.stampTestResult(tap, result, TapAPIController.nowStamp()))
+                // Status churn: no version minted (as POST /tap/run). Only the
+                // lastTestRun* fields are applied to the stored tap; the stamp
+                // is computed before the tap's lock.
+                val stamped = TapAPIController.stampTestResult(tap, result, TapAPIController.nowStamp())
+                TapConfigIO.updateRunState(tap)(TapConfigIO.testFieldsOf(stamped))
                 // This test returns no preview, so nothing is held: a failed test
                 // drops any preview held for a later reuseLastTest request (and a
                 // passing one is followed by the enable's versioned save, which
@@ -1979,10 +2017,47 @@ object CatalogAPIController {
             result
         }
 
-        override def enable(tap: TapConfig, note: String, actor: String): Unit =
-            CatalogOps.withCatalogLock { TapConfigIO.writeVersioned(tap, note, actor) }
+        /** The enable, under the catalog lock and then the tap's lock: the
+          * tap is read again there and only `enabled` (and the blank-cron
+          * normalisation) is applied to it, after the cron and the
+          * test-before-cron gate are checked again on it (script identities
+          * are computed outside the tap's lock). A tap deleted, replaced or
+          * moved out of the catalog meanwhile, or now refused by the gate, is
+          * not written: the tap fails with the reason. */
+        override def enable(tap: TapConfig, note: String, actor: String): Unit = {
+            // The script identity the gate needs, computed before any lock: a
+            // scheduled tap's script is not read under the catalog or tap lock
+            // (the tap read there has the same reference unless it changed).
+            val ids = new ai.datris.util.TapScriptIdentities(t => ai.datris.util.TapScriptIdentity.of(t))
+            if (tap.cronExpression != null && tap.cronExpression.trim.nonEmpty) ids(tap)
+            CatalogOps.withCatalogLock {
+                ai.datris.util.TapScriptIdentities.underTapLock[Option[String]](tap.name) {
+                    val fresh = read(tap.name)
+                    if (fresh == null || !TapConfigIO.sameTap(tap, fresh)) Some("tap no longer exists")
+                    else if (fresh.catalog != tap.catalog) Some("tap moved out of catalog '" + tap.catalog + "'")
+                    else {
+                        val normalized = ai.datris.util.TapCronGate.normalizeCron(fresh)
+                        val toEnable = normalized.copy(enabled = true)
+                        ai.datris.util.TapCronValidation.check(fresh.name, normalized.cronExpression).orElse(ai.datris.util.TapCronGate.checkWith(
+                            fresh,
+                            toEnable,
+                            ids.known
+                        )) match {
+                            case Some(refused) => Some(refused)
+                            case None =>
+                                if (!fresh.enabled || (normalized ne fresh)) TapConfigIO.writeVersioned(toEnable, note, actor)
+                                None
+                        }
+                    }
+                } match {
+                    case Some(None) =>
+                    case Some(Some(reason)) => throw new DatrisException(reason)
+                    case None => throw new DatrisException("tap kept changing while it was enabled")
+                }
+            }
+        }
 
-        override def run(tap: TapConfig): TapScriptResult = TapRunner.run(tap, mode = "run", trigger = "manual")
+        override def run(tap: TapConfig): TapScriptResult = TapRunner.run(tap, mode = "run", trigger = "manual", actingAs = startedBy)
 
         override def rollup(publisherToken: String): PipelineStatusRollup =
             PipelineStatusUtil.getPipelineStatusByPublisherWithRollup(publisherToken).rollup
@@ -1991,4 +2066,7 @@ object CatalogAPIController {
 
         override def waitTimeoutMs: Long = CatalogEnableJob.defaultWaitTimeoutMs
     }
+
+    /** [[EnableDepsFor]] with no starting identity. */
+    object EnableDeps extends EnableDepsFor(None)
 }

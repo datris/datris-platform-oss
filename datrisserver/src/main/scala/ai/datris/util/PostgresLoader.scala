@@ -29,9 +29,8 @@ class PostgresLoader(initialContext: JobContext) {
     private[util] var evictConnection: () => Unit = () => ()
     private val statusUtil = jobContext.statusUtil
 
-    /** In multi-tenant mode, use the tenant's isolated database; otherwise use the pipeline config value. */
-    private val dbName: String = if (DatrisEnvironment.current.multiTenant) DatrisEnvironment.current.environment
-    else config.destination.database.dbName
+    /** The pipeline's own database. */
+    private val dbName: String = config.destination.database.dbName
 
     def process(): Unit = {
         statusUtil.overrideProcessName(this.getClass.getSimpleName)

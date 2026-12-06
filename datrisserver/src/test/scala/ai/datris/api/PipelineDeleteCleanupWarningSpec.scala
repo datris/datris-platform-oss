@@ -89,7 +89,6 @@ class PipelineDeleteCleanupWarningSpec extends AnyFunSuite with BeforeAndAfterEa
                 environment = "oss",
                 useApiKeys = false,
                 useAuditLog = false,
-                multiTenant = false,
                 postgresDatabase = "datris",
                 mongoDbConfig = MongoDBConfig("mongodb://unused", "datris", "oss")
             )
@@ -141,7 +140,7 @@ class PipelineDeleteCleanupWarningSpec extends AnyFunSuite with BeforeAndAfterEa
         )
 
     private def mongoLabel(c: PipelineConfig): String =
-        SharedDatasets.label(SharedDatasets.keysOf(c, SharedDatasets.Env("oss-data", None, None)).find(_.kind == "mongodb").get)
+        SharedDatasets.label(SharedDatasets.keysOf(c, SharedDatasets.Env("oss-data", None)).find(_.kind == "mongodb").get)
 
     private def step(label: String, outcome: DestinationDrop.Outcome, countsAsData: Boolean = true): DestinationDrop.Step =
         DestinationDrop.Step(label, countsAsData, () => outcome)
@@ -215,7 +214,7 @@ class PipelineDeleteCleanupWarningSpec extends AnyFunSuite with BeforeAndAfterEa
         // step, Removed, labelled with the config's own key, no warning.
         val c = mongoPipeline()
         val ctl = new PipelineAPIController()
-        val done = ctl.cleanupDestinationData(c, Set.empty, Set.empty, None)
+        val done = ctl.cleanupDestinationData(c, Set.empty, Set.empty)
         assert(dropped == Seq("analytics.orders"), dropped)
         val mongoSteps = done.steps.filter(_._1.label == mongoLabel(c))
         assert(mongoSteps.map(_._2) == Seq(DestinationDrop.Removed), done.steps)
@@ -253,7 +252,7 @@ class PipelineDeleteCleanupWarningSpec extends AnyFunSuite with BeforeAndAfterEa
         // naming the pipeline's own collection, nothing else.
         dropFailure = new MongoSocketOpenException("Exception opening socket", new ServerAddress("mongo-host.internal", 27017))
         val c = mongoPipeline()
-        val done = new PipelineAPIController().cleanupDestinationData(c, Set.empty, Set.empty, None)
+        val done = new PipelineAPIController().cleanupDestinationData(c, Set.empty, Set.empty)
         assert(dropped.isEmpty)
         assert(done.steps.filter(_._1.label == mongoLabel(c)).map(_._2) == Seq(DestinationDrop.Failed(UR)), done.steps)
         assert(
@@ -316,7 +315,7 @@ class PipelineDeleteCleanupWarningSpec extends AnyFunSuite with BeforeAndAfterEa
 
         // The real reset of a MongoDB pipeline whose drop failed leaves data.
         dropFailure = new MongoSocketOpenException("Exception opening socket", new ServerAddress("mongo-host.internal", 27017))
-        assert(new PipelineAPIController().cleanupDestinationData(mongoPipeline(), Set.empty, Set.empty, None).dataLeft)
+        assert(new PipelineAPIController().cleanupDestinationData(mongoPipeline(), Set.empty, Set.empty).dataLeft)
 
         // Wiring: the delete's ledger flag includes the data steps.
         val outcome = method("deletePipelineOutcome")
@@ -471,7 +470,7 @@ class PipelineDeleteCleanupWarningSpec extends AnyFunSuite with BeforeAndAfterEa
     test("review 8: an empty object-store prefixKey is not deleted, not reported and not data left") {
         Seq("", "/", null).foreach { prefix =>
             val c = PipelineConfig(name = "cf_os_empty", destination = Destination(objectStore = ObjectStore(prefixKey = prefix)))
-            val done = new PipelineAPIController().cleanupDestinationData(c, Set.empty, Set.empty, None)
+            val done = new PipelineAPIController().cleanupDestinationData(c, Set.empty, Set.empty)
             assert(done.steps.map(_._2) == Seq(DestinationDrop.NotSent), done.steps)
             assert(PipelineAPIController.cleanupWarnings(done, configDeleted = true).isEmpty)
             assert(!done.dataLeft && !done.objectStoreDataDeleted && done.keptPrefixes.isEmpty)

@@ -120,12 +120,10 @@ object MongoDBQueryUtil {
       * the MongoDB secret (and the secret is not read). */
     @volatile private[datris] var clientFactoryOverride: () => MongoClient = null
 
-    /** The database a query runs against: the tenant's own database in a
-      * multi-tenant install (the request's `database` is ignored), else the
-      * request's `database` when given, else the user-facing default. */
+    /** The database a query runs against: the request's `database` when
+      * given, else the user-facing default. */
     def resolveQueryDatabase(requested: String, env: DatrisEnvironment): String =
-        if (env.multiTenant) env.environment
-        else if (requested != null && requested.nonEmpty) requested
+        if (requested != null && requested.nonEmpty) requested
         else env.mongoDbConfig.database
 
     /** Whether the query route refuses `collection` in `dbName`: a MongoDB

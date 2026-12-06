@@ -64,9 +64,8 @@ import scala.collection.mutable
   * }
   * }}}
   *
-  * Catalog names are unique per test because the registry is global. The job
-  * key reads `DatrisEnvironment.values.multiTenant`, so a minimal environment
-  * is installed for the suite.
+  * Catalog names are unique per test because the registry is global. A
+  * minimal environment is installed for the suite.
   */
 class CatalogEnableJobSpec extends AnyFunSuite with BeforeAndAfterAll {
 
@@ -441,8 +440,7 @@ object CatalogEnableJobSpec {
         weaviateSecretName = null,
         milvusSecretName = null,
         chromaSecretName = null,
-        pgvectorSecretName = null,
-        multiTenant = false
+        pgvectorSecretName = null
     )
 
     def result(recordCount: Int, token: String, error: String = null): TapScriptResult =

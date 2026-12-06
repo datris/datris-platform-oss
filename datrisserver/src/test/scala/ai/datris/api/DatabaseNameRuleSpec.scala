@@ -63,7 +63,7 @@ class DatabaseNameRuleSpec extends AnyFunSuite {
     private def unlimited: Seq[(String, HttpServletRequest)] = Seq("unrestricted session" -> editor, "API key" -> fullKey, "auth off" -> authOff)
     private def callers: Seq[(String, HttpServletRequest)] = unlimited :+ ("restricted session" -> restricted)
 
-    private val env = SharedDatasets.Env(defaultBucket = "dev-data", tenantDatabase = None, pgvectorDatabase = Some("datris"))
+    private val env = SharedDatasets.Env(defaultBucket = "dev-data", pgvectorDatabase = Some("datris"))
 
     /** No refused restore may reach a destination probe: the name rule runs first. */
     private val noProbe: DestinationTargets.Target => Boolean = t => throw new AssertionError("probe called for " + t)

@@ -14,7 +14,7 @@ import org.scalatest.funsuite.AnyFunSuite
   * and SQL Server letter-case changes under a case-sensitive collation. */
 class DestinationTargetsHardeningSpec extends AnyFunSuite {
 
-    private val env = SharedDatasets.Env(defaultBucket = "dev-data", tenantDatabase = None, pgvectorDatabase = Some("datris"))
+    private val env = SharedDatasets.Env(defaultBucket = "dev-data", pgvectorDatabase = Some("datris"))
 
     private def os(prefix: String, bucket: String = null): ObjectStore =
         ObjectStore(prefixKey = prefix, destinationBucketOverride = bucket, fileFormat = "parquet")

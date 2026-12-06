@@ -60,7 +60,7 @@ class RestrictedVectorStoreDestinationSpec extends AnyFunSuite {
             isLegacyFullAccess = false
         )
 
-    private val env = SharedDatasets.Env(defaultBucket = "dev-data", tenantDatabase = None, pgvectorDatabase = Some("datris"))
+    private val env = SharedDatasets.Env(defaultBucket = "dev-data", pgvectorDatabase = Some("datris"))
 
     private val Stores = Seq("qdrant", "weaviate", "milvus", "chroma")
 

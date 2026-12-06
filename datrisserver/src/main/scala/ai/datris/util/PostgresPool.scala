@@ -13,9 +13,9 @@ import java.util.concurrent.ConcurrentHashMap
 /** Pooled Postgres connections, one small pool per (jdbcUrl, user).
   *
   * Replaces raw DriverManager.getConnection per job/query. Sizing is modest on
-  * purpose — multi-tenant mode means one pool per tenant database, so many
-  * small pools beat one big one. minimumIdle=0 lets idle tenants drop to zero
-  * connections after idleTimeout.
+  * purpose — there is one pool per database, so many small pools beat one big
+  * one. minimumIdle=0 lets idle pools drop to zero connections after
+  * idleTimeout.
   *
   * Hikari resets autoCommit/readOnly/etc. when a connection is returned, so
   * callers may set them freely inside withConnection.

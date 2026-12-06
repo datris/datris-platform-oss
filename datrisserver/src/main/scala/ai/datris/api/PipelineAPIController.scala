@@ -1026,7 +1026,7 @@ class PipelineAPIController {
             // pgvector / Postgres table the other kind names) is kept and reported.
             val sharedStructured = SharedDatasets.sharedOnDelete(config, otherConfigs, dsEnv)
             val cleanup =
-                cleanupDestinationData(config, sharedVector.map(_._1).toSet, sharedStructured.map(_._1).toSet, dsEnv.tenantDatabase)
+                cleanupDestinationData(config, sharedVector.map(_._1).toSet, sharedStructured.map(_._1).toSet)
             val objectStoreDataDeleted = cleanup.objectStoreDataDeleted
             dataRemoved = cleanup.steps.exists(_._2 == DestinationDrop.Removed)
             sharedVector.foreach { case (k, sharers) =>
@@ -1260,8 +1260,7 @@ class PipelineAPIController {
     private[api] def cleanupDestinationData(
         config: PipelineConfig,
         keepVector: Set[VectorContainers.Key],
-        keepStructured: Set[SharedDatasets.Key],
-        tenantDatabase: Option[String]
+        keepStructured: Set[SharedDatasets.Key]
     ): PipelineAPIController.DestinationCleanup = {
         val dest = config.destination
         val vectorFailures = Seq.newBuilder[(VectorContainers.Key, String)]
@@ -1273,7 +1272,7 @@ class PipelineAPIController {
         // keys are this config's own, at most one per destination kind.
         def dropStructured(kind: String): Boolean = !keepStructured.exists(_.kind == kind)
         // Labels from the config's own keys, as the Kept lines use.
-        val ownKeys = SharedDatasets.keysOf(config, PipelineAPIController.keepDatasetEnv().copy(tenantDatabase = tenantDatabase))
+        val ownKeys = SharedDatasets.keysOf(config, PipelineAPIController.keepDatasetEnv())
         def labelOf(kind: String, fallback: String): String = ownKeys.find(_.kind == kind).map(SharedDatasets.label).getOrElse(fallback)
         def step(kind: String, fallback: String)(run: => DestinationDrop.Outcome): DestinationDrop.Step =
             DestinationDrop.Step(labelOf(kind, fallback), countsAsData = true, () => run, kind)
@@ -1283,14 +1282,14 @@ class PipelineAPIController {
         // that fails the naming rule (DatabaseDestinationNames.postgresDropProblem):
         // no connection, no drop; postgresNameDeleteWarning reports it.
         val pgDropProblem =
-            if (dest.database != null && dest.database.usePostgres) DatabaseDestinationNames.postgresDropProblem(dest.database, tenantDatabase)
+            if (dest.database != null && dest.database.usePostgres) DatabaseDestinationNames.postgresDropProblem(dest.database)
             else None
         pgDropProblem.foreach(p => logger.warn("Skipped PostgreSQL table drop for pipeline '" + config.name + "': " + p))
         if (dest.database != null && dest.database.usePostgres && pgDropProblem.isEmpty && dropStructured("postgres")) {
             structured += step("postgres", "postgres table of this pipeline") {
                 val secrets = SecretsRetrieverUtil.postgresSecrets()
                 Class.forName("org.postgresql.Driver")
-                val pgDbName = tenantDatabase.getOrElse(dest.database.dbName)
+                val pgDbName = dest.database.dbName
                 val jdbcUrl = PostgresSql.jdbcUrl(secrets.jdbcUrl, pgDbName)
                 val conn = DriverManager.getConnection(jdbcUrl, DestinationDrop.jdbcProperties(secrets.username, secrets.password))
                 try {
@@ -1387,8 +1386,7 @@ class PipelineAPIController {
                 val env = DatrisEnvironment.current
                 val secretName = env.pgvectorSecretName
                 val secret = if (secretName == null || secretName.trim.isEmpty) None else SecretsUtil.getSecretMap(secretName)
-                val tenant = if (env.multiTenant) Option(env.environment) else None
-                DestinationDrop.pgvectorJdbc(secret, tenant) match {
+                DestinationDrop.pgvectorJdbc(secret) match {
                     case Left(o) =>
                         logger.warn("Skipped pgvector table drop for pipeline '" + config.name + "': no pgvector secret or no jdbcUrl in it")
                         o
@@ -1799,14 +1797,13 @@ object PipelineAPIController {
 
     /** DELETE /pipeline with data (and reset): the one warning line for a
       * Postgres destination whose effective database, schema or table fails
-      * [[DatabaseDestinationNames.postgresDropProblem]] (the tenant database
-      * from `env` replaces `dbName`). No connection is made and no table is
+      * [[DatabaseDestinationNames.postgresDropProblem]]. `env` is unused. No connection is made and no table is
       * dropped for such a config. None for every other config. */
     def postgresNameDeleteWarning(config: PipelineConfig, env: SharedDatasets.Env): Option[String] = {
         val db = Option(config).flatMap(c => Option(c.destination)).flatMap(d => Option(d.database)).orNull
         if (db == null || !db.usePostgres) None
         else
-            DatabaseDestinationNames.postgresDropProblem(db, env.tenantDatabase).map { p =>
+            DatabaseDestinationNames.postgresDropProblem(db).map { p =>
                 // One line, whatever the stored name holds.
                 val reason = p.map(c => if (Character.isISOControl(c)) ' ' else c)
                 "The PostgreSQL table was not dropped because its name does not meet the naming rule (" + reason +
@@ -2104,15 +2101,13 @@ object PipelineAPIController {
             .refusal(plan, config)
             .map(msg => ResponseEntity.status(HttpStatus.BAD_REQUEST).contentType(MediaType.APPLICATION_JSON).body[String](ApiErrors.errorBody(msg)))
 
-    /** Dataset env for the kept-data labels: the default bucket and tenant
-      * database only. The pgvector database (a secret read) is never needed:
-      * a vector pipeline cannot keep its data. */
+    /** Dataset env for the kept-data labels: the default bucket only. The
+      * pgvector database (a secret read) is never needed: a vector pipeline
+      * cannot keep its data. */
     def keepDatasetEnv(): SharedDatasets.Env = {
         val env = scala.util.Try(DatrisEnvironment.current).toOption.flatMap(Option(_))
         val defaultBucket = env.flatMap(e => scala.util.Try(e.environment + "-data").toOption).getOrElse("")
-        val multiTenant = env.exists(e => scala.util.Try(e.multiTenant).getOrElse(false))
-        val tenantDatabase = if (multiTenant) env.flatMap(e => Option(e.environment)) else None
-        SharedDatasets.Env(defaultBucket, tenantDatabase, None)
+        SharedDatasets.Env(defaultBucket, None)
     }
 
     /** DELETE /pipeline: one warning per vector container of `config` that
@@ -2123,8 +2118,7 @@ object PipelineAPIController {
         }
 
     /** The environment values shared-dataset keys depend on: the default
-      * bucket, the tenant database (multiTenant) and the pgvector secret's
-      * database. Never throws: an unreadable environment or pgvector secret
+      * bucket and the pgvector secret's database. Never throws: an unreadable environment or pgvector secret
       * leaves that value unknown (an unknown pgvector database matches any
       * Postgres database, the safe direction). */
     /** This environment's default bucket (`<environment>-data`); "" when the
@@ -2135,20 +2129,16 @@ object PipelineAPIController {
     def datasetEnv(): SharedDatasets.Env = {
         val env = scala.util.Try(DatrisEnvironment.current).toOption.flatMap(Option(_))
         val defaultBucket = defaultBucketName()
-        val multiTenant = env.exists(e => scala.util.Try(e.multiTenant).getOrElse(false))
-        val tenantDatabase = if (multiTenant) env.flatMap(e => Option(e.environment)) else None
         val pgvectorDatabase =
-            if (multiTenant) tenantDatabase
-            else
-                env.flatMap { e =>
-                    scala.util
-                        .Try(SecretsUtil.getSecretMap(e.pgvectorSecretName))
-                        .toOption
-                        .flatten
-                        .flatMap(m => Option(m.get("jdbcUrl")))
-                        .flatMap(SharedDatasets.databaseOfJdbcUrl)
-                }
-        SharedDatasets.Env(defaultBucket, tenantDatabase, pgvectorDatabase)
+            env.flatMap { e =>
+                scala.util
+                    .Try(SecretsUtil.getSecretMap(e.pgvectorSecretName))
+                    .toOption
+                    .flatten
+                    .flatMap(m => Option(m.get("jdbcUrl")))
+                    .flatMap(SharedDatasets.databaseOfJdbcUrl)
+            }
+        SharedDatasets.Env(defaultBucket, pgvectorDatabase)
     }
 
     /** Capability actions that let an API key overwrite an existing
@@ -2199,7 +2189,7 @@ object PipelineAPIController {
     def deleteDatasetEnv(config: PipelineConfig, deleteData: Boolean): SharedDatasets.Env = {
         val d = Option(config).flatMap(c => Option(c.destination)).orNull
         if (deleteData && d != null && (d.database != null || d.pgvector != null)) datasetEnv()
-        else SharedDatasets.Env("", None, None)
+        else SharedDatasets.Env("", None)
     }
 
     /** True when the caller cannot see every pipeline: a restricted user's
@@ -3082,7 +3072,7 @@ object PipelineAPIController {
         def names(o: ai.datris.model.ObjectStore): Seq[String] = Option(o.partitionBy).map(_.asScala.toList).getOrElse(Nil).filter(_ != null)
         def location(o: ai.datris.model.ObjectStore) =
             (Option(o.destinationBucketOverride).map(_.trim).getOrElse(""), ObjectStoreSpark.normalizePrefix(o.prefixKey))
-        lazy val locEnv = SharedDatasets.Env(defaultBucket.getOrElse(defaultBucketName()), None, None)
+        lazy val locEnv = SharedDatasets.Env(defaultBucket.getOrElse(defaultBucketName()), None)
         def locationKey(o: ai.datris.model.ObjectStore) =
             SharedDatasets.keysOf(PipelineConfig(name = "", destination = ai.datris.model.Destination(objectStore = o)), locEnv).headOption.orNull
         def moved(before: ai.datris.model.ObjectStore, after: ai.datris.model.ObjectStore) =

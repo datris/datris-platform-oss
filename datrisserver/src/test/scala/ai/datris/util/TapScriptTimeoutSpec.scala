@@ -103,7 +103,6 @@ class TapScriptTimeoutSpec extends AnyFunSuite with BeforeAndAfterAll {
         milvusSecretName = null,
         chromaSecretName = null,
         pgvectorSecretName = null,
-        multiTenant = false,
         tapScriptTimeoutSeconds = scriptTimeout,
         tapRunTimeoutSeconds = runTimeout,
         tempDir = root.toString

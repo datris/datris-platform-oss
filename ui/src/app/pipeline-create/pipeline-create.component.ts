@@ -299,8 +299,6 @@ export class PipelineCreateComponent implements OnInit {
 
   fieldTypes = ['string', 'int', 'bigint', 'float', 'double', 'boolean', 'date', 'timestamp'];
 
-  isTrial = false;
-
   /** Look up the Databricks secret's field NAMES (values are discarded) to
    *  show whether its warehouse will be used when the field is left blank. */
   checkDbxSecretWarehouse(): void {
@@ -330,13 +328,9 @@ export class PipelineCreateComponent implements OnInit {
     }
     this.http.get<any>('/api/v1/version').subscribe({
       next: (data) => {
-        this.isTrial = data.multiTenant === 'true';
         // Canonical db names are server-chosen; UI displays, never edits.
         this.pgDbName = data.postgresDatabase || 'datris';
         this.mongoDbName = data.mongodbDatabase || 'datris';
-        if (this.isTrial) {
-          this.schemaDbName = data.environment || 'datris';
-        }
       }
     });
 

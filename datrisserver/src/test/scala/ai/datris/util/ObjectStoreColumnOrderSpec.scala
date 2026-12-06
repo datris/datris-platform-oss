@@ -7,10 +7,13 @@ Copyright (C) 2026 Datris (https://datris.ai)
 
 import ai.datris.controller.UploadLaneProbe
 import ai.datris.model._
+import com.google.gson.{Gson, JsonParser}
+import com.sun.net.httpserver.{HttpExchange, HttpHandler, HttpServer}
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funsuite.AnyFunSuite
 
+import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path, Paths}
 import scala.collection.JavaConverters._
@@ -79,11 +82,31 @@ class ObjectStoreColumnOrderSpec extends AnyFunSuite with BeforeAndAfterAll {
         milvusSecretName = null,
         chromaSecretName = null,
         pgvectorSecretName = null,
-        multiTenant = false,
         tempDir = root.toString
     )
 
     private var spark: SparkSession = _
+    private var server: HttpServer = _
+    private val gson = new Gson
+
+    /** REST row function endpoint: echoes each row back unchanged. */
+    private val echoRow = new HttpHandler {
+        override def handle(exchange: HttpExchange): Unit = {
+            val body = new String(exchange.getRequestBody.readAllBytes(), StandardCharsets.UTF_8)
+            val req = JsonParser.parseString(body).getAsJsonObject
+            val resp = new com.google.gson.JsonObject
+            resp.addProperty("status", "success")
+            resp.add("row", req.getAsJsonObject("row"))
+            val bytes = gson.toJson(resp).getBytes(StandardCharsets.UTF_8)
+            exchange.getResponseHeaders.set("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, bytes.length.toLong)
+            exchange.getResponseBody.write(bytes)
+            exchange.close()
+        }
+    }
+
+    private def rowFnUrl: String = "http://127.0.0.1:" + server.getAddress.getPort + "/rowfn"
+
     override def beforeAll(): Unit = {
         TenantContext.set(env)
         spark = SparkSession.builder()
@@ -96,9 +119,17 @@ class ObjectStoreColumnOrderSpec extends AnyFunSuite with BeforeAndAfterAll {
             .config("spark.sql.catalog.datris.type", "hadoop")
             .config("spark.sql.catalog.datris.warehouse", root.resolve("warehouse").toUri.toString)
             .getOrCreate()
+        // Loopback is blocked by SsrfGuard by default; the row function here is local.
+        System.setProperty("datris.allowPrivateEgress", "true")
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/rowfn", echoRow)
+        server.setExecutor(java.util.concurrent.Executors.newCachedThreadPool())
+        server.start()
     }
 
     override def afterAll(): Unit = {
+        if (server != null) server.stop(0)
+        System.clearProperty("datris.allowPrivateEgress")
         if (spark != null) spark.stop()
         TenantContext.clear()
     }
@@ -926,5 +957,42 @@ class ObjectStoreColumnOrderSpec extends AnyFunSuite with BeforeAndAfterAll {
         }
         // and by name for a duplicate-free header of destination names in another order
         assert(read(List("c", "a", "b")) == List("x2", "x3", "x1"))
+    }
+
+    // ---- row-function-header-matches-rows: the two cases cut at 74dd1529 -------
+
+    test(
+        "row-function-header-matches-rows: released bug (v1.63.0, no declared column involved): a REST row function's rows land under their own names on the object store"
+    ) {
+        // source schema name, id; destination id, name; no new column, so no
+        // ingest check runs, on v1.63.0 or now. The row function writes the
+        // rows as id,name; on v1.63.0 the header stays name,id and the loader
+        // reads by that header, swapping the two.
+        val rowFn = ai.datris.model.Transformation(rowFunctions =
+            new java.util.ArrayList[RowFunction](List(RowFunction("restEndpoint", List(rowFnUrl, "row").asJava)).asJava)
+        )
+        val cfg = config(Seq("name", "id"), Seq(sf("id"), sf("name"))).copy(transformation = rowFn)
+        inRun {
+            val (data, evolved) = ingested(taggedCsv(Seq("name", "id"), 1), cfg)
+            val out = new ai.datris.util.Transformation(ctx(evolved, data)).process()
+            assert(rowsOf(loaderFrame(out.config, out.data)) == List(List("id#1", "name#1")), "header " + out.data.header)
+        }
+    }
+
+    test("row-function-header-matches-rows: after an ingest without the object store, a REST row function's rows land under their own names") {
+        // The ingest the lift lets through (same as the twin without an object
+        // store), then the row function, then the loader's read. On v1.63.0
+        // the row function writes id,admit_date,name under the header
+        // id,name,admit_date and the by-name read swaps name and admit_date.
+        val rowFn = ai.datris.model.Transformation(rowFunctions =
+            new java.util.ArrayList[RowFunction](List(RowFunction("restEndpoint", List(rowFnUrl, "row").asJava)).asJava)
+        )
+        val cfg = config(Seq("id", "name"), Seq(sf("id"), sf("admit_date"), sf("name"))).copy(transformation = rowFn)
+        inRun {
+            val (data, evolved) = ingested(taggedCsv(Seq("id", "name", "admit_date"), 2), withoutObjectStore(cfg))
+            val out = new ai.datris.util.Transformation(ctx(withObjectStore(evolved, cfg.destination.objectStore), data)).process()
+            val rows = rowsOf(loaderFrame(out.config, out.data)).sortBy(_.head.toString)
+            assert(rows == List(List("id#1", "admit_date#1", "name#1"), List("id#2", "admit_date#2", "name#2")), "header " + out.data.header)
+        }
     }
 }

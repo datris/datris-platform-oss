@@ -10,6 +10,7 @@ import { CodeRepoService } from '../configuration/code-repo/code-repo.service';
 import { editableCatalogsOf, isCatalogRefusal, isRestrictedUser } from '../shared/catalog-access';
 import { caseTwinMessage, findCaseTwin, sanitizeCatalogName, tapCatalogName } from '../shared/sanitize';
 import { httpErrorText } from '../shared/http-error';
+import { HALF_SAVED_PREFIX, storeOrRepairTarget } from './tap-script-target-repair';
 
 @Component({
     selector: 'app-tap-create',
@@ -183,6 +184,9 @@ export class TapCreateComponent implements OnInit, OnDestroy {
 
   // Step 4 — Pipeline link (attach to existing or generate new)
   targetPipeline = '';
+  /** The stored tap's target when editing; the script upload is checked
+   *  against it, so a tap repointed into the caller's scope is saved first. */
+  storedTargetPipeline = '';
   showAttachModal = false;
   loadingPipelines = false;
   availablePipelines: any[] = [];
@@ -275,6 +279,7 @@ export class TapCreateComponent implements OnInit, OnDestroy {
           this.tagsInput = (tap.tags || []).join(', ');
           this.sourceInput = tap.source || '';
           this.targetPipeline = tap.targetPipeline || '';
+          this.storedTargetPipeline = this.targetPipeline;
           this.tapType = (tap.tapType === 'document') ? 'document' : 'structured';
           this.scriptStorage = tap.scriptStorage || '';
           this.scriptRepoPath = tap.scriptRepoPath || '';
@@ -480,7 +485,7 @@ export class TapCreateComponent implements OnInit, OnDestroy {
     this.generating = true;
     this.error = '';
     this.startGenPolling();
-    this.activeSub = this.tapService.generateScript(this.description, this.tapName.trim(), this.scriptPath, this.secretName, this.tapType).subscribe({
+    this.activeSub = this.tapService.generateScript(this.description, this.tapName.trim(), this.scriptPath, this.secretName, this.tapType, this.catalog || undefined).subscribe({
       next: (result) => {
         this.script = result.script || '';
         this.scriptPath = result.scriptPath || '';
@@ -673,7 +678,8 @@ export class TapCreateComponent implements OnInit, OnDestroy {
           description: this.description,
           scriptKind: 'http',
           endpointUrl: this.endpointUrl.trim(),
-          secretName: this.secretName || null
+          secretName: this.secretName || null,
+          catalog: this.catalog || null
         }
       : {
           name: this.tapName.trim(),
@@ -683,7 +689,9 @@ export class TapCreateComponent implements OnInit, OnDestroy {
           scriptRepoPath: this.scriptRepoPath || null,
           scriptCommitSha: this.scriptCommitSha || null,
           packages: this.packages.length > 0 ? this.packages : null,
-          secretName: this.secretName || null
+          secretName: this.secretName || null,
+          // the server judges the secret in the catalog the tap will be saved in
+          catalog: this.catalog || null
         };
     // HTTP taps get no sample cap: whether an endpoint honors testLimit is up
     // to its author, so the platform doesn't promise one from the wizard.
@@ -1318,14 +1326,39 @@ export class TapCreateComponent implements OnInit, OnDestroy {
       err && err.status === 409 && typeof (err.error && err.error.error) === 'string' &&
       err.error.error.indexOf('cannot be scheduled') >= 0;
 
+    // The server checks a script upload against the stored tap's target
+    // pipeline (rule 6, answered with `code: tap_script_target_refused`): when
+    // this edit points the tap somewhere else, save the new target first,
+    // unscheduled and with the stored script reference, then store the script;
+    // the final save below re-applies the schedule. One retry only
+    // (tap-script-target-repair.ts).
     const storeThenWrite = (retryAfterClearingCron: boolean) => {
-      this.tapService.storeScript(this.tapName.trim(), this.script, this.scriptPath, this.storageParam(), this.scriptCommitSha).subscribe({
-        next: (result) => {
-          this.applyStoredScript(result);
+      const targetChanged = this.isEditMode && (this.targetPipeline || '') !== (this.storedTargetPipeline || '');
+      storeOrRepairTarget(
+        () => this.tapService.storeScript(this.tapName.trim(), this.script, this.scriptPath, this.storageParam(), this.scriptCommitSha),
+        (c) => this.tapService.createOrUpdateTap(c),
+        buildConfig(this.scriptPath),
+        targetChanged
+      ).subscribe({
+        next: (r) => {
+          if (r.repaired) this.storedTargetPipeline = this.targetPipeline;
+          this.applyStoredScript(r.stored);
           this.scriptDirty = false;
           writeTapConfig(this.scriptPath);
         },
         error: (err) => {
+          if (err && err.halfSaved) {
+            this.storedTargetPipeline = this.targetPipeline;
+            this.error = HALF_SAVED_PREFIX + httpErrorText(err.cause);
+            this.saving = false;
+            return;
+          }
+          if (err && err.saveFailed) {
+            const e2 = err.cause;
+            this.error = 'Save failed: ' + ((e2 && e2.error && e2.error.error) || (e2 && e2.error) || (e2 && e2.message));
+            this.saving = false;
+            return;
+          }
           if (isCronGate(err) && retryAfterClearingCron) {
             const unscheduled = { ...buildConfig(this.scriptPath), cronExpression: null };
             this.tapService.createOrUpdateTap(unscheduled).subscribe({

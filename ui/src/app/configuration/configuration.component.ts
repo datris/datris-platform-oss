@@ -137,7 +137,6 @@ export class ConfigurationComponent implements OnInit, OnDestroy {
   version = '';
   isTrial = false;
   isHosted = false;
-  multiTenant = false;
   useApiKeys = false;
   useTapRunner = true;
   saving = false;
@@ -236,7 +235,6 @@ export class ConfigurationComponent implements OnInit, OnDestroy {
         this.version = data.version || '';
         this.isTrial = this.environment.startsWith('trial-');
         this.isHosted = String(data.hosted) === 'true';
-        this.multiTenant = String(data.multiTenant) === 'true';
         this.useUserAuth = String(data.useUserAuth) === 'true';
         this.useTapRunner = String(data.useTapRunner) === 'true';
         this.useApiKeys = String(data.useApiKeys) === 'true';

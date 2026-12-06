@@ -39,7 +39,7 @@ import scala.collection.JavaConverters._
 class PipelineSaveDestinationLeftSpec extends AnyFunSuite {
     import SharedDatasets.Env
 
-    private val env = Env(defaultBucket = "dev-data", tenantDatabase = None, pgvectorDatabase = Some("datris"))
+    private val env = Env(defaultBucket = "dev-data", pgvectorDatabase = Some("datris"))
 
     private def left(candidate: PipelineConfig, stored: PipelineConfig, others: Seq[PipelineConfig] = Nil, e: Env = env): Seq[String] =
         PipelineAPIController.destinationsLeft(candidate, stored, others, e)
@@ -110,10 +110,6 @@ class PipelineSaveDestinationLeftSpec extends AnyFunSuite {
             )
         )
         assert(left(edited, stored) == Nil, "unrelated fields")
-        // Multi-tenant: the tenant database replaces dbName, so a dbName edit is the same table.
-        val tenant = env.copy(tenantDatabase = Some("acme"))
-        assert(left(pg(db = "other"), pg(db = "datris"), e = tenant) == Nil, "multiTenant: dbName does not pick the database")
-        assert(left(pg(table = "orders_new"), pg(), e = tenant) == Seq(line("postgres table acme.public.orders_old")))
         // Two names PostgreSQL cuts to one table are one table.
         val base = "t" * 63
         assert(left(pg(table = base + "_new"), pg(table = base + "_old")) == Nil, "names PostgreSQL keeps as the same 63 bytes")

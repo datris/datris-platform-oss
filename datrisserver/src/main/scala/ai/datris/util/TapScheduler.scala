@@ -106,6 +106,54 @@ object TapScheduler {
         while (names.hasNext) if (!present.contains(names.next())) names.remove()
     }
 
+    /** `text` cut to at most `max` UTF-16 units, never ending in half a surrogate pair. */
+    private[util] def bounded(text: String, max: Int): String = {
+        val cut = text.take(max)
+        if (cut.nonEmpty && cut.length < text.length && Character.isHighSurrogate(cut.last)) cut.dropRight(1) else cut
+    }
+
+    /** The run a cron tick makes (a seam for specs). */
+    @volatile private[util] var cronRunner: TapConfig => TapScriptResult = t => TapRunner.run(t, mode = "run", trigger = "cron", actingAs = None)
+
+    /** One cron run of `tap` and its `tap` / `run` audit row (actor: the system). */
+    private[util] def cronRunAudited(tap: TapConfig): Unit = {
+        val md = new com.google.gson.JsonObject()
+        md.addProperty("trigger", "cron")
+        md.addProperty("cron", tap.cronExpression)
+        if (tap.retryCount > 0) md.addProperty("retryAttempt", tap.retryCount)
+        try {
+            // Unattended: held to the tap's owner and last editor.
+            val result = cronRunner(tap)
+            // A run that failed or was refused is not audited as a success.
+            // The error text is the one stored on the tap as its last-run error
+            // (secret values already masked by the script runner), bounded.
+            val failed = if (result == null) Some("the run returned no result") else Option(result.error)
+            if (failed.isEmpty) ai.datris.audit.AuditLog.system("tap", "run", "tap", tap.name, md)
+            else
+                ai.datris.audit.AuditLog.system(
+                    "tap",
+                    "run",
+                    "tap",
+                    tap.name,
+                    md,
+                    outcome = "failure",
+                    errorMessage = TapScheduler.bounded(Option(failed.get).filter(_.nonEmpty).getOrElse("the run failed"), 500)
+                )
+        } catch {
+            case e: Exception =>
+                logger.error("TapScheduler: error running tap: " + tap.name, e)
+                ai.datris.audit.AuditLog.system(
+                    "tap",
+                    "run",
+                    "tap",
+                    tap.name,
+                    md,
+                    outcome = "failure",
+                    errorMessage = Option(e.getMessage).map(TapScheduler.bounded(_, 500)).orNull
+                )
+        }
+    }
+
     /** Run a tap on a background thread with trigger = "cron"; after the run
       * settles, generate a fix suggestion if the failure is final (no retries
       * left, or not safe to retry). */
@@ -116,26 +164,7 @@ object TapScheduler {
             return
         }
         val thread = new Thread(() => {
-            val md = new com.google.gson.JsonObject()
-            md.addProperty("trigger", "cron")
-            md.addProperty("cron", tap.cronExpression)
-            if (tap.retryCount > 0) md.addProperty("retryAttempt", tap.retryCount)
-            try {
-                TapRunner.run(tap, mode = "run", trigger = "cron")
-                ai.datris.audit.AuditLog.system("tap", "run", "tap", tap.name, md)
-            } catch {
-                case e: Exception =>
-                    logger.error("TapScheduler: error running tap: " + tap.name, e)
-                    ai.datris.audit.AuditLog.system(
-                        "tap",
-                        "run",
-                        "tap",
-                        tap.name,
-                        md,
-                        outcome = "failure",
-                        errorMessage = Option(e.getMessage).map(_.take(500)).orNull
-                    )
-            }
+            cronRunAudited(tap)
             // Schema drift: only the cron path checks (a person watches a
             // manual run). The re-read tap carries this run's columns.
             try {
@@ -220,6 +249,9 @@ object TapScheduler {
 
         val retriesPending = env.cronRetryEnabled && tap.lastRunRetrySafe && tap.retryCount < env.cronRetryCap
         if (retriesPending) return
+        // A run refused by the feed rule already says what a person must
+        // change and repeats on every tick: no AI suggestion, no incident.
+        if (TapOwnerScopeReport.isFeedRefusal(tap.name, tap.lastRunError)) return
 
         val key = tap.name + "|" + tap.lastRunTime
         val gson = new Gson
@@ -241,7 +273,7 @@ object TapScheduler {
         // RECOVERY_AGENT_ENABLED and the recovery mode allows it).
         val trigger = new com.google.gson.JsonObject()
         trigger.addProperty("runTime", tap.lastRunTime)
-        Option(tap.lastRunError).foreach(e => trigger.addProperty("error", e.take(500)))
+        Option(tap.lastRunError).foreach(e => trigger.addProperty("error", TapScheduler.bounded(e, 500)))
         trigger.addProperty("aiSummary", fix.summary)
         trigger.addProperty("retryCount", tap.retryCount)
         ai.datris.incident.IncidentRunner.open(ai.datris.incident.Incident.KindTapFailure, "tap", tap.name, trigger)

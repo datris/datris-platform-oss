@@ -20,7 +20,7 @@ import org.scalatest.funsuite.AnyFunSuite
   * Pure: the JDBC drop itself is covered by the manual Verify. */
 class PostgresDeleteUnsafeNameSpec extends AnyFunSuite {
 
-    private val env = SharedDatasets.Env(defaultBucket = "dev-data", tenantDatabase = None, pgvectorDatabase = Some("datris"))
+    private val env = SharedDatasets.Env(defaultBucket = "dev-data", pgvectorDatabase = Some("datris"))
 
     private def pg(dbName: String = "datris", schema: String = "public", table: String = "orders"): PipelineConfig =
         PipelineConfig(
@@ -53,14 +53,11 @@ class PostgresDeleteUnsafeNameSpec extends AnyFunSuite {
         assertOneLine(PipelineAPIController.postgresNameDeleteWarning(pg(table = null), env), "null table")
         // the warning is given exactly when the drop is skipped
         for (c <- Seq(pg(table = failing.head), pg(table = "a" * 64), pg(dbName = "datris?user=nobody")))
-            assert(DatabaseDestinationNames.postgresDropProblem(c.destination.database, env.tenantDatabase).isDefined)
+            assert(DatabaseDestinationNames.postgresDropProblem(c.destination.database).isDefined)
 
         // plain names, a null schema (public), 63 bytes: no warning
         for (c <- Seq(pg(), pg(schema = null), pg(dbName = "Datris2", schema = "Sales", table = "Orders_2026"), pg(table = "a" * 63)))
             assert(PipelineAPIController.postgresNameDeleteWarning(c, env).isEmpty, c.destination.database.toString)
-        // the tenant database replaces dbName, as the delete connects
-        val tenant = env.copy(tenantDatabase = Some("acme"))
-        assert(PipelineAPIController.postgresNameDeleteWarning(pg(dbName = "datris?user=nobody"), tenant).isEmpty, "tenant database")
 
         // non-Postgres blocks and configs without one
         def other(db: Database): PipelineConfig = pg().copy(destination = Destination(database = db))
@@ -79,12 +76,12 @@ class PostgresDeleteUnsafeNameSpec extends AnyFunSuite {
     test("the drop statement for plain names is PostgresSql.dropTable of the same names") {
         // the v1.60.0 delete text for plain names
         for ((s, t) <- Seq(("public", "orders"), ("Sales", "Orders_2026"), ("s", "a" * 63))) {
-            assert(DatabaseDestinationNames.postgresDropProblem(pg(schema = s, table = t).destination.database, None).isEmpty, s + "." + t)
+            assert(DatabaseDestinationNames.postgresDropProblem(pg(schema = s, table = t).destination.database).isEmpty, s + "." + t)
             assert(PostgresSql.dropTable(s, t) == "DROP TABLE IF EXISTS \"" + s + "\".\"" + t + "\" CASCADE", s + "." + t)
             assert(PostgresSql.dropTable(s, t) == "DROP TABLE IF EXISTS " + PgIdentifier.qualified(s, t) + " CASCADE")
         }
         // a stored null schema is dropped in public, as before
-        assert(DatabaseDestinationNames.postgresDropProblem(pg(schema = null).destination.database, None).isEmpty)
+        assert(DatabaseDestinationNames.postgresDropProblem(pg(schema = null).destination.database).isEmpty)
         assert(PostgresSql.dropTable("public", "orders") == "DROP TABLE IF EXISTS \"public\".\"orders\" CASCADE")
     }
 }

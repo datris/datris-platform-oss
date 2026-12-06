@@ -15,7 +15,7 @@ import scala.collection.JavaConverters._
 
 /** The platform-collection rule cannot go stale: every collection name the
   * platform defines (each `*TableName` of DatrisEnvironment, as StartupRunner
-  * and forEnvironment set them) is in `platformCollectionNames`, and no code
+  * sets them) is in `platformCollectionNames`, and no code
   * names an internal collection any other way. */
 class PlatformCollectionsSpec extends AnyFunSuite {
 
@@ -43,7 +43,7 @@ class PlatformCollectionsSpec extends AnyFunSuite {
         }
     }
 
-    test("the names StartupRunner and forEnvironment give are covered: exactly in one install, for any prefix multi-tenant") {
+    test("the names StartupRunner gives are covered: exactly in one install") {
         val pattern = """(\w+TableName)\s*=\s*(?:environment|env)\s*\+\s*"-([\w-]+)"""".r
         val texts = Seq(read(mainRoot.resolve("ai/datris/StartupRunner.scala")), read(mainRoot.resolve("ai/datris/model/DatrisEnvironment.scala")))
         val found = texts.flatMap(t => pattern.findAllMatchIn(t).map(m => m.group(1) -> m.group(2))).distinct
@@ -52,8 +52,6 @@ class PlatformCollectionsSpec extends AnyFunSuite {
         for ((field, suffix) <- found) {
             assert(suffixes.contains(suffix), field + ": -" + suffix + " is not a platform suffix")
             assert(MongoReservedNames.platformCollection("probe-" + suffix, env), "probe-" + suffix)
-            for (prefix <- Seq("oss", "trial-x-1", "tenant-b", "Weird_Prefix"))
-                assert(MongoReservedNames.platformCollection(prefix + "-" + suffix, env.copy(multiTenant = true)), prefix + "-" + suffix)
         }
     }
 
@@ -101,10 +99,8 @@ class PlatformCollectionsSpec extends AnyFunSuite {
         assert(offenders.isEmpty, offenders.mkString("\n"))
     }
 
-    test("legacy platform collections are covered for this environment, and for any prefix in a multi-tenant install") {
+    test("legacy platform collections are covered for this environment") {
         for (n <- Seq("probe-dataset", "probe-dataset-status", "probe-dataset-status-summary")) assert(MongoReservedNames.platformCollection(n, env), n)
         assert(!MongoReservedNames.platformCollection("other-dataset", env))
-        val mt = env.copy(multiTenant = true)
-        for (n <- Seq("other-dataset", "t-1-dataset-status", "x-dataset-status-summary")) assert(MongoReservedNames.platformCollection(n, mt), n)
     }
 }

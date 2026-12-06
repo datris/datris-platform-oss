@@ -16,6 +16,26 @@ import org.springframework.web.servlet.AsyncHandlerInterceptor
 
 object TenantInterceptor {
 
+    /** A 403 (or a hidden 404) answered to a request that presented a tap
+      * run token, recorded on the token with the route pattern (no item
+      * names) and the route's capability ([[ai.datris.auth.TapRunTokens.noteAnswer]]).
+      * Never throws. */
+    private[config] def noteTapCallbackAnswer(request: HttpServletRequest, response: HttpServletResponse): Unit =
+        try {
+            val token = request.getHeader("x-api-key")
+            val status = response.getStatus
+            if (token != null && token.startsWith("trt_") && (status == 403 || status == 404)) {
+                val route = Option(request.getAttribute(org.springframework.web.servlet.HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE)).map(_.toString).orNull
+                val required =
+                    ai.datris.auth.CapabilityRoutes.lookup(ai.datris.auth.RequestPaths.method(request), ai.datris.auth.RequestPaths.path(request)) match {
+                        case ai.datris.auth.RouteCheck.Require(r, a) => Some(r -> a)
+                        case any: ai.datris.auth.RouteCheck.RequireAny => Some(any.primary)
+                        case _ => None
+                    }
+                ai.datris.auth.TapRunTokens.noteAnswer(token, request.getMethod, route, status, required)
+            }
+        } catch { case e: Throwable if scala.util.control.NonFatal(e) => () }
+
     /** Request attribute name under which the ResolvedKey is stored.
       * Controllers and the CapabilityInterceptor read it via
       * `request.getAttribute(TenantInterceptor.ResolvedKeyAttr)`. */
@@ -150,7 +170,10 @@ object TenantInterceptor {
       * catalogs), the requester is checked as above and the replay then runs
       * with that approver's own identity ([[approverIdentity]]: their
       * narrowed session bundle, which owns what the replay creates), as
-      * before. Otherwise the result is the requester's identity unchanged,
+      * before; when the next release would answer it differently
+      * ([[needsUnrestrictedApprover]], or a chat whose [[heldToRequester]]
+      * fold drops a capability) one WARN line names the approval, and
+      * nothing else changes. Otherwise the result is the requester's identity unchanged,
       * so the rules for keys apply exactly as on a direct call by that key
       * and what the replay creates is the requester's. */
     private[config] def replayIdentity(
@@ -186,9 +209,99 @@ object TenantInterceptor {
                         "approval requester could not be checked: " + LogSafe.text(String.valueOf(e.getMessage)).take(200)
                     ))
             }
-        if (approver.exists(_.isRestricted)) requester.map(_ => approverIdentity(carrier, approver))
+        if (approver.exists(_.isRestricted))
+            requester.map { rq =>
+                val approverSide = approverIdentity(carrier, approver)
+                // Part R (report only): the identity stays the approver's, as
+                // released; the next release refuses or narrows these.
+                if (nextReleaseDiffers(pa, approver, useApiKeys, chat, approverSide, rq)) warnRestrictedApprover(pa, approver, chat)
+                approverSide
+            }
         else requester
     }
+
+    /** True when the requester of `pa` is an API key other than the
+      * platform's own `ui` key (not a chat). Pure. */
+    private[datris] def agentKeyRequester(pa: PendingAction): Boolean = {
+        val actor = pa.actor
+        val chat = actor.actorType == "assistant" || actor.actorType == "user"
+        !chat && actor.keyLabel.getOrElse(actor.label) != AuditActor.UiKeyLabel
+    }
+
+    /** The restricted approver's identity held to the requesting user's
+      * session identity: the approver's capabilities kept only where the
+      * requester grants them under the same scope (the [[narrowTo]]
+      * operation), still a restricted session carrying the approver's label.
+      * Exact for two session identities (their bundles carry only `catalog=`
+      * scopes or none). Only ever narrows. Pure.
+      *
+      * Not shared with the tap run token's intersection
+      * ([[ai.datris.auth.TapRunTokens]]): that one rebuilds a reads-only
+      * bundle with merged scopes, `owner=self` resolved and a limit marker,
+      * while this keeps the approver's own capabilities untouched (an
+      * identity folded with itself is equal to itself) and keeps writes. */
+    private[config] def heldToRequester(approverIdentity: ResolvedKey, requesterIdentity: ResolvedKey): ResolvedKey =
+        if (requesterIdentity.isFullAccess) approverIdentity.copy(restrictedSession = true)
+        else
+            approverIdentity.copy(
+                capabilities = approverIdentity.capabilities.filter(c => requesterIdentity.grants(c.resource, c.action, c.scope)),
+                isLegacyFullAccess = false,
+                restrictedSession = true
+            )
+
+    /** True when the next release refuses this approval up front: the
+      * approver is restricted, API keys are on, and the requester is an API
+      * key other than the platform's own `ui` key (chats are folded with
+      * [[heldToRequester]], not refused). Pure. In this release it only
+      * decides whether a replay is logged. */
+    private[config] def needsUnrestrictedApprover(pa: PendingAction, approver: Option[User], useApiKeys: Boolean): Boolean =
+        useApiKeys && approver.exists(_.isRestricted) && agentKeyRequester(pa)
+
+    /** Would the next release answer this replay differently: refused up
+      * front ([[needsUnrestrictedApprover]]), or a chat whose fold
+      * ([[heldToRequester]]) drops a capability the approver holds. */
+    private def nextReleaseDiffers(
+        pa: PendingAction,
+        approver: Option[User],
+        useApiKeys: Boolean,
+        chat: Boolean,
+        approverSide: ResolvedKey,
+        requesterSide: ResolvedKey
+    ): Boolean =
+        try needsUnrestrictedApprover(pa, approver, useApiKeys) || (chat && heldToRequester(approverSide, requesterSide) != approverSide)
+        catch { case e: Exception if scala.util.control.NonFatal(e) => false }
+
+    private val replayLogger = LoggerFactory.getLogger("ai.datris.config.TenantInterceptor")
+
+    private[config] val WarnedApprovalsMax = 1024
+
+    /** Approval ids already warned about, most recent last, at most
+      * [[WarnedApprovalsMax]]: one line per approval, bounded memory. */
+    private val warnedApprovals: java.util.Map[String, java.lang.Boolean] = java.util.Collections.synchronizedMap(
+        new java.util.LinkedHashMap[String, java.lang.Boolean](64, 0.75f, false) {
+            override def removeEldestEntry(e: java.util.Map.Entry[String, java.lang.Boolean]): Boolean = size() > WarnedApprovalsMax
+        }
+    )
+
+    /** One WARN line per affected approval: names the approval id, the
+      * approver and the requester's label (never the replay token), and
+      * what the next release does. Never throws. */
+    private def warnRestrictedApprover(pa: PendingAction, approver: Option[User], chat: Boolean): Unit =
+        try
+            if (warnedApprovals.put(pa.id, java.lang.Boolean.TRUE) == null) {
+                val who = LogSafe.text(approver.map(_.username).getOrElse("")).take(64)
+                val requester = LogSafe.text(pa.actor.label).take(64)
+                val next =
+                    if (chat) "the next release holds it to what both the approver and the requesting user may do"
+                    else "the next release refuses this approval and leaves it pending for a user not limited to specific catalogs"
+                replayLogger.warn(
+                    "Approval " + LogSafe.text(pa.id).take(64) + " of a request by '" + requester + "' was approved by '" + who +
+                        "', a user limited to specific catalogs; it runs with the approver's access as before, but " + next +
+                        // the doctor row counts agent-key requests only
+                        (if (chat) "" else " (datris doctor: approvals.restricted_approver)")
+                )
+            }
+        catch { case e: Exception if scala.util.control.NonFatal(e) => () }
 
     /** Request attribute TenantInterceptor sets on a request it verified as
       * the replay of an approved action ([[ReplayAuthority]]) and gave the
@@ -257,15 +370,6 @@ class TenantInterceptor extends AsyncHandlerInterceptor {
         // SessionAuthenticator for why async SSE requests leave it behind).
         TenantContext.clear()
         val apiKey = request.getHeader("x-api-key")
-
-        if (DatrisEnvironment.values.multiTenant) {
-            APIKeyValidator.validateAndResolve(apiKey) match {
-                case Some(envName) =>
-                    val tenantEnv = DatrisEnvironment.forEnvironment(envName)
-                    TenantContext.set(tenantEnv)
-                case None => // global environment used
-            }
-        }
 
         // Attach the ResolvedKey (capabilities + label) to the request so the
         // CapabilityInterceptor and controllers can read it for owner tagging
@@ -484,6 +588,10 @@ class TenantInterceptor extends AsyncHandlerInterceptor {
         catch { case _: Exception => false }
 
     override def afterCompletion(request: HttpServletRequest, response: HttpServletResponse, handler: Any, ex: Exception): Unit = {
+        // A tap run's held token refused this callback request: keep it for
+        // the run log (plans/stories/tap-runs-hold-owner-scope-enforced.md).
+        // Runs for every request, including those a later interceptor refused.
+        TenantInterceptor.noteTapCallbackAnswer(request, response)
         TenantContext.clear()
     }
 

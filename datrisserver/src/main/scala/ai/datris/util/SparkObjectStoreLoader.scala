@@ -47,11 +47,18 @@ object SparkObjectStoreLoader {
       *  `castValue`'s exception did). RFC 4180 quoting (`""` escapes a quote,
       *  multi-line quoted values) is honoured, which the old `split` was not:
       *  a quoted value containing the delimiter now parses as one column. */
-    private[util] def stagedDataFrame(spark: SparkSession, stagedPath: String, schemaFields: List[SchemaField], delimiter: String): DataFrame = {
+    private[util] def stagedDataFrame(
+        spark: SparkSession,
+        stagedPath: String,
+        schemaFields: List[SchemaField],
+        delimiter: String,
+        emptyRecordsAreRows: Boolean = false
+    ): DataFrame = {
         val schema = buildSchema(schemaFields)
         if (stagedPath == null)
             return spark.createDataFrame(spark.sparkContext.emptyRDD[Row], schema)
-        val uri = java.nio.file.Paths.get(stagedPath).toAbsolutePath.toUri.toString // file:///...
+        val readPath = if (emptyRecordsAreRows && schemaFields.size == 1) withoutBlankRecords(stagedPath, delimiter) else stagedPath
+        val uri = java.nio.file.Paths.get(readPath).toAbsolutePath.toUri.toString // file:///...
         spark.read
             .schema(schema)
             .option("header", "false")
@@ -67,6 +74,65 @@ object SparkObjectStoreLoader {
             .csv(uri)
     }
 
+    /** Spark's CSV reader skips blank lines, so in a row function's
+      * one-column output (`StagedPayload.emptyRecordsAreRows`) an empty value
+      * would be lost. When the file has such a record, a copy next to it
+      * (`<file>-nonblank-<uuid>.csv`) with each empty record written as a
+      * quoted empty value is read instead: `""` reads as null here, as an
+      * unquoted empty cell does. Every other record is copied as the staged
+      * reader returns it. A file without an empty record is read as it is.
+      * The loader deletes the copy when the write is done ([[deleteReadCopies]]). */
+    private[util] def withoutBlankRecords(stagedPath: String, delimiter: String): String = {
+        val hasEmpty = {
+            val records = StagedRows.delimited(stagedPath, delimiter)
+            try records.exists(_.trim.isEmpty)
+            finally records.close()
+        }
+        if (!hasEmpty) stagedPath
+        else {
+            val source = java.nio.file.Paths.get(stagedPath)
+            val copy = source.resolveSibling(source.getFileName.toString + "-nonblank-" + java.util.UUID.randomUUID().toString + ".csv")
+            val writer = java.nio.file.Files.newBufferedWriter(copy, java.nio.charset.StandardCharsets.UTF_8)
+            val records = StagedRows.delimited(stagedPath, delimiter)
+            try {
+                var first = true
+                records.foreach { r =>
+                    if (!first) writer.write("\n")
+                    writer.write(if (r.trim.isEmpty) "\"\"" else r)
+                    first = false
+                }
+            } finally {
+                records.close()
+                writer.close()
+            }
+            copy.toString
+        }
+    }
+
+    /** Runs `load` (the loader's write), then deletes the read copies
+      * [[withoutBlankRecords]] made of `data`'s staged file, whether the load
+      * succeeded or failed. Nothing to delete unless the payload is a row
+      * function's one-column output. */
+    private[util] def deletingReadCopies[T](data: ai.datris.model.Data)(load: => T): T =
+        try load
+        finally {
+            val staged = if (data == null) null else data.staged
+            if (staged != null && staged.emptyRecordsAreRows) deleteReadCopies(staged.path)
+        }
+
+    /** Delete the copies [[withoutBlankRecords]] made of `stagedPath`. */
+    private[util] def deleteReadCopies(stagedPath: String): Unit =
+        if (stagedPath != null) Try {
+            val source = java.nio.file.Paths.get(stagedPath)
+            val prefix = source.getFileName.toString + "-nonblank-"
+            val dir = source.getParent
+            if (dir != null) {
+                val listing = java.nio.file.Files.list(dir)
+                try listing.iterator().asScala.filter(_.getFileName.toString.startsWith(prefix)).foreach(p => java.nio.file.Files.deleteIfExists(p))
+                finally listing.close()
+            }
+        }
+
     /** The staged file as a DataFrame laid out as the destination schema.
       *
       *  The staged rows are in `header` order. When that is the destination
@@ -81,12 +147,13 @@ object SparkObjectStoreLoader {
         stagedPath: String,
         destFields: List[SchemaField],
         header: List[String],
-        delimiter: String
+        delimiter: String,
+        emptyRecordsAreRows: Boolean = false
     ): DataFrame = {
-        if (!mapsByName(destFields, header)) return stagedDataFrame(spark, stagedPath, destFields, delimiter)
+        if (!mapsByName(destFields, header)) return stagedDataFrame(spark, stagedPath, destFields, delimiter, emptyRecordsAreRows)
         val headerKeys = header.map(columnKey)
         val byName = destFields.map(f => columnKey(f.name) -> f).toMap
-        val read = stagedDataFrame(spark, stagedPath, headerKeys.map(byName), delimiter)
+        val read = stagedDataFrame(spark, stagedPath, headerKeys.map(byName), delimiter, emptyRecordsAreRows)
         val present = headerKeys.toSet
         val columns = buildSchema(destFields).fields.map { f =>
             if (present.contains(columnKey(f.name))) read.col(IcebergWriter.quote(f.name))
@@ -173,6 +240,21 @@ object SparkObjectStoreLoader {
             throw requiredColumnRefusal(kind, nulls, absent, Option(header).getOrElse(Nil), destFields.map(_.name))
         }
 
+    /** The columns an object-store load needs a value for in every row: the
+      * Iceberg merge keys (`keyFields`, only for fileFormat iceberg with
+      * writeMode merge) and the partition columns checked before the write
+      * (`partitionBy` for Parquet and ORC in every write mode, and for Iceberg
+      * only with deleteBeforeWrite; otherwise IcebergWriter checks the existing
+      * table's own spec). [[requiredColumnProblem]] checks these; the row
+      * function stage requires them of a column only the function provides. */
+    private[datris] def requiredColumns(o: ai.datris.model.ObjectStore): (List[String], List[String]) = {
+        val format = Option(o.fileFormat).map(norm).filter(_.nonEmpty).getOrElse("parquet")
+        val mode = Option(o.writeMode).map(norm).filter(_.nonEmpty).getOrElse("append")
+        val keys = if (format == "iceberg" && mode == "merge") namesOf(o.keyFields) else Nil
+        val partitions = if (format != "iceberg" || o.deleteBeforeWrite) namesOf(o.partitionBy) else Nil
+        (keys, partitions)
+    }
+
     /** What [[refuseNullFilledRequired]] refuses, without throwing: the kind
       * of column ("key field(s)" or "partition column(s)"), the ones the load
       * would fill with null and the ones the destination schema lacks. */
@@ -187,8 +269,7 @@ object SparkObjectStoreLoader {
         val o = os.get
         val format = Option(o.fileFormat).map(norm).filter(_.nonEmpty).getOrElse("parquet")
         val mode = Option(o.writeMode).map(norm).filter(_.nonEmpty).getOrElse("append")
-        val keys = if (format == "iceberg" && mode == "merge") namesOf(o.keyFields) else Nil
-        val partitionsHere = if (format != "iceberg" || o.deleteBeforeWrite) namesOf(o.partitionBy) else Nil
+        val (keys, partitionsHere) = requiredColumns(o)
         val deferFill = format != "iceberg" && mode == "ignore" && !o.deleteBeforeWrite
         val dest = destFields.map(f => norm(f.name)).toSet
         val filled = (if (rowCount > 0) nullFilledColumns(destFields, header) else Nil).map(norm).toSet
@@ -284,7 +365,9 @@ class SparkObjectStoreLoader(jobContext: JobContext) {
     private val config = jobContext.config
     private val statusUtil = jobContext.statusUtil
 
-    def process(): Unit = {
+    def process(): Unit = SparkObjectStoreLoader.deletingReadCopies(jobContext.data)(write())
+
+    private def write(): Unit = {
         statusUtil.overrideProcessName(this.getClass.getSimpleName)
         statusUtil.info("begin", "Writing data to object store")
 
@@ -322,7 +405,14 @@ class SparkObjectStoreLoader(jobContext: JobContext) {
 
         val delimiter = CsvAttributes.delimiterOf(config)
 
-        val df = SparkObjectStoreLoader.stagedDataFrameFor(spark, stagedPath, schemaFields, jobContext.data.header, delimiter)
+        val df = SparkObjectStoreLoader.stagedDataFrameFor(
+            spark,
+            stagedPath,
+            schemaFields,
+            jobContext.data.header,
+            delimiter,
+            staged != null && staged.emptyRecordsAreRows
+        )
 
         // Determine file format (default parquet)
         val fileFormat = {

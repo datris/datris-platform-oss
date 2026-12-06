@@ -39,7 +39,7 @@ class RestrictedDestinationDeadlineSpec extends AnyFunSuite {
     private val salesKey: ResolvedKey =
         ResolvedKey(None, "sales-key", Capability.parseList(Seq("pipeline:read:catalog=Sales", "pipeline:create:catalog=Sales")), isLegacyFullAccess = false)
 
-    private val env = SharedDatasets.Env(defaultBucket = "dev-data", tenantDatabase = None, pgvectorDatabase = Some("datris"))
+    private val env = SharedDatasets.Env(defaultBucket = "dev-data", pgvectorDatabase = Some("datris"))
 
     private def os(name: String, prefix: String, format: String = "parquet"): PipelineConfig =
         PipelineConfig(

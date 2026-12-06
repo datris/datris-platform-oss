@@ -19,8 +19,7 @@ class MinioWebhookController {
     // Shared secret MinIO includes as `Authorization: Bearer <token>` (its
     // notify_webhook auth_token). This endpoint is deliberately outside the
     // /api/** interceptors, so without this check anyone who can reach it could
-    // enqueue a forged event and trigger ingestion of an arbitrary object —
-    // and, in multi-tenant mode, pick the target tenant via the bucket name.
+    // enqueue a forged event and trigger ingestion of an arbitrary object.
     private def expectedToken: String = sys.env.getOrElse("MINIO_WEBHOOK_TOKEN", "")
 
     @PostMapping(Array("/minio-events"))

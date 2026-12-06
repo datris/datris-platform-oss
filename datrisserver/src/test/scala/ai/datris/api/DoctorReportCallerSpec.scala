@@ -81,7 +81,8 @@ class DoctorReportCallerSpec extends AnyFunSuite {
             val json = out.toJson
             for (n <- names) assert(!json.contains(n), who + " must not see " + n + ": " + json)
             val r = out.checks.find(_.id == "tap.owner_scope").get
-            assert(r.status == "warn" && r.detail.contains("(1)") && r.detail.contains("2 tap(s)"), who + ": " + r.detail)
+            // an error since plans/stories/tap-runs-hold-owner-scope-enforced.md (the feed and owner rules are refused)
+            assert(r.status == "error" && r.detail.contains("(1)") && r.detail.contains("2 tap(s)"), who + ": " + r.detail)
             assert(r.remediation == row.remediation, "remediation unchanged")
             assert(out.checks.find(_.id == "other.check").get.detail == "fine", "other rows unchanged")
             assert(out.summary == report.summary, "same statuses")

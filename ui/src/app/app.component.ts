@@ -16,7 +16,6 @@ export class AppComponent implements OnInit {
   title = 'pipeline-ui';
   hasApiKey = !!localStorage.getItem('datris-api-key');
   requiresApiKey = false;
-  isTrial = false;
   environment = '';
   // Operator label from DATRIS_ENV (dev, qa, production, ...); '' when unset.
   environmentLabel = '';
@@ -95,7 +94,6 @@ export class AppComponent implements OnInit {
         this.environment = data.environment || '';
         this.version = data.version || '';
         this.environmentLabel = data.environmentLabel || '';
-        this.isTrial = data.multiTenant === 'true';
         this.useUserAuth = data.useUserAuth === 'true';
         this.auth.userAuthEnabled = this.useUserAuth;
 
@@ -124,9 +122,6 @@ export class AppComponent implements OnInit {
           this.bootstrapped = true;
           if (this.hasApiKey) {
             this.healthService.loadHealth();
-          } else if (this.isTrial) {
-            // Trial = multi-tenant; api key is required to identify the tenant.
-            this.requiresApiKey = true;
           } else {
             // Self-hosted, no auth: skip the api-key prompt and show the app.
             // Preserves the legacy bypass that existed before user-auth was added.
@@ -194,7 +189,6 @@ export class AppComponent implements OnInit {
   private loadEnvironment(): void {
     this.http.get<any>('/api/v1/version').subscribe({
       next: (data) => {
-        this.isTrial = data.multiTenant === 'true';
         this.environment = data.environment || '';
         this.version = data.version || '';
         this.environmentLabel = data.environmentLabel || '';

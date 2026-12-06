@@ -101,7 +101,6 @@ class AuditStrictSpec extends AnyFunSuite with BeforeAndAfterEach with BeforeAnd
         milvusSecretName = null,
         chromaSecretName = null,
         pgvectorSecretName = null,
-        multiTenant = false,
         useAuditLog = true,
         auditLogTableName = "test-audit-log",
         auditLogEmitLogLine = false,

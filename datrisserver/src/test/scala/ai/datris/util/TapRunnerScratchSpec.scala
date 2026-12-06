@@ -95,7 +95,6 @@ class TapRunnerScratchSpec extends AnyFunSuite with BeforeAndAfterAll {
         milvusSecretName = null,
         chromaSecretName = null,
         pgvectorSecretName = null,
-        multiTenant = false,
         tempDir = root.toString,
         tapTableName = "test-tap",
         tapLogTableName = "test-tap-log"
@@ -148,6 +147,8 @@ class TapRunnerScratchSpec extends AnyFunSuite with BeforeAndAfterAll {
             tapFeed: TapFeedInfo,
             configOverride: PipelineConfig
         ): String = synchronized { submits += ((pipeline, configOverride, publisherToken)); "pt-" + submits.size }
+        // No last editor here (the live default reads the version store).
+        override def resolveLastEditor(tapName: String): List[ai.datris.auth.TapPrincipal.Resolution] = Nil
     }
 
     /** Three NDJSON records staged where a script run would put them. */

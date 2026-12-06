@@ -8,7 +8,7 @@ Copyright (C) 2026 Datris (https://datris.ai)
 import ai.datris.model.DatrisEnvironment
 
 /** Test environments carrying the platform's collection names as the server
-  * sets them (`<environment>-<name>`, StartupRunner / forEnvironment). */
+  * sets them (`<environment>-<name>`, StartupRunner). */
 object PlatformCollectionFixtures {
 
     def named(e: DatrisEnvironment): DatrisEnvironment = {

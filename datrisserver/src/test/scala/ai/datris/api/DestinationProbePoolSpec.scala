@@ -39,7 +39,7 @@ class DestinationProbePoolSpec extends AnyFunSuite {
     private def bob: ResolvedKey =
         APIKeyValidator.resolveFromSession(User("bob", "h", User.RoleEditor, null, null, null, restricted = true, catalogGrants = grants("Sales" -> "edit")))
 
-    private val env = SharedDatasets.Env(defaultBucket = "dev-data", tenantDatabase = None, pgvectorDatabase = Some("datris"))
+    private val env = SharedDatasets.Env(defaultBucket = "dev-data", pgvectorDatabase = Some("datris"))
 
     test("with every probe worker parked, the next probe is rejected and the save answers 500 ProbeUnavailable") {
         val release = new CountDownLatch(1)

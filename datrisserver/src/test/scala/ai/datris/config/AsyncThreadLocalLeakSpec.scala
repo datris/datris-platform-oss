@@ -19,8 +19,8 @@ import org.scalatest.funsuite.AnyFunSuite
   * `afterConcurrentHandlingStarted` AND at the top of `preHandle`. */
 class AsyncThreadLocalLeakSpec extends AnyFunSuite with BeforeAndAfterAll with BeforeAndAfterEach {
 
-    // preHandle reads DatrisEnvironment.values (useUserAuth / multiTenant);
-    // the defaults there (both false) are the OSS single-node setup.
+    // preHandle reads DatrisEnvironment.values (useUserAuth); the default
+    // there (false) is the OSS single-node setup.
     private var savedEnv: DatrisEnvironment = _
     override def beforeAll(): Unit = {
         savedEnv = DatrisEnvironment.values

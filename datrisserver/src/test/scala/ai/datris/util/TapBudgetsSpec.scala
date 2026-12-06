@@ -84,7 +84,6 @@ class TapBudgetsSpec extends AnyFunSuite {
         milvusSecretName = null,
         chromaSecretName = null,
         pgvectorSecretName = null,
-        multiTenant = false,
         tapScriptTimeoutSeconds = scriptTimeout,
         tapScriptTimeoutSecondsSet = scriptSet,
         tapRunTimeoutSeconds = runTimeout,

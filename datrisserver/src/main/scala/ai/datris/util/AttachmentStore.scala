@@ -66,8 +66,7 @@ object AttachmentStore {
     }
 
     /** Resolve a handle to its staged file, scoped to the requesting tenant.
-      * Returns None if unknown, expired, or owned by a different tenant — the
-      * tenant check is the multi-tenant isolation boundary. */
+      * Returns None if unknown, expired, or owned by a different tenant. */
     def get(id: String, tenantEnv: String): Option[Attachment] = {
         if (id == null || id.isEmpty) return None
         sweep(System.currentTimeMillis())

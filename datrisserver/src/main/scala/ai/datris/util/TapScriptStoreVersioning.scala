@@ -15,8 +15,10 @@ import com.google.gson.{Gson, JsonObject}
   *    (`/tap/generate`, fix, review, optimize) repoint a stored
   *    tap at new script bytes. When that replaces the script of an EXISTING
   *    tap it is a definition edit and must land as a new version; the first
-  *    upload for a not-yet-saved tap, an identical re-store, and a write that
-  *    only moves the test stamp stay plain writes.
+  *    upload for a not-yet-saved tap and a write that only moves the test
+  *    stamp stay plain writes, and so does an identical re-store by an AI
+  *    lane or by the store lane without `takeOverScript` (with it, the store
+  *    lane versions one: [[ScriptStoredAgain]]).
   *  - [[sameDefinition]]: the config lane (`POST /tap`) skips minting a version
   *    when the incoming config equals the stored one, so a store followed by
   *    an unchanged config save (MCP `create_tap` over an existing tap) records
@@ -29,25 +31,33 @@ object TapScriptStoreVersioning {
     val ScriptReviewed = "script reviewed"
     val ScriptOptimized = "script optimized"
 
+    /** The script store lane (`POST /tap/script`) with `takeOverScript` put
+      * the same bytes at a new reference: a version naming who stored them,
+      * who becomes the tap's last script editor ([[TapLastEditor]]). */
+    val ScriptStoredAgain = "script stored again (same content)"
+
     /** Some(change note) when `repointed` replaces the script of `existing`
       * and must be written with `TapConfigIO.writeVersioned`; None for a plain
       * write. `identity` names the bytes a tap runs (TapScriptIdentity.of);
-      * two references naming the same readable bytes are the same script. */
+      * two references naming the same readable bytes are the same script.
+      * `storedAgainCounts` (the store lane only): the same bytes at a new
+      * reference are Some([[ScriptStoredAgain]]) rather than a plain write. */
     def decide(
         existing: TapConfig,
         repointed: TapConfig,
         incidentId: Option[String],
         identity: TapConfig => Option[String],
-        note: String = ScriptReplaced
+        note: String = ScriptReplaced,
+        storedAgainCounts: Boolean = false
     ): Option[String] = {
+        def withIncident(n: String): String = n + incidentId.map(_.trim).filter(_.nonEmpty).map(i => " (incident " + i + ")").getOrElse("")
         if (existing == null || repointed == null) None
         else if (sameReference(existing, repointed)) None
         else {
             val before = safeIdentity(existing, identity)
             val after = safeIdentity(repointed, identity)
-            if (before.isDefined && before == after) None
-            else Some(Option(note).filter(_.nonEmpty).getOrElse(ScriptReplaced) + incidentId.map(_.trim).filter(_.nonEmpty).map(i => " (incident " + i + ")")
-                .getOrElse(""))
+            if (before.isDefined && before == after) { if (storedAgainCounts) Some(withIncident(ScriptStoredAgain)) else None }
+            else Some(withIncident(Option(note).filter(_.nonEmpty).getOrElse(ScriptReplaced)))
         }
     }
 

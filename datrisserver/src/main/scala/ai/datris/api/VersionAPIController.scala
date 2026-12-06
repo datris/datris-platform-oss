@@ -33,9 +33,7 @@ class VersionAPIController {
             // apiKey parameter is retained for forward compatibility but ignored.
             // postgresDatabase and mongodbDatabase are the canonical, server-configured database names.
             // UI must treat these as authoritative and not allow users to edit them.
-            val mongodbDatabase =
-                if (DatrisEnvironment.current.multiTenant) DatrisEnvironment.current.environment
-                else DatrisEnvironment.current.mongoDbConfig.database
+            val mongodbDatabase = DatrisEnvironment.current.mongoDbConfig.database
             // Tap budgets in force on this install (plans/stories/tap-sizing-effective-budgets.md):
             // additive string fields so an agent sizes a run against the values
             // this install runs with, not against the documented defaults.

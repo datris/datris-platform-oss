@@ -45,7 +45,11 @@ case class TapScriptResult(
     // True when the script presented its per-run platform token on the
     // callback during the run (TapRunTokens.revoke). Stamped on the tap as
     // lastRunUsedCallback by real runs; changes nothing else.
-    usedCallback: Boolean = false
+    usedCallback: Boolean = false,
+    // Callback answers the run's held token refused (TapRunTokens.Refusal
+    // lines: method, route pattern, status, the identity kind that refused;
+    // no item names). Appended to the run log by TapRunner.
+    callbackRefusals: List[String] = Nil
 )
 
 object TapScriptRunner {
@@ -938,7 +942,8 @@ object TapScriptRunner {
         params: Map[String, String] = Map.empty,
         previousState: String = null,
         mode: String = "run",
-        scriptOverride: String = null
+        scriptOverride: String = null,
+        heldTo: ai.datris.auth.TapRunTokens.HeldTo = ai.datris.auth.TapRunTokens.HeldTo()
     ): TapScriptResult = {
         // HTTP taps run zero code on the platform: the "script" is a user-hosted
         // endpoint speaking the same envelope contract, so the entire Python lane
@@ -954,13 +959,21 @@ object TapScriptRunner {
         // and cap either way.
         val scriptContent = Option(scriptOverride).orElse(TapCodeStore.forTap(tapConfig).readScript(tapConfig)).getOrElse(
             throw new DatrisException(
-                "Tap script is missing from " +
-                    (if (tapConfig.scriptStorage == "github") "the code repository (path: " + tapConfig.scriptRepoPath + ")"
-                     else "object storage (path: " + tapConfig.scriptPath + ")") +
-                    ". Open Edit Tap and regenerate the script, or paste a new one."
+                if (
+                    tapConfig.scriptStorage != "github" && tapConfig.scriptPath != null && tapConfig.scriptPath.nonEmpty &&
+                    !ai.datris.api.TapReferenceRules.builtInInArea(tapConfig.scriptPath)
+                )
+                    // The built-in store reads only the tap script area (rule 6).
+                    "Tap script is outside the tap script area (" + ai.datris.api.TapReferenceRules.TapArea + "; path: " + tapConfig.scriptPath +
+                        "), so it is not read. Open Edit Tap and store the script again, then save the tap."
+                else
+                    "Tap script is missing from " +
+                        (if (tapConfig.scriptStorage == "github") "the code repository (path: " + tapConfig.scriptRepoPath + ")"
+                         else "object storage (path: " + tapConfig.scriptPath + ")") +
+                        ". Open Edit Tap and regenerate the script, or paste a new one."
             )
         )
-        runScript(tapConfig, scriptContent, testLimit, params, previousState, mode)
+        runScript(tapConfig, scriptContent, testLimit, params, previousState, mode, heldTo)
     }
 
     /** Spec seam for the sidecar hand-off: when non-null, [[runScript]] calls
@@ -992,18 +1005,30 @@ object TapScriptRunner {
         testLimit: Int = 0,
         params: Map[String, String] = Map.empty,
         previousState: String = null,
-        mode: String = "run"
+        mode: String = "run",
+        heldTo: ai.datris.auth.TapRunTokens.HeldTo = ai.datris.auth.TapRunTokens.HeldTo()
     ): TapScriptResult = {
         val hook = executeOverride
         if (hook != null) return hook(tapConfig, scriptContent, mode)
         val tapToken = "tap-" + java.util.UUID.randomUUID().toString
         // What revoking the run's platform token answered: whether the script
-        // presented it on the callback during the run.
+        // presented it on the callback during the run, and what it refused.
         var usedCallback = false
+        var refusals: List[String] = Nil
         val result =
-            StagingArea.withToken(tapToken)(runScriptStaged(tapConfig, scriptContent, testLimit, params, previousState, mode, used => usedCallback = used))
+            StagingArea.withToken(tapToken)(runScriptStaged(
+                tapConfig,
+                scriptContent,
+                testLimit,
+                params,
+                previousState,
+                mode,
+                (used, refused) => { usedCallback = used; refusals = refused },
+                heldTo
+            ))
         if (result.error != null) StagingArea.delete(tapToken)
-        if (usedCallback) result.copy(usedCallback = true) else result
+        val marked = if (usedCallback) result.copy(usedCallback = true) else result
+        if (refusals.nonEmpty) marked.copy(callbackRefusals = refusals) else marked
     }
 
     private def runScriptStaged(
@@ -1013,7 +1038,8 @@ object TapScriptRunner {
         params: Map[String, String],
         previousState: String,
         mode: String,
-        usedCallback: Boolean => Unit
+        usedCallback: (Boolean, List[String]) => Unit,
+        heldTo: ai.datris.auth.TapRunTokens.HeldTo
     ): TapScriptResult = {
         // Which ceiling this execution runs under, and the knob that raises it.
         val timeout = timeoutFor(mode)
@@ -1091,12 +1117,8 @@ object TapScriptRunner {
             } else Seq.empty
 
             // Always inject Datris platform env vars so scripts can call back into the platform.
-            // Mongo db follows the same multi-tenant rule as MetadataAPIController.scala (line 226):
-            // in multi-tenant mode the tenant name IS the mongo database name.
-            val mongoDatabase = if (DatrisEnvironment.current.multiTenant)
-                DatrisEnvironment.current.environment
-            else
-                DatrisEnvironment.current.mongoDbConfig.database
+            // The install's MongoDB data database.
+            val mongoDatabase = DatrisEnvironment.current.mongoDbConfig.database
             // Platform callback host: in-process the tap runs in the datris container, so
             // localhost reaches the server. In the sidecar runner the tap is in a different
             // container, so localhost is the runner itself — use the datris service name
@@ -1107,8 +1129,9 @@ object TapScriptRunner {
             // it resolves server-side to a read-only `tap:<name>` identity.
             platformToken = ai.datris.auth.TapRunTokens.issue(
                 tapConfig.name,
-                if (DatrisEnvironment.current.multiTenant) Some(DatrisEnvironment.current.environment) else None,
-                timeout.seconds + 60
+                None,
+                timeout.seconds + 60,
+                heldTo
             )
             val platformEnvVars = Seq(
                 "DATRIS_POSTGRES_DATABASE" -> DatrisEnvironment.current.postgresDatabase,
@@ -1278,15 +1301,16 @@ object TapScriptRunner {
                 // masked at throw time (executeWithTimeout). Re-mask defensively in case a
                 // future code path forgets — maskSecrets is a no-op when the input has no
                 // secret substrings.
-                val masked = if (secretValuesForMasking.nonEmpty) maskSecrets(e.getMessage, secretValuesForMasking) else e.getMessage
+                val masked = failureText(e, secretValuesForMasking)
                 logger.error("TapScriptRunner failed: " + masked)
                 TapScriptResult(null, 0, masked, queuedMs = queuedMs)
             case e: Exception =>
                 logger.error("TapScriptRunner failed", e)
-                val masked = if (secretValuesForMasking.nonEmpty) maskSecrets(e.getMessage, secretValuesForMasking) else e.getMessage
+                val masked = failureText(e, secretValuesForMasking)
                 TapScriptResult(null, 0, masked, queuedMs = queuedMs)
         } finally {
-            usedCallback(ai.datris.auth.TapRunTokens.revoke(platformToken))
+            val (used, refused) = ai.datris.auth.TapRunTokens.revokeWithRefusals(platformToken)
+            usedCallback(used, refused.map(_.line))
             Files.deleteIfExists(scriptFile)
             Files.deleteIfExists(wrapperFile)
             venvDir.foreach(deleteRecursively)
@@ -2354,6 +2378,14 @@ object TapScriptRunner {
         s = s.stripPrefix("_").stripSuffix("_")
         s = s.toLowerCase
         if (s.isEmpty) "col" else s
+    }
+
+    /** A failed run's error text: the exception's message masked against the
+      * tap's secret values. */
+    private[util] def failureText(e: Throwable, secretValues: Seq[String]): String = {
+        // An exception with no message is named by its class, as in TapRunner.
+        val text = Option(e.getMessage).filter(_.nonEmpty).getOrElse(e.getClass.getSimpleName)
+        if (secretValues.nonEmpty) maskSecrets(text, secretValues) else text
     }
 
     private def maskSecrets(text: String, secretValues: Seq[String]): String = {

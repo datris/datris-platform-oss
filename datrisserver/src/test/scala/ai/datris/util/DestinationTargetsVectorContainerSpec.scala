@@ -31,7 +31,7 @@ class DestinationTargetsVectorContainerSpec extends AnyFunSuite {
 
     import DestinationTargets._
 
-    private val env = SharedDatasets.Env(defaultBucket = "dev-data", tenantDatabase = None, pgvectorDatabase = Some("datris"))
+    private val env = SharedDatasets.Env(defaultBucket = "dev-data", pgvectorDatabase = Some("datris"))
 
     private def cfg(name: String, d: Destination, catalog: String = "Sales"): PipelineConfig =
         PipelineConfig(name = name, catalog = catalog, createdByKeyLabel = "someone", destination = d)

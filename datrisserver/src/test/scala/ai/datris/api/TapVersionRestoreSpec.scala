@@ -105,8 +105,7 @@ class TapVersionRestoreSpec extends AnyFunSuite with BeforeAndAfterEach {
         weaviateSecretName = null,
         milvusSecretName = null,
         chromaSecretName = null,
-        pgvectorSecretName = null,
-        multiTenant = false
+        pgvectorSecretName = null
     )
 
     private var savedValues: DatrisEnvironment = _
@@ -610,8 +609,10 @@ class TapVersionRestoreSpec extends AnyFunSuite with BeforeAndAfterEach {
         sameResponse(r, TapAPIController.targetPipelineRefusal(mineKey, outside, p.fn).get)
         ScopeDenialWording.assertBody(r.getBody, ScopeDenialWording.message("mine-builder", "pipeline", "read", mineCaps), Seq("HR"))
         assert(decide(mineKey, candidate("t", tap("t", "mine", target = "mine_p"), live), live, p).isRight)
-        // A target not stored yet is left to the save, as on POST /tap.
-        assert(decide(mineKey, candidate("t", tap("t", "mine", target = "not_yet"), live), live, p).isRight)
+        // A target not stored yet is refused (404 naming it), as on POST /tap
+        // (plans/stories/tap-runs-hold-owner-scope-enforced.md, rule 5).
+        val early = decide(mineKey, candidate("t", tap("t", "mine", target = "not_yet"), live), live, p)
+        assert(early.isLeft && refused(early).getStatusCode.value == 404 && refused(early).getBody.contains("not_yet"), early.toString)
     }
 
     test("Part A rule: a scoped key outside the tap's scope gets the shared 403 on update; unscoped update with scoped read gets 403 on read") {

@@ -53,7 +53,7 @@ class PipelineOverwriteScopeSpec extends AnyFunSuite {
         )
     )
 
-    private val env = SharedDatasets.Env(defaultBucket = "dev-data", tenantDatabase = None, pgvectorDatabase = Some("datris"))
+    private val env = SharedDatasets.Env(defaultBucket = "dev-data", pgvectorDatabase = Some("datris"))
 
     private def pg(name: String, catalog: String, table: String, owner: String = "someone"): PipelineConfig =
         PipelineConfig(
@@ -131,7 +131,7 @@ class PipelineOverwriteScopeSpec extends AnyFunSuite {
     }
 
     test("a delete reads the dataset environment only for a database or pgvector destination with data deleted") {
-        val unknown = SharedDatasets.Env("", None, None)
+        val unknown = SharedDatasets.Env("", None)
         val qd = PipelineConfig(name = "q", catalog = "Sales", destination = Destination(qdrant = QdrantConfig("docs", ChunkingConfig(), null, null, null)))
         val os = PipelineConfig(name = "o", catalog = "Sales", destination = Destination(objectStore = ObjectStore(prefixKey = "hr")))
         assert(PipelineAPIController.deleteDatasetEnv(qd, deleteData = true) == unknown)
