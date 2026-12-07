@@ -151,6 +151,18 @@ object TapOwnerChange {
             }
     }
 
+    /** The warnings a change to `newLabel` gives whatever the owner may do:
+      * last script editors that still hold the tap's reads (or no longer
+      * exist), and a script author not recorded or no longer in history.
+      * Also given when `newLabel` is the owner the tap already has, so the
+      * answer still names who holds the reads. A throw propagates. */
+    def heldWarnings(
+        tap: TapConfig,
+        newLabel: String,
+        lastEditor: () => List[(String, List[TapPrincipal.Resolution])],
+        authorOutcome: () => TapLastEditor.Outcome
+    ): List[String] = editorWarnings(tap, newLabel, lastEditor) ++ authorWarnings(tap, authorOutcome)
+
     /** Authors named in the warning before "and N more". */
     private val Named = TapOwnerScopeScan.EditorsNamed
 

@@ -6364,7 +6364,7 @@ paths:
                       narrows reads and is not the new owner, or when it no
                       longer exists (its reads then stay in the tap's own
                       catalog; take the script over). Empty when
-                      none; absent when nothing was changed.
+                      none. Also given when nothing was changed.
                     items:
                       type: string
                   warnings:
@@ -6373,9 +6373,12 @@ paths:
                       Findings datris doctor reports that do not decide the
                       change (a target pipeline that does not exist, callback
                       reads the new owner's access narrows, callback reads
-                      still held to the tap's last script editor, a tap secret
+                      still held to the tap's last script editor, a last
+                      script editor that no longer exists, a tap secret
                       outside the new owner's tap access), in the doctor
-                      rows' words.
+                      rows' words. The last script editor warnings are also
+                      given when the owner named is the one the tap already
+                      has.
                     items:
                       type: string
         '400':

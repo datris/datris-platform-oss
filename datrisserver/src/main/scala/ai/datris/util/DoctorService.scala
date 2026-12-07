@@ -703,12 +703,13 @@ object DoctorService {
                     "takeOverScript: true (no script needed), with an API key that holds the reads. Saving the tap unchanged does not, nor does storing the same script without " +
                     "takeOverScript, an enable or a schedule change; with API keys on and user sign-in off, changes made in the UI are not attributed to a person " +
                     "and neither set nor lift it. Each tap records who last changed its code (the tap's scriptAuthor), so the hold lasts however many versions follow; versions written by the platform (the recovery agent, the platform's own key, system, agent) neither set nor lift it. A tap created by the platform whose code no person or key changed has no last script editor. A tap whose code was last changed before the upgrade that records the author is read from its version history: when more than 25 versions by people or keys follow its last code change, the tap is held to every person or key in view until someone takes the script over to record one author; when no version naming a person or key is in its kept or read history, nobody but the owner holds the reads: take the script over to record who vouches for it (with user sign-in off, with an API key). " +
-                    "Owner is an API key whose loads are checked but which is not limited, and it may not load into the target: give it load access to that pipeline, " +
-                    "point the tap at a pipeline it created, or have an administrator change the tap's owner as above. " +
+                    "Owner is an API key whose loads are checked but which is not limited, and it may not load into the target: API keys cannot be edited, so " +
+                    "point the tap at a pipeline the key created, or have an administrator change the tap's owner as above. " +
                     "Last script editor no longer exists (reads stay in the tap's own catalog), or its name is both a user and an API key (reads held to both): " +
                     "a current user or key that holds the reads changes the script or takes it over (Take over the script, or POST /api/v1/tap/script with " +
                     "takeOverScript: true); with user sign-in off and API keys on the UI cannot lift it, so call the API with an API key that holds the reads. " +
-                    "For a shared name, take it over as a user or key whose name is not shared, or revoke the key of that name. " +
+                    "For a shared name, take the script over (the take-over records you as one user or key, so the name is no longer read as both), " +
+                    "or revoke the key of that name. " +
                     "Owner 'anonymous' that is also an API key label (its runs are that key's): have an administrator change the tap's owner as above." +
                     (if (unreadable.isEmpty) "" else " " + unreadableFix)
             val row = if (refused.nonEmpty) error(detail(names = true), fix) else warn(detail(names = true), fix)

@@ -395,6 +395,22 @@ describe('TapOwnerDialogComponent', () => {
     expect(t).not.toContain('Owner changed from');
   });
 
+  it('a same-owner answer naming a last script editor that no longer exists shows its warning and offers the take-over', () => {
+    auth.userAuthEnabled = true;
+    const warning = "The tap's last script editor 'gone-agent' no longer exists (a deleted user or a revoked key), so its callback reads are held to the tap's own catalog whoever owns it.";
+    tapSvc.changeTapOwner.and.returnValue(of({
+      name: 'tap_one', owner: 'ci-bot', previousOwner: 'ci-bot', changed: false, warnings: [warning], lastScriptEditors: ['gone-agent']
+    }));
+    open('ci-bot');
+    pickSide('key');
+    changeTo('ci-bot');
+    const t = text();
+    expect(t).toMatch(/ci-bot( \(API key\))? already owns this tap; nothing was changed\./);
+    expect(t).toContain(warning);
+    expect(t).not.toContain('nothing to report for this owner');
+    expect(el.querySelector('.owner-takeover')).withContext('take-over offered for an unchanged owner').not.toBeNull();
+  });
+
   it("a 409 shows the server's text and keeps the dialog open", () => {
     const msg = "Key 'sales-agent' could not edit this tap where it is (catalog 'Finance'); pick an owner that may edit the tap's catalog.";
     tapSvc.changeTapOwner.and.returnValue(throwError(() => new HttpErrorResponse({ status: 409, error: { error: msg } })));

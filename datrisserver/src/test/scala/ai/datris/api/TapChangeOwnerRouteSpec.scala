@@ -589,4 +589,19 @@ class TapChangeOwnerRouteSpec extends AnyFunSuite with BeforeAndAfterEach {
             assert(strings(o, "lastScriptEditors") == List(shown), kind + ": " + o)
         }
     }
+
+    // Review follow-up: the same-owner answer also names who still holds the reads, so the
+    // dialog offers the take-over when the operator re-picks the current owner.
+    test("a same-owner answer on a tap whose last script editor no longer exists names it in warnings and lastScriptEditors, and writes nothing") {
+        val s = new Store(reads = Seq(stored.copy(lastRunUsedCallback = true)))
+        val io = s.io.copy(lastEditor = _ => List("gone-agent"))
+        val r = new TapAPIController().changeTapOwnerWith(body("name" -> "orders-feed", "key" -> "old-builder"), req(adminSession), io)
+        assert(r.getStatusCode.value == 200, r.getStatusCode + " " + r.getBody)
+        val o = JsonParser.parseString(r.getBody).getAsJsonObject
+        assert(!o.get("changed").getAsBoolean, o.toString)
+        assert(strings(o, "lastScriptEditors") == List("gone-agent"), o.toString)
+        assert(strings(o, "warnings").exists(w => w.contains("'gone-agent'") && w.contains("Take over the script")), o.toString)
+        assert(s.writes.isEmpty && s.versionWrites.isEmpty, s.writes.toString)
+        assert(ownerChangeRows.isEmpty, audit.toString)
+    }
 }

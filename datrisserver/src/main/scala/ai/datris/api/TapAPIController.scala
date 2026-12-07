@@ -2989,17 +2989,10 @@ class TapAPIController {
                 ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).body[String](out.toString)
             }
 
-            if (tap.createdByKeyLabel == newLabel) return done(tap.createdByKeyLabel, changed = false, Nil)
-
-            val decidesOnTarget = resolution match {
-                case ai.datris.auth.TapPrincipal.Resolved(rk) => rk != null && !rk.isFullAccess
-                case _ => false
-            }
-            val storedTarget =
-                if (decidesOnTarget && tap.targetPipeline != null && tap.targetPipeline.trim.nonEmpty) io.readPipeline(tap.targetPipeline)
-                else null
             // The last script editor holds the tap's callback reads whoever
-            // owns it: the answer says so (whole-branch review A1).
+            // owns it: the answer says so (whole-branch review A1), also when
+            // the owner asked for is the one the tap already has, so the dialog
+            // still offers the take-over.
             // A tap carrying a recorded script author is answered from the tap
             // (TapScriptAuthor.Lookup): no version history is read for it; an
             // unrecorded tap through the IO's history reads.
@@ -3011,6 +3004,17 @@ class TapAPIController {
             }
             heldByNow = TapOwnerChange.heldBy(tap, newLabel, lastEditor).map(_._1)
             val authorOutcome = () => authorLookup.outcome(tap)
+
+            if (tap.createdByKeyLabel == newLabel)
+                return done(tap.createdByKeyLabel, changed = false, TapOwnerChange.heldWarnings(tap, newLabel, lastEditor, authorOutcome))
+
+            val decidesOnTarget = resolution match {
+                case ai.datris.auth.TapPrincipal.Resolved(rk) => rk != null && !rk.isFullAccess
+                case _ => false
+            }
+            val storedTarget =
+                if (decidesOnTarget && tap.targetPipeline != null && tap.targetPipeline.trim.nonEmpty) io.readPipeline(tap.targetPipeline)
+                else null
             val warnings = TapOwnerChange.decide(tap, newLabel, resolution, storedTarget, io.secretOwner, lastEditor, authorOutcome) match {
                 case TapOwnerChange.Refused(reason) => return answer(HttpStatus.CONFLICT, reason)
                 case TapOwnerChange.Accepted(w) => w
