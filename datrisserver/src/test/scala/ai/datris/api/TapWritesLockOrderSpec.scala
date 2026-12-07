@@ -309,4 +309,71 @@ class TapWritesLockOrderSpec extends AnyFunSuite with BeforeAndAfterEach {
         }
         assert(problems.isEmpty, problems.mkString("\n"))
     }
+
+    // ================================================================ plans/stories/tap-definition-writes-serialised.md (Step 3)
+
+    /** What may never run under a tap lock (the lock's doc comment): pipeline
+      * reads and grant checks, the revert's decision and notes, audit writes,
+      * grant moves, script cleanup, and object-store, repository, vault or
+      * model calls. */
+    private val NotUnderTapLock = Seq(
+        "readPipeline",
+        "tapRestoreRecheck",
+        "tapRestoreGuardDecision",
+        "catalogForSave",
+        "CapabilityCheck",
+        "assertMemberMove",
+        "assertMemberWrite",
+        "UserStore",
+        "decideRevert",
+        "step(",
+        "AuditLog",
+        "deleteTapScripts",
+        "TapScriptGenerator",
+        "ObjectStoreUtil",
+        "TapCodeStore",
+        "CodeRepo",
+        "SecretsUtil",
+        "loadAll",
+        "listing()"
+    )
+
+    private def offending(label: String, block: String): Seq[String] =
+        NotUnderTapLock.filter(block.substring(block.indexOf('{') max 0).contains(_)).map(label + ": " + _ + " inside a tap lock")
+
+    test("the new tap-lock sites (restore, revert, create, member moves, repoint, seed) hold only that tap's reads and writes (scan)") {
+        val tapSrc = source(Main + "api/TapAPIController.scala")
+        val core = tapSrc.substring(tapSrc.indexOf("private def saveTapScoped("), tapSrc.indexOf("@DeleteMapping(path = Array(\"/tap\")"))
+        val coreBlocks = blocks(core, "withTapLock(")
+        assert(coreBlocks.size >= 2, "the save core re-reads and writes a create and a version restore inside TapConfigIO.withTapLock: " + coreBlocks.size)
+        val incident = methodBody(source(Main + "incident/IncidentRunner.scala"), "private def restoreTapVersion(")
+        val revertBlocks = blocks(incident, "withTapLock(")
+        assert(revertBlocks.nonEmpty, "the recovery agent's revert compares and writes inside TapConfigIO.withTapLock")
+        val io = source(Main + "util/TapConfigIO.scala")
+        val helpers = Seq("def createVersionedWith(", "def updateIfSame[").map { sig =>
+            assert(io.contains(sig), "TapConfigIO." + sig.stripPrefix("def ").stripSuffix("(").stripSuffix("[") + " exists")
+            val body = methodBody(io, sig)
+            assert(body.contains("withTapLock("), sig + " holds the tap's lock")
+            sig -> body
+        }
+        val seed = methodBody(source(Main + "util/VersionBackfill.scala"), "def seedTapsWith(")
+        assert(seed.contains("withTapLock("), "the startup seed checks and appends under the tap's lock")
+        val problems =
+            coreBlocks.flatMap(offending("saveTapCore", _)) ++ revertBlocks.flatMap(offending("restoreTapVersion", _)) ++
+                blocks(seed, "withTapLock(").flatMap(offending("seedTapsWith", _)) ++
+                helpers.flatMap { case (sig, body) => offending("TapConfigIO." + sig, body.substring(body.indexOf("withTapLock("))) }
+        assert(problems.isEmpty, problems.mkString("\n"))
+        // The routes that use the helper never wrap it in a lock of their own.
+        for (
+            (file, sig) <- Seq(
+                "api/CatalogAPIController.scala" -> "def renameCatalog(",
+                "api/CatalogAPIController.scala" -> "def deleteCatalog(",
+                "api/PipelineAPIController.scala" -> "def renamePipeline("
+            )
+        ) {
+            val body = methodBody(source(Main + file), sig)
+            assert(body.contains("TapConfigIO.updateIfSame("), sig + " writes tap members through TapConfigIO.updateIfSame")
+            assert(blocks(body, "withPipelineLock(").forall(!_.contains("updateIfSame(")), sig + ": a tap write inside a pipeline lock")
+        }
+    }
 }

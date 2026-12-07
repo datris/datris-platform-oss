@@ -1395,4 +1395,124 @@ class IncidentRevertThroughSaveSpec extends AnyFunSuite with BeforeAndAfterEach 
             .filter(p => new String(java.nio.file.Files.readAllBytes(p), java.nio.charset.StandardCharsets.UTF_8).contains("TapConfigIO.writeVersioned"))
         assert(hits.isEmpty, hits)
     }
+
+    // ================================================================================
+    // plans/stories/tap-definition-writes-serialised.md, PART 1, N2 (Decision 2),
+    // Acceptance block `IncidentRevertThroughSaveSpec` (added). Every compare and
+    // write of the revert moves inside TapConfigIO.withTapLock("prices"): the read
+    // it writes onto is re-read under the tap's lock (through revertSaveIO.readTap)
+    // and written through revertSaveIO.writeVersioned inside the same lock; a tap
+    // deleted and created again since the decision (!TapConfigIO.sameTap) is gone.
+    // decideRevert, the notes (`step`) and every save-check read stay outside the
+    // tap lock. The gap is opened by the revert's first tap read after it decided.
+
+    private def tapRead(store: TapStore): String => TapConfig = n => store.taps.synchronized(store.taps.get(n).orNull)
+    private def tapPut(store: TapStore): TapConfig => Unit = t => store.taps.synchronized { store.taps(t.name) = t; () }
+
+    test("a revert keeps a run status written while it was deciding") {
+        val store = standardStore()
+        scenario(store) { c =>
+            val decided = new java.util.concurrent.atomic.AtomicBoolean(false)
+            val writerDone = new CountDownLatch(1)
+            val writerError = new java.util.concurrent.atomic.AtomicReference[Throwable]()
+            @volatile var writer: Thread = null
+            val outcome: TapConfig => TapConfig = t =>
+                t.copy(lastRunStatus = "success", lastRunTime = "2026-11-22 12:00:00", lastRunRecordCount = 99, lastRunError = null, retryCount = 0)
+            IncidentRunner.revertSaveIO = store.io.copy(
+                loadAll = () => { decided.set(true); store.io.loadAll() },
+                readTap = n => {
+                    val t = store.io.readTap(n)
+                    if (decided.get && writer == null) {
+                        // The run the person started finishes now: after the revert
+                        // decided, before it writes.
+                        val held = ai.datris.util.TapLockProbe.tapHeld(n)
+                        val base = store.tap
+                        writer = new Thread(() =>
+                            try ai.datris.util.TapConfigIO.updateRunState(base, tapRead(store), tapPut(store))(
+                                    ai.datris.util.TapConfigIO.runFieldsOf(outcome(base))
+                                )
+                            catch { case e: Throwable => writerError.set(e) }
+                            finally writerDone.countDown()
+                        )
+                        writer.setDaemon(true)
+                        writer.start()
+                        // Under the tap's lock the status write must wait for the revert; otherwise it lands now.
+                        if (!held) assert(writerDone.await(10, TimeUnit.SECONDS), "the status write could not land while the revert held no tap lock")
+                    }
+                    t
+                }
+            )
+            IncidentRunner.runIncident(c.id)
+            assert(writer != null, "the revert re-read the tap after it decided: " + store.calls)
+            writer.join(10000)
+            assert(writerError.get == null, String.valueOf(writerError.get))
+            assert(c.reverted && c.revertFailed.isEmpty, c.summaries)
+            val s = store.tap
+            assert(s.lastRunStatus == "success" && s.lastRunRecordCount == 99 && s.lastRunTime == "2026-11-22 12:00:00", "the run status is kept: " + s)
+            assert(s.scriptPath == pre.scriptPath && s.description == pre.description && s.packages == pre.packages, "the pre-agent definition is stored: " + s)
+        }
+    }
+
+    test("a revert of a tap deleted and created again writes nothing and reports the tap gone") {
+        val store = standardStore()
+        scenario(store) { c =>
+            @volatile var recreated: TapConfig = null
+            // Deleted and created again under the same name (same catalog,
+            // owner and enabled state) while the revert decided.
+            store.onLoadAll = () => {
+                store.onLoadAll = () => ()
+                store.taps.synchronized {
+                    recreated =
+                        store.taps("prices").copy(createdAt = "2026-11-22 11:00:00", description = "a new tap", scriptPath = "tap-scripts/prices_new.py")
+                    store.taps("prices") = recreated
+                }
+            }
+            IncidentRunner.runIncident(c.id)
+            assert(recreated != null, "the save checks ran: " + store.calls)
+            assert(store.writeAttempts == 0, "nothing written over the new tap: " + store.writes)
+            assert(store.tap == recreated, "the new tap stands: " + store.tap)
+            val st = c.revertFailed.getOrElse(fail("revert failed step: " + c.summaries))
+            assert(st.detail.exists(_.contains("tap prices no longer exists")), st)
+            assert(!c.reverted, c.summaries)
+        }
+    }
+
+    test("a revert written without the catalog lock still re-reads and writes under the tap's lock") {
+        val store = standardStore()
+        scenario(store) { c =>
+            IncidentRunner.revertLockWaitMs = 300L
+            val ev = new java.util.concurrent.CopyOnWriteArrayList[(String, Boolean)]()
+            IncidentRunner.revertSaveIO = store.io.copy(
+                readTap = n => { ev.add(("read", ai.datris.util.TapLockProbe.tapHeld(n))); store.io.readTap(n) },
+                writeVersioned = (t, note, actor) => { ev.add(("write", ai.datris.util.TapLockProbe.tapHeld(t.name))); store.io.writeVersioned(t, note, actor) }
+            )
+            val release = new CountDownLatch(1)
+            holdLock(release)
+            try runBounded(c, 20000L)
+            finally release.countDown()
+            assert(c.reverted && c.revertFailed.isEmpty, c.summaries)
+            assert(c.summaries.contains("revert written without the catalog lock"), c.summaries)
+            val list = ev.asScala.toList
+            val wi = list.indexWhere(_._1 == "write")
+            assert(wi >= 0, "one write: " + list)
+            assert(list(wi)._2, "the revert was written without the tap's lock: " + list)
+            val lastRead = list.take(wi).lastIndexWhere(_._1 == "read")
+            assert(lastRead >= 0 && list(lastRead)._2, "the read the revert writes onto was made without the tap's lock: " + list)
+        }
+    }
+
+    test("a revert keeps the stored script author: the recovery agent is a platform actor (pin: passes today and after)") {
+        val authored = pre.copy(scriptAuthor = "rag-k", scriptAuthorKind = "key")
+        val store = standardStore(live = authored, snap = authored)
+        scenario(store) { c =>
+            IncidentRunner.revertSaveIO = store.io.copy(writeVersioned =
+                (t, note, actor) =>
+                    ai.datris.util.TapConfigIO.writeVersionedWith(t, note, actor, tapRead(store), tapPut(store), _ => 10, _ => (), _ => ())
+            )
+            IncidentRunner.runIncident(c.id)
+            assert(c.reverted, c.summaries)
+            assert(store.tap.scriptPath == pre.scriptPath, store.tap.toString)
+            assert((store.tap.scriptAuthor, store.tap.scriptAuthorKind) == ("rag-k", "key"), store.tap.toString)
+        }
+    }
 }

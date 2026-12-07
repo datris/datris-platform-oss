@@ -893,4 +893,66 @@ class TapConfigUpdateSpec extends AnyFunSuite with BeforeAndAfterEach {
         val out = TapConfigIO.updateVersioned(name, "pull", "ada", edited.read, wv(edited))(ai.datris.api.CodeRepoAPIController.driftPullDelta(pulled, "bbb"))
         assert(out.isDefined && edited.stored(name).scriptCommitSha == "bbb" && edited.stored(name).description == "edited" && !edited.stored(name).enabled)
     }
+
+    // ================================================================ plans/stories/tap-definition-writes-serialised.md, PART 1
+    // The two new TapConfigIO writers over this spec's Store and rendezvous:
+    // createVersionedWith (Decision 4) and updateIfSame (Decision 3), shapes in
+    // TapDefinitionWritesReflect. Unserialised, both writers read the same
+    // stored tap; serialised, the second reads the first's write.
+
+    test("two creates of one name started together: one writes version 1 and records its creator, the other writes nothing") {
+        val name = "upd-create-race"
+        val store = new Store()
+        store.waitMs = 750L
+        store.rendezvous = new CountDownLatch(2)
+        val versions = new ConcurrentHashMap[Int, EntityVersion]()
+        val appended = new AtomicInteger(0)
+        val results = new ConcurrentHashMap[String, Option[TapConfig]]()
+        def create(who: String): () => Unit = () => {
+            val t = TapConfig(name = name, description = "by " + who, targetPipeline = null, createdByKeyLabel = who, createdAt = "2026-12-01 09:00:00")
+            results.put(
+                who,
+                TapScriptAuthor.by((who, "key")) {
+                    TapDefinitionWritesReflect.createVersionedWith(
+                        t,
+                        "created",
+                        who,
+                        store.read,
+                        store.write,
+                        _ => if (versions.isEmpty) 0 else versions.keySet().asScala.max,
+                        v => { appended.incrementAndGet(); versions.put(v.version, v); () },
+                        _ => ()
+                    )
+                }
+            )
+        }
+        val errors = runTogether(create("agent-a"), create("agent-b"))
+        assert(errors.isEmpty, errors.toString)
+        val won = results.asScala.collect { case (who, Some(_)) => who }.toList
+        assert(won.size == 1, "exactly one create is written: " + results)
+        val s = store.stored(name)
+        assert(s.createdByKeyLabel == won.head && (s.scriptAuthor, s.scriptAuthorKind) == (won.head, "key"), s.toString)
+        assert(
+            store.writes.size == 1 && appended.get == 1 && versions.keySet().asScala == Set(1),
+            "the loser wrote and recorded nothing: " + store.writes + " " + versions.keySet()
+        )
+    }
+
+    test("a catalog move (updateIfSame) and a run's status write started together both land") {
+        val name = "upd-member-vs-status"
+        val held = tap(name).copy(lastRunStatus = "running")
+        val store = new Store(held)
+        store.waitMs = 750L
+        store.rendezvous = new CountDownLatch(2)
+        val moved = new java.util.concurrent.atomic.AtomicReference[Either[String, Unit]]()
+        val errors = runTogether(
+            () => updateRunState(held, store.read, store.write)(runFieldsOf(finished(held))),
+            () =>
+                moved.set(TapDefinitionWritesReflect.updateIfSame(name, held, store.read)(_.catalog == "Sales")(t => store.write(t.copy(catalog = "Revenue"))))
+        )
+        assert(errors.isEmpty, errors.toString)
+        assert(moved.get == Right(()), String.valueOf(moved.get))
+        val s = store.stored(name)
+        assert(s.catalog == "Revenue" && s.lastRunStatus == "success" && s.lastRunRecordCount == 12, "both the move and the status are stored: " + s)
+    }
 }
