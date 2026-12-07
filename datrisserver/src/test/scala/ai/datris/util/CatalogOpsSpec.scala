@@ -434,4 +434,55 @@ class CatalogOpsSpec extends AnyFunSuite {
             assert(db.user("bob").exists(_.restricted))
         }
     }
+
+    // ================================================ story: tap-placeholder-name-and-small-gaps (Gap A)
+    //
+    // plans/stories/tap-placeholder-name-and-small-gaps.md, Acceptance bullet 1:
+    // "`members` includes a tap named `__catalog__x` that has a script;
+    // `Placeholder.of` and `belongsTo` exclude it; a genuine placeholder is
+    // still excluded from members and found by `of`." A genuine placeholder
+    // (the stored-tap test, `TapReferenceRules.genuinePlaceholder` today): a
+    // `__catalog__` name, not an HTTP tap, no `scriptPath`, no
+    // `scriptRepoPath`, no secret. Existing signatures; no new seam.
+
+    private val realScript = tap("__catalog__x", "Sales").copy(scriptPath = "tap-scripts/__catalog__x_1a2b3c4d.py")
+    private val realRepo = tap("__catalog__repo", "Sales").copy(scriptStorage = "github", scriptRepoPath = "taps/__catalog__repo.py")
+    private val realSecret = tap("__catalog__sec", "Sales").copy(secretName = "weather")
+    private val realHttp = tap("__catalog__http", "Sales").copy(scriptKind = "http", endpointUrl = "https://tap.example/run")
+    private val genuineSales = tap("__catalog__Sales", "Sales")
+    private val realTaps = Seq(realScript, realRepo, realSecret, realHttp)
+
+    test("Gap A: members includes a tap named __catalog__... that has a script, a repository script, a secret or an endpoint") {
+        val m = CatalogOps.members(realTaps :+ genuineSales :+ tap("orders-tap", "Sales"), Nil, "Sales")
+        assert(m.taps.map(_.name).toSet == Set("__catalog__x", "__catalog__repo", "__catalog__sec", "__catalog__http", "orders-tap"), m.taps.map(_.name))
+    }
+
+    test("Gap A: Placeholder.of and belongsTo exclude a real tap named __catalog__..., by its catalog field or its name suffix") {
+        for (t <- realTaps) {
+            assert(!CatalogOps.Placeholder.belongsTo(t, "Sales"), t.name)
+            assert(!CatalogOps.Placeholder.of(Seq(t), "Sales").contains(t), t.name)
+        }
+        // a real tap whose name suffix names the catalog and whose field is empty
+        val bySuffix = tap("__catalog__Ops").copy(scriptPath = "tap-scripts/__catalog__Ops_1a2b3c4d.py")
+        assert(!CatalogOps.Placeholder.belongsTo(bySuffix, "Ops"))
+        assert(CatalogOps.Placeholder.of(Seq(bySuffix), "Ops").isEmpty)
+    }
+
+    test("Gap A, pin (passes today and after): a genuine placeholder is excluded from members and found by of, by field or by name suffix") {
+        val legacy = tap("__catalog__Legacy")
+        val enabledLegacy = tap("__catalog__Old", "Old").copy(enabled = true) // enabled is not part of the test
+        val taps = Seq(genuineSales, legacy, enabledLegacy, tap("orders-tap", "Sales"))
+        assert(CatalogOps.members(taps, Nil, "Sales").taps.map(_.name) == Seq("orders-tap"))
+        assert(CatalogOps.members(taps, Nil, "Old").taps.isEmpty)
+        assert(CatalogOps.Placeholder.of(taps, "Sales") == Seq(genuineSales))
+        assert(CatalogOps.Placeholder.of(taps, "Legacy") == Seq(legacy))
+        assert(CatalogOps.Placeholder.of(taps, "Old") == Seq(enabledLegacy))
+        assert(CatalogOps.Placeholder.belongsTo(genuineSales, "Sales"))
+    }
+
+    test("Gap A: a catalog holding only a real __catalog__ tap exists through its member, not through a placeholder") {
+        assert(CatalogOps.catalogExists(Seq(realScript), Nil, "Sales"))
+        assert(!CatalogOps.members(Seq(realScript), Nil, "Sales").isEmpty, "the real tap is a member")
+        assert(CatalogOps.Placeholder.of(Seq(realScript), "Sales").isEmpty, "and not a placeholder")
+    }
 }

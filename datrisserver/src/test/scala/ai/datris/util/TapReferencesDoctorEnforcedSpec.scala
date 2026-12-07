@@ -94,4 +94,36 @@ class TapReferencesDoctorEnforcedSpec extends AnyFunSuite {
         val r = row(TapReferenceScan.Result(List(outside), Nil))
         assert(!r.remediation.contains("Review without tap update"), r.remediation)
     }
+
+    // ================================================================ story: tap-placeholder-name-and-small-gaps, Part C
+    //
+    // Owner ruling 2026-12-07, C1 (b): REWORD NOW, ENFORCE NEXT RELEASE. The
+    // outsideArea text stops saying a code-repository schedule "keeps running
+    // until the script is moved" and announces that the next release stops
+    // those scheduled runs; nothing is refused for them in this release.
+    // (C2 (a), the scan no longer listing a tap under a recorded earlier
+    // prefix, is pinned in TapReferenceScanSpec.)
+
+    private def outsideText: String = TapReferencesCheck.Groups.toMap.apply(TapReferenceScan.OutsideArea)
+
+    test("C1 (b): the outsideArea text no longer says a code-repository schedule keeps running until the script is moved") {
+        assert(!outsideText.contains("keeps running"), outsideText)
+        val r = row(TapReferenceScan.Result(List(outside), Nil))
+        assert(!r.detail.contains("keeps running") && !r.namelessDetail.contains("keeps running"), r.detail)
+    }
+
+    test("C1 (b): the outsideArea text announces that the next release stops scheduled runs of such taps in a code repository") {
+        val t = outsideText.toLowerCase
+        assert(t.contains("code repository"), outsideText)
+        assert(t.contains("next release"), "announces the next release: " + outsideText)
+        assert("""stop(s|ped)?\b""".r.findFirstIn(t).isDefined, "says the runs stop: " + outsideText)
+    }
+
+    test(
+        "C1 (b), pin (passes today and after): the row stays an error for taps outside the area, and the remedy still moves the script to built-in storage and back"
+    ) {
+        val r = row(TapReferenceScan.Result(List(outside), Nil))
+        assert(r.status == "error", r.toString)
+        assert(r.remediation.contains("move the tap's script to built-in storage and back"), r.remediation)
+    }
 }
