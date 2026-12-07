@@ -15,7 +15,8 @@ import ai.datris.model.{DatrisEnvironment, ResolvedKey, TapConfig, User}
   * later versions are written or pruned.
   *
   *  - Kinds: `user` (`session:<username>`), `key` (an API key label),
-  *    `history` (a version author recorded by the startup [[backfill]], read
+  *    `history` (a version author's bare name, recorded by the startup
+  *    [[backfill]] or by [[settle]] for a writer that did not stamp it, read
   *    by the one editor rule, [[TapPrincipal.editorWith]]: a bare name that
   *    is both a user and a live key is both),
   *    `none` (no person or key changed the code; the author is null). Null:

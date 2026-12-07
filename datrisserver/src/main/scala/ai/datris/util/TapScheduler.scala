@@ -120,8 +120,9 @@ object TapScheduler {
     /** The run a cron tick makes (a seam for specs). */
     @volatile private[util] var cronRunner: TapConfig => TapScriptResult = t => TapRunner.run(t, mode = "run", trigger = "cron", actingAs = None)
 
-    /** One cron run of `tap` and its `tap` / `run` audit row (actor: the system). */
-    private[util] def cronRunAudited(tap: TapConfig): Unit = {
+    /** One cron run of `tap` and its `tap` / `run` audit row (actor: the
+      * system). Returns the run's result (None when the run threw). */
+    private[util] def cronRunAudited(tap: TapConfig): Option[TapScriptResult] = {
         val md = new com.google.gson.JsonObject()
         md.addProperty("trigger", "cron")
         md.addProperty("cron", tap.cronExpression)
@@ -144,6 +145,7 @@ object TapScheduler {
                     outcome = "failure",
                     errorMessage = TapScheduler.bounded(Option(failed.get).filter(_.nonEmpty).getOrElse("the run failed"), 500)
                 )
+            Option(result)
         } catch {
             case e: Exception =>
                 logger.error("TapScheduler: error running tap: " + tap.name, e)
@@ -156,8 +158,21 @@ object TapScheduler {
                     outcome = "failure",
                     errorMessage = Option(e.getMessage).map(TapScheduler.bounded(_, 500)).orNull
                 )
+                None
         }
     }
+
+    /** Test seam: the re-read of a tap after its cron run (schema drift). */
+    @volatile private[util] var freshTap: String => TapConfig = name => TapConfigIO.read(DatrisEnvironment.current.tapTableName, name)
+
+    /** Test seam: the AI fix suggestion and recovery incident after a cron run. */
+    @volatile private[util] var fixSuggester: String => Unit = name => maybeSuggestFix(name)
+
+    /** False for a run held by the gone-script-author rule whose reads were
+      * refused ([[TapScriptResult.readsHeldByGoneAuthor]]): it is not
+      * retried, and no AI fix suggestion is asked and no incident opened for
+      * it, as for a feed refusal (only taking the script over lifts it). */
+    private[util] def suggestsFix(result: Option[TapScriptResult]): Boolean = !result.exists(_.readsHeldByGoneAuthor)
 
     /** Run a tap on a background thread with trigger = "cron"; after the run
       * settles, generate a fix suggestion if the failure is final (no retries
@@ -168,26 +183,34 @@ object TapScheduler {
             o(tap)
             return
         }
-        val thread = new Thread(() => {
-            cronRunAudited(tap)
-            // Schema drift: only the cron path checks (a person watches a
-            // manual run). The re-read tap carries this run's columns.
-            try {
-                val fresh = TapConfigIO.read(DatrisEnvironment.current.tapTableName, tap.name)
-                if (fresh != null) driftAfterCronRun(tap, fresh)
-            } catch {
-                case e: Exception =>
-                    logger.warn("TapScheduler: schema-drift check failed for tap: " + tap.name + " (best-effort, continuing)", e)
-            }
-            try {
-                maybeSuggestFix(tap.name)
-            } catch {
-                case e: Exception =>
-                    logger.warn("TapScheduler: fix suggestion failed for tap: " + tap.name + " (best-effort, continuing)", e)
-            }
-        })
+        val thread = new Thread(() => settleCronRun(tap))
         thread.setDaemon(true)
         thread.start()
+    }
+
+    /** One cron run and what follows it: the schema-drift check, then the
+      * fix suggestion unless [[suggestsFix]] says otherwise. */
+    private[util] def settleCronRun(tap: TapConfig): Unit = {
+        val result = cronRunAudited(tap)
+        // Schema drift: only the cron path checks (a person watches a
+        // manual run). The re-read tap carries this run's columns.
+        try {
+            val fresh = freshTap(tap.name)
+            if (fresh != null) driftAfterCronRun(tap, fresh)
+        } catch {
+            case e: Exception =>
+                logger.warn("TapScheduler: schema-drift check failed for tap: " + tap.name + " (best-effort, continuing)", e)
+        }
+        if (!suggestsFix(result)) {
+            logger.info("TapScheduler: no fix suggestion for tap: " + tap.name + " (its script author no longer exists; take the script over)")
+            return
+        }
+        try {
+            fixSuggester(tap.name)
+        } catch {
+            case e: Exception =>
+                logger.warn("TapScheduler: fix suggestion failed for tap: " + tap.name + " (best-effort, continuing)", e)
+        }
     }
 
     /** After a cron run: when the re-read tap's run succeeded and its column

@@ -49,7 +49,13 @@ case class TapScriptResult(
     // Callback answers the run's held token refused (TapRunTokens.Refusal
     // lines: method, route pattern, status, the identity kind that refused;
     // no item names). Appended to the run log by TapRunner.
-    callbackRefusals: List[String] = Nil
+    callbackRefusals: List[String] = Nil,
+    // Set by TapRunner on a failed run held by the gone-script-author rule
+    // (TapRunTokens.NoReads on its token) in which the callback refused at
+    // least one read: stored not retry-safe, and the scheduler asks no AI
+    // fix suggestion and opens no incident for it (a retry or an agent fix
+    // cannot lift the hold; only taking the script over does).
+    readsHeldByGoneAuthor: Boolean = false
 )
 
 object TapScriptRunner {

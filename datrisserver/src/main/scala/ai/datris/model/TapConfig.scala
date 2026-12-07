@@ -98,8 +98,11 @@ case class TapConfig(
     // Server-owned: who last changed the code this tap runs (TapScriptAuthor),
     // the identity its callback reads are held to beside the owner.
     // `scriptAuthorKind`: "user" (`scriptAuthor` = session:<username>), "key"
-    // (an API key label), "history" (a version author recorded by the startup
-    // backfill, read by v1.65.0's bare-name rule) or "none" (no person or key
+    // (an API key label), "history" (a version author's bare name, recorded
+    // by the startup backfill or by TapScriptAuthor.settle for a writer that
+    // did not stamp the request author; read as a version author: the user of
+    // that name and the live key of that label, both when both exist; when
+    // neither exists the script reads no pipelines or taps) or "none" (no person or key
     // changed the code; `scriptAuthor` null). Absent (null) = not recorded
     // yet: derived from the version history (TapLastEditor). Set only by
     // TapScriptAuthor.settle inside TapConfigIO.writeVersionedWith and by the

@@ -61,6 +61,24 @@ class TapPlaceholderFollowupSpec extends AnyFunSuite with BeforeAndAfterEach {
         }
     }
 
+    // Whole-branch review finding 6: a current prefix under the pipelines
+    // folder of an earlier prefix still admits its own taps (v1.65.0 did).
+    test("repoInAnyArea: a current prefix under an earlier prefix's pipelines folder still admits a tap at its own current path") {
+        for (root <- Seq("", "/")) {
+            assert(TapReferenceRules.repoInAnyArea("pipelines/taps/t.py", "pipelines/taps/", Seq(root)), root)
+            // the current prefix's own pipelines folder stays outside
+            assert(!TapReferenceRules.repoInAnyArea("pipelines/taps/pipelines/p1/t.py", "pipelines/taps/", Seq(root)), root)
+            // the earlier prefix's pipelines folder outside the current prefix stays outside
+            assert(!TapReferenceRules.repoInAnyArea("pipelines/p1/transform.py", "pipelines/taps/", Seq(root)), root)
+            // a script elsewhere under the earlier root is still inside
+            assert(TapReferenceRules.repoInAnyArea("anywhere/t.py", "pipelines/taps/", Seq(root)), root)
+        }
+        val t = repoTap("tp", "pipelines/taps/tp.py")
+        val lk = TapReferenceRules.Lookups(() => Nil, _ => None, () => "pipelines/taps/", () => Seq(""))
+        val fs = TapReferenceRules.judge(None, TapReferenceRules.Run, t, t, lk)
+        assert(!fs.exists(_.rule == 6), fs.toString)
+    }
+
     test("pin: with no earlier prefix repoInAnyArea is repoInArea") {
         for (p <- Seq("datris/t.py", "datris/pipelines/x.py", "elsewhere/t.py", "datris//t.py"))
             assert(TapReferenceRules.repoInAnyArea(p, "datris/", Nil) == TapReferenceRules.repoInArea(p, "datris/"), p)

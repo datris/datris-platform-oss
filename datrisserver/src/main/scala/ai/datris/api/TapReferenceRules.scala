@@ -170,10 +170,15 @@ object TapReferenceRules {
       * folder. The area rule 6, the doctor scan's outside-area group and the
       * code repository store's read warning judge a script already stored
       * by this. Rules 3 and 5 (a new or changed reference) use the current
-      * prefix only ([[repoInArea]]). */
+      * prefix only ([[repoInArea]]).
+      * A path inside the current prefix's own area is always inside, even
+      * when the current prefix sits under the `pipelines` folder of an
+      * earlier one (earlier "" and current `pipelines/taps/`): v1.65.0
+      * accepted it. */
     def repoInAnyArea(p: String, prefix: String, earlier: Seq[String]): Boolean = {
-        val all = prefix +: Option(earlier).getOrElse(Nil).filter(_ != null)
-        p != null && !all.exists(inPipelinesOf(p, _)) && all.exists(repoInArea(p, _))
+        val before = Option(earlier).getOrElse(Nil).filter(_ != null)
+        val all = prefix +: before
+        p != null && (repoInArea(p, prefix) || (!all.exists(inPipelinesOf(p, _)) && before.exists(repoInArea(p, _))))
     }
 
     /** True when the repository paths `a` and `b` are one script: the same

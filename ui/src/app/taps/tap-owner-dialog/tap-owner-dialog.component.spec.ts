@@ -289,7 +289,7 @@ describe('TapOwnerDialogComponent', () => {
   });
 
   it('after a change shows previous and new owner and each warning verbatim', () => {
-    const w1 = "the owner no longer exists; scheduled runs will feed nothing and callback reads will stay in the tap's own catalog";
+    const w1 = 'taps of a limited owner whose target pipeline does not exist; their runs fail when they feed, a save by an API key whose loads are checked is refused until the pipeline exists, and once it exists runs feed it only if the owner may load into it';
     const w2 = "secret <b>weather-key</b> & 'other' is outside the owner's access";
     tapSvc.changeTapOwner.and.returnValue(of({
       name: 'tap_one', owner: 'ci-bot', previousOwner: 'session:ed', changed: true, warnings: [w1, w2]
@@ -397,7 +397,7 @@ describe('TapOwnerDialogComponent', () => {
 
   it('a same-owner answer naming a last script editor that no longer exists shows its warning and offers the take-over', () => {
     auth.userAuthEnabled = true;
-    const warning = "The tap's last script editor 'gone-agent' no longer exists (a deleted user or a revoked key), so its callback reads are held to the tap's own catalog whoever owns it.";
+    const warning = "The tap's last script editor 'gone-agent' no longer exists (a deleted user or a revoked key), so its script reads no pipelines or taps through the platform whoever owns the tap: changing the owner does not change that.";
     tapSvc.changeTapOwner.and.returnValue(of({
       name: 'tap_one', owner: 'ci-bot', previousOwner: 'ci-bot', changed: false, warnings: [warning], lastScriptEditors: ['gone-agent']
     }));

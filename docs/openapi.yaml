@@ -1288,9 +1288,11 @@ components:
           enum: [user, key, history, none]
           description: >-
             The kind of scriptAuthor. user and key name one identity each;
-            history is a version author recorded from the tap's history when
-            the server first starts on this release, read as the user of that
-            name if one exists, otherwise the key of that label; none means no
+            history is a version author's bare name, recorded from the tap's
+            version history or by a code change written without naming its
+            user or key, read as a version author: the user of that name and
+            the live key of that label, both when both exist; when neither
+            exists the script reads no pipelines or taps; none means no
             person or key has changed the code. Absent on a tap not recorded
             yet, whose last script editor is then read from its version
             history. Server-owned, like scriptAuthor.

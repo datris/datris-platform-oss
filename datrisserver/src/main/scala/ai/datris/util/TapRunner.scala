@@ -407,15 +407,22 @@ object TapRunner {
                 // A timeout arrives here with the script's logs and a PARTIAL record
                 // count (the rows that reached the staging file before the kill); both
                 // go on the run log below. lastRunRecordCount stays 0 — nothing landed.
+                // A run held by the gone-script-author rule whose reads were
+                // refused fails the same way on every retry, and an agent fix is
+                // platform-authored and cannot lift the hold: not retry-safe, and
+                // the error names the remedy (the scheduler then asks no AI fix
+                // and opens no incident, as for a feed refusal).
+                val goneAuthor = readsHeldByGoneAuthor(held, result)
+                val error = if (goneAuthor) goneAuthorError(tapConfig, result.error) else result.error
                 if (push) {
                     val failedConfig = tapConfig.copy(
                         lastRunStatus = "failure",
                         lastRunTime = now,
                         lastRunRecordCount = 0,
-                        lastRunError = result.error,
+                        lastRunError = error,
                         lastRunTrigger = trigger,
                         lastRunInstance = null,
-                        lastRunRetrySafe = true,
+                        lastRunRetrySafe = !goneAuthor,
                         lastRunUsedCallback = result.usedCallback
                     )
                     fx.updateRunState(tapConfig, TapConfigIO.runFieldsOf(failedConfig))
@@ -427,13 +434,13 @@ object TapRunner {
                     result.recordCount,
                     result.dataType,
                     result.logs,
-                    result.error,
+                    error,
                     mode,
                     durationMs,
                     scriptCommitSha = tapConfig.scriptCommitSha,
                     queuedMs = result.queuedMs
                 )
-                return result
+                return if (goneAuthor) result.copy(error = error, readsHeldByGoneAuthor = true) else result
             }
 
             if (result.recordCount == 0) {
@@ -635,6 +642,23 @@ object TapRunner {
     }
 
     private[util] def isLive(tapName: String): Boolean = liveRuns.containsKey(tapName)
+
+    /** True when the run was held by the gone-script-author rule (its token
+      * carries [[ai.datris.auth.TapRunTokens.NoReads]]) and the callback
+      * refused at least one of its reads. Decided from the run's own held
+      * identities and refusal list, never from the script's error text. */
+    private[util] def readsHeldByGoneAuthor(held: ai.datris.auth.TapRunTokens.HeldTo, result: TapScriptResult): Boolean =
+        held != null && result != null && Option(result.callbackRefusals).exists(_.nonEmpty) &&
+            Option(held.limits).getOrElse(Nil).exists(rk => rk != null && rk.label == ai.datris.auth.TapRunTokens.NoReadsLabel)
+
+    /** The run error of a failed run held by the gone-script-author rule whose
+      * reads were refused: one sentence saying why and naming the remedy,
+      * then the script's own error. */
+    private[util] def goneAuthorError(tap: TapConfig, scriptError: String): String =
+        "Tap '" + tap.name + "' failed because the user or key that last changed its script no longer exists, so the platform refuses every " +
+            "pipeline and tap read of its script and the run is not retried automatically; have a current user or key that holds the reads take the " +
+            "script over (Take over the script in the tap's Change owner dialog, or POST /api/v1/tap/script with takeOverScript: true). Script error: " +
+            scriptError
 
     /** The script's logs with the callback reads its held token refused
       * appended (lead ruling 5): method, route pattern, status, and which

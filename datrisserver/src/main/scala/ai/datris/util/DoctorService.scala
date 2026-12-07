@@ -688,7 +688,7 @@ object DoctorService {
                     "and neither set nor lift it. Each tap records who last changed its code (the tap's scriptAuthor), so the hold lasts however many versions follow; versions written by the platform (the recovery agent, the platform's own key, system, agent) neither set nor lift it. A tap created by the platform whose code no person or key changed has no last script editor. A tap whose code was last changed before the upgrade that records the author is read from its version history: when more than 25 versions by people or keys follow its last code change, the tap is held to every person or key in view until someone takes the script over to record one author; when no version naming a person or key is in its kept or read history, nobody but the owner holds the reads: take the script over to record who vouches for it (with user sign-in off, with an API key). " +
                     "Owner is an API key whose loads are checked but which is not limited, and it may not load into the target: API keys cannot be edited, so " +
                     "point the tap at a pipeline the key created, or have an administrator change the tap's owner as above. " +
-                    "Last script editor no longer exists (a deleted user or a revoked key; the tap keeps running but its script reads no pipelines or taps through the platform), or its name is both a user and an API key (reads held to both): " +
+                    "Last script editor no longer exists (a deleted user or a revoked key; the tap is still scheduled, but its script reads no pipelines or taps: every read of a pipeline or tap is refused, so a script that depends on them fails until the script is taken over), or its name is both a user and an API key (reads held to both): " +
                     "a current user or key that holds the reads changes the script or takes it over (Take over the script, or POST /api/v1/tap/script with " +
                     "takeOverScript: true); with user sign-in off and API keys on the UI cannot lift it, so call the API with an API key that holds the reads. " +
                     "For a shared name, take the script over (the take-over records you as one user or key, so the name is no longer read as both), " +
@@ -738,7 +738,7 @@ object DoctorService {
             TapOwnerScopeScan.FeedOutsideLoadChecked ->
                 "taps owned by an API key whose loads are checked but which is not limited to a catalog, and which may not load into the target pipeline; every scheduled, retried or manual run is refused before its script runs and feeds nothing",
             TapOwnerScopeScan.EditorUnresolved ->
-                "taps whose script reads through the callback and whose last script editor no longer exists (a deleted user or a revoked key); they keep running, but their scripts read no pipelines or taps through the platform until a current user or key changes the script or takes it over",
+                "taps whose script reads through the callback and whose last script editor no longer exists (a deleted user or a revoked key); they are still scheduled, but their scripts read no pipelines or taps through the platform: every read of a pipeline or tap is refused, so a script that depends on them fails (and is not retried) until a current user or key changes the script or takes it over",
             TapOwnerScopeScan.EditorSharedName ->
                 "taps whose script reads through the callback and whose last script editor's name is both a user and an API key that reads less; their reads are held to both",
             TapOwnerScopeScan.ScriptAuthorUnknown ->
@@ -804,7 +804,7 @@ object DoctorService {
                     if (notOwn.isEmpty) Nil
                     else
                         Seq(
-                            notOwn.size + " finding(s) that the next release refuses or changes (in this release only a script upload by a user or key limited to a catalog or to what it created, for a tap whose script file is not its own, is refused): " +
+                            notOwn.size + " finding(s) that a later release refuses or changes (in this release only a script upload by a user or key limited to a catalog or to what it created, for a tap whose script file is not its own, is refused): " +
                                 groupsOf(notOwn, names).mkString("; ")
                         )
                 val sharedPart =
@@ -848,7 +848,7 @@ object DoctorService {
             TapReferenceScan.OutsideArea ->
                 "taps whose script sits outside the tap script area (in a code repository: under neither the current nor a recorded earlier path prefix, or in its pipelines/ folder); their next save, test, version restore and manual run are refused; on built-in storage the script store no longer reads such a script, so a scheduled run fails too until the script is stored again; from the next release a scheduled run of such a tap in a code repository stops as well (this release still runs it and logs a warning each day)",
             TapReferenceScan.NotOwnScript ->
-                "taps stored in a code repository whose script file is not their own (<path prefix><tap name>.py under the current or a recorded earlier path prefix); deleting such a tap now leaves the file in place, a script upload for it by a user or key limited to a catalog or to what it created is now refused, and in the next release the tap's next script upload is stored at its own path and the earlier file is left",
+                "taps stored in a code repository whose script file is not their own (<path prefix><tap name>.py under the current or a recorded earlier path prefix); deleting such a tap now leaves the file in place, a script upload for it by a user or key limited to a catalog or to what it created is now refused, and in a later release the tap's next script upload is stored at its own path and the earlier file is left",
             TapReferenceScan.SharedScript ->
                 "taps sharing one script across catalogs or owners; a user or key limited to a catalog or to what it created may point a tap only at its own script or the script of a tap it may read",
             TapReferenceScan.SecretOutsideOwner ->

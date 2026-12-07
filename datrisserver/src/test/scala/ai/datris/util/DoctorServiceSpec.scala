@@ -1484,15 +1484,15 @@ class DoctorServiceSpec extends AnyFunSuite {
         all.find(_.id == "tap.references").getOrElse(fail("no tap.references check in " + all.map(_.id))).run()
     }
 
-    test("tap.references: the not-own group says a delete leaves the file, a limited upload is refused now, and what the next release changes") {
+    test("tap.references: the not-own group says a delete leaves the file, a limited upload is refused now, and what a later release changes") {
         val text = TapReferencesCheck.Groups.toMap.apply(TapReferenceScan.NotOwnScript)
         assert(text.contains("deleting such a tap now leaves the file in place"), text)
         assert(text.contains("a script upload for it by a user or key limited to a catalog or to what it created is now refused"), text)
-        assert(text.contains("in the next release the tap's next script upload is stored at its own path"), text)
+        assert(text.contains("in a later release the tap's next script upload is stored at its own path"), text)
         val r = referencesRow(List(TapReferenceScan.Finding(TapReferenceScan.NotOwnScript, "hand-placed-tap")))
         assert(r.id == "tap.references" && r.status == "warn" && r.severity == "warn", r.toString)
         assert(
-            r.detail == "1 finding(s) that the next release refuses or changes (in this release only a script upload by a user or key limited to a " +
+            r.detail == "1 finding(s) that a later release refuses or changes (in this release only a script upload by a user or key limited to a " +
                 "catalog or to what it created, for a tap whose script file is not its own, is refused): " + text + " (1): hand-placed-tap",
             r.detail
         )
