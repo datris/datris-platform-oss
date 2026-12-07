@@ -6,7 +6,7 @@ Copyright (C) 2026 Datris (https://datris.ai)
  */
 
 import ai.datris.auth.TapPrincipal
-import ai.datris.model.{ResolvedKey, TapConfig, User}
+import ai.datris.model.{DatrisEnvironment, ResolvedKey, TapConfig, User}
 // The backfill's only write is the read-modify-write of one stored tap under
 // its lock (no version, `updatedAt` kept); see `pass` below.
 import ai.datris.util.TapConfigIO.updateStored
@@ -144,9 +144,12 @@ object TapScriptAuthor {
     // ---------------------------------------------------------------- the lookup
 
     /** The outcome a recorded tap stands for, with no version read: its one
-      * author (established), or no editor for kind `none`. */
+      * author (established), or, for kind `none`, no editor with no person or
+      * key on record (`NoEditor(unrecorded = true)`, as v1.65.0 answered a tap
+      * created by the platform, so the owner change still warns that only the
+      * owner holds its reads). */
     def recordedOutcome(t: TapConfig): TapLastEditor.Outcome =
-        if (t.scriptAuthorKind == KindNone || t.scriptAuthor == null || t.scriptAuthor.trim.isEmpty) TapLastEditor.NoEditor(unrecorded = false)
+        if (t.scriptAuthorKind == KindNone || t.scriptAuthor == null || t.scriptAuthor.trim.isEmpty) TapLastEditor.NoEditor(unrecorded = true)
         else TapLastEditor.Authors(List(t.scriptAuthor), established = true)
 
     /** The author of a recorded tap in the form version authors take (the
@@ -178,23 +181,78 @@ object TapScriptAuthor {
     def identitiesOf(t: TapConfig, findUser: String => Option[User], keyByLabel: String => Option[ResolvedKey]): List[TapPrincipal.Resolution] =
         TapPrincipal.authorWith(t.scriptAuthor, t.scriptAuthorKind, findUser, keyByLabel)
 
-    /** Who last changed a tap's code: the recorded pair, with zero version
-      * reads; an unrecorded tap through `fallback` (v1.65.0's derivation over
-      * the version history, [[TapLastEditor.Lookup]]). */
-    class Lookup(fallback: TapLastEditor.Lookup) {
+    /** Who last changed a tap's code, for every reader (runs, the owner
+      * change, the doctor scan): the recorded pair, with zero version reads;
+      * an unrecorded tap through the fallbacks (v1.65.0's derivation over the
+      * version history), by tap name:
+      *  - `fallbackOutcome`: what the derivation found;
+      *  - `fallbackAuthors`: the raw version authors the run is held to (by
+      *    default the outcome's authors);
+      *  - `fallbackIdentities`: when given, the identities those authors stand
+      *    for (a run's `Effects.resolveLastEditor`); otherwise each author is
+      *    read by v1.65.0's rule ([[TapPrincipal.editorEnforcedWith]]).
+      * A fallback is called only for an unrecorded tap, and may throw. */
+    class Lookup(
+        fallbackOutcome: String => TapLastEditor.Outcome,
+        fallbackAuthors: String => List[String] = null,
+        fallbackIdentities: String => List[TapPrincipal.Resolution] = null
+    ) {
+
+        /** Over v1.65.0's lookup `fallback`. */
+        def this(fallback: TapLastEditor.Lookup) = this(n => fallback.outcome(n), n => fallback.lastScriptAuthors(n))
+
+        private def unrecordedAuthors(name: String): List[String] =
+            if (fallbackAuthors != null) Option(fallbackAuthors(name)).getOrElse(Nil)
+            else Option(fallbackOutcome(name)).map(_.authors).getOrElse(Nil)
 
         def outcome(tap: TapConfig): TapLastEditor.Outcome =
-            if (recorded(tap)) recordedOutcome(tap) else fallback.outcome(tap.name)
+            if (recorded(tap)) recordedOutcome(tap) else fallbackOutcome(tap.name)
+
+        /** The raw authors the tap's runs are held to, in the form version
+          * authors take ([[displayName]] for a recorded tap). */
+        def authors(tap: TapConfig): List[String] =
+            if (recorded(tap)) displayName(tap).toList else unrecordedAuthors(tap.name)
 
         def identitiesWith(
             tap: TapConfig,
             findUser: String => Option[User],
             keyByLabel: String => Option[ResolvedKey]
         ): List[TapPrincipal.Resolution] =
-            if (recorded(tap)) identitiesOf(tap, findUser, keyByLabel) else fallback.identitiesWith(tap.name, findUser, keyByLabel)
+            if (recorded(tap)) identitiesOf(tap, findUser, keyByLabel)
+            else if (fallbackIdentities != null) Option(fallbackIdentities(tap.name)).getOrElse(Nil)
+            else unrecordedAuthors(tap.name).flatMap(a => TapPrincipal.editorEnforcedWith(a, findUser, keyByLabel))
+
+        /** Each author ([[authors]]) with the identities it stands for, as the
+          * owner change reports them (`lastScriptEditors`). */
+        def editorsWith(
+            tap: TapConfig,
+            findUser: String => Option[User],
+            keyByLabel: String => Option[ResolvedKey]
+        ): List[(String, List[TapPrincipal.Resolution])] =
+            if (recorded(tap)) displayName(tap).toList.map(a => (a, identitiesOf(tap, findUser, keyByLabel)))
+            else unrecordedAuthors(tap.name).map(a => (a, TapPrincipal.editorEnforcedWith(a, findUser, keyByLabel)))
+
+        /** The owner-style labels (`session:<user>` or a key label) of the
+          * authors, as the doctor scan resolves labels ([[ownerStyleLabel]];
+          * an unrecorded tap's authors through `TapOwnerScopeScan.editorLabel`). */
+        def labels(tap: TapConfig, userExists: String => Boolean): List[String] =
+            if (recorded(tap)) ownerStyleLabel(tap, userExists).toList
+            else unrecordedAuthors(tap.name).map(a => TapOwnerScopeScan.editorLabel(a, userExists)).filter(_ != null)
 
         /** Live [[identitiesWith]]. */
         def identities(tap: TapConfig): List[TapPrincipal.Resolution] = identitiesWith(tap, UserStore.find, APIKeyValidator.resolveByLabel)
+    }
+
+    object Lookup {
+
+        /** A run's lookup: an unrecorded tap's identities come from
+          * `lastEditor` (`Effects.resolveLastEditor`); only identities are read. */
+        def forRun(lastEditor: String => List[TapPrincipal.Resolution]): Lookup =
+            new Lookup(
+                n => throw new IllegalStateException("a run reads no last-editor outcome (" + n + ")"),
+                n => throw new IllegalStateException("a run reads no raw last-editor authors (" + n + ")"),
+                lastEditor
+            )
     }
 
     /** The lookup over the live version store. */
@@ -212,22 +270,23 @@ object TapScriptAuthor {
             case _ => scala.None
         }
 
-    /** One pass. For each listed tap with no kind, under its lock: the tap
-      * is read fresh (`update`), and when it is still unrecorded its v1.65.0
-      * outcome is derived (`outcome`, version rows only) and the pair it
-      * stands for written; a tap recorded meanwhile is left as it is. One
-      * tap's failure is logged and skipped (it is retried on the next start).
-      * Answers how many taps were recorded. */
+    /** One pass over tap names. For each name, under the tap's lock: the
+      * tap is read (`update`; a read that fails skips this tap only), and when
+      * it is still unrecorded its v1.65.0 outcome is derived (`outcome`,
+      * version rows only) and the pair it stands for written; a tap recorded
+      * meanwhile, or missing, is left as it is. One tap's failure is logged
+      * and skipped (it is retried on the next start). Answers how many taps
+      * were recorded. */
     private def pass(
-        taps: () => Seq[TapConfig],
+        names: Seq[String],
         outcome: String => TapLastEditor.Outcome,
         update: (String, TapConfig => TapConfig) => Unit
     ): Int = {
         var recordedNow = 0
-        Option(taps()).getOrElse(Nil).filter(t => t != null && t.name != null && !recorded(t)).foreach { listed =>
+        Option(names).getOrElse(Nil).filter(_ != null).distinct.foreach { name =>
             try
                 update(
-                    listed.name,
+                    name,
                     fresh =>
                         if (fresh == null || recorded(fresh)) fresh
                         else
@@ -240,20 +299,36 @@ object TapScriptAuthor {
                 )
             catch {
                 case scala.util.control.NonFatal(e) =>
-                    logger.warn("Tap '" + LogSafe.text(listed.name) + "': its script author was not recorded (retried on the next start): " + e.getMessage)
+                    logger.warn("Tap '" + LogSafe.text(name) + "': its script author was not recorded (retried on the next start): " + e.getMessage)
             }
         }
         recordedNow
     }
 
-    /** [[pass]] over seams: `read` and `write` are the stored-tap read and
-      * blind write the read-modify-write under the tap's lock uses. */
+    /** [[pass]] over seams, from a listing of taps (`taps`): the unrecorded
+      * ones are visited. `read` and `write` are the stored-tap read and blind
+      * write the read-modify-write under the tap's lock uses. */
     def backfillWith(
         taps: () => Seq[TapConfig],
         outcome: String => TapLastEditor.Outcome,
         read: String => TapConfig,
         write: TapConfig => Unit
-    ): Int = pass(taps, outcome, (name, f) => updateStored(name, read, write)(f))
+    ): Int =
+        pass(
+            Option(taps()).getOrElse(Nil).filter(t => t != null && t.name != null && !recorded(t)).map(_.name),
+            outcome,
+            (n, f) => updateStored(n, read, write)(f)
+        )
+
+    /** [[pass]] over seams, from tap NAMES (what the live pass lists): each
+      * tap is read inside its own try, so one unreadable tap is skipped and
+      * the pass goes on. */
+    def backfillNamesWith(
+        names: () => Seq[String],
+        outcome: String => TapLastEditor.Outcome,
+        read: String => TapConfig,
+        write: TapConfig => Unit
+    ): Int = pass(names(), outcome, (n, f) => updateStored(n, read, write)(f))
 
     private lazy val executor = java.util.concurrent.Executors.newSingleThreadExecutor((r: Runnable) => {
         val t = new Thread(r, "tap-script-author-backfill")
@@ -270,7 +345,8 @@ object TapScriptAuthor {
             executor.submit(new Runnable {
                 def run(): Unit =
                     try {
-                        val n = pass(() => TapConfigIO.listing(), n => TapLastEditor.live.outcome(n), (name, f) => updateStored(name)(f))
+                        val names = NoSQLDbUtil.getItemsKeysByKeyName(DatrisEnvironment.current.tapTableName, "name")
+                        val n = pass(names, n => TapLastEditor.live.outcome(n), (name, f) => updateStored(name)(f))
                         if (n > 0) logger.info("Recorded the script author of " + n + " tap(s) from their version history")
                     } catch {
                         case scala.util.control.NonFatal(e) =>

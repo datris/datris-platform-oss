@@ -192,18 +192,21 @@ class CatalogAPIController {
                     if (!touchPlaceholders) "skipped"
                     else
                         try {
-                            TapConfigIO.writeVersioned(
-                                TapConfig(
-                                    name = newPlaceholderName,
-                                    description = "Catalog placeholder",
-                                    targetPipeline = null,
-                                    catalog = newName,
-                                    enabled = false,
-                                    createdByKeyLabel = ResolvedKeyAccess.keyLabel(request).orNull
-                                ),
-                                "catalog placeholder created by rename " + name + " → " + newName + " by " + actor,
-                                actor
-                            )
+                            // The creator is the placeholder's script author (user or key, never history).
+                            ai.datris.util.TapScriptAuthor.by(VersionActor.author(request)) {
+                                TapConfigIO.writeVersioned(
+                                    TapConfig(
+                                        name = newPlaceholderName,
+                                        description = "Catalog placeholder",
+                                        targetPipeline = null,
+                                        catalog = newName,
+                                        enabled = false,
+                                        createdByKeyLabel = ResolvedKeyAccess.keyLabel(request).orNull
+                                    ),
+                                    "catalog placeholder created by rename " + name + " → " + newName + " by " + actor,
+                                    actor
+                                )
+                            }
                             "created"
                         } catch {
                             case e: Exception =>
@@ -880,18 +883,21 @@ class CatalogAPIController {
                 if (manifest.taps.isEmpty && manifest.pipelines.isEmpty && CatalogOps.Placeholder.of(taps, name).isEmpty) {
                     val phName = CatalogOps.Placeholder.freshName(name, taps.map(_.name).toSet)
                     try
-                        TapConfigIO.writeVersioned(
-                            TapConfig(
-                                name = phName,
-                                description = "Catalog placeholder",
-                                targetPipeline = null,
-                                catalog = name,
-                                enabled = false,
-                                createdByKeyLabel = ResolvedKeyAccess.keyLabel(request).orNull
-                            ),
-                            "catalog placeholder created by restore of " + name + " by " + actor,
-                            actor
-                        )
+                        // The restorer is the placeholder's script author (user or key, never history).
+                        ai.datris.util.TapScriptAuthor.by(VersionActor.author(request)) {
+                            TapConfigIO.writeVersioned(
+                                TapConfig(
+                                    name = phName,
+                                    description = "Catalog placeholder",
+                                    targetPipeline = null,
+                                    catalog = name,
+                                    enabled = false,
+                                    createdByKeyLabel = ResolvedKeyAccess.keyLabel(request).orNull
+                                ),
+                                "catalog placeholder created by restore of " + name + " by " + actor,
+                                actor
+                            )
+                        }
                     catch {
                         case e: Exception => failed += (phName -> Option(e.getMessage).getOrElse(e.getClass.getSimpleName))
                     }

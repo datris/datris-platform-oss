@@ -2726,7 +2726,13 @@ class TapAPIController {
                 }
                 outcome match {
                     case Left(refused) => return refused
-                    case Right(_) => return existingReference("scriptEditor" -> actor)
+                    // The recorded script author too, so the dialog can show it.
+                    case Right(written) =>
+                        val recordedAs =
+                            if (written != null && written.scriptAuthorKind != null)
+                                Seq("scriptAuthor" -> written.scriptAuthor, "scriptAuthorKind" -> written.scriptAuthorKind)
+                            else Nil
+                        return existingReference(Seq("scriptEditor" -> actor) ++ recordedAs: _*)
                 }
             }
 
@@ -2994,24 +3000,17 @@ class TapAPIController {
                 else null
             // The last script editor holds the tap's callback reads whoever
             // owns it: the answer says so (whole-branch review A1).
-            // A tap carrying a recorded script author (TapScriptAuthor) is
-            // answered from the tap: no version history is read for it.
-            val recordedAuthor = TapScriptAuthor.recorded(tap)
+            // A tap carrying a recorded script author is answered from the tap
+            // (TapScriptAuthor.Lookup): no version history is read for it; an
+            // unrecorded tap through the IO's history reads.
+            val authorLookup = new TapScriptAuthor.Lookup(n => if (io.authorOutcome != null) io.authorOutcome(n) else null, n => io.lastEditor(n))
             var editorsRead: Option[List[(String, List[ai.datris.auth.TapPrincipal.Resolution])]] = None
             val lastEditor = () => {
-                if (editorsRead.isEmpty)
-                    editorsRead = Some(
-                        if (recordedAuthor)
-                            TapScriptAuthor.displayName(tap).toList.map(a => (a, TapScriptAuthor.identitiesOf(tap, io.findUser, io.keyByLabel)))
-                        else io.lastEditor(name).map(a => (a, ai.datris.auth.TapPrincipal.editorEnforcedWith(a, io.findUser, io.keyByLabel)))
-                    )
+                if (editorsRead.isEmpty) editorsRead = Some(authorLookup.editorsWith(tap, io.findUser, io.keyByLabel))
                 editorsRead.get
             }
             heldByNow = TapOwnerChange.heldBy(tap, newLabel, lastEditor).map(_._1)
-            val authorOutcome = () =>
-                if (recordedAuthor) TapScriptAuthor.recordedOutcome(tap)
-                else if (io.authorOutcome != null) io.authorOutcome(name)
-                else null
+            val authorOutcome = () => authorLookup.outcome(tap)
             val warnings = TapOwnerChange.decide(tap, newLabel, resolution, storedTarget, io.secretOwner, lastEditor, authorOutcome) match {
                 case TapOwnerChange.Refused(reason) => return answer(HttpStatus.CONFLICT, reason)
                 case TapOwnerChange.Accepted(w) => w

@@ -5632,7 +5632,8 @@ paths:
         last script editor; nothing is stored or committed, and the schedule
         and test status are kept. With `takeOverScript: true` and other
         content, the script is stored as an ordinary replacement. The
-        take-over answer carries `scriptEditor` (the caller), or `error`
+        take-over answer carries `scriptEditor` (the caller) and the tap's
+        recorded `scriptAuthor` and `scriptAuthorKind`, or `error`
         saying why the tap was not repointed. A request made as the
         platform's own identity (the UI with user sign-in off) is refused
         with 400. Saving the tap unchanged never changes the last script

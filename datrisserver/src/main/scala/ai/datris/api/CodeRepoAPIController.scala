@@ -166,15 +166,7 @@ class CodeRepoAPIController {
                         // Only the pin moves, on the tap read under its lock: an
                         // edit made during the repository reads is kept, and a
                         // tap deleted (or replaced) meanwhile is not written.
-                        // The puller becomes the script author
-                        // (TapScriptAuthor.settle decides, on the tap re-read).
-                        val applied = ai.datris.util.TapScriptAuthor.by(VersionActor.author(request)) {
-                            TapConfigIO
-                                .updateVersioned(tapName, "pulled external repo edits (" + headSha.take(9) + ")", VersionActor.resolve(request))(
-                                    CodeRepoAPIController.driftPullDelta(tap, headSha)
-                                )
-                                .isDefined
-                        }
+                        val applied = CodeRepoAPIController.applyDriftPull(tap, headSha, request)
                         if (applied) result.addProperty("applied", true)
                         else {
                             logger.info("Drift pull of tap '" + tapName + "': the tap changed meanwhile; its pin was not moved")
@@ -296,6 +288,26 @@ class CodeRepoAPIController {
 }
 
 object CodeRepoAPIController {
+
+    /** The drift pull's versioned write: the pin moves to `headSha` on the
+      * tap read under its lock ([[driftPullDelta]]), as a version naming the
+      * puller, who becomes the tap's script author (`TapScriptAuthor.by`;
+      * `TapScriptAuthor.settle` decides on the tap the writer re-reads). True
+      * when written. `read` and `writeVersioned` default to the live store. */
+    private[datris] def applyDriftPull(
+        tap: ai.datris.model.TapConfig,
+        headSha: String,
+        request: HttpServletRequest,
+        read: String => ai.datris.model.TapConfig = n => TapConfigIO.read(DatrisEnvironment.current.tapTableName, n),
+        writeVersioned: (ai.datris.model.TapConfig, String, String) => ai.datris.model.TapConfig = (t, n, a) => TapConfigIO.writeVersioned(t, n, a)
+    ): Boolean =
+        ai.datris.util.TapScriptAuthor.by(VersionActor.author(request)) {
+            TapConfigIO
+                .updateVersioned(tap.name, "pulled external repo edits (" + headSha.take(9) + ")", VersionActor.resolve(request), read, writeVersioned)(
+                    driftPullDelta(tap, headSha)
+                )
+                .isDefined
+        }
 
     /** The drift pull's change, applied to the tap read under its lock: the
       * pin moves to `headSha` only while the stored tap is the same tap

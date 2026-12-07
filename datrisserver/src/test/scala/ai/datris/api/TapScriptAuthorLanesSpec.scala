@@ -8,7 +8,7 @@ Copyright (C) 2026 Datris (https://datris.ai)
 import ai.datris.audit.{AuditEntry, AuditLog}
 import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.model._
-import ai.datris.util.{CodeStore, ScriptRef, StoredScript, TapCodeStore, TapScriptAuthorWorld}
+import ai.datris.util.{CodeStore, ScriptRef, StoredScript, TapCodeStore, TapFixResult, TapScriptAuthorWorld}
 import jakarta.servlet.http.HttpServletRequest
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funsuite.AnyFunSuite
@@ -240,5 +240,57 @@ class TapScriptAuthorLanesSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(source("src/main/scala/ai/datris/util/TapConfigIO.scala").contains("TapScriptAuthor.settle("))
         assert(source("src/main/scala/ai/datris/api/TapAPIController.scala").contains("VersionActor.author("))
         assert(source("src/main/scala/ai/datris/api/CodeRepoAPIController.scala").contains("VersionActor.author("), "the drift pull stamps the puller")
+    }
+
+    // ================================================================ review follow-up 2: the AI and drift-pull lanes
+
+    /** A key whose label is also a username: the lane names it as the key. */
+    private val sharedKey = ScopeDenialFixtures.key("shared", "*:*")
+
+    test("an AI script fix by a key whose label is also a username records the key (through POST /tap/fix)") {
+        val n = "lane-ai-fix"
+        val w = new TapScriptAuthorWorld
+        w.put(byK(n))
+        val fixedPath = "tap-scripts/" + n + "_f1x3d000.py"
+        val scripts = mutable.Map(byK(n).scriptPath -> Script)
+        val io = TapAPIController.TapAiIO(
+            readTap = w.tap,
+            readScript = t => scripts.get(t.scriptPath),
+            write = t => { w.put(t); () },
+            writeVersioned = w.versioned,
+            secretType = _ => Some(Some(ai.datris.util.SecretNames.TapScopeTap)),
+            secretOwner = _ => None,
+            generate = (_, _, _, _, _) => throw new IllegalStateException("not used"),
+            fix = (_, _, _, _, _, _, _) => {
+                scripts(fixedPath) = "def fetch():\n    return [{'a': 3}]"
+                TapFixResult("def fetch():\n    return [{'a': 3}]", jl("requests"), fixedPath)
+            },
+            review = (_, _, _, _, _, _, _) => throw new IllegalStateException("not used"),
+            optimize = (_, _, _, _, _, _, _) => throw new IllegalStateException("not used")
+        )
+        val body = new java.util.HashMap[String, String]()
+        body.put("tapName", n)
+        body.put("script", Script)
+        body.put("diagnosis", "the endpoint moved")
+        body.put("logs", "HTTP 301")
+        body.put("error", "moved")
+        body.put("oldScriptPath", byK(n).scriptPath)
+        body.put("priorIterations", "[]")
+        val r = new TapAPIController().fixScriptWith(body, keyRequest(sharedKey, "/api/v1/tap/fix"), io)
+        assert(r.getStatusCode.value == 200, r.getBody)
+        assert(w.tap(n).scriptPath == fixedPath, w.tap(n).toString)
+        assert(w.pair(n) == ("shared", "key"), w.pair(n).toString)
+    }
+
+    test("a drift pull by a key whose label is also a username records the key (the pull's versioned write)") {
+        val n = "lane-pull"
+        val repoTap = byK(n).copy(scriptPath = null, scriptStorage = "github", scriptRepoPath = "datris-taps/" + n + ".py", scriptCommitSha = "abc1234")
+        val w = new TapScriptAuthorWorld
+        w.put(repoTap)
+        val applied = CodeRepoAPIController.applyDriftPull(repoTap, "fff9999aaaa", keyRequest(sharedKey, "/api/v1/tap/script/pull"), w.tap, w.versioned)
+        assert(applied)
+        assert(w.tap(n).scriptCommitSha == "fff9999aaaa", w.tap(n).toString)
+        assert(w.pair(n) == ("shared", "key"), w.pair(n).toString)
+        assert(w.versionsOf(n).last.createdBy == "shared")
     }
 }

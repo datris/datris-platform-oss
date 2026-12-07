@@ -211,6 +211,16 @@ export class TapOwnerDialogComponent implements OnInit {
         if (res && res.error) { this.takeOverError = String(res.error); return; }
         const who = res?.scriptEditor ? ownerLabel(String(res.scriptEditor)) : ownerLabel('session:' + this.signedInAs);
         this.takeOverDone = 'The last script editor is now ' + who + '.';
+        // The recorded script author is now the taker: show it as the server
+        // recorded it, else as the signed-in user who took it over.
+        if (res?.scriptAuthor && res?.scriptAuthorKind) {
+          this.scriptAuthor = String(res.scriptAuthor);
+          this.scriptAuthorKind = String(res.scriptAuthorKind);
+        } else {
+          const editor = res?.scriptEditor ? String(res.scriptEditor) : this.signedInAs;
+          this.scriptAuthor = editor.startsWith('session:') ? editor : 'session:' + editor;
+          this.scriptAuthorKind = 'user';
+        }
       },
       error: (err) => { this.takeOverBusy = false; this.takeOverError = httpErrorText(err, 'The script could not be taken over.'); }
     });

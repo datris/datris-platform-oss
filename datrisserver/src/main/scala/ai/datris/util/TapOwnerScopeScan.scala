@@ -453,28 +453,19 @@ object TapOwnerScopeScan {
         val outcomes = mutable.HashMap[String, Try[TapLastEditor.Outcome]]()
         // With API keys off no run is held to a script editor: no history is read (round 4).
         val keysOn = Option(DatrisEnvironment.values).exists(_.useApiKeys)
-        // A tap carrying a recorded script author (TapScriptAuthor) is answered
-        // from the tap: none of the Stores' history reads is made for it.
-        val recordedTaps: Map[String, TapConfig] =
-            Option(taps).getOrElse(Nil).filter(t => t != null && TapScriptAuthor.recorded(t)).map(t => t.name -> t).toMap
+        // Who last changed each tap's code, through TapScriptAuthor.Lookup: a tap
+        // carrying a recorded author is answered from the tap (none of the
+        // Stores' history reads is made for it); an unrecorded one from the
+        // Stores, read at most once per scan. With API keys off nothing is read.
+        val tapsByName: Map[String, TapConfig] = Option(taps).getOrElse(Nil).filter(_ != null).map(t => t.name -> t).toMap
+        def tapOf(name: String): TapConfig = tapsByName.getOrElse(name, TapConfig(name = name, description = null, targetPipeline = null))
+        val authorLookup = new TapScriptAuthor.Lookup(n => outcomes.getOrElseUpdate(n, Try(stores.scriptAuthorOutcome(n))).get)
         def outcome(name: String): TapLastEditor.Outcome =
-            if (!keysOn) TapLastEditor.NoEditor(unrecorded = false)
-            else
-                recordedTaps.get(name) match {
-                    case Some(t) => TapScriptAuthor.recordedOutcome(t)
-                    case None => outcomes.getOrElseUpdate(name, Try(stores.scriptAuthorOutcome(name))).get
-                }
-        def author(name: String): List[String] =
-            recordedTaps.get(name) match {
-                case Some(t) => if (!keysOn) Nil else TapScriptAuthor.displayName(t).toList
-                case None => Option(outcome(name)).map(_.authors).getOrElse(Nil)
-            }
+            if (!keysOn) TapLastEditor.NoEditor(unrecorded = false) else authorLookup.outcome(tapOf(name))
+        def author(name: String): List[String] = if (!keysOn) Nil else authorLookup.authors(tapOf(name))
         def userExists(n: String): Boolean = users.contains(UserStore.normalize(n))
-        def labels(name: String): List[String] =
-            recordedTaps.get(name) match {
-                case Some(t) => if (!keysOn) Nil else TapScriptAuthor.ownerStyleLabel(t, userExists).toList
-                case None => author(name).map(a => editorLabel(a, userExists)).filter(_ != null)
-            }
+        def labels(name: String): List[String] = if (!keysOn) Nil else authorLookup.labels(tapOf(name), userExists)
+        val recordedTaps: Map[String, TapConfig] = tapsByName.filter { case (_, t) => TapScriptAuthor.recorded(t) }
         // How the next-release groups read an author: a recorded user or key
         // is that one identity (never ambiguous); history and unrecorded taps
         // as v1.65.0 reads a version author.

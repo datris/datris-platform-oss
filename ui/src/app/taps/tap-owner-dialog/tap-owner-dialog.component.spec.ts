@@ -537,4 +537,35 @@ describe('TapOwnerDialogComponent', () => {
     const inputs = Array.from(el.querySelectorAll('input[type=text]')) as HTMLInputElement[];
     expect(inputs.some(i => (i.value || '').includes('rag-k'))).toBeFalse();
   });
+
+  // Review follow-up 6: after a take-over the line names the new author, not the old one.
+  function openHeldWithAuthor(author: string, kind: string): void {
+    auth.userAuthEnabled = true;
+    heldAnswer();
+    open('rag-k');
+    comp.scriptAuthor = author;
+    comp.scriptAuthorKind = kind;
+    settle();
+  }
+
+  it('after a take-over the script author line names the taker as the server recorded it', () => {
+    tapSvc.takeOverScript = jasmine.createSpy('takeOverScript').and.returnValue(
+      of({ scriptPath: 'p1', storage: 'minio', scriptEditor: 'admin', scriptAuthor: 'session:admin', scriptAuthorKind: 'user' }));
+    openHeldWithAuthor('rag-k', 'key');
+    expect(text()).toContain('Script author: rag-k (API key)');
+    pickSide('key');
+    changeTo('ci-bot');
+    click('.owner-takeover');
+    expect(text()).toContain('Script author: admin (user)');
+    expect(text()).not.toContain('Script author: rag-k');
+  });
+
+  it('after a take-over whose answer carries no recorded author, the line names the signed-in taker as a user', () => {
+    tapSvc.takeOverScript = jasmine.createSpy('takeOverScript').and.returnValue(of({ scriptPath: 'p1', storage: 'minio' }));
+    openHeldWithAuthor('rag-k', 'key');
+    pickSide('key');
+    changeTo('ci-bot');
+    click('.owner-takeover');
+    expect(text()).toContain('Script author: admin (user)');
+  });
 });

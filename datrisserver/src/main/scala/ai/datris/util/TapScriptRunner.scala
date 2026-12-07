@@ -981,6 +981,10 @@ object TapScriptRunner {
       * the wrapper / venv / sidecar. Production leaves it null. */
     @volatile private[util] var executeOverride: (TapConfig, String, String) => TapScriptResult = null
 
+    /** Spec seam: when non-null, [[runScript]] hands it who the run's callback
+      * token is held to before the script executes. Production leaves it null. */
+    @volatile private[util] var heldToObserver: ai.datris.auth.TapRunTokens.HeldTo => Unit = null
+
     /** Element-at-a-time re-serialization must not alter the data (same
       * settings as PayloadStager): keep nulls, keep `<`/`>`/`&` unescaped. */
     private val stagingGson = new GsonBuilder().serializeNulls().disableHtmlEscaping().create()
@@ -1008,6 +1012,8 @@ object TapScriptRunner {
         mode: String = "run",
         heldTo: ai.datris.auth.TapRunTokens.HeldTo = ai.datris.auth.TapRunTokens.HeldTo()
     ): TapScriptResult = {
+        val observer = heldToObserver
+        if (observer != null) observer(heldTo)
         val hook = executeOverride
         if (hook != null) return hook(tapConfig, scriptContent, mode)
         val tapToken = "tap-" + java.util.UUID.randomUUID().toString

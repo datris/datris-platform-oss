@@ -90,6 +90,9 @@ private[util] class TapEffectsWorld(initial: Seq[TapConfig], initialStates: Seq[
                         case "submit" => "pt-1"
                         case "resolveOwner" => ai.datris.auth.TapPrincipal.Full
                         case "resolveLastEditor" => Nil
+                        // plans/stories/tap-script-author-field.md: the run asks who
+                        // last changed the code; these taps record no author.
+                        case "resolveScriptAuthor" => Nil
                         case other => throw new AssertionError("unexpected TapRunner.Effects call: " + other)
                     }
             }
