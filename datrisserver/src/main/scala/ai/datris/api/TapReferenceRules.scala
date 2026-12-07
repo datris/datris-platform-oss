@@ -197,9 +197,7 @@ object TapReferenceRules {
       * no secret and not an HTTP tap. Only such a tap is exempt from the
       * rules; any other tap whose name starts with `__catalog__` is judged
       * as any tap. */
-    def genuinePlaceholder(t: TapConfig): Boolean =
-        t != null && CatalogOps.Placeholder.is(t.name) && !t.isHttp && nonEmpty(t.scriptPath).isEmpty &&
-            nonEmpty(t.scriptRepoPath).isEmpty && Option(t.secretName).forall(_.trim.isEmpty)
+    def genuinePlaceholder(t: TapConfig): Boolean = CatalogOps.Placeholder.genuine(t)
 
     /** The finding for `candidate` (the tap as sent, after the save's catalog
       * rules) over `stored` (the stored tap of that name, or null) at `site`:

@@ -5251,7 +5251,15 @@ paths:
             the path prefix. The area answer is for a caller that holds
             `tap:read` and may see the tap (a limited caller's new reference
             outside the area is the 403 / 404 below), or with API keys off.
-            Nothing is written.
+            Also a tap name starting with `__catalog__` (reserved for catalog
+            placeholders) when no real tap of that name is stored and the body
+            is not a bare placeholder (no script reference, secret, HTTP
+            endpoint, target pipeline or schedule), or when the save would give
+            a stored placeholder any of those (the error says the prefix is
+            reserved for catalog placeholders), answered before any other
+            check. A stored
+            real tap that already carries the prefix keeps saving. Nothing is
+            written.
         '403':
           description: >-
             An API key's scope refuses the tap or its target pipeline; or, for a
@@ -5517,7 +5525,7 @@ paths:
                       update it`; the tap, its versions and its test state are unchanged).
                       The script and `scriptPath` are still returned with 200 either way.
         '400':
-          description: 'The named `secretName` may not be used by a tap (a server-managed or unsafe secret name, or a secret not tagged `_type=tap` while tap-secret scoping is enforced). Body: `{"error": ...}`'
+          description: 'The named `secretName` may not be used by a tap (a server-managed or unsafe secret name, or a secret not tagged `_type=tap` while tap-secret scoping is enforced); or a `tapName` starting with `__catalog__` (reserved for catalog placeholders) when no real tap of that name is stored, refused before the model is called. Body: `{"error": ...}`'
         '403':
           description: >-
             With a `tapName`: an API key whose tap read is scoped names a
@@ -5740,7 +5748,7 @@ paths:
                     type: string
                     description: With takeOverScript, why the tap was not repointed (nothing was taken over).
         '400':
-          description: takeOverScript in a request made as the platform's own identity (the UI with user sign-in off); nothing is stored.
+          description: takeOverScript in a request made as the platform's own identity (the UI with user sign-in off); or a `tapName` starting with `__catalog__` (reserved for catalog placeholders) when no real tap of that name is stored. Nothing is stored.
         '404':
           description: takeOverScript for a tap that does not exist (or that a user limited to catalogs may not see); nothing is written.
         '409':

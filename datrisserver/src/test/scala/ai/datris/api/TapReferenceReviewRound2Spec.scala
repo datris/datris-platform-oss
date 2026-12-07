@@ -120,9 +120,11 @@ class TapReferenceReviewRound2Spec extends AnyFunSuite with BeforeAndAfterEach {
     }
 
     test("finding 1: POST /tap of a __catalog__-named tap with an uncovered secret is refused; nothing written") {
+        // Re-pinned by plans/stories/tap-placeholder-name-and-small-gaps.md
+        // (Gap A): the placeholder name rule answers first, 400 (was 403).
         val s = new Store()
         val out = new TapAPIController().saveTapInternalWith(disguised, null, req(selfKey), restored = false, s.io)
-        assert(out.isLeft && out.left.get.getStatusCode.value == 403, out.toString)
+        assert(out.isLeft && out.left.get.getStatusCode.value == 400, out.toString)
         assert(s.writes.isEmpty)
     }
 

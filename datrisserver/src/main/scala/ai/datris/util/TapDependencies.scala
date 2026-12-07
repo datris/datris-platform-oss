@@ -89,7 +89,7 @@ object TapDependencies {
             .map(_.name)
             .toSet
         taps
-            .filter(t => t != null && t.catalog == catalog && !CatalogOps.Placeholder.is(t.name))
+            .filter(t => t != null && t.catalog == catalog && !CatalogOps.Placeholder.genuine(t))
             .filter(t => t.targetPipeline != null && readPipelines.contains(t.targetPipeline))
             .map(_.name)
             .filter(_ != self.name)
@@ -103,7 +103,7 @@ object TapDependencies {
       * script reference to read. HTTP taps, taps without a script and
       * placeholders never need it. */
     def needsBackfill(t: TapConfig): Boolean =
-        t != null && t.inferredDependsOn == null && !t.isHttp && !CatalogOps.Placeholder.is(t.name) &&
+        t != null && t.inferredDependsOn == null && !t.isHttp && !CatalogOps.Placeholder.genuine(t) &&
             ((t.scriptPath != null && t.scriptPath.nonEmpty) || (t.scriptRepoPath != null && t.scriptRepoPath.nonEmpty))
 
     /** `dependsOn` trimmed and de-duplicated, first occurrence kept (null stays null). */
@@ -122,7 +122,7 @@ object TapDependencies {
     def validate(t: TapConfig, catalogTaps: Seq[TapConfig]): Either[String, Unit] = {
         val deps = list(t.dependsOn)
         if (deps.contains(t.name)) return Left("Tap '" + t.name + "' cannot depend on itself")
-        val known = catalogTaps.filter(x => x != null && !CatalogOps.Placeholder.is(x.name)).map(_.name).toSet
+        val known = catalogTaps.filter(x => x != null && !CatalogOps.Placeholder.genuine(x)).map(_.name).toSet
         val unknown = deps.filterNot(known.contains).distinct
         if (unknown.isEmpty) Right(())
         else {

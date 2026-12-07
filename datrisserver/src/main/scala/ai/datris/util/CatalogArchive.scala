@@ -492,7 +492,7 @@ object CatalogArchive {
     /** Archived names that already exist ANYWHERE on the install: tap-vs-tap,
       * pipeline-vs-pipeline and cross-type. `mode` "overwrite" lets through a
       * name whose existing item is already a member of `target`; "new" never
-      * does (a restore never merges). Placeholder taps are ignored. */
+      * does (a restore never merges). Genuine placeholder taps are ignored. */
     def clashes(
         manifest: Manifest,
         allTaps: Seq[TapConfig],
@@ -502,7 +502,7 @@ object CatalogArchive {
     ): Seq[Clash] = {
         val overwrite = mode == "overwrite"
         val existing: Seq[(String, String, String)] =
-            allTaps.filter(t => t != null && !CatalogOps.Placeholder.is(t.name)).map(t => (t.name, "tap", t.catalog)) ++
+            allTaps.filter(t => t != null && !CatalogOps.Placeholder.genuine(t)).map(t => (t.name, "tap", t.catalog)) ++
                 allPipelines.filter(_ != null).map(p => (p.name, "pipeline", p.catalog))
         def check(name: String, archivedAs: String): Seq[Clash] =
             existing.collect {

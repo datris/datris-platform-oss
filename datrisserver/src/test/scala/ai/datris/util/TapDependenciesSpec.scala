@@ -177,7 +177,9 @@ class TapDependenciesSpec extends AnyFunSuite {
         assert(!TapDependencies.needsBackfill(scripted.copy(inferredDependsOn = jl("p"))))
         assert(!TapDependencies.needsBackfill(tap("n")), "no script: stays unstamped")
         assert(!TapDependencies.needsBackfill(tap("h").copy(scriptKind = "http", endpointUrl = "https://x.example/tap")))
-        assert(!TapDependencies.needsBackfill(tap("__catalog__Canslim").copy(scriptPath = "s3://b/k.py")))
+        // Re-pinned by plans/stories/tap-placeholder-name-and-small-gaps.md
+        // (Gap A): a __catalog__-named tap with a script is a real tap.
+        assert(TapDependencies.needsBackfill(tap("__catalog__Canslim").copy(scriptPath = "s3://b/k.py")))
         assert(!TapDependencies.needsBackfill(null))
     }
 

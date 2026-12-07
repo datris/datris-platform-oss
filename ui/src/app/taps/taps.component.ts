@@ -7,6 +7,7 @@ import { canEditCatalog, canOwnCatalog, editableCatalogsOf, isRestrictedUser } f
 import { CodeRepoService } from '../configuration/code-repo/code-repo.service';
 import { isColumnDragActive } from '../shared/resizable-columns.directive';
 import { httpErrorText } from '../shared/http-error';
+import { isCatalogPlaceholder } from '../shared/sanitize';
 
 @Component({
     selector: 'app-taps',
@@ -340,7 +341,7 @@ export class TapsComponent implements OnInit, OnDestroy {
   loadTaps(): void {
     this.tapService.getTaps().subscribe({
       next: (data) => {
-        this.taps = (data || []).filter(t => !(t.name || '').startsWith('__catalog__')).sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+        this.taps = (data || []).filter(t => !isCatalogPlaceholder(t)).sort((a, b) => (a.name || '').localeCompare(b.name || ''));
         this.filterTaps();
       },
       error: (err) => console.error('Failed to load taps', err)

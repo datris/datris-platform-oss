@@ -4,7 +4,7 @@ import { Subscription } from 'rxjs';
 import { isColumnDragActive } from '../shared/resizable-columns.directive';
 import { TapService } from '../tap.service';
 import { PipelineService } from '../pipeline.service';
-import { caseTwinMessage, findCaseTwin, sanitizeCatalogName } from '../shared/sanitize';
+import { caseTwinMessage, findCaseTwin, isCatalogPlaceholder, sanitizeCatalogName } from '../shared/sanitize';
 import { AuthService } from '../auth.service';
 import { canEditCatalog, canOwnCatalog, editableCatalogsOf, isRestrictedUser } from '../shared/catalog-access';
 import { CatalogChatContextService, CatalogSnapshot } from '../catalog-chat/catalog-chat-context.service';
@@ -251,7 +251,7 @@ export class DataCatalogComponent implements OnInit, OnDestroy {
       name: c.name,
       tapCount: c.tapCount,
       pipelineCount: c.pipelineCount,
-      taps: c.taps.filter(t => !(t.name || '').startsWith('__catalog__')).map(t => t.name),
+      taps: c.taps.filter(t => !isCatalogPlaceholder(t)).map(t => t.name),
       pipelines: c.pipelines.map(p => p.name)
     }));
     const existing = this.chatContext.snapshot();
@@ -303,7 +303,7 @@ export class DataCatalogComponent implements OnInit, OnDestroy {
 
       for (const tap of taps) {
         // Skip placeholder taps (used to persist empty catalog names)
-        if ((tap.name || '').startsWith('__catalog__')) {
+        if (isCatalogPlaceholder(tap)) {
           const catName = tap.catalog || tap.name.replace('__catalog__', '');
           if (catName && !catalogMap.has(catName)) {
             catalogMap.set(catName, { name: catName, tapCount: 0, pipelineCount: 0, taps: [], pipelines: [] });
@@ -461,7 +461,7 @@ export class DataCatalogComponent implements OnInit, OnDestroy {
     if (!canEditCatalog(this.auth, cat.name)) return false;
     const job = this.enableJobs[cat.name];
     if (job && job.active) return false;
-    return cat.taps.some(t => !(t.name || '').startsWith('__catalog__') && t.enabled === false);
+    return cat.taps.some(t => !isCatalogPlaceholder(t) && t.enabled === false);
   }
 
   /** Load the catalog's enable order into the confirm panel. Nothing starts
@@ -542,7 +542,7 @@ export class DataCatalogComponent implements OnInit, OnDestroy {
   private probeEnableJobs(): void {
     for (const cat of this.catalogs) {
       if (cat.name === 'Uncataloged') continue;
-      if (!cat.taps.some(t => !(t.name || '').startsWith('__catalog__') && t.enabled === false)) continue;
+      if (!cat.taps.some(t => !isCatalogPlaceholder(t) && t.enabled === false)) continue;
       const name = cat.name;
       this.pipelineService.enableOrder(name).subscribe({
         next: (body) => this.seedEnableJob(name, body?.job),
@@ -1171,7 +1171,7 @@ export class DataCatalogComponent implements OnInit, OnDestroy {
   private findMoveClash(targetCatalog: string, itemName: string): string | null {
     const cat = this.catalogs.find(c => c.name === targetCatalog);
     if (!cat) return null;
-    const tapClash = cat.taps.find(t => t.name === itemName && !(t.name || '').startsWith('__catalog__'));
+    const tapClash = cat.taps.find(t => t.name === itemName && !isCatalogPlaceholder(t));
     if (tapClash) return 'A tap named "' + itemName + '" already exists in catalog "' + targetCatalog + '".';
     const pipelineClash = cat.pipelines.find(p => p.name === itemName);
     if (pipelineClash) return 'A pipeline named "' + itemName + '" already exists in catalog "' + targetCatalog + '".';
@@ -1283,7 +1283,7 @@ export class DataCatalogComponent implements OnInit, OnDestroy {
    *  remains; on any failure the placeholder is left alone and the list
    *  reloads. */
   private moveAll(source: CatalogInfo, targetCatalog: string): void {
-    const realTaps = source.taps.filter(t => !(t.name || '').startsWith('__catalog__'));
+    const realTaps = source.taps.filter(t => !isCatalogPlaceholder(t));
     const total = realTaps.length + source.pipelines.length;
     const removeSourcePlaceholders = () => {
       const placeholders = source.name === 'Uncataloged' ? [] : (source.placeholders || []);

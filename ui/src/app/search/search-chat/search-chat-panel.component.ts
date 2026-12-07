@@ -3,6 +3,7 @@ import { TapService } from '../../tap.service';
 import { PipelineService } from '../../pipeline.service';
 import { SearchChatStateService, ToolCard, AssistantTurn } from './search-chat-state.service';
 import { SearchChatContextService } from './search-chat-context.service';
+import { isCatalogPlaceholder } from '../../shared/sanitize';
 
 interface StarterPrompt {
   label: string;
@@ -58,7 +59,7 @@ export class SearchChatPanelComponent implements OnInit, AfterViewChecked {
       let hasUncataloged = false;
       const consider = (item: any) => {
         const n = (item?.name || '');
-        if (n.startsWith('__catalog__')) {
+        if (isCatalogPlaceholder(item)) {
           const placeholder = item.catalog || n.replace('__catalog__', '');
           if (placeholder) names.add(placeholder);
           return;

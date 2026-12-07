@@ -1285,7 +1285,11 @@ class CatalogAPIController {
         }
 
     /** Delete placeholder tap `placeholder` of `catalog`, unless a concurrent
-      * request already removed it or re-pointed it at another catalog. */
+      * request already removed it or re-pointed it at another catalog. The
+      * live tap must still be a genuine placeholder
+      * ([[CatalogOps.Placeholder.belongsTo]]): a real tap named with the
+      * prefix is a member, moved or deleted under the scope check by the
+      * member phase, never deleted here unchecked (nothing is reported). */
     private def removePlaceholder(placeholder: String, catalog: String, request: HttpServletRequest): Option[(String, String)] = {
         try {
             val live = TapConfigIO.read(DatrisEnvironment.current.tapTableName, placeholder)

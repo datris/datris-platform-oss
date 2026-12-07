@@ -19,7 +19,8 @@ import scala.util.{Failure, Success, Try}
   * taps those rules leave as they are but an operator should look at (a
   * shared script, a repository script file that is not the tap's own). Read
   * only: nothing here refuses or changes anything. Backs the `tap.references`
-  * doctor row. Catalog placeholder taps are skipped. */
+  * doctor row. Genuine catalog placeholder taps are skipped; a real tap
+  * named with the placeholder prefix is listed ([[PlaceholderName]]). */
 object TapReferenceScan {
 
     /** A tap whose script sits outside the tap script area (rule 6): a
@@ -38,6 +39,13 @@ object TapReferenceScan {
 
     /** The tap's owner has a scoped tap read that does not cover its secret (rules 7 and 8). */
     val SecretOutsideOwner = "secretOutsideOwner"
+
+    /** A stored real tap (it has a script, a repository script, a secret
+      * or an endpoint) whose name starts with the catalog placeholder prefix
+      * `__catalog__`, which new taps may no longer use. It keeps working and
+      * is a tap everywhere; reported so it can be recreated under another
+      * name. Never an error. */
+    val PlaceholderName = "placeholderName"
 
     /** `name`: the tap. */
     case class Finding(group: String, name: String, detail: String = null)
@@ -173,7 +181,9 @@ object TapReferenceScan {
             }
         }
 
-        Result(outside ++ notOwn ++ shared ++ secretFindings, unreadable.toList)
+        val placeholderNamed = live.filter(t => CatalogOps.Placeholder.is(t.name)).map(t => Finding(PlaceholderName, t.name))
+
+        Result(outside ++ notOwn ++ shared ++ secretFindings ++ placeholderNamed, unreadable.toList)
     }
 
     /** The [[SecretOutsideOwner]] rule for one tap in `catalog` owned by

@@ -324,9 +324,12 @@ object TapOwnerScopeReport {
         later: String,
         enforced: Boolean = false
     ): Unit = {
-        // A report skips catalog placeholders; a refusal is always recorded
-        // (a tap named like a placeholder may still be refused).
-        if (tapName == null || tapName.isEmpty || (!enforced && CatalogOps.Placeholder.is(tapName))) return
+        // No name, nothing to report. A catalog placeholder never reaches a
+        // report: the only reports (script uploads) are refused for a
+        // placeholder name before anything runs (CatalogOps.Placeholder.
+        // scriptNameRefusal), so a tap named with the prefix that gets here
+        // is a real tap and is reported like any other.
+        if (tapName == null || tapName.isEmpty) return
         val env = Option(ai.datris.model.DatrisEnvironment.current).map(e => String.valueOf(e.environment)).getOrElse("null")
         if (!enforced && !firstToday(ReferenceWouldBeRefusedAction + "|" + env + "|" + rule + "|" + tapName)) return
         val label = CapabilityCheck.resolvedKey(request).map(_.label).orNull

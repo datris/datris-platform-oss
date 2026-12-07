@@ -823,6 +823,9 @@ object DoctorService {
                     "on built-in storage by storing the script again under that tap's name, in a code repository by moving the tap's script to built-in " +
                     "storage and back (whoever stores the copy becomes that tap's last script editor). Secret outside the owner's access: use a tap secret the owner may read, or have an administrator change the " +
                     "tap's owner (Catalog, the tap's Change owner action, or POST /api/v1/tap/owner) to a user or key whose tap access covers the secret." +
+                    (if (findings.exists(_.group == TapReferenceScan.PlaceholderName))
+                         " Tap named like a catalog placeholder: recreate the tap under another name (one that does not start with __catalog__), then delete the old tap."
+                     else "") +
                     (if (unreadable.isEmpty) "" else " " + unreadableFix)
             val row = if (refused.nonEmpty) error(detail(names = true), fix) else warn(detail(names = true), fix)
             row.copy(namelessDetail = detail(names = false))
@@ -849,7 +852,9 @@ object DoctorService {
             TapReferenceScan.SharedScript ->
                 "taps sharing one script across catalogs or owners; a user or key limited to a catalog or to what it created may point a tap only at its own script or the script of a tap it may read",
             TapReferenceScan.SecretOutsideOwner ->
-                "taps whose owner is limited and whose secret the owner's tap access does not cover; a save, generate, test or run of such a tap by a limited user or key whose tap access does not cover that secret is refused"
+                "taps whose owner is limited and whose secret the owner's tap access does not cover; a save, generate, test or run of such a tap by a limited user or key whose tap access does not cover that secret is refused",
+            TapReferenceScan.PlaceholderName ->
+                "real taps whose name starts with __catalog__, the prefix reserved for catalog placeholders; they keep saving, testing and running and count as taps everywhere, but a new tap may no longer take such a name"
         )
     }
 
