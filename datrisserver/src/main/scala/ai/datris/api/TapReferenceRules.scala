@@ -54,7 +54,8 @@ import ai.datris.util.{CatalogOps, MinioCodeStore}
   *    it keeps) must be inside the tap script area (save, test, version
   *    restore, run). A repository reference is judged against the enabled
   *    code repository's path prefix, read only for a tap stored in a
-  *    repository.
+  *    repository, or any recorded earlier path prefix
+  *    ([[repoInAnyArea]]).
   *  - 7: save, test and generate naming a secret that the caller's tap read
   *    does not cover (`tap:read` on the tap's catalog with the secret's owner
   *    as owner), for a caller whose tap read is scoped.
@@ -77,11 +78,15 @@ object TapReferenceRules {
     /** `allTaps`: every stored tap (read only for a limited caller with a new
       * or changed reference). `secretOwner`: outer None = no such secret,
       * inner = its `createdByKeyLabel`. `repoPathPrefix`: the enabled code
-      * repository's path prefix, "" for none. */
+      * repository's path prefix, "" for none. `repoEarlierPrefixes`: its
+      * recorded earlier path prefixes (`TapScriptOwnership.earlierOf`), read
+      * only when rule 6 judges a repository path that is not under the
+      * current prefix. */
     case class Lookups(
         allTaps: () => Seq[TapConfig],
         secretOwner: String => Option[Option[String]],
-        repoPathPrefix: () => String
+        repoPathPrefix: () => String,
+        repoEarlierPrefixes: () => Seq[String] = () => Nil
     )
 
     val Save = "save"
@@ -144,6 +149,16 @@ object TapReferenceRules {
                 plainSegments(rest) && !rest.startsWith("pipelines/") && rest != "pipelines"
             }
         }
+
+    /** True when `p` is a repository path inside the tap script area for
+      * the current path prefix `prefix` or any of the recorded earlier
+      * prefixes `earlier` (read only when `p` is not under `prefix`): the
+      * area rule 6, the doctor scan's outside-area group and the code
+      * repository store's read warning judge a script already stored by.
+      * Rules 3 and 5 (a new or changed reference) use the current prefix
+      * only ([[repoInArea]]). */
+    def repoInAnyArea(p: String, prefix: String, earlier: => Seq[String]): Boolean =
+        repoInArea(p, prefix) || Option(earlier).getOrElse(Nil).exists(e => e != null && repoInArea(p, e))
 
     /** True when the repository paths `a` and `b` are one script: the same
       * file once normalised. */
@@ -252,7 +267,7 @@ object TapReferenceRules {
             val source = if (carries && site != Restore) stored else candidate
             if (effectiveBuiltIn(source).exists(p => !builtInInArea(p)))
                 return Seq(Finding(6, Enforced, "a script outside the tap script area", TapArea))
-            if (effectiveRepo(source).exists(p => !repoInArea(p, prefix)))
+            if (effectiveRepo(source).exists(p => !repoInAnyArea(p, prefix, lookups.repoEarlierPrefixes())))
                 return Seq(Finding(6, Enforced, "a script outside the tap script area", prefix))
         }
 

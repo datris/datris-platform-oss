@@ -25,7 +25,7 @@ object TapReferenceScan {
 
     /** A tap whose script sits outside the tap script area (rule 6): a
       * built-in script outside `tap-scripts/`, or a repository script
-      * outside the current repository tap path. */
+      * outside the current and every recorded earlier repository tap path. */
     val OutsideArea = "outsideArea"
 
     /** A tap stored in a code repository whose stored path is not its own
@@ -114,6 +114,7 @@ object TapReferenceScan {
         def markUnreadable(name: String): Unit = if (!unreadable.contains(name)) unreadable += name
 
         lazy val prefix: Try[String] = Try(Option(repoPathPrefix()).getOrElse(""))
+        lazy val earlier: Try[Seq[String]] = Try(Option(repoEarlierPrefixes()).getOrElse(Nil).filter(_ != null))
         val outside = live.flatMap { t =>
             if (TapReferenceRules.effectiveBuiltIn(t).exists(p => !TapReferenceRules.builtInInArea(p))) Some(Finding(OutsideArea, t.name))
             else
@@ -121,7 +122,15 @@ object TapReferenceScan {
                     case None => None
                     case Some(p) =>
                         prefix match {
-                            case Success(pre) => if (TapReferenceRules.repoInArea(p, pre)) None else Some(Finding(OutsideArea, t.name))
+                            case Success(pre) if TapReferenceRules.repoInArea(p, pre) => None
+                            case Success(_) =>
+                                earlier match {
+                                    case Success(old) =>
+                                        if (old.exists(e => TapReferenceRules.repoInArea(p, e))) None else Some(Finding(OutsideArea, t.name))
+                                    case Failure(_) =>
+                                        markUnreadable(t.name)
+                                        None
+                                }
                             case Failure(_) =>
                                 markUnreadable(t.name)
                                 None
@@ -129,7 +138,6 @@ object TapReferenceScan {
                 }
         }
 
-        lazy val earlier: Try[Seq[String]] = Try(Option(repoEarlierPrefixes()).getOrElse(Nil).filter(_ != null))
         lazy val judgedAgainst: Try[Option[Seq[String]]] =
             if (ownPrefixes == null) for (pre <- prefix; old <- earlier) yield Some(pre +: old)
             else Try(Option(ownPrefixes()).flatten.map(_.filter(_ != null)))

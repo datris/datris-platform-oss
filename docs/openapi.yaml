@@ -5245,8 +5245,8 @@ paths:
             `{"error": "<tap name + the 6-field Quartz form to resend>"}`), or a
             script reference (sent, or the stored one kept) outside the tap
             script area (`tap-scripts/` with no empty, `.` or `..` segment; in a
-            code repository, under the path prefix outside its `pipelines/`
-            folder): `{"error": "The script of tap '<name>' is outside the tap
+            code repository, under the path prefix or a recorded earlier one,
+            outside its `pipelines/` folder): `{"error": "The script of tap '<name>' is outside the tap
             script area (tap-scripts/). ..."}`, the repository form also naming
             the path prefix. The area answer is for a caller that holds
             `tap:read` and may see the tap (a limited caller's new reference

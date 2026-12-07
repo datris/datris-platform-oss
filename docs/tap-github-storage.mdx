@@ -160,7 +160,8 @@ other tap uses the object. Otherwise it is kept with the same warning.
 
 **Earlier path prefixes.** Changing the **path prefix** in the settings records the previous prefix
 in the repository configuration's `earlierPathPrefixes` list, so taps already stored under it keep
-being treated as their own files. If you changed the prefix before this was recorded, add the old
+being treated as their own files and their scripts stay inside the tap script area. If you changed
+the prefix before this was recorded, add the old
 prefix to `earlierPathPrefixes` with `PUT /api/v1/code-repo` (needs `code-repo:write`; send the
 whole configuration with the list). A save that leaves the list out keeps the stored list. There is
 no field for it in the settings page.
@@ -178,6 +179,13 @@ before.
 the next script stored for such a tap is written to its own path and the tap is pointed at it,
 leaving the earlier file in place. To give such a tap its own file now, record the earlier prefix
 (if that is the cause) or move the tap's script to built-in storage and back.
+
+A tap whose script sits outside the tap script area (under neither the current nor a recorded
+earlier path prefix, or in a `pipelines/` folder) is refused its next save, test, version restore
+and manual run. Its schedule still runs in this release, and the server log warns about it once a
+day per tap; from the next release a scheduled run of such a tap stops. `datris doctor` lists it
+under [`tap.references`](/doctor#the-checks) as an error; record the earlier prefix or move the
+tap's script to built-in storage and back before upgrading.
 
 A catalog restore into an install that stores tap scripts in a code repository follows the same
 rule as a first upload: a restored tap whose live copy has no repository file of its own (it is

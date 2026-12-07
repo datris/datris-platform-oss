@@ -846,7 +846,7 @@ object DoctorService {
         /** Report order, with what each group means. */
         val Groups: Seq[(String, String)] = Seq(
             TapReferenceScan.OutsideArea ->
-                "taps whose script sits outside the tap script area; their next save, test, version restore and manual run are refused; on built-in storage the script store no longer reads such a script, so a scheduled run fails too until the script is stored again; in a code repository a schedule keeps running until the script is moved",
+                "taps whose script sits outside the tap script area (in a code repository: under neither the current nor a recorded earlier path prefix, or in its pipelines/ folder); their next save, test, version restore and manual run are refused; on built-in storage the script store no longer reads such a script, so a scheduled run fails too until the script is stored again; from the next release a scheduled run of such a tap in a code repository stops as well (this release still runs it and logs a warning each day)",
             TapReferenceScan.NotOwnScript ->
                 "taps stored in a code repository whose script file is not their own (<path prefix><tap name>.py under the current or a recorded earlier path prefix); deleting such a tap now leaves the file in place, a script upload for it by a user or key limited to a catalog or to what it created is now refused, and in the next release the tap's next script upload is stored at its own path and the earlier file is left",
             TapReferenceScan.SharedScript ->

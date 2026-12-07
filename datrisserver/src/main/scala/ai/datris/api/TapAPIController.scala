@@ -465,7 +465,7 @@ object TapAPIController {
       * [[ProductionSaveIO]] is what `POST /tap`, the catalog restore and the
       * version restore use; the recovery agent's tap revert uses it too.
       * `scriptExists` and `readScript` may throw; the core handles that as
-      * before. `secretOwner` and `repoPathPrefix` serve the script
+      * before. `secretOwner`, `repoPathPrefix` and `repoEarlierPrefixes` serve the script
       * reference and secret rules ([[referenceRefusal]]) only. */
     private[datris] case class TapSaveIO(
         readTap: String => TapConfig,
@@ -476,13 +476,24 @@ object TapAPIController {
         loadAll: () => (Seq[TapConfig], Seq[PipelineConfig]),
         writeVersioned: (TapConfig, String, String) => TapConfig,
         secretOwner: String => Option[Option[String]] = n => TapAPIController.liveSecretOwner(n),
-        repoPathPrefix: () => String = () => TapAPIController.liveRepoPathPrefix()
+        repoPathPrefix: () => String = () => TapAPIController.liveRepoPathPrefix(),
+        // The enabled repository's recorded earlier path prefixes, which rule
+        // 6 counts as inside the tap script area. ProductionSaveIO passes the
+        // live ones; a hand-built io (specs) that supplies its own prefix
+        // counts none unless it says so, as on v1.65.0.
+        repoEarlierPrefixes: () => Seq[String] = () => Nil
     )
 
     /** The enabled code repository's path prefix as the repository store
       * writes it ("" or ending in `/`); "" when none is enabled. */
     private[datris] def liveRepoPathPrefix(): String =
         CodeRepoConfigIO.readEnabled().map(c => TapReferenceRules.normalizePrefix(c.pathPrefix)).getOrElse("")
+
+    /** The enabled code repository's recorded earlier path prefixes
+      * ([[TapScriptOwnership.earlierOf]]); none when no repository is
+      * enabled. Rule 6 counts them as inside the tap script area. */
+    private[datris] def liveRepoEarlierPrefixes(): Seq[String] =
+        CodeRepoConfigIO.readEnabled().map(TapScriptOwnership.earlierOf).getOrElse(Nil)
 
     /** `f` answering from at most one call; a throw is not kept. */
     private[api] def once[T](f: () => T): () => T = {
@@ -681,7 +692,8 @@ object TapAPIController {
                     TapReferenceRules.TapArea + ", then save the tap with the scriptPath it returns."
             case Some(prefix) =>
                 "The script of tap '" + tapName + "' is outside the tap script area: in the code repository a tap script must sit under the path prefix '" +
-                    prefix + "' (not in its pipelines/ folder), as " + TapReferenceRules.TapArea + " does on built-in storage. " +
+                    prefix + "' or a recorded earlier path prefix (not in its pipelines/ folder), as " + TapReferenceRules.TapArea +
+                    " does on built-in storage. " +
                     "Store the script again through POST /api/v1/tap/script, which writes it at the tap's own path, then save the tap."
         }
 
@@ -852,7 +864,8 @@ object TapAPIController {
         loadAll = () => loadAllForDependencies(),
         writeVersioned = (t, note, actor) => TapConfigIO.writeVersioned(t, note, actor),
         secretOwner = n => liveSecretOwner(n),
-        repoPathPrefix = () => liveRepoPathPrefix()
+        repoPathPrefix = () => liveRepoPathPrefix(),
+        repoEarlierPrefixes = () => liveRepoEarlierPrefixes()
     )
 
     /** The store reads and writes of the script upload (`POST /tap/script`)
@@ -2008,7 +2021,7 @@ class TapAPIController {
         }
         val loadOnce = TapAPIController.once(io.loadAll)
         val coreIO = io.copy(loadAll = loadOnce)
-        val lookups = TapReferenceRules.Lookups(() => loadOnce()._1, io.secretOwner, io.repoPathPrefix)
+        val lookups = TapReferenceRules.Lookups(() => loadOnce()._1, io.secretOwner, io.repoPathPrefix, io.repoEarlierPrefixes)
         // Script reference and secret rules (TapReferenceRules): refused
         // before anything is validated or read. The stored tap is read for a
         // limited caller sending a reference (the guard already read it for
@@ -2245,7 +2258,7 @@ class TapAPIController {
                     TapReferenceRules.Save,
                     tapConfigWithScript.copy(secretName = null),
                     existing,
-                    TapReferenceRules.Lookups(() => Nil, io.secretOwner, io.repoPathPrefix)
+                    TapReferenceRules.Lookups(() => Nil, io.secretOwner, io.repoPathPrefix, io.repoEarlierPrefixes)
                 )
                 .foreach(r => return Left(r))
 
@@ -3755,7 +3768,8 @@ class TapAPIController {
                 val lookups = TapReferenceRules.Lookups(
                     TapAPIController.once(() => TapConfigIO.readAll(DatrisEnvironment.current.tapTableName)),
                     TapAPIController.liveSecretOwner,
-                    TapAPIController.once(() => TapAPIController.liveRepoPathPrefix())
+                    TapAPIController.once(() => TapAPIController.liveRepoPathPrefix()),
+                    TapAPIController.once(() => TapAPIController.liveRepoEarlierPrefixes())
                 )
                 // The secret is judged in the catalog the save would give the tap.
                 val judged =
@@ -3895,7 +3909,12 @@ class TapAPIController {
                     TapReferenceRules.Run,
                     tapConfig,
                     tapConfig,
-                    TapReferenceRules.Lookups(() => Nil, TapAPIController.liveSecretOwner, () => TapAPIController.liveRepoPathPrefix())
+                    TapReferenceRules.Lookups(
+                        () => Nil,
+                        TapAPIController.liveSecretOwner,
+                        () => TapAPIController.liveRepoPathPrefix(),
+                        () => TapAPIController.liveRepoEarlierPrefixes()
+                    )
                 )
                 .foreach(return _)
 

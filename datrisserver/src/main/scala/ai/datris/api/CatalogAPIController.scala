@@ -572,7 +572,8 @@ class CatalogAPIController {
                     TapReferenceRules.Lookups(
                         () => Nil,
                         TapAPIController.liveSecretOwner,
-                        TapAPIController.once(() => TapAPIController.liveRepoPathPrefix())
+                        TapAPIController.once(() => TapAPIController.liveRepoPathPrefix()),
+                        TapAPIController.once(() => TapAPIController.liveRepoEarlierPrefixes())
                     )
                 )
                 .foreach(r => return r)
