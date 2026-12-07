@@ -19,6 +19,7 @@ import java.time.Instant
 import scala.collection.JavaConverters._
 
 object TapAPIController {
+    private val companionLogger: Logger = LoggerFactory.getLogger(classOf[TapAPIController])
 
     /** 404 for a tap name with no config (GET and DELETE /tap), with the
       * "Tap: <name> not found" error body. */
@@ -1166,6 +1167,32 @@ object TapAPIController {
                 )
             )
 
+    /** The rows `DELETE /tap` removes under the tap's lock (plans/stories/tap-definition-writes-serialised.md,
+      * N6), in one locked block: the definition versions, the incremental
+      * state row and the document. A save or a run status write of the same
+      * tap waits for all three, then finds the tap gone; no version row
+      * survives a delete. Takes the tap's lock itself (reentrant, so the
+      * route's own lock around it is the same lock). A failing version or
+      * state delete is logged and the rest goes ahead; a failing document
+      * delete throws. Some(the script paths the deleted versions pinned, for
+      * the cleanup the caller runs after the lock), None when the versions
+      * could not be deleted. */
+    def deleteTapRows(
+        name: String,
+        deleteVersions: String => Seq[String],
+        deleteState: String => Unit,
+        deleteDoc: String => Unit
+    ): Option[Seq[String]] =
+        TapConfigIO.withTapLock(name) {
+            val paths =
+                try Some(deleteVersions(name))
+                catch { case ex: Exception => companionLogger.warn("Tap version cleanup failed for " + name + ": " + ex.getMessage); None }
+            try deleteState(name)
+            catch { case ex: Exception => companionLogger.warn("Tap state cleanup failed for " + name + ": " + ex.getMessage) }
+            deleteDoc(name)
+            paths
+        }
+
     /** The 409 of a create that finds, under the tap's lock just before it
       * writes, a tap of that name stored meanwhile (another create won):
       * nothing is written (plans/stories/tap-definition-writes-serialised.md,
@@ -2194,8 +2221,30 @@ class TapAPIController {
                 // Run-stamped by TapRunner; a body never sets or clears it.
                 lastRunUsedCallback = existing.lastRunUsedCallback
             )
-        else
-            tapConfigWithScript.copy(
+        else {
+            // A new tap is never stored marked running with no run behind it
+            // (plans/stories/tap-definition-writes-serialised.md, review 5).
+            // A create (POST /tap, a catalog restore) has not run: every run
+            // field and the retry count are cleared, whatever the body
+            // carried. A version restore of a deleted tap keeps the version's
+            // recorded run details, except a "running" mark (a snapshot
+            // taken mid-run), which is cleared.
+            val runCleared =
+                if (versionRestore.isEmpty)
+                    tapConfigWithScript.copy(
+                        lastRunStatus = null,
+                        lastRunTime = null,
+                        lastRunRecordCount = 0,
+                        lastRunError = null,
+                        lastRunDataType = null,
+                        lastRunColumns = null,
+                        lastRunTrigger = null,
+                        lastRunRetrySafe = false,
+                        retryCount = 0
+                    )
+                else if (tapConfigWithScript.lastRunStatus == "running") tapConfigWithScript.copy(lastRunStatus = null)
+                else tapConfigWithScript
+            runCleared.copy(
                 createdAt = now,
                 updatedAt = now,
                 createdByKeyLabel = ResolvedKeyAccess.keyLabel(request).orNull,
@@ -2207,7 +2256,8 @@ class TapAPIController {
                 // built-in storage, null otherwise); the status stays null so
                 // the gate still wants a fresh test before a schedule runs.
                 lastTestRunScriptId = if (restored) tapConfigWithScript.lastTestRunScriptId else null
-            ))
+            )
+        })
 
         // Tap dependencies: a changed explicit dependsOn must name taps of the
         // same catalog and must not close a cycle (400 / 409). A catalog
@@ -2517,29 +2567,24 @@ class TapAPIController {
         // (and its version row is deleted with the rest) or finds the tap
         // gone. A recreated tap with the same name starts from scratch: no
         // inherited history, no inherited cursor.
-        var versionPaths: Seq[String] = Nil
-        var versionsDeleted = false
-        TapConfigIO.withTapLock(name) {
-            try {
-                versionPaths = EntityVersionIO.deleteAllForEntity(DatrisEnvironment.current.tapVersionTableName, name)
-                versionsDeleted = true
-            } catch { case ex: Exception => logger.warn("Tap version cleanup failed for " + name + ": " + ex.getMessage) }
-
-            try TapStateIO.delete(name)
-            catch { case ex: Exception => logger.warn("Tap state cleanup failed for " + name + ": " + ex.getMessage) }
-
-            TapConfigIO.delete(DatrisEnvironment.current.tapTableName, name)
+        val versionPaths: Option[Seq[String]] = TapConfigIO.withTapLock(name) {
+            TapAPIController.deleteTapRows(
+                name,
+                n => EntityVersionIO.deleteAllForEntity(DatrisEnvironment.current.tapVersionTableName, n),
+                n => TapStateIO.delete(n),
+                n => TapConfigIO.delete(DatrisEnvironment.current.tapTableName, n)
+            )
         }
         // Then, with no tap lock held (object-store reads, the tap listing):
         // GC the script objects the deleted versions pinned. Only script
         // objects no stored tap references that are the tap's own, or were
         // written under a name no stored tap has, are deleted (the same
         // listing as above); any other reference is left in place.
-        if (versionsDeleted)
+        versionPaths.foreach { paths =>
             try {
                 TapScriptGenerator.deleteTapScripts(
                     name,
-                    versionPaths,
+                    paths,
                     // the script step above already answered for the current reference
                     alreadyReported = Option(existing).filter(e => TapCodeStore.forTap(e) == MinioCodeStore).flatMap(e => Option(e.scriptPath)).toSet,
                     allTaps = listing
@@ -2547,6 +2592,7 @@ class TapAPIController {
             } catch {
                 case ex: Exception => logger.warn("Tap version cleanup failed for " + name + ": " + ex.getMessage)
             }
+        }
         TapTestPreviewCache.drop(name)
         if (existing == null) None else Some(warnings.result())
     }

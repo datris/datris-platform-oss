@@ -43,24 +43,33 @@ object VersionBackfill {
         val seeded = seedTapsWith(
             TapConfigIO.readAll(env.tapTableName),
             n => EntityVersionIO.latestVersion(table, n),
-            v => EntityVersionIO.append(table, v)
+            v => EntityVersionIO.append(table, v),
+            n => TapConfigIO.read(env.tapTableName, n)
         )
         if (seeded > 0) logger.info("Version backfill: seeded v1 for " + seeded + " existing tap(s)")
     }
 
     /** [[seedTaps]] over seams (plans/stories/tap-definition-writes-serialised.md,
-      * N7): each tap's "no version yet" check and its seed append run under
-      * that tap's lock, so a first save of the same tap (which seeds lazily
-      * under the same lock) never writes a second version 1. A tap whose
-      * seed fails is logged and the next tap is still seeded. Returns how
-      * many taps were seeded. */
-    private[util] def seedTapsWith(taps: Seq[TapConfig], latestVersion: String => Int, append: EntityVersion => Unit): Int = {
+      * N7): each tap is read again under its own lock (`readTap`), and the
+      * "no version yet" check and the seed append run under that lock, so a
+      * first save of the same tap (which seeds lazily under the same lock)
+      * never writes a second version 1, and a tap deleted after the listing
+      * gets no version row. The seed is the tap as read under the lock. A tap
+      * whose seed fails is logged and the next tap is still seeded. Returns
+      * how many taps were seeded. */
+    private[util] def seedTapsWith(
+        taps: Seq[TapConfig],
+        latestVersion: String => Int,
+        append: EntityVersion => Unit,
+        readTap: String => TapConfig
+    ): Int = {
         var seeded = 0
-        taps.filter(_ != null).foreach { tap =>
+        taps.filter(_ != null).foreach { listed =>
             try {
-                val stamp = if (tap.updatedAt != null) tap.updatedAt else now(DatrisEnvironment.current)
-                val wrote = TapConfigIO.withTapLock(tap.name) {
-                    if (latestVersion(tap.name) != 0) false
+                val fallback = now(DatrisEnvironment.current)
+                val wrote = TapConfigIO.withTapLock(listed.name) {
+                    val tap = readTap(listed.name)
+                    if (tap == null || latestVersion(tap.name) != 0) false
                     else {
                         val v = if (tap.version > 0) tap.version else 1
                         append(
@@ -71,7 +80,7 @@ object VersionBackfill {
                                 config = gson.toJson(tap),
                                 scriptPath = tap.scriptPath,
                                 changeNote = "(seeded from pre-versioning state)",
-                                createdAt = stamp,
+                                createdAt = if (tap.updatedAt != null) tap.updatedAt else fallback,
                                 createdBy = "system"
                             )
                         )
@@ -80,10 +89,16 @@ object VersionBackfill {
                 }
                 if (wrote) seeded += 1
             } catch {
-                case e: Exception => logger.warn("Version backfill: tap '" + tap.name + "' was not seeded: " + e.getMessage)
+                case e: Exception => logger.warn("Version backfill: tap '" + listed.name + "' was not seeded: " + e.getMessage)
             }
         }
         seeded
+    }
+
+    /** [[seedTapsWith]] seeding each tap as listed (no re-read). */
+    private[util] def seedTapsWith(taps: Seq[TapConfig], latestVersion: String => Int, append: EntityVersion => Unit): Int = {
+        val listed = taps.filter(_ != null).map(t => t.name -> t).toMap
+        seedTapsWith(taps, latestVersion, append, (n: String) => listed.getOrElse(n, null))
     }
 
     private def seedPipelines(env: DatrisEnvironment): Unit = {

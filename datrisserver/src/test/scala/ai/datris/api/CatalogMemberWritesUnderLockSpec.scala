@@ -72,7 +72,10 @@ class CatalogMemberWritesUnderLockSpec extends AnyFunSuite with BeforeAndAfterEa
 
     // ---------------------------------------------------------------- fixtures
 
-    private val RenameFailure = "changed while the catalog was being renamed; send the request again"
+    // Re-worded by lead ruling (review finding 1): a re-sent rename cannot
+    // finish anything (the new name exists), so the text says the member was
+    // left as it is and how to move it.
+    private val RenameFailure = "changed while the catalog was being renamed and was left as it is"
 
     private def member(name: String, catalog: String = "Sales"): TapConfig = TapConfig(
         name = name,

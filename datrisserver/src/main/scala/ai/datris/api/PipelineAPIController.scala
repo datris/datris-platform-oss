@@ -913,39 +913,31 @@ class PipelineAPIController {
                 // or deleted and created again since it was listed is left as
                 // it is and named in a warning; a run status landing meanwhile
                 // is kept.
-                val changedMeanwhile = scala.collection.mutable.ArrayBuffer.empty[String]
+                val changedMeanwhile = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
                 val tapResult = CatalogOps.execute(toMove.map(_.name)) { n =>
-                    val live = TapConfigIO.read(env.tapTableName, n)
-                    if (live == null) throw new DatrisException("Tap " + n + " no longer exists")
-                    if (live.targetPipeline != name) changedMeanwhile.synchronized { changedMeanwhile += n; () }
-                    else
-                        TapConfigIO.updateIfSame(n, live)(_.targetPipeline == name)(live =>
-                            TapConfigIO.writeVersioned(PipelineRename.repointed(live, newName), tapNote, actor)
-                        ) match {
-                            case Left("missing") => throw new DatrisException("Tap " + n + " no longer exists")
-                            case Left(_) => changedMeanwhile.synchronized { changedMeanwhile += n; () }
-                            case Right(_) =>
-                        }
+                    val repointed = TapMemberSteps.repointMember(
+                        n,
+                        name,
+                        n => TapConfigIO.read(env.tapTableName, n),
+                        live =>
+                            TapConfigIO.updateIfSame(n, live)(_.targetPipeline == name)(live =>
+                                TapConfigIO.writeVersioned(PipelineRename.repointed(live, newName), tapNote, actor)
+                            )
+                    )
+                    if (!repointed) changedMeanwhile.add(n)
                 }
-                val unchanged = changedMeanwhile.toSet
-                val moved = toMove.filter(t => tapResult.ok.contains(t.name) && !unchanged.contains(t.name))
                 val visibleTap: String => Boolean = n =>
                     toMove.find(_.name == n).exists(t =>
                         CapabilityCheck.grants(request, "tap", "read", CatalogOps.scopeContext(t.catalog, t.createdByKeyLabel))
                     )
-                val (visibleChanged, hiddenChanged) = toMove.map(_.name).filter(unchanged.contains).partition(visibleTap)
-                visibleChanged.foreach { n =>
+                val report = TapMemberSteps.repointReport(toMove, tapResult, changedMeanwhile.asScala.toSet, visibleTap, newName)
+                val moved = report.moved
+                val visibleFailed = report.visibleFailed
+                changedMeanwhile.asScala.foreach(n =>
                     logger.warn("Rename " + name + " -> " + newName + ": tap " + n + " changed during the rename; not re-pointed")
-                    warnings += "Tap " + n + " changed while the pipeline was being renamed and was not re-pointed to " + newName +
-                        "; check its target pipeline and re-point it if needed"
-                }
-                if (hiddenChanged.nonEmpty)
-                    warnings += hiddenChanged.size + " tap(s) you cannot see changed while the pipeline was being renamed and were not re-pointed to " +
-                        newName + "; an administrator can re-point them"
-                val (visibleFailed, hiddenFailed) = tapResult.failed.partition { case (n, _) => visibleTap(n) }
+                )
                 tapResult.failed.foreach { case (n, err) => logger.warn("Rename " + name + " -> " + newName + ": tap " + n + " not re-pointed: " + err) }
-                if (hiddenFailed.nonEmpty)
-                    warnings += hiddenFailed.size + " tap(s) you cannot see could not be re-pointed to " + newName + "; an administrator can re-point them"
+                warnings ++= report.warnings
 
                 // 5. Old name's versions and scripts, then the old config row last.
                 try EntityVersionIO.deleteAllForEntity(env.pipelineVersionTableName, name)
