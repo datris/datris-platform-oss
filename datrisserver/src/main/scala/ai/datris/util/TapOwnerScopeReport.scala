@@ -282,6 +282,25 @@ object TapOwnerScopeReport {
             )
         }
 
+    /** Rule 7 refused a `POST /tap/generate` that names no tap
+      * (plans/stories/tap-placeholder-name-and-small-gaps.md, Gap B): as
+      * [[referenceRefused]], but the line and the row name no tap (the
+      * request's tap name is made up), so the audit row has no resource
+      * name. Never marks the request as audited; never throws. */
+    def unnamedReferenceRefused(request: HttpServletRequest, rule: Int, site: String, reason: String): Unit =
+        safe("reference refused") {
+            reportReference(
+                request,
+                null,
+                rule.toString,
+                site,
+                reason,
+                "The request was refused (script reference and secret rule " + rule + ").",
+                enforced = true,
+                unnamed = true
+            )
+        }
+
     /** Rules S4 and S5 of plans/stories/tap-script-store-writes-and-deletes-in-scope.md
       * at the script upload (`site` "script"): the upload went ahead as
       * before, and a later release changes it as `later` says (the whole
@@ -322,20 +341,20 @@ object TapOwnerScopeReport {
         site: String,
         reason: String,
         later: String,
-        enforced: Boolean = false
+        enforced: Boolean = false,
+        unnamed: Boolean = false
     ): Unit = {
         // No name, nothing to report. A catalog placeholder never reaches a
         // report: the only reports (script uploads) are refused for a
         // placeholder name before anything runs (CatalogOps.Placeholder.
         // scriptNameRefusal), so a tap named with the prefix that gets here
         // is a real tap and is reported like any other.
-        if (tapName == null || tapName.isEmpty) return
+        if ((tapName == null || tapName.isEmpty) && !unnamed) return
         val env = Option(ai.datris.model.DatrisEnvironment.current).map(e => String.valueOf(e.environment)).getOrElse("null")
         if (!enforced && !firstToday(ReferenceWouldBeRefusedAction + "|" + env + "|" + rule + "|" + tapName)) return
         val label = CapabilityCheck.resolvedKey(request).map(_.label).orNull
-        logger.warn(
-            "Tap " + q(LogSafe.text(tapName)) + ": " + reason + " (" + site + " by " + q(LogSafe.text(label)) + "). " + later
-        )
+        val subject = if (unnamed) "A tap request naming no tap" else "Tap " + q(LogSafe.text(tapName))
+        logger.warn(subject + ": " + reason + " (" + site + " by " + q(LogSafe.text(label)) + "). " + later)
         if (AuditLog.enabled) {
             val md = new JsonObject()
             md.addProperty("rule", rule)

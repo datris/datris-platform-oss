@@ -903,7 +903,10 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
         optimize = (_, _, _, _, _, _, _) => fail("not called")
     )
 
-    test("rule 7 at POST /tap/generate: a request naming no tap is not refused or audited, as on v1.64.0 (known gap: its name is made up)") {
+    // Re-pinned by plans/stories/tap-placeholder-name-and-small-gaps.md (Gap
+    // B, B1 (a)): the v1.65.0 known gap is closed; the same request is now
+    // refused before the model and audited.
+    test("rule 7 at POST /tap/generate: a request naming no tap is refused and audited like a tap not saved yet (was: not checked)") {
         for (blank <- Seq(None, Some(""), Some("   "))) {
             val seen = mutable.Buffer[String]()
             val b = new java.util.HashMap[String, String]()
@@ -912,10 +915,10 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
             b.put("secretName", "ada-weather")
             val before = audit.synchronized(audit.toList).count(_.action == "reference-would-be-refused")
             val (r, warns) = withWarns(new TapAPIController().generateScriptWith(b, req(builder, "/api/v1/tap/generate")._1, generateIO(seen)))
-            assert(r.getStatusCode.value == 200, r.getBody)
-            assert(!warns.exists(_.contains("access does not cover")), warns.mkString("\n"))
-            assert(audit.synchronized(audit.toList).count(_.action == "reference-would-be-refused") == before)
-            assert(seen.size == 1, seen.toString)
+            assert(r.getStatusCode.value == 403, r.getBody)
+            assert(warns.exists(_.contains("access does not cover")), warns.mkString("\n"))
+            assert(audit.synchronized(audit.toList).count(_.action == "reference-would-be-refused") == before + 1)
+            assert(seen.isEmpty, seen.toString)
         }
     }
 

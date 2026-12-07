@@ -5528,16 +5528,21 @@ paths:
           description: 'The named `secretName` may not be used by a tap (a server-managed or unsafe secret name, or a secret not tagged `_type=tap` while tap-secret scoping is enforced); or a `tapName` starting with `__catalog__` (reserved for catalog placeholders) when no real tap of that name is stored, refused before the model is called. Body: `{"error": ...}`'
         '403':
           description: >-
-            With a `tapName`: an API key whose tap read is scoped names a
-            `secretName` its tap read does not cover (`tap:read` on the tap's
-            catalog with the secret's creator as owner), refused before the
-            model is called; or its scope refuses the named stored tap. Shared
-            capability-denied body naming the capability. A request with no
-            `tapName` is not checked for the secret.
+            An API key whose tap read is scoped names a `secretName` its tap
+            read does not cover (`tap:read` on the tap's catalog with the
+            secret's creator as owner), refused before the model is called,
+            with or without a `tapName` (a request with none is judged as a
+            tap not saved yet: in the body's `catalog`, else on the secret's
+            creator alone); or its scope refuses the named stored tap. Shared
+            capability-denied body naming the capability, never a tap.
+            Nothing is stored.
         '404':
           description: >-
-            The same secret case for a restricted user, or a named stored tap
-            outside its grants: `{"error":"Tap: <name> not found"}`.
+            The same secret case for a restricted user (judged in the body's
+            `catalog`, else its default catalog; with neither, refused), or a
+            named stored tap outside its grants: `{"error":"Tap: <name> not
+            found"}`; a request with no `tapName` answers `{"error":"Secret:
+            <secretName> not found"}`. Nothing is stored.
         '500':
           description: Error (including a missing description)
 

@@ -552,6 +552,52 @@ object TapAPIController {
         }
     }
 
+    /** Rule 7 for a `POST /tap/generate` naming no tap: `candidate` carries
+      * the made-up name, the secret and the catalog
+      * [[secretCatalog]] gives (no stored tap). The refusal names no tap:
+      * one WARN line and one audit row with no resource name
+      * ([[TapOwnerScopeReport.unnamedReferenceRefused]]); an API key gets the
+      * shared 403 on `tap:read`, a restricted session the 404 of the secret
+      * it may not use. A lookup that fails is the 503, naming no tap. */
+    private[api] def unnamedGenerateRefusal(
+        request: HttpServletRequest,
+        candidate: TapConfig,
+        lookups: TapReferenceRules.Lookups,
+        ownerOnly: Boolean
+    ): Option[ResponseEntity[String]] = {
+        val caller = CapabilityCheck.resolvedKey(request)
+        val findings =
+            try TapReferenceRules.judge(caller, TapReferenceRules.Generate, candidate, null, lookups, ownerOnly)
+            catch {
+                case e: Exception =>
+                    LoggerFactory
+                        .getLogger(classOf[TapAPIController])
+                        .warn(
+                            "Tap script generation naming no tap: secret check failed (" + e.getClass.getName + "): " +
+                                LogSafe.text(e.getMessage) + "; refused with 503"
+                        )
+                    return Some(
+                        ResponseEntity
+                            .status(HttpStatus.SERVICE_UNAVAILABLE)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .body[String](ApiErrors.errorBody(UnnamedGenerateUnavailableMessage))
+                    )
+            }
+        findings.headOption.map { f =>
+            TapOwnerScopeReport.unnamedReferenceRefused(request, f.rule, TapReferenceRules.Generate, f.reason)
+            if (CapabilityCheck.isRestrictedSession(request))
+                ResponseEntity
+                    .status(HttpStatus.NOT_FOUND)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body[String](ApiErrors.errorBody("Secret: " + Option(candidate.secretName).map(_.trim).getOrElse("") + " not found"))
+            else referenceRefused(request, candidate)
+        }
+    }
+
+    /** The 503 text of [[unnamedGenerateRefusal]]. */
+    val UnnamedGenerateUnavailableMessage: String =
+        "The secret check for this script generation could not be completed (a store read failed), so nothing was generated. Try again later."
+
     /** The catalog the secret rule (rule 7) judges a test or a script
       * generation of the tap `name` in, as a save of that tap would place it:
       * a body `catalog` the caller may not use widens nothing. No identity:
@@ -3323,10 +3369,12 @@ class TapAPIController {
             }
 
             // Rule 7: a secret the caller's tap read does not cover is refused
-            // with the answer a test gives, before the model. Not for a
-            // request naming no tap (its name is made up).
-            if (named && secretName != null && secretName.trim.nonEmpty && TapReferenceRules.scopedTapRead(CapabilityCheck.resolvedKey(request).orNull)) {
-                val stored = io.readTap(tapName)
+            // with the answer a test gives, before the model. A request naming
+            // no tap is judged as a tap not saved yet (no stored tap is read;
+            // B1 of plans/stories/tap-placeholder-name-and-small-gaps.md), and
+            // its refusal names no tap (its name is made up).
+            if (secretName != null && secretName.trim.nonEmpty && TapReferenceRules.scopedTapRead(CapabilityCheck.resolvedKey(request).orNull)) {
+                val stored = if (named) io.readTap(tapName) else null
                 val candidate = TapConfig(
                     name = tapName,
                     description = "",
@@ -3336,16 +3384,12 @@ class TapAPIController {
                 )
                 // A tap not saved yet with no usable catalog: the secret's owner alone is judged.
                 val ownerOnly = stored == null && candidate.catalog == null
-                TapAPIController
-                    .referenceRefusal(
-                        request,
-                        TapReferenceRules.Generate,
-                        candidate,
-                        stored,
-                        TapReferenceRules.Lookups(() => Nil, io.secretOwner, () => ""),
-                        ownerOnly
-                    )
-                    .foreach(return _)
+                val lookups = TapReferenceRules.Lookups(() => Nil, io.secretOwner, () => "")
+                if (named)
+                    TapAPIController
+                        .referenceRefusal(request, TapReferenceRules.Generate, candidate, stored, lookups, ownerOnly)
+                        .foreach(return _)
+                else TapAPIController.unnamedGenerateRefusal(request, candidate, lookups, ownerOnly).foreach(return _)
             }
 
             val result = io.generate(description, tapName, oldScriptPath, secretName, tapType)
