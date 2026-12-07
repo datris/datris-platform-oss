@@ -151,7 +151,15 @@ class CatalogAPIController {
                     trackDenied(denied, n) {
                         val live = readTap(n, name)
                         CatalogAPIController.assertMemberMove(request, "tap", "update", live.catalog, newName, live.createdByKeyLabel)
-                        TapConfigIO.writeVersioned(live.copy(catalog = newName), note, actor)
+                        // Re-read and moved under the tap's own lock, one tap at a
+                        // time (plans/stories/tap-definition-writes-serialised.md,
+                        // Decision 3): only the catalog changes; a member moved,
+                        // handed over, deleted or created again since the check
+                        // above is listed under `failed` and left as it is.
+                        val moved = TapConfigIO.updateIfSame(n, live)(_.catalog == name)(live =>
+                            TapConfigIO.writeVersioned(live.copy(catalog = newName), note, actor)
+                        )
+                        if (moved.isLeft) throw new DatrisException("Tap " + n + " changed while the catalog was being renamed; send the request again")
                     }
                 }
                 val pipelineResult = CatalogOps.execute(members.pipelines.map(_.name)) { n =>
@@ -193,8 +201,9 @@ class CatalogAPIController {
                     else
                         try {
                             // The creator is the placeholder's script author (user or key, never history).
+                            // Create-if-absent: a tap created under the name meanwhile is not replaced.
                             ai.datris.util.TapScriptAuthor.by(VersionActor.author(request)) {
-                                TapConfigIO.writeVersioned(
+                                TapConfigIO.createVersioned(
                                     TapConfig(
                                         name = newPlaceholderName,
                                         description = "Catalog placeholder",
@@ -206,8 +215,12 @@ class CatalogAPIController {
                                     "catalog placeholder created by rename " + name + " → " + newName + " by " + actor,
                                     actor
                                 )
+                            } match {
+                                case Some(_) => "created"
+                                case None =>
+                                    failed += (newPlaceholderName -> CatalogAPIController.placeholderTaken(newPlaceholderName))
+                                    "failed"
                             }
-                            "created"
                         } catch {
                             case e: Exception =>
                                 failed += (newPlaceholderName -> Option(e.getMessage).getOrElse(e.getClass.getSimpleName))
@@ -297,7 +310,12 @@ class CatalogAPIController {
                             trackDenied(denied, n) {
                                 val live = readTap(n, name)
                                 CatalogAPIController.assertMemberMove(request, "tap", "delete", live.catalog, null, live.createdByKeyLabel)
-                                TapConfigIO.writeVersioned(live.copy(catalog = null), note, actor)
+                                // Under the tap's own lock, as rename (Decision 3).
+                                val detached = TapConfigIO.updateIfSame(n, live)(_.catalog == name)(live =>
+                                    TapConfigIO.writeVersioned(live.copy(catalog = null), note, actor)
+                                )
+                                if (detached.isLeft)
+                                    throw new DatrisException("Tap " + n + " changed while the catalog was being removed; send the request again")
                             }
                         }
                         val p = CatalogOps.execute(members.pipelines.map(_.name)) { n =>
@@ -884,8 +902,9 @@ class CatalogAPIController {
                     val phName = CatalogOps.Placeholder.freshName(name, taps.map(_.name).toSet)
                     try
                         // The restorer is the placeholder's script author (user or key, never history).
+                        // Create-if-absent: a tap created under the name meanwhile is not replaced.
                         ai.datris.util.TapScriptAuthor.by(VersionActor.author(request)) {
-                            TapConfigIO.writeVersioned(
+                            TapConfigIO.createVersioned(
                                 TapConfig(
                                     name = phName,
                                     description = "Catalog placeholder",
@@ -897,6 +916,9 @@ class CatalogAPIController {
                                 "catalog placeholder created by restore of " + name + " by " + actor,
                                 actor
                             )
+                        } match {
+                            case Some(_) =>
+                            case None => failed += (phName -> CatalogAPIController.placeholderTaken(phName))
                         }
                     catch {
                         case e: Exception => failed += (phName -> Option(e.getMessage).getOrElse(e.getClass.getSimpleName))
@@ -1194,9 +1216,11 @@ class CatalogAPIController {
         (taps, pipelines)
     }
 
-    /** Re-read right before writing so a concurrent status update is not
-      * lost, and refuse a member that a concurrent rename or `set_catalog`
-      * has already moved out of `catalog`. */
+    /** The member read a rename or detach checks scope on: refuses a member
+      * that a concurrent rename or `set_catalog` has already moved out of
+      * `catalog`. Not the read the write is made on: that one is made again
+      * under the tap's lock ([[TapConfigIO.updateIfSame]]), so a status update
+      * or save landing after this read is neither lost nor undone. */
     private def readTap(n: String, catalog: String): TapConfig = {
         val t = TapConfigIO.read(DatrisEnvironment.current.tapTableName, n)
         if (t == null) throw new DatrisException("Tap " + n + " no longer exists")
@@ -1309,6 +1333,11 @@ class CatalogAPIController {
 }
 
 object CatalogAPIController {
+
+    /** The `failed` text of a catalog placeholder whose name a tap took
+      * between the catalog's listing and the create: the tap is left as it is. */
+    def placeholderTaken(name: String): String =
+        "a tap named " + name + " was created meanwhile; the catalog placeholder was not written. Send the request again"
 
     /** The tap listing a cascade delete hands to every tap delete: `read`
       * is called at most once for the whole cascade (a failed read is kept,

@@ -1123,16 +1123,28 @@ object IncidentRunner {
                 revertStoreCall(io.writeVersioned(toWrite, note, RecoveryKey.Label))
                 ()
             }
+            // plans/stories/tap-definition-writes-serialised.md, Decision 2:
+            // every compare and write runs under the tap's lock (inside the
+            // catalog lock when it was had), so the read the revert writes
+            // onto is the stored tap and a run status or save cannot land
+            // between them. The decision (script store reads) and the notes
+            // stay outside both locks. A tap deleted and created again since
+            // the decision is gone: nothing is written over the new tap.
             val outcome = CatalogOps.withCatalogLockWithin(waitMs) { held =>
-                val fresh = revertStoreCall(io.readTap(tapName))
-                if (fresh == null) throw gone
-                if (ai.datris.api.EntityVersionAPIController.sameTapGuardState(decided, fresh)) { write(fresh); Right((held, false)) }
-                else if (!retried) Left(fresh)
-                else {
-                    val third = revertStoreCall(io.readTap(tapName))
-                    if (third == null) throw gone
-                    write(third)
-                    Right((held, true))
+                TapConfigIO.withTapLock(tapName) {
+                    val fresh = revertStoreCall(io.readTap(tapName))
+                    if (fresh == null || !TapConfigIO.sameTap(decided, fresh)) throw gone
+                    if (ai.datris.api.EntityVersionAPIController.sameTapGuardState(decided, fresh)) { write(fresh); Right((held, false)) }
+                    else if (!retried) Left(fresh)
+                    else {
+                        // Changed again since the second decision: read once
+                        // more and written on that read, with no further
+                        // comparison of catalog, owner or enabled state.
+                        val third = revertStoreCall(io.readTap(tapName))
+                        if (third == null || !TapConfigIO.sameTap(decided, third)) throw gone
+                        write(third)
+                        Right((held, true))
+                    }
                 }
             }
             outcome match {

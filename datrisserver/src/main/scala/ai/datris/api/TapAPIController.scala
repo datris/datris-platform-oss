@@ -1166,6 +1166,21 @@ object TapAPIController {
                 )
             )
 
+    /** The 409 of a create that finds, under the tap's lock just before it
+      * writes, a tap of that name stored meanwhile (another create won):
+      * nothing is written (plans/stories/tap-definition-writes-serialised.md,
+      * Decision 4). */
+    def tapCreatedDuringSave(name: String): ResponseEntity[String] =
+        ResponseEntity
+            .status(HttpStatus.CONFLICT)
+            .contentType(MediaType.APPLICATION_JSON)
+            .body[String](
+                ApiErrors.errorBody(
+                    "Tap '" + name + "' could not be created: a tap named " + name +
+                        " was created while this save was in progress; nothing was saved. Reload the tap and save again."
+                )
+            )
+
     /** True when the tap re-read under its lock (`fresh`) is in another
       * catalog or has another owner than the copy a writer decided its access
       * rules on (`decidedOn`): the writer must not write it (whole-branch
@@ -2281,9 +2296,24 @@ class TapAPIController {
         // live run, retry and test state written are the tap's under the
         // lock. Only the re-read, re-check and write are held.
         val saved =
-            if (versionRestore.isEmpty && existing == null)
-                TapScriptAuthor.by(VersionActor.author(request)) { io.writeVersioned(stamped, note, VersionActor.resolve(request)) }
-            else if (versionRestore.isEmpty) {
+            if (versionRestore.isEmpty && existing == null) {
+                // A create is create-if-absent (plans/stories/tap-definition-writes-serialised.md,
+                // Decision 4): `existing == null` was decided before the
+                // checks above; under the tap's lock the name is read again
+                // and a tap stored meanwhile (another create won) is not
+                // replaced: 409, nothing written.
+                val author = VersionActor.author(request)
+                val actor = VersionActor.resolve(request)
+                TapConfigIO.withTapLock(tapConfig.name) {
+                    if (io.readTap(tapConfig.name) != null) None
+                    else Some(TapScriptAuthor.by(author) { io.writeVersioned(stamped, note, actor) })
+                } match {
+                    case None =>
+                        logger.info("Create of tap " + LogSafe.text(tapConfig.name) + " not written: a tap of that name was created meanwhile")
+                        return Left(TapAPIController.tapCreatedDuringSave(tapConfig.name))
+                    case Some(t) => t
+                }
+            } else if (versionRestore.isEmpty) {
                 // An update (plans/stories/tap-writes-serialised.md, Decision 3):
                 // under the tap's lock, just before the write, the tap is read
                 // again and every server-owned field (run and test status, the
@@ -2335,8 +2365,8 @@ class TapAPIController {
                         return Left(refused)
                     case Some(Right(t)) => t
                 }
-            } else
-                CatalogOps.withCatalogLock {
+            } else {
+                val written = CatalogOps.withCatalogLock {
                     val fresh = io.readTap(tapConfig.name)
                     EntityVersionAPIController
                         .tapRestoreRecheck(request, tapConfig, existing, fresh, io.readPipeline, hidden())
@@ -2344,12 +2374,32 @@ class TapAPIController {
                             logger.warn("Restore of tap " + LogSafe.text(tapConfig.name) + " rejected at write: HTTP " + refused.getStatusCode.value)
                             return Left(refused)
                         }
-                    // The live author (tapRestoreCandidate); the restorer when the
-                    // restored code differs from the live code (settle decides).
-                    TapScriptAuthor.by(VersionActor.author(request)) {
-                        io.writeVersioned(EntityVersionAPIController.tapRestoreWriteConfig(stamped, fresh), note, VersionActor.resolve(request))
+                    val author = VersionActor.author(request)
+                    val actor = VersionActor.resolve(request)
+                    // plans/stories/tap-definition-writes-serialised.md, Decision 1:
+                    // the re-check above (pipeline, grants) ran on `fresh`;
+                    // under the tap's lock the tap is read again and written
+                    // only when it is still the tap that was checked (same
+                    // tap, catalog, owner, enabled state and target pipeline),
+                    // so a run status, save or create landing in between is
+                    // neither lost nor overwritten. Otherwise 409, nothing written.
+                    TapConfigIO.withTapLock(tapConfig.name) {
+                        val locked = io.readTap(tapConfig.name)
+                        if (!EntityVersionAPIController.sameRestoreTarget(fresh, locked)) None
+                        // The live author (tapRestoreCandidate); the restorer when the
+                        // restored code differs from the live code (settle decides).
+                        else Some(TapScriptAuthor.by(author) {
+                            io.writeVersioned(EntityVersionAPIController.tapRestoreWriteConfig(stamped, locked), note, actor)
+                        })
                     }
                 }
+                written match {
+                    case None =>
+                        logger.warn("Restore of tap " + LogSafe.text(tapConfig.name) + " not written: the tap changed between its check and its write")
+                        return Left(TapAPIController.restoreConflict(tapConfig.name))
+                    case Some(t) => t
+                }
+            }
         Right(saved)
     }
 

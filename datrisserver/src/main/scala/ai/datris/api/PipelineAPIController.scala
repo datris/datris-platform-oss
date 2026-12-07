@@ -907,16 +907,41 @@ class PipelineAPIController {
                     }
                 val toMove = PipelineRename.tapsToRepoint(taps, name)
                 val tapNote = "target pipeline renamed " + name + " -> " + newName + " by " + actor
+                // Each tap is re-read and re-pointed under its own lock, one at
+                // a time (plans/stories/tap-definition-writes-serialised.md,
+                // Decision 3): a tap pointed elsewhere, handed to another owner
+                // or deleted and created again since it was listed is left as
+                // it is and named in a warning; a run status landing meanwhile
+                // is kept.
+                val changedMeanwhile = scala.collection.mutable.ArrayBuffer.empty[String]
                 val tapResult = CatalogOps.execute(toMove.map(_.name)) { n =>
                     val live = TapConfigIO.read(env.tapTableName, n)
                     if (live == null) throw new DatrisException("Tap " + n + " no longer exists")
-                    if (live.targetPipeline == name) TapConfigIO.writeVersioned(PipelineRename.repointed(live, newName), tapNote, actor)
+                    if (live.targetPipeline != name) changedMeanwhile.synchronized { changedMeanwhile += n; () }
+                    else
+                        TapConfigIO.updateIfSame(n, live)(_.targetPipeline == name)(live =>
+                            TapConfigIO.writeVersioned(PipelineRename.repointed(live, newName), tapNote, actor)
+                        ) match {
+                            case Left("missing") => throw new DatrisException("Tap " + n + " no longer exists")
+                            case Left(_) => changedMeanwhile.synchronized { changedMeanwhile += n; () }
+                            case Right(_) =>
+                        }
                 }
-                val moved = toMove.filter(t => tapResult.ok.contains(t.name))
+                val unchanged = changedMeanwhile.toSet
+                val moved = toMove.filter(t => tapResult.ok.contains(t.name) && !unchanged.contains(t.name))
                 val visibleTap: String => Boolean = n =>
                     toMove.find(_.name == n).exists(t =>
                         CapabilityCheck.grants(request, "tap", "read", CatalogOps.scopeContext(t.catalog, t.createdByKeyLabel))
                     )
+                val (visibleChanged, hiddenChanged) = toMove.map(_.name).filter(unchanged.contains).partition(visibleTap)
+                visibleChanged.foreach { n =>
+                    logger.warn("Rename " + name + " -> " + newName + ": tap " + n + " changed during the rename; not re-pointed")
+                    warnings += "Tap " + n + " changed while the pipeline was being renamed and was not re-pointed to " + newName +
+                        "; check its target pipeline and re-point it if needed"
+                }
+                if (hiddenChanged.nonEmpty)
+                    warnings += hiddenChanged.size + " tap(s) you cannot see changed while the pipeline was being renamed and were not re-pointed to " +
+                        newName + "; an administrator can re-point them"
                 val (visibleFailed, hiddenFailed) = tapResult.failed.partition { case (n, _) => visibleTap(n) }
                 tapResult.failed.foreach { case (n, err) => logger.warn("Rename " + name + " -> " + newName + ": tap " + n + " not re-pointed: " + err) }
                 if (hiddenFailed.nonEmpty)
