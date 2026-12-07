@@ -202,7 +202,8 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
         val lookups: Lookups = Lookups(
             allTaps = () => { tapsRead.incrementAndGet(); allTaps },
             secretOwner = n => { secretsRead.incrementAndGet(); secretOwners.get(n) },
-            repoPathPrefix = () => RepoPrefix
+            repoPathPrefix = () => RepoPrefix,
+            () => Nil
         )
     }
 
@@ -334,7 +335,7 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
     test("rule 3: a hidden tap whose stored reference is written in another spelling is matched by the plain spelling of the same file") {
         val oddBuiltIn = financeTap.copy(name = "finance-odd", scriptPath = "tap-scripts//finance-odd_5e5e5e5e.py/")
         val oddRepo = financeRepoTap.copy(name = "finance-odd-repo", scriptRepoPath = "datris-taps//finance-odd-repo.py")
-        val lookups = Lookups(() => allTaps ++ Seq(oddBuiltIn, oddRepo), n => secretOwners.get(n), () => RepoPrefix)
+        val lookups = Lookups(() => allTaps ++ Seq(oddBuiltIn, oddRepo), n => secretOwners.get(n), () => RepoPrefix, () => Nil)
         for (rk <- Seq(rita, salesKey); site <- Sites3) {
             val a = TapReferenceRules.judge(Some(rk), site, newTap("new-tap", "tap-scripts/finance-odd_5e5e5e5e.py"), null, lookups)
             assert(rule3At(site, a), rk.label + " " + site + ": " + a)
@@ -363,7 +364,7 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
             val path = TapReferenceRules.normalizePrefix(prefix) + name + ".py"
             assert(TapReferenceRules.repoInArea(path, prefix), prefix + " " + path)
             for (rk <- limited; site <- EnforcedSites) {
-                val lk = Lookups(() => allTaps, n => secretOwners.get(n), () => TapReferenceRules.normalizePrefix(prefix))
+                val lk = Lookups(() => allTaps, n => secretOwners.get(n), () => TapReferenceRules.normalizePrefix(prefix), () => Nil)
                 val fs = TapReferenceRules.judge(Some(rk), site, newRepoTap(name, path), null, lk)
                 assert(enforced(fs).isEmpty, rk.label + " " + site + " '" + path + "': " + fs)
             }
@@ -413,7 +414,7 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
             assert(!literal.exists(_.rule == 3), rk.label + ": " + literal)
             assert(enforced(judge(rk, TapReferenceRules.Save, newTap("%2e%2e%2fnew-tap", "tap-scripts/%2e%2e%2fnew-tap_1a2b3c4d.py"), null)).isEmpty, rk.label)
             val hiddenLiteral = financeTap.copy(name = "finance-pct", scriptPath = "tap-scripts/finance%2dpct_1.py")
-            val lk = Lookups(() => allTaps :+ hiddenLiteral, n => secretOwners.get(n), () => RepoPrefix)
+            val lk = Lookups(() => allTaps :+ hiddenLiteral, n => secretOwners.get(n), () => RepoPrefix, () => Nil)
             val fs = TapReferenceRules.judge(Some(rk), TapReferenceRules.Save, newTap("new-tap", hiddenLiteral.scriptPath), null, lk)
             assert(enforced(fs).nonEmpty, rk.label + ": the literal reference of a hidden tap is refused: " + fs)
         }
@@ -852,7 +853,7 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     private class CountedPrefix(prefix: String = RepoPrefix) {
         val prefixReads = new AtomicInteger(0)
-        val lookups: Lookups = Lookups(() => allTaps, n => secretOwners.get(n), () => { prefixReads.incrementAndGet(); prefix })
+        val lookups: Lookups = Lookups(() => allTaps, n => secretOwners.get(n), () => { prefixReads.incrementAndGet(); prefix }, () => Nil)
     }
 
     test(
@@ -991,7 +992,8 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(
             TapAPIController.referenceRefusal(req(admin)._1, TapReferenceRules.Save, newTap("sink-down", "uploads/x.py"), null, new Counted().lookups).isDefined
         )
-        val failing = Lookups(() => throw new IllegalStateException("mongo down"), _ => throw new IllegalStateException("vault down"), () => RepoPrefix)
+        val failing =
+            Lookups(() => throw new IllegalStateException("mongo down"), _ => throw new IllegalStateException("vault down"), () => RepoPrefix, () => Nil)
         // fail closed with a clear answer (review round 2): 503, nothing run or written
         val failed = TapAPIController.referenceRefusal(req(builder)._1, TapReferenceRules.Run, builderTap.copy(secretName = "ada-weather"), builderTap, failing)
         assert(failed.exists(_.getStatusCode.value == 503), failed.map(_.getBody))
@@ -1080,7 +1082,7 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     private val folderTaps = allTaps :+ financeFolder
 
-    private def folderLookups(prefix: String = RepoPrefix): Lookups = Lookups(() => folderTaps, n => secretOwners.get(n), () => prefix)
+    private def folderLookups(prefix: String = RepoPrefix): Lookups = Lookups(() => folderTaps, n => secretOwners.get(n), () => prefix, () => Nil)
 
     /** Paths that differ from the hidden tap's only in a separator or case. */
     private val similarToHidden = Seq(RepoPrefix + "finance_ledger.py", RepoPrefix + "finance/Ledger.py", RepoPrefix + "Finance/ledger.py")
@@ -1132,7 +1134,13 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
             assert(out.isRight && store.writes.size == 1, rk.label + " '" + n + "': " + out)
             val (r, _) = req(rk, "/api/v1/tap/test")
             assert(
-                TapAPIController.referenceRefusal(r, TapReferenceRules.Test, body, null, Lookups(() => allTaps, n => secretOwners.get(n), () => RepoPrefix)).isEmpty,
+                TapAPIController.referenceRefusal(
+                    r,
+                    TapReferenceRules.Test,
+                    body,
+                    null,
+                    Lookups(() => allTaps, n => secretOwners.get(n), () => RepoPrefix, () => Nil)
+                ).isEmpty,
                 rk.label + " " + n
             )
         }
@@ -1183,7 +1191,7 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
             for (p <- Seq(written, canonical)) {
                 assert(TapReferenceRules.repoInArea(p, TapReferenceRules.normalizePrefix(prefix)), prefix + " " + p)
                 for (rk <- limited; site <- EnforcedSites) {
-                    val lk = Lookups(() => allTaps, n => secretOwners.get(n), () => TapReferenceRules.normalizePrefix(prefix))
+                    val lk = Lookups(() => allTaps, n => secretOwners.get(n), () => TapReferenceRules.normalizePrefix(prefix), () => Nil)
                     val fs = TapReferenceRules.judge(Some(rk), site, newRepoTap("new-tap", p), null, lk)
                     assert(fs.isEmpty, rk.label + " " + site + " prefix '" + prefix + "' '" + p + "': " + fs)
                 }
@@ -1203,7 +1211,7 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
             )
             assert(TapReferenceRules.repoInArea(pre + "pipelines_sales-orders_transformation.py", pre), prefix)
             for (p <- outside; rk <- limited; site <- EnforcedSites) {
-                val lk = Lookups(() => allTaps, n => secretOwners.get(n), () => pre)
+                val lk = Lookups(() => allTaps, n => secretOwners.get(n), () => pre, () => Nil)
                 val fs = TapReferenceRules.judge(Some(rk), site, newRepoTap("new-tap", p), null, lk)
                 assert(rule3At(site, fs), rk.label + " " + site + " prefix '" + prefix + "' '" + p + "': " + fs)
             }
@@ -1219,7 +1227,7 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
             val out = new TapAPIController().saveTapInternalWith(body, null, req(rk)._1, restored = false, io)
             assert(out.isRight && store.writes.size == 1, rk.label + " prefix '" + prefix + "': " + out)
             val (r, _) = req(rk, "/api/v1/tap/test")
-            val lk = Lookups(() => allTaps, n => secretOwners.get(n), () => pre)
+            val lk = Lookups(() => allTaps, n => secretOwners.get(n), () => pre, () => Nil)
             assert(TapAPIController.referenceRefusal(r, TapReferenceRules.Test, body, null, lk).isEmpty, rk.label + " prefix '" + prefix + "'")
         }
     }

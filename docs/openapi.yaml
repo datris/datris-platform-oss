@@ -5640,6 +5640,8 @@ paths:
                       not update it (`The stored tap was left unchanged: this caller may not
                       update it`; the tap, its versions and its test state are unchanged).
                       The script and `scriptPath` are still returned with 200 either way.
+        '400':
+          description: 'A `tapName` starting with `__catalog__` (reserved for catalog placeholders) when no real tap of that name is stored, or a tap name that would give its script path an empty, `.` or `..` segment. Refused before the model is called; nothing is stored. Body: `{"error": ...}`'
         '500':
           description: Error
 
@@ -6038,9 +6040,10 @@ paths:
         '400':
           description: >-
             `tapName` is missing or blank (`tapName is required: review applies
-            to one named tap`), or the tap name would give its script path an
-            empty, `.` or `..` segment. Nothing is read and the model is not
-            called.
+            to one named tap`), the tap name would give its script path an
+            empty, `.` or `..` segment, or it starts with `__catalog__`
+            (reserved for catalog placeholders) and no real tap of that name is
+            stored. Nothing is stored and the model is not called.
         '403':
           description: >-
             Capability denied: the caller holds no `tap:update` (refused at the
@@ -6116,6 +6119,8 @@ paths:
                       not update it (`The stored tap was left unchanged: this caller may not
                       update it`; the tap, its versions and its test state are unchanged).
                       The script and `scriptPath` are still returned with 200 either way.
+        '400':
+          description: 'A `tapName` starting with `__catalog__` (reserved for catalog placeholders) when no real tap of that name is stored, or a tap name that would give its script path an empty, `.` or `..` segment. Refused before the model is called; nothing is stored. Body: `{"error": ...}`'
         '500':
           description: Error (including missing script)
 

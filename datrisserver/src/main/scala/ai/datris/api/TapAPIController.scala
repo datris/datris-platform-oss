@@ -2006,19 +2006,6 @@ class TapAPIController {
         // reference rule below (one read for both); and the tap and pipeline
         // listing, shared by that rule and the dependency step.
         val storedOnce = TapAPIController.once(() => io.readTap(tapConfig.name))
-        // The placeholder name rule, first: a tap name with the `__catalog__`
-        // prefix is reserved for catalog placeholders. A new tap with it must
-        // be placeholder-shaped; a stored genuine placeholder may not be made
-        // real; a stored real tap with it keeps saving. Only the stored tap
-        // is read (a version restore decides on the live tap it holds).
-        if (CatalogOps.Placeholder.is(tapConfig.name)) {
-            val stored = versionRestore.map(_.live).getOrElse(storedOnce())
-            CatalogOps.Placeholder.nameRefusal(tapConfig, stored).foreach { msg =>
-                return Left(
-                    ResponseEntity.status(HttpStatus.BAD_REQUEST).contentType(MediaType.APPLICATION_JSON).body[String](ApiErrors.errorBody(msg))
-                )
-            }
-        }
         val loadOnce = TapAPIController.once(io.loadAll)
         val coreIO = io.copy(loadAll = loadOnce)
         val lookups = TapReferenceRules.Lookups(() => loadOnce()._1, io.secretOwner, io.repoPathPrefix, io.repoEarlierPrefixes)
@@ -2064,6 +2051,22 @@ class TapAPIController {
                     case Left(refused) => return Left(refused)
                     case Right(c) => c
                 }
+        // The placeholder name rule, after the scope guard (so a caller
+        // refused a hidden tap gets that answer, not one that tells whether a
+        // real tap of the name exists) and before anything is validated or
+        // read: a tap name with the `__catalog__` prefix is reserved for
+        // catalog placeholders. A new tap with it must be placeholder-shaped;
+        // a stored genuine placeholder may not be made real; a stored real tap
+        // with it keeps saving. Only the stored tap is read (a version restore
+        // decides on the live tap it holds).
+        if (CatalogOps.Placeholder.is(scoped.name)) {
+            val stored = versionRestore.map(_.live).getOrElse(storedOnce())
+            CatalogOps.Placeholder.nameRefusal(scoped, stored).foreach { msg =>
+                return Left(
+                    ResponseEntity.status(HttpStatus.BAD_REQUEST).contentType(MediaType.APPLICATION_JSON).body[String](ApiErrors.errorBody(msg))
+                )
+            }
+        }
         // The tap feeds its target pipeline: that pipeline must be one the
         // caller may load into (restricted session: hidden/missing -> pipeline
         // 404; pipeline-limited key: 403).
@@ -2802,11 +2805,11 @@ class TapAPIController {
             // Every caller, before anything is read or written: a name whose
             // script path would have an empty, `.` or `..` segment is a 400.
             ScriptPaths.tapNameRefusal(tapName).foreach(m => throw new ValidationException(m))
-            // The placeholder name rule: a `__catalog__` name is refused unless
-            // a real tap of that name is stored.
-            CatalogOps.Placeholder.scriptNameRefusal(tapName, io.readTap(tapName)).foreach(m => throw new ValidationException(m))
-
             TapAPIController.restrictedRefusal(request, tapName, "update", io.readTap).foreach(return _)
+            // The placeholder name rule, after a restricted session's 404 for a
+            // hidden tap (so the answer says nothing of a tap it may not see):
+            // a `__catalog__` name is refused unless a real tap of that name is stored.
+            CatalogOps.Placeholder.scriptNameRefusal(tapName, io.readTap(tapName)).foreach(m => throw new ValidationException(m))
             val existing = io.readTap(tapName)
             // A take-over needs a stored tap: 404 as for any missing tap (a
             // tap hidden from a restricted session was answered above).
@@ -3397,7 +3400,7 @@ class TapAPIController {
                 )
                 // A tap not saved yet with no usable catalog: the secret's owner alone is judged.
                 val ownerOnly = stored == null && candidate.catalog == null
-                val lookups = TapReferenceRules.Lookups(() => Nil, io.secretOwner, () => "")
+                val lookups = TapReferenceRules.Lookups(() => Nil, io.secretOwner, () => "", () => Nil)
                 if (named)
                     TapAPIController
                         .referenceRefusal(request, TapReferenceRules.Generate, candidate, stored, lookups, ownerOnly)
@@ -3513,6 +3516,9 @@ class TapAPIController {
             if (named) TapAPIController.restrictedRefusalIfExists(request, tapName, "update", io.readTap).foreach(return _)
             // The tap-name rule of `POST /tap/script`, before any model or store call.
             if (named) ScriptPaths.tapNameRefusal(tapName).foreach(m => throw new ValidationException(m))
+            // The placeholder name rule: fixing a script repoints the tap, so a
+            // `__catalog__` name is refused unless a real tap of that name is stored.
+            if (named) CatalogOps.Placeholder.scriptNameRefusal(tapName, io.readTap(tapName)).foreach(m => throw new ValidationException(m))
 
             if (script == null || script.isEmpty)
                 throw new DatrisException("Script is required")
@@ -3603,6 +3609,9 @@ class TapAPIController {
             TapAPIController.restrictedRefusalIfExists(request, tapName, "update", io.readTap).foreach(return _)
             // The tap-name rule of `POST /tap/script`, before any model or store call.
             ScriptPaths.tapNameRefusal(tapName).foreach(m => throw new ValidationException(m))
+            // The placeholder name rule: a review repoints the tap, so a
+            // `__catalog__` name is refused unless a real tap of that name is stored.
+            CatalogOps.Placeholder.scriptNameRefusal(tapName, io.readTap(tapName)).foreach(m => throw new ValidationException(m))
             // Rule 4: review needs tap update on the named tap (not tap create).
             if (!TapAPIController.passedGateOnlyInLogOnly(request))
                 TapAPIController.reviewRefusal(request, tapName, io.readTap).foreach(return _)
@@ -3694,6 +3703,9 @@ class TapAPIController {
             if (named) TapAPIController.restrictedRefusalIfExists(request, tapName, "update", io.readTap).foreach(return _)
             // The tap-name rule of `POST /tap/script`, before any model or store call.
             if (named) ScriptPaths.tapNameRefusal(tapName).foreach(m => throw new ValidationException(m))
+            // The placeholder name rule: an optimize repoints the tap, so a
+            // `__catalog__` name is refused unless a real tap of that name is stored.
+            if (named) CatalogOps.Placeholder.scriptNameRefusal(tapName, io.readTap(tapName)).foreach(m => throw new ValidationException(m))
 
             if (script.isEmpty)
                 throw new DatrisException("Script is required")

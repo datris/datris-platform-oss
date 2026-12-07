@@ -63,7 +63,7 @@ class TapReferenceReviewRound2Spec extends AnyFunSuite with BeforeAndAfterEach {
     private val admin = APIKeyValidator.resolveFromSession(User("ada", "h", User.RoleAdmin, null, null, null))
 
     private val secretOwners: Map[String, Option[String]] = Map("admin-secret" -> Some("session:ada"), "own-secret" -> Some("self-runner"))
-    private def lookups(taps: Seq[TapConfig] = Nil): Lookups = Lookups(() => taps, n => secretOwners.get(n), () => "datris-taps/")
+    private def lookups(taps: Seq[TapConfig] = Nil): Lookups = Lookups(() => taps, n => secretOwners.get(n), () => "datris-taps/", () => Nil)
 
     private val disguised = TapConfig(
         name = "__catalog__x",
@@ -128,6 +128,16 @@ class TapReferenceReviewRound2Spec extends AnyFunSuite with BeforeAndAfterEach {
         assert(s.writes.isEmpty)
     }
 
+    test("finding 1: POST /tap of a stored real __catalog__-named tap with an uncovered secret is refused by rule 7 (403); nothing written") {
+        // The disguised tap is stored (a real tap the key created), so the
+        // placeholder name rule lets the save through and rule 7 answers.
+        val s = new Store(Seq(disguised))
+        val out = new TapAPIController().saveTapInternalWith(disguised.copy(description = "changed"), null, req(selfKey), restored = false, s.io)
+        assert(out.isLeft && out.left.get.getStatusCode.value == 403, out.toString)
+        assert(out.left.get.getBody.contains("tap:read"), out.left.get.getBody)
+        assert(s.writes.isEmpty)
+    }
+
     test("finding 1, pin: a bare catalog placeholder (no script, no secret) is still exempt and saves") {
         val placeholder = TapConfig(name = CatalogOps.Placeholder.name("Sales"), description = "d", targetPipeline = null, catalog = "Sales")
         for (site <- Seq(TapReferenceRules.Save, TapReferenceRules.Run))
@@ -177,7 +187,8 @@ class TapReferenceReviewRound2Spec extends AnyFunSuite with BeforeAndAfterEach {
     // ================================================================ finding 4 (b)
 
     test("finding 4: a failed lookup is a 503 saying the check could not be completed and nothing was run or written") {
-        val failing = Lookups(() => throw new IllegalStateException("mongo down"), _ => throw new IllegalStateException("vault down"), () => "datris-taps/")
+        val failing =
+            Lookups(() => throw new IllegalStateException("mongo down"), _ => throw new IllegalStateException("vault down"), () => "datris-taps/", () => Nil)
         val r: Option[ResponseEntity[String]] =
             TapAPIController.referenceRefusal(
                 req(selfKey),

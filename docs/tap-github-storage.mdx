@@ -164,7 +164,10 @@ being treated as their own files and their scripts stay inside the tap script ar
 the prefix before this was recorded, add the old
 prefix to `earlierPathPrefixes` with `PUT /api/v1/code-repo` (needs `code-repo:write`; send the
 whole configuration with the list). A save that leaves the list out keeps the stored list. There is
-no field for it in the settings page.
+no field for it in the settings page. An earlier prefix of `""` or `/` means the repository root was
+the script area (scripts stored before a prefix was set). Under every prefix, current or earlier, the
+`pipelines/` folder is never part of the tap script area, so a pipeline script under the current
+prefix stays outside it even when a parent folder or the root is recorded as an earlier prefix.
 
 A tap whose stored script file is not its own still runs and saves as before in this release. A
 script upload for it by an administrator, an editor without catalog limits or an unrestricted API

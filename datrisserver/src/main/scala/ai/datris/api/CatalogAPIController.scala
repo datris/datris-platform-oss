@@ -827,31 +827,19 @@ class CatalogAPIController {
                 val tapResult = CatalogOps.execute(allowedTaps.map(_.name)) { n =>
                     val archived = contents.taps.find(_.name == n).get
                     val base = CatalogArchive.stripTapForExport(archived).copy(enabled = false, catalog = name)
-                    val toSave =
-                        if (archived.isHttp) base.copy(lastTestRunScriptId = null)
-                        else
-                            scripts.get(n) match {
-                                case None =>
-                                    warnings += (n + ": the archive has no script for this tap; it was restored without one")
-                                    base.copy(lastTestRunScriptId = null)
-                                case Some(script) =>
-                                    val live = TapConfigIO.read(DatrisEnvironment.current.tapTableName, n)
-                                    val stored =
-                                        CatalogAPIController.storeRestoredScript(store, repoCfg, repoPlan, n, script, live, actor, heldStrict, request, taps)
-                                    base.copy(
-                                        scriptStorage = stored.storage,
-                                        scriptPath = stored.scriptPath,
-                                        scriptRepoPath = stored.scriptRepoPath,
-                                        scriptCommitSha = stored.scriptCommitSha,
-                                        // Same bytes on built-in storage give the same id;
-                                        // a repository pin is a new commit.
-                                        lastTestRunScriptId = if (stored.storage == MinioCodeStore.storage) base.lastTestRunScriptId else null
-                                    )
+                    CatalogAPIController.restoreTap(
+                        base,
+                        archived.isHttp,
+                        scripts.get(n),
+                        () => TapConfigIO.read(DatrisEnvironment.current.tapTableName, n),
+                        (script, live) => CatalogAPIController.storeRestoredScript(store, repoCfg, repoPlan, n, script, live, actor, heldStrict, request, taps),
+                        w => warnings += w,
+                        toSave =>
+                            tapController.saveTapInternal(toSave, note, request, restored = true) match {
+                                case Left(refused) => throw new DatrisException(errorText(refused.getBody))
+                                case Right(_) =>
                             }
-                    tapController.saveTapInternal(toSave, note, request, restored = true) match {
-                        case Left(refused) => throw new DatrisException(errorText(refused.getBody))
-                        case Right(_) =>
-                    }
+                    )
                 }
 
                 // 3b. Dependencies: each tap was saved before all of its
@@ -1598,6 +1586,49 @@ object CatalogAPIController {
       * repository ([[restoreWriteNotOwn]], [[restoreWriteSharedFile]]) is
       * not written: a [[DatrisException]] fails that tap only. `live`: the
       * tap as read just before the write. `liveTaps`: every stored tap. */
+    /** One tap of a catalog restore: the placeholder name rule first (a
+      * `__catalog__` name that the restore would make a real tap, with no
+      * real tap of that name stored, is refused before its script is stored,
+      * so no orphan script or repository commit is left), then the script
+      * (`storeScript`, with the live tap read once), then `save`. A refusal
+      * is thrown with its text (the restore lists the tap under `failed`). */
+    private[api] def restoreTap(
+        base: TapConfig,
+        isHttp: Boolean,
+        script: Option[String],
+        readLive: () => TapConfig,
+        storeScript: (String, TapConfig) => StoredScript,
+        warn: String => Unit,
+        save: TapConfig => Unit
+    ): Unit = {
+        val live = TapAPIController.once(readLive)
+        if (CatalogOps.Placeholder.is(base.name)) {
+            // What the save will be judged on: with a script it is a real tap.
+            val probe = if (!isHttp && script.isDefined) base.copy(scriptPath = TapReferenceRules.TapArea + base.name) else base
+            CatalogOps.Placeholder.nameRefusal(probe, live()).foreach(m => throw new DatrisException(m))
+        }
+        val toSave =
+            if (isHttp) base.copy(lastTestRunScriptId = null)
+            else
+                script match {
+                    case None =>
+                        warn(base.name + ": the archive has no script for this tap; it was restored without one")
+                        base.copy(lastTestRunScriptId = null)
+                    case Some(text) =>
+                        val stored = storeScript(text, live())
+                        base.copy(
+                            scriptStorage = stored.storage,
+                            scriptPath = stored.scriptPath,
+                            scriptRepoPath = stored.scriptRepoPath,
+                            scriptCommitSha = stored.scriptCommitSha,
+                            // Same bytes on built-in storage give the same id;
+                            // a repository pin is a new commit.
+                            lastTestRunScriptId = if (stored.storage == MinioCodeStore.storage) base.lastTestRunScriptId else null
+                        )
+                }
+        save(toSave)
+    }
+
     private[api] def storeRestoredScript(
         store: TapCodeStore,
         repoCfg: Option[CodeRepoConfig],

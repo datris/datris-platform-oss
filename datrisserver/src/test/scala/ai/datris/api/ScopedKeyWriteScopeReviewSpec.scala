@@ -203,7 +203,7 @@ class ScopedKeyWriteScopeReviewSpec extends AnyFunSuite {
             val rk = ai.datris.auth.CapabilityCheck.resolvedKey(r).orNull
             val hasSecret = b.secretName != null && b.secretName.trim.nonEmpty
             val stored = if (hasSecret && TapReferenceRules.scopedTapRead(rk)) read(b.name) else null
-            TapAPIController.referenceRefusal(r, TapReferenceRules.Test, b, stored, TapReferenceRules.Lookups(() => Nil, secretOwner, () => ""))
+            TapAPIController.referenceRefusal(r, TapReferenceRules.Test, b, stored, TapReferenceRules.Lookups(() => Nil, secretOwner, () => "", () => Nil))
         }
 
     test("/tap/test: a stored tap outside scope is refused (session 404, key 403); the secret owner is checked as the story words it") {

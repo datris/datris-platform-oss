@@ -423,7 +423,7 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
         val admin = ResolvedKey(None, "root", Seq(Capability.FullAccess), isLegacyFullAccess = true)
         val n = "daily-" + System.nanoTime()
         val candidate = TapConfig(name = n, description = "d", targetPipeline = "p", catalog = "Sales", scriptPath = "uploads/x.py")
-        val lookups = TapReferenceRules.Lookups(() => Nil, _ => None, () => "")
+        val lookups = TapReferenceRules.Lookups(() => Nil, _ => None, () => "", () => Nil)
         def once(): List[String] =
             withWarns(TapAPIController.referenceRefusal(
                 ScopeDenialFixtures.request(admin, "POST", "/api/v1/tap")._1,

@@ -86,7 +86,7 @@ object TapReferenceRules {
         allTaps: () => Seq[TapConfig],
         secretOwner: String => Option[Option[String]],
         repoPathPrefix: () => String,
-        repoEarlierPrefixes: () => Seq[String] = () => Nil
+        repoEarlierPrefixes: () => Seq[String]
     )
 
     val Save = "save"
@@ -150,15 +150,31 @@ object TapReferenceRules {
             }
         }
 
+    /** True when `p` is in, or is, the `pipelines` folder of the path prefix
+      * `prefix` (any of its [[prefixForms]]). */
+    def inPipelinesOf(p: String, prefix: String): Boolean =
+        p != null && prefixForms(prefix).exists { f =>
+            p.startsWith(f) && {
+                val rest = p.substring(f.length)
+                rest.startsWith("pipelines/") || rest == "pipelines"
+            }
+        }
+
     /** True when `p` is a repository path inside the tap script area for
       * the current path prefix `prefix` or any of the recorded earlier
-      * prefixes `earlier` (read only when `p` is not under `prefix`): the
-      * area rule 6, the doctor scan's outside-area group and the code
-      * repository store's read warning judge a script already stored by.
-      * Rules 3 and 5 (a new or changed reference) use the current prefix
-      * only ([[repoInArea]]). */
-    def repoInAnyArea(p: String, prefix: String, earlier: => Seq[String]): Boolean =
-        repoInArea(p, prefix) || Option(earlier).getOrElse(Nil).exists(e => e != null && repoInArea(p, e))
+      * prefixes `earlier`: not in the `pipelines` folder of ANY of those
+      * prefixes (as [[ai.datris.util.TapScriptOwnership.ownRepo]] judges),
+      * and inside one of them ([[repoInArea]]). An earlier prefix of "" or
+      * "/" means the repository root was the script area (scripts stored
+      * before a prefix was set), still minus every prefix's `pipelines`
+      * folder. The area rule 6, the doctor scan's outside-area group and the
+      * code repository store's read warning judge a script already stored
+      * by this. Rules 3 and 5 (a new or changed reference) use the current
+      * prefix only ([[repoInArea]]). */
+    def repoInAnyArea(p: String, prefix: String, earlier: Seq[String]): Boolean = {
+        val all = prefix +: Option(earlier).getOrElse(Nil).filter(_ != null)
+        p != null && !all.exists(inPipelinesOf(p, _)) && all.exists(repoInArea(p, _))
+    }
 
     /** True when the repository paths `a` and `b` are one script: the same
       * file once normalised. */

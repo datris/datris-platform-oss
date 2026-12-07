@@ -140,7 +140,7 @@ class TapReferenceEnforcementSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     private val secretOwners: Map[String, Option[String]] = Map("ada-weather" -> Some("session:ada"), "builder-secret" -> Some("builder"))
 
-    private def lookups(taps: Seq[TapConfig] = allTaps): Lookups = Lookups(() => taps, n => secretOwners.get(n), () => RepoPrefix)
+    private def lookups(taps: Seq[TapConfig] = allTaps): Lookups = Lookups(() => taps, n => secretOwners.get(n), () => RepoPrefix, () => Nil)
 
     private def judge(rk: ResolvedKey, site: String, candidate: TapConfig, stored: TapConfig): Seq[Finding] =
         TapReferenceRules.judge(Option(rk), site, candidate, stored, lookups())

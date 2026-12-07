@@ -121,16 +121,9 @@ object TapReferenceScan {
                 TapReferenceRules.effectiveRepo(t) match {
                     case None => None
                     case Some(p) =>
-                        prefix match {
-                            case Success(pre) if TapReferenceRules.repoInArea(p, pre) => None
-                            case Success(_) =>
-                                earlier match {
-                                    case Success(old) =>
-                                        if (old.exists(e => TapReferenceRules.repoInArea(p, e))) None else Some(Finding(OutsideArea, t.name))
-                                    case Failure(_) =>
-                                        markUnreadable(t.name)
-                                        None
-                                }
+                        (for (pre <- prefix; old <- earlier) yield TapReferenceRules.repoInAnyArea(p, pre, old)) match {
+                            case Success(true) => None
+                            case Success(false) => Some(Finding(OutsideArea, t.name))
                             case Failure(_) =>
                                 markUnreadable(t.name)
                                 None

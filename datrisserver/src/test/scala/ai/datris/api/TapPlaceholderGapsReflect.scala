@@ -64,7 +64,7 @@ private[datris] object TapPlaceholderGapsReflect {
     ): TapReferenceRules.Lookups =
         earlierConstructor(classOf[TapReferenceRules.Lookups], 4) match {
             case Some(k) => k.newInstance(allTaps, secretOwner, repoPathPrefix, earlier).asInstanceOf[TapReferenceRules.Lookups]
-            case None => TapReferenceRules.Lookups(allTaps, secretOwner, repoPathPrefix)
+            case None => TapReferenceRules.Lookups(allTaps, secretOwner, repoPathPrefix, () => Nil)
         }
 
     /** `io` with `repoEarlierPrefixes = earlier` appended, or an AssertionError naming the field. */
