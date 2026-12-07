@@ -143,4 +143,68 @@ class TapPrincipalEnforcedSpec extends AnyFunSuite with BeforeAndAfterEach {
         for (l <- Seq(ai.datris.audit.AuditActor.UiKeyLabel, ai.datris.incident.RecoveryKey.Label))
             assert(TapPrincipal.resolveWith(l, noUserRead, noKeyRead) == Full, l)
     }
+
+    // ================================================================ plans/stories/tap-run-warned-rules-enforced.md
+
+    // Story: the four tap-run rules `datris doctor` warned about in v1.65.0 are
+    // enforced. E7 (D1 a): the live owner rule every run decides on,
+    // `TapPrincipal.resolve`, goes through `resolveWith` (the key-store-first
+    // lookup of `anonymous` while API keys are on). `ui` and `recovery-agent`
+    // are untouched (platform labels, full access, never looked up); with API
+    // keys off `anonymous` is full access with no read.
+
+    /** `TapPrincipal.resolve` over the live stores: users through
+      * UserStore.dbOverride, keys through APIKeyValidator.resolveByLabelOverride;
+      * every read is counted. */
+    private def live[T](keyAnswer: String => Option[ResolvedKey], users: User*)(body: (() => Int) => T): T = {
+        val reads = new java.util.concurrent.atomic.AtomicInteger(0)
+        val db = new ai.datris.util.InMemoryUserDb {
+            override def getItemJSON(tableName: String, keyName: String, key: String, valueName: String): Option[String] = {
+                reads.incrementAndGet(); super.getItemJSON(tableName, keyName, key, valueName)
+            }
+            override def getAllItemsAsJSON(tableName: String): List[String] = { reads.incrementAndGet(); super.getAllItemsAsJSON(tableName) }
+        }
+        users.foreach(db.put)
+        val savedDb = ai.datris.util.UserStore.dbOverride
+        val savedKeys = APIKeyValidator.resolveByLabelOverride
+        ai.datris.util.UserStore.dbOverride = db
+        APIKeyValidator.resolveByLabelOverride = l => { reads.incrementAndGet(); keyAnswer(l) }
+        try body(() => reads.get)
+        finally {
+            ai.datris.util.UserStore.dbOverride = savedDb
+            APIKeyValidator.resolveByLabelOverride = savedKeys
+        }
+    }
+
+    test("E7: with API keys on, the live owner rule (TapPrincipal.resolve) resolves an owner labelled anonymous to the live key of that name") {
+        live(keyIn(keys), shared, rita) { _ =>
+            assert(TapPrincipal.resolve("anonymous") == Resolved(anonymousKey))
+        }
+    }
+
+    test("pin (passes today and after), E7: with API keys on and no key labelled anonymous, the live owner rule is full access") {
+        live(keyIn(noKeys), shared, rita) { _ =>
+            assert(TapPrincipal.resolve("anonymous") == Full)
+        }
+    }
+
+    test("pin (passes today and after): ui and recovery-agent stay full access with no store read, under the live owner rule, keys on and off") {
+        for (on <- Seq(true, false)) {
+            if (!on) keysOff()
+            live(l => Some(key(l, "pipeline:read")), shared, rita) { reads =>
+                for (l <- Seq(ai.datris.audit.AuditActor.UiKeyLabel, ai.datris.incident.RecoveryKey.Label)) {
+                    assert(TapPrincipal.resolve(l) == Full, l + " (keys on: " + on + ")")
+                    assert(reads() == 0, l + ": a store was read (keys on: " + on + ")")
+                }
+            }
+        }
+    }
+
+    test("pin (passes today and after): with API keys off, anonymous is full access under the live owner rule, with no read") {
+        keysOff()
+        live(keyIn(keys), shared, rita) { reads =>
+            assert(TapPrincipal.resolve("anonymous") == Full)
+            assert(reads() == 0, "a store was read with API keys off")
+        }
+    }
 }

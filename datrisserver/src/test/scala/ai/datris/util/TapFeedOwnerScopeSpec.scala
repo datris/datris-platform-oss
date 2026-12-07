@@ -375,4 +375,180 @@ class TapFeedOwnerScopeSpec extends AnyFunSuite with BeforeAndAfterEach {
         val (fx, r) = runWith(t, owner = _ => null)
         assert(r.error != null && fx.submits.isEmpty, String.valueOf(r.error))
     }
+
+    // ================================================================ plans/stories/tap-run-warned-rules-enforced.md
+
+    // Story: the four tap-run rules `datris doctor` warned about in v1.65.0 are
+    // enforced (owner rulings 2026-12-07: D2 a, D4 a, D5 a).
+    //  - E9: a push run of a tap whose owner is a load-checked but NOT limited
+    //    key (the rag-builder shape) aimed at a stored pipeline that key may not
+    //    load into is refused before its script runs, API keys on or off, with
+    //    the existing `feedOutsideOwnerError` text, not retry-safe, and one
+    //    `tap/feed-outside-owner-scope` audit row (`denied`, `enforced: true`,
+    //    new metadata `reason: owner-load-checked`).
+    //  - E7: with API keys on, an owner `anonymous` that is also the label of a
+    //    live key resolves to that key (`TapPrincipal.resolve` through
+    //    `resolveWith`, the Effects default), so its push run is refused when
+    //    that key may not load (`reason: owner-label-is-key`).
+    // The pin "pin (E9) ... still feeds ..., in this release" above is the
+    // v1.65.0 behaviour the implementer re-pins (it flips).
+
+    private def feedRows(tapName: String): List[AuditEntry] =
+        audit
+            .synchronized(audit.toList)
+            .filter(e => e.category == "tap" && e.action == TapOwnerScopeReport.FeedOutsideOwnerAction && e.resourceName.contains(tapName))
+
+    private def md(e: AuditEntry, field: String): String =
+        e.metadata.flatMap(m => Option(m.get(field))).filter(!_.isJsonNull).map(_.getAsString).orNull
+
+    /** A run that counts how often the script ran. */
+    private def runCounting(
+        tap: TapConfig,
+        owner: String => Resolution,
+        mode: String = "run",
+        trigger: String = "cron"
+    ): (FakeEffects, TapScriptResult, Int) = {
+        val fx = new FakeEffects(owner)
+        val scripts = new AtomicInteger(0)
+        val savedEffects = TapRunner.effects
+        val savedExec = TapScriptRunner.executeOverride
+        TapRunner.effects = fx
+        TapScriptRunner.executeOverride = (_: TapConfig, _: String, _: String) => { scripts.incrementAndGet(); stagedResult() }
+        try {
+            val result = TapRunner.run(tap, mode = mode, trigger = trigger, scriptOverride = "# spec\n")
+            TapOwnerScopeReport.awaitIdle()
+            (fx, result, scripts.get)
+        } finally {
+            TapRunner.effects = savedEffects
+            TapScriptRunner.executeOverride = savedExec
+        }
+    }
+
+    private def assertWarnedRefusal(t: TapConfig, fx: FakeEffects, r: TapScriptResult, scripts: Int, reason: String, what: String): Unit = {
+        assertRefusedFeed(t, fx, r, what)
+        assert(scripts == 0, what + ": the script ran before the refusal")
+        assert(r.error.contains("Tap '" + t.name + "' " + OwnerMayNotLoad), what + ": " + r.error)
+        assert(fx.tapWrites.last.lastRunError.contains(OwnerMayNotLoad), what + ": " + fx.tapWrites.last.lastRunError)
+        assert(!fx.tapWrites.last.lastRunRetrySafe, what + ": a structural refusal is not retry-safe")
+        assert(TapOwnerScopeReport.isFeedRefusal(t.name, r.error), what + ": not classed as a feed refusal (no AI fix, no incident): " + r.error)
+        val rows = feedRows(t.name)
+        assert(rows.size == 1, what + ": one tap/feed-outside-owner-scope row: " + rows)
+        assert(rows.head.outcome == "denied", what + ": " + rows.head)
+        assert(md(rows.head, "enforced") == "true", what + ": " + rows.head.metadata)
+        assert(md(rows.head, "reason") == reason, what + ": reason metadata: " + rows.head.metadata)
+    }
+
+    private val warnedRuns: Seq[(String, String, TapConfig => TapConfig, Int)] = coveredRuns.zipWithIndex.map { case ((w, tr, s), i) => (w, tr, s, i) }
+
+    // ---------------------------------------------------------------- E9
+
+    for ((what, trigger, shape, i) <- warnedRuns) {
+        test(
+            "E9, " + what + ": a tap owned by a load-checked, not limited key aimed at a pipeline that key did not create writes nothing and records the refusal"
+        ) {
+            val t = shape(tapNamed("warned-e9-" + i, "rag-builder", target = "finance-ledger"))
+            val (fx, r, scripts) = runCounting(t, owners, trigger = trigger)
+            assertWarnedRefusal(t, fx, r, scripts, "owner-load-checked", what)
+        }
+    }
+
+    test("E9: the refusal is decided by the predicate the doctor row listed (TapOwnerScopeScan.feedOutsideLoadChecked)") {
+        assert(TapOwnerScopeScan.feedOutsideLoadChecked(Resolved(ragBuilder), pipelines("finance-ledger")))
+        assert(!TapOwnerScopeScan.feedOutsideLoadChecked(Resolved(ragBuilder), pipelines("rag-docs")))
+    }
+
+    test("pin (passes today and after), E9: aimed at a pipeline the key created, it feeds on every covered run") {
+        for ((what, trigger, shape, i) <- warnedRuns) {
+            val t = shape(tapNamed("warned-e9-own-" + i, "rag-builder", target = "rag-docs"))
+            val (fx, r, _) = runCounting(t, owners, trigger = trigger)
+            assert(r.error == null && fx.submits.toList == List("rag-docs"), what + ": " + r.error)
+            assert(feedRows(t.name).isEmpty, what)
+        }
+    }
+
+    test("E9: with API keys off the same tap is refused the same way (the feed rule does not depend on API keys)") {
+        ScopeDenialFixtures.install(env.copy(useApiKeys = false))
+        val t = tapNamed("warned-e9-keys-off", "rag-builder", target = "finance-ledger")
+        val (fx, r, scripts) = runCounting(t, owners, trigger = "manual")
+        assertWarnedRefusal(t, fx, r, scripts, "owner-load-checked", "keys off")
+        val own = tapNamed("warned-e9-keys-off-own", "rag-builder", target = "rag-docs")
+        val (fxOwn, rOwn, _) = runCounting(own, owners, trigger = "manual")
+        assert(rOwn.error == null && fxOwn.submits.toList == List("rag-docs"), String.valueOf(rOwn.error))
+    }
+
+    test("pin (passes today and after), E9: test mode never checks the feed (no owner read, nothing fed, nothing stamped)") {
+        val t = tapNamed("warned-e9-test", "rag-builder", target = "finance-ledger")
+        val (fx, r, _) = runCounting(t, owners, mode = "test", trigger = "manual")
+        assert(r.error == null, String.valueOf(r.error))
+        assert(fx.ownerReads.get == 0 && fx.submits.isEmpty && fx.tapWrites.isEmpty)
+        assert(feedRows(t.name).isEmpty)
+    }
+
+    test("pin (passes today and after), E9: a target that is not stored is left to the feed (not refused before the script)") {
+        val t = tapNamed("warned-e9-missing-target", "rag-builder", target = "not-created-yet")
+        val (fx, r, scripts) = runCounting(t, owners, trigger = "manual")
+        assert(scripts == 1, "the script runs")
+        assert(r.error == null || !TapOwnerScopeReport.isFeedRefusal(t.name, r.error), String.valueOf(r.error))
+        assert(fx.submits.toList == List("not-created-yet"), fx.submits.toString)
+        assert(feedRows(t.name).isEmpty)
+    }
+
+    // ---------------------------------------------------------------- E7: owner 'anonymous' that is a live key
+
+    /** The live key store answered through APIKeyValidator.resolveByLabelOverride; reads counted. */
+    private def withKeyStore[T](answer: String => Option[ResolvedKey])(body: AtomicInteger => T): T = {
+        val reads = new AtomicInteger(0)
+        val saved = APIKeyValidator.resolveByLabelOverride
+        APIKeyValidator.resolveByLabelOverride = l => { reads.incrementAndGet(); answer(l) }
+        try body(reads)
+        finally APIKeyValidator.resolveByLabelOverride = saved
+    }
+
+    /** The production owner rule (the Effects default). */
+    private val liveOwner: String => Resolution = l => TapPrincipal.resolve(l)
+
+    /** A key issued as `anonymous` before such labels were refused: load-checked, not limited. */
+    private val anonymousLoadChecked: ResolvedKey = ragBuilder.copy(label = "anonymous")
+
+    /** A key issued as `anonymous`, limited to catalog Sales. */
+    private val anonymousSales: ResolvedKey = salesKey.copy(label = "anonymous")
+
+    for ((what, trigger, shape, i) <- warnedRuns; (shapeName, anonKey) <- Seq("load-checked" -> anonymousLoadChecked, "catalog-limited" -> anonymousSales)) {
+        test(
+            "E7, " + what + ": with API keys on, an anonymous-owned tap is refused when a live " + shapeName + " key labelled anonymous may not load into the target"
+        ) {
+            withKeyStore(l => if (l == "anonymous") Some(anonKey) else None) { _ =>
+                val t = shape(tapNamed("warned-e7-" + shapeName + "-" + i, "anonymous", target = "finance-ledger"))
+                val (fx, r, scripts) = runCounting(t, liveOwner, trigger = trigger)
+                assertWarnedRefusal(t, fx, r, scripts, "owner-label-is-key", what + " / " + shapeName)
+            }
+        }
+    }
+
+    test("pin (passes today and after), E7: with no key labelled anonymous, an anonymous-owned tap feeds") {
+        withKeyStore(_ => None) { _ =>
+            val t = tapNamed("warned-e7-no-key", "anonymous", target = "finance-ledger")
+            val (fx, r, _) = runCounting(t, liveOwner, trigger = "manual")
+            assert(r.error == null && fx.submits.toList == List("finance-ledger"), String.valueOf(r.error))
+            assert(feedRows(t.name).isEmpty)
+        }
+    }
+
+    test("pin (passes today and after), E7: with API keys off, an anonymous-owned tap feeds and no key is read") {
+        ScopeDenialFixtures.install(env.copy(useApiKeys = false))
+        withKeyStore(l => if (l == "anonymous") Some(anonymousSales) else None) { reads =>
+            val t = tapNamed("warned-e7-keys-off", "anonymous", target = "finance-ledger")
+            val (fx, r, _) = runCounting(t, liveOwner, trigger = "manual")
+            assert(r.error == null && fx.submits.toList == List("finance-ledger"), String.valueOf(r.error))
+            assert(reads.get == 0, "a key was read with API keys off: " + reads.get)
+        }
+    }
+
+    test("pin (passes today and after), E7: an anonymous key that may load into the target lets the tap feed") {
+        withKeyStore(l => if (l == "anonymous") Some(anonymousSales) else None) { _ =>
+            val t = tapNamed("warned-e7-may-load", "anonymous", target = "sales-orders")
+            val (fx, r, _) = runCounting(t, liveOwner, trigger = "manual")
+            assert(r.error == null && fx.submits.toList == List("sales-orders"), String.valueOf(r.error))
+        }
+    }
 }

@@ -91,3 +91,46 @@ def test_full_doctor_shows_the_row_and_its_remediation_and_exits_1(tmp_path, mon
     assert "Point each tap at a pipeline" in res.output
     # host checks all skip without Docker; the only warn is the server row
     assert res.exit_code == 1, res.output
+
+
+# plans/stories/tap-run-warned-rules-enforced.md: the four groups the v1.65.0
+# row listed under "the next release refuses or holds" are enforced, so the
+# server's tap.owner_scope row becomes an error for them. No Python change:
+# the error row passes through unchanged and a full `datris doctor` exits 2
+# where v1.65.0 exited 1. Pins (pass today and after).
+
+ERROR_ROW = doc.result(
+    "tap.owner_scope", "error",
+    "2 tap(s) refused or held to the access of the people behind them: taps owned by an API key whose loads are "
+    "checked (1): rag-into-finance -> finance-ledger (rag-builder); taps whose last script editor no longer exists "
+    "(1): edited-by-gone -> sales-orders (session:ada) its last script editor 'gone-agent' no longer exists",
+    "Have an administrator change the tap's owner (POST /api/v1/tap/owner), or take the script over "
+    "(POST /api/v1/tap/script with takeOverScript: true).",
+    surface="server", ms=4,
+)
+
+
+def test_a_tap_owner_scope_error_row_passes_through_merge_report_unchanged():
+    before = json.dumps(ERROR_ROW, sort_keys=True)
+    report = doc.merge_report(_server_report(ERROR_ROW), [doc.result("volumes.anonymous", "ok", "named")], "1.66.0")
+    rows = [c for c in report["checks"] if c["id"] == "tap.owner_scope"]
+    assert len(rows) == 1
+    assert json.dumps(rows[0], sort_keys=True) == before
+    assert report["summary"]["error"] == 1
+
+
+def test_a_tap_owner_scope_error_is_exit_2():
+    report = doc.merge_report(_server_report(ERROR_ROW), [doc.result("volumes.anonymous", "ok", "named")], "1.66.0")
+    assert doc.exit_code(report) == 2
+
+
+def test_full_doctor_with_the_error_row_exits_2(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+    import cli
+    _no_network(monkeypatch)
+    monkeypatch.setattr(doc, "fetch_server", lambda *a, **k: (_server_report(ERROR_ROW), {"version": "1.66.0"}, None))
+    (tmp_path / ".env").write_text("USE_API_KEYS=true\n")
+    res = CliRunner().invoke(cli.cli, ["doctor", "--project-dir", str(tmp_path)])
+    assert "tap.owner_scope" in res.output
+    assert "rag-into-finance -> finance-ledger (rag-builder)" in res.output
+    assert res.exit_code == 2, res.output

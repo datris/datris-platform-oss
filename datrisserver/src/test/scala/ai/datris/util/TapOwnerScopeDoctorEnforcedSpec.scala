@@ -408,4 +408,166 @@ class TapOwnerScopeDoctorEnforcedSpec extends AnyFunSuite with BeforeAndAfterEac
         assert(text.contains("take the script over to record one author"), text)
         assert(!text.contains("kept-version cap"), text)
     }
+
+    // ================================================================ plans/stories/tap-run-warned-rules-enforced.md
+
+    // Story: the four tap-run rules `datris doctor` warned about in v1.65.0 are
+    // enforced. The groups `feedOutsideLoadChecked` (E9), `editorUnresolved`
+    // (E6 d), `editorSharedName` (E6 b) and `reservedLabelKey` (E7) join
+    // `TapOwnerScopeCheck.Refused`: each alone makes the row an error (API
+    // keys on, enforce mode), with no "next release" wording in the named or
+    // counts-only detail; `fix` carries each remedy; `scriptAuthorUnknown`
+    // stays a warning. D1 (a): the `system` / `agent` last-editor half of E7
+    // is removed from the row. D2 (a): the scan no longer skips taps already
+    // listed under readsNarrowed / ownerUnresolved, so the row lists every
+    // reason. The scan sets `byLimits` on the shared-name and anonymous-key
+    // findings. Flipping here (v1.65.0 pins the implementer re-pins): "E9: ...
+    // as a warning (not refused yet)", "E6 (b): ... as a warning for the next
+    // release", "E7 (b): ... as a warning for the next release".
+
+    private val e9 = f(FeedOutsideLoadChecked, "rag-into-finance", "finance-ledger", "rag-builder")
+    private val goneEditor = f(EditorUnresolved, "edited-by-gone", "sales-orders", "session:ada", "its last script editor 'gone-agent' no longer exists")
+    private val sharedName = f(
+        EditorSharedName,
+        "edited-by-shared",
+        "sales-orders",
+        "session:ada",
+        "its last script editor 'shared' is both a user and an API key, and the key cannot query data"
+    )
+    private val anonKeyOwner =
+        f(ReservedLabelKey, "anon-owned", "sales-orders", "anonymous", "its owner 'anonymous' is also an API key label; that key cannot query data")
+    private val warnedFour = Seq(e9, goneEditor, sharedName, anonKeyOwner)
+
+    private val Stale = Seq("next release", "they run as before", "in this release", "still feed it")
+
+    for (finding <- warnedFour) {
+        test("warned rules enforced: " + finding.group + " alone makes tap.owner_scope an error, naming the tap") {
+            val r = row(Result(List(finding), Nil))
+            assert(isError(r), r.toString)
+            assert(r.detail.contains(finding.tap), r.detail)
+            assert(!r.namelessDetail.contains(finding.tap), r.namelessDetail)
+        }
+
+        test("warned rules enforced: " + finding.group + " says no 'next release' in the named or counts-only detail, nor in its group words") {
+            val r = row(Result(List(finding), Nil))
+            for (stale <- Stale) {
+                assert(!r.detail.contains(stale), finding.group + ": '" + stale + "' in " + r.detail)
+                assert(!r.namelessDetail.contains(stale), finding.group + ": '" + stale + "' in " + r.namelessDetail)
+            }
+            val text = TapOwnerScopeCheck.Groups.toMap.getOrElse(finding.group, fail("no doctor text for " + finding.group))
+            for (stale <- Stale) assert(!text.contains(stale), finding.group + ": '" + stale + "' in " + text)
+        }
+    }
+
+    test("warned rules enforced: the four groups are in TapOwnerScopeCheck.Refused and nothing is left as next-release") {
+        for (g <- Seq(FeedOutsideLoadChecked, EditorUnresolved, EditorSharedName, ReservedLabelKey))
+            assert(TapOwnerScopeCheck.Refused.contains(g), g)
+        assert(!TapOwnerScopeCheck.Refused.contains(ScriptAuthorUnknown), "scriptAuthorUnknown stays a warning")
+    }
+
+    test("warned rules enforced: with API keys off the E9 feed rule still applies (error), as the v1.65.0 feed rule does") {
+        val r = row(Result(List(e9), Nil), KeysOff)
+        assert(isError(r), r.toString)
+    }
+
+    test("pin (passes today and after): with API keys off a gone or shared-name last editor is not an error (nothing is read-narrowed)") {
+        for (finding <- Seq(goneEditor, sharedName)) {
+            val r = row(Result(List(finding), Nil), KeysOff)
+            assert(!isError(r), finding.group + ": " + r)
+        }
+    }
+
+    test("warned rules enforced: the fix carries each remedy") {
+        val r = row(Result(warnedFour.toList, Nil))
+        val fix = r.remediation
+        // E9 and E7: an administrator changes the owner
+        assert(fix.contains("POST /api/v1/tap/owner"), fix)
+        // E6 (d) and (b): a current user or key that holds the reads takes the script over
+        assert(fix.contains("takeOverScript: true") && fix.contains("Take over the script"), fix)
+        // E6 (b): or revoke the key of that name
+        assert(fix.contains("revoke the key"), "the shared-name remedy (revoke the key of that name) is missing: " + fix)
+        // lock-out: with sign-in off and keys on, the UI cannot lift the hold; the API with a key that holds the reads can
+        assert(fix.contains("with an API key that holds the reads"), fix)
+        for (stale <- Stale) assert(!fix.contains(stale), "'" + stale + "' in " + fix)
+    }
+
+    test("pin (passes today and after): scriptAuthorUnknown alone is still a warning") {
+        val unknown = f(ScriptAuthorUnknown, "pruned-author", "sales-orders", "session:ada", "no version naming a person or key is in its kept or read history")
+        val r = row(Result(List(unknown), Nil))
+        assert(r.status == "warn", r.toString)
+    }
+
+    test("D1 (a): the reservedLabelKey group words name only the owner 'anonymous', not a 'system' or 'agent' last editor") {
+        val text = TapOwnerScopeCheck.Groups.toMap.apply(ReservedLabelKey)
+        assert(text.contains("anonymous"), text)
+        assert(!text.contains("'system'") && !text.contains("'agent'"), text)
+    }
+
+    // ---------------------------------------------------------------- the scan
+
+    private val shared = User("shared", "h", User.RoleEditor, null, null, null)
+
+    test("byLimits: a shared-name finding whose key is limited to a catalog is by limits; one whose key only lacks a query is not") {
+        val limitedKey = ScopeDenialFixtures.key("shared", "pipeline:read:catalog=Sales", "tap:read:catalog=Sales", "tap:update:catalog=Sales", "query:*")
+        val lacksQuery = ScopeDenialFixtures.key("shared", "pipeline:read", "tap:read", "tap:update")
+        val t = tap("warned-shared", "session:ada", "sales-orders", used = true)
+        def finding(k: ResolvedKey): Finding = {
+            val res = TapOwnerScopeScan.scanWith(new Stores(List(t), List(ada, shared), List(k), Map(t.name -> "shared")))
+            res.findings.find(x => x.tap == t.name && x.group == EditorSharedName).getOrElse(fail("not listed: " + res))
+        }
+        assert(finding(limitedKey).byLimits, "a catalog-limited key narrows by limits")
+        assert(!finding(lacksQuery).byLimits, "a key that only lacks a capability does not")
+    }
+
+    test("byLimits: an anonymous-key finding whose key is limited to a catalog is by limits; one whose key only lacks a query is not") {
+        val limitedKey = ScopeDenialFixtures.key("anonymous", "pipeline:read:catalog=Sales", "tap:read:catalog=Sales", "tap:create:catalog=Sales", "query:*")
+        val lacksQuery = ScopeDenialFixtures.key("anonymous", "pipeline:read", "tap:read", "tap:create")
+        val t = tap("warned-anon", "anonymous", null, used = true)
+        def finding(k: ResolvedKey): Finding = {
+            val res = TapOwnerScopeScan.scanWith(new Stores(List(t), List(ada), List(k), Map.empty))
+            res.findings.find(x => x.tap == t.name && x.group == ReservedLabelKey).getOrElse(fail("not listed: " + res))
+        }
+        assert(finding(limitedKey).byLimits, "a catalog-limited key narrows by limits")
+        assert(!finding(lacksQuery).byLimits, "a key that only lacks a capability does not")
+    }
+
+    test("D2 (a): a tap already listed under readsNarrowed whose last editor no longer exists is also listed under editorUnresolved") {
+        val ragK = ScopeDenialFixtures.key("rag-k", "pipeline:read", "tap:read", "tap:create", "search:vector")
+        val t = tap("warned-d2-gone", "rag-k", null, used = true)
+        val res = TapOwnerScopeScan.scanWith(new Stores(List(t), List(ada), List(ragK), Map(t.name -> "gone-agent")))
+        val groups = res.findings.filter(_.tap == t.name).map(_.group).toSet
+        assert(groups.contains(ReadsNarrowed), "the owner narrows: " + res)
+        assert(groups.contains(EditorUnresolved), "the skip hides the gone last editor: " + res)
+        assert(row(res).detail.contains("gone-agent"), row(res).detail)
+    }
+
+    test("D2 (a): a tap already listed under readsNarrowed whose owner 'anonymous' is a key that may not load is also listed under reservedLabelKey") {
+        val ragK = ScopeDenialFixtures.key("rag-k", "pipeline:read", "tap:read", "tap:update", "search:vector")
+        val anonKey = ScopeDenialFixtures.key("anonymous", "pipeline:read:catalog=Sales", "pipeline:run:catalog=Sales", "tap:read:catalog=Sales", "query:*")
+        val t = tap("warned-d2-anon", "anonymous", "finance-ledger", used = true)
+        val res = TapOwnerScopeScan.scanWith(new Stores(List(t), List(ada), List(ragK, anonKey), Map(t.name -> "rag-k")))
+        val groups = res.findings.filter(_.tap == t.name).map(_.group).toSet
+        assert(groups.contains(ReadsNarrowed), "the last editor narrows: " + res)
+        // the story keeps the anonymous-key reason in its own group; a scan that names it as the feed refusal also lists the reason
+        assert(groups.contains(ReservedLabelKey) || groups.contains(FeedOutsideOwner), "the skip hides the anonymous key that may not load: " + res)
+    }
+
+    test("pin (passes today and after): a recorded key author named like a user is never listed under editorSharedName (lead ruling)") {
+        val sharedKey = ScopeDenialFixtures.key("shared", "pipeline:read", "tap:read", "tap:update")
+        val t = tap("warned-rec-key", "session:ada", "sales-orders", used = true).copy(scriptAuthor = "shared", scriptAuthorKind = "key")
+        val u = tap("warned-rec-user", "session:ada", "sales-orders", used = true).copy(scriptAuthor = "session:shared", scriptAuthorKind = "user")
+        val res = TapOwnerScopeScan.scanWith(new Stores(List(t, u), List(ada, shared), List(sharedKey), Map.empty))
+        assert(!res.findings.exists(_.group == EditorSharedName), res.toString)
+    }
+
+    test("a recorded key or user author that no longer exists is listed under editorUnresolved (every kind)") {
+        val taps = List(
+            tap("warned-rec-revoked", "session:ada", "sales-orders", used = true).copy(scriptAuthor = "revoked-agent", scriptAuthorKind = "key"),
+            tap("warned-rec-deleted", "session:ada", "sales-orders", used = true).copy(scriptAuthor = "session:departed", scriptAuthorKind = "user"),
+            tap("warned-rec-history", "session:ada", "sales-orders", used = true).copy(scriptAuthor = "departed", scriptAuthorKind = "history")
+        )
+        val res = TapOwnerScopeScan.scanWith(new Stores(taps, List(ada), Nil, Map.empty))
+        for (t <- taps) assert(res.findings.exists(x => x.tap == t.name && x.group == EditorUnresolved), t.name + ": " + res)
+        assert(isError(row(res)), row(res).toString)
+    }
 }
