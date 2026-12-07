@@ -212,10 +212,19 @@ object TapConfigIO {
             )
 
     /** Every server-owned field of `src` (run and test status, `retryCount`,
-      * owner and creation time): what a save takes from the fresh stored tap
-      * rather than from its body. */
+      * owner and creation time, the recorded script author and its kind):
+      * what a save takes from the fresh stored tap rather than from its body.
+      * A code change records a new author only through
+      * [[TapScriptAuthor.settle]] in [[writeVersionedWith]]. */
     def serverOwnedOf(src: TapConfig): TapConfig => TapConfig =
-        (t: TapConfig) => (runFieldsOf(src) andThen testFieldsOf(src))(t).copy(createdByKeyLabel = src.createdByKeyLabel, createdAt = src.createdAt)
+        (t: TapConfig) =>
+            (runFieldsOf(src) andThen testFieldsOf(src))(t).copy(
+                createdByKeyLabel = src.createdByKeyLabel,
+                createdAt = src.createdAt,
+                scriptAuthor = src.scriptAuthor,
+                scriptAuthorKind = src.scriptAuthorKind
+            )
+
     def readAll(tableName: String): List[TapConfig] = {
         val tapNames = NoSQLDbUtil.getItemsKeysByKeyName(tableName, "name")
         tapNames.map(name => read(tableName, name))
@@ -349,7 +358,10 @@ object TapConfigIO {
             }
 
             val nextVersion = baseVersion + 1
-            val v = tapConfig.copy(version = nextVersion)
+            // Who last changed the code (plans/stories/tap-script-author-field.md):
+            // decided here, on the tap re-read under the lock, for every
+            // versioned write; the pair travels in the version snapshot.
+            val v = TapScriptAuthor.settle(existing, TapScriptAuthor.requestStamped(tapConfig), changeNote, actor).copy(version = nextVersion)
             write(v)
             // A definition save (secret, packages, type, script, ...) may change what
             // the tap produces: rows held from an earlier test no longer vouch for it.

@@ -186,7 +186,8 @@ object TapOwnerChange {
 
     /** Warnings for a tap with no last script editor to hold its reads (round
       * 3): its last author is no longer in its history, or it was never
-      * recorded (a seed or platform creation). Only while API keys are on, for
+      * recorded (a seed or platform creation). A tap carrying a recorded
+      * script author (TapScriptAuthor) is never "no longer in its history". Only while API keys are on, for
       * a tap whose last run read through the callback. A throw propagates. */
     private def authorWarnings(tap: TapConfig, authorOutcome: () => TapLastEditor.Outcome): List[String] = {
         val keysOn = Option(ai.datris.model.DatrisEnvironment.values).exists(_.useApiKeys)
@@ -195,9 +196,9 @@ object TapOwnerChange {
             Option(authorOutcome()) match {
                 case Some(TapLastEditor.Unknown) =>
                     List(
-                        "The script's last author is no longer in the tap's history as kept or read (no version naming a person or key is in it: older " +
-                            "versions were pruned past the kept-version cap or not read, or every change was made as the platform's own identity, " +
-                            "such as the UI with user sign-in off), so its " +
+                        "The script was last changed before the upgrade that records a tap's script author, and its last author is no longer in the " +
+                            "tap's history as kept or read (no version naming a person or key is in it: older versions were removed or not read, or " +
+                            "every change was made as the platform's own identity, such as the UI with user sign-in off), so its " +
                             "callback reads are held to its owner only. " + TakeOverHow
                     )
                 case Some(TapLastEditor.NoEditor(true)) =>

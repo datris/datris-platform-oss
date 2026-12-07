@@ -78,7 +78,7 @@ object CatalogArchive {
 
     // ------------------------------------------------------------ strip
 
-    /** Tap definition as exported: run status, ownership, timestamps, version
+    /** Tap definition as exported: run status, ownership, the script author, timestamps, version
       * and script references cleared (the script travels as its own entry).
       * `lastTestRunScriptId` survives only for built-in storage, where it is a
       * hash of the script bytes and so still names the same bytes on restore.
@@ -103,6 +103,11 @@ object CatalogArchive {
             lastTestRunColumns = null,
             retryCount = 0,
             createdByKeyLabel = null,
+            // The script author names a user or key of this install
+            // (plans/stories/tap-script-author-field.md, Decision 5): cleared
+            // as the owner is; the importer becomes the author.
+            scriptAuthor = null,
+            scriptAuthorKind = null,
             createdAt = null,
             updatedAt = null,
             version = 1,

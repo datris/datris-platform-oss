@@ -68,8 +68,10 @@ object TapOwnerScopeScan {
       * into the target (E7 b, the key-store-first lookup). */
     val ReservedLabelKey = "reservedLabelKey"
 
-    /** Warned only: the tap's script's last author is no longer in its kept
-      * history (pruned), so its reads are held to nobody but the owner. */
+    /** Warned only: a tap with no recorded script author (changed before the
+      * upgrade that records one, [[TapScriptAuthor]]) whose last author is no
+      * longer in its kept history, so its reads are held to nobody but the
+      * owner. A tap carrying a recorded author is never listed. */
     val ScriptAuthorUnknown = "scriptAuthorUnknown"
 
     /** The groups this release reports and does not enforce yet. */
@@ -451,11 +453,37 @@ object TapOwnerScopeScan {
         val outcomes = mutable.HashMap[String, Try[TapLastEditor.Outcome]]()
         // With API keys off no run is held to a script editor: no history is read (round 4).
         val keysOn = Option(DatrisEnvironment.values).exists(_.useApiKeys)
+        // A tap carrying a recorded script author (TapScriptAuthor) is answered
+        // from the tap: none of the Stores' history reads is made for it.
+        val recordedTaps: Map[String, TapConfig] =
+            Option(taps).getOrElse(Nil).filter(t => t != null && TapScriptAuthor.recorded(t)).map(t => t.name -> t).toMap
         def outcome(name: String): TapLastEditor.Outcome =
             if (!keysOn) TapLastEditor.NoEditor(unrecorded = false)
-            else outcomes.getOrElseUpdate(name, Try(stores.scriptAuthorOutcome(name))).get
-        def author(name: String): List[String] = Option(outcome(name)).map(_.authors).getOrElse(Nil)
-        def labels(name: String): List[String] = author(name).map(a => editorLabel(a, n => users.contains(UserStore.normalize(n)))).filter(_ != null)
+            else
+                recordedTaps.get(name) match {
+                    case Some(t) => TapScriptAuthor.recordedOutcome(t)
+                    case None => outcomes.getOrElseUpdate(name, Try(stores.scriptAuthorOutcome(name))).get
+                }
+        def author(name: String): List[String] =
+            recordedTaps.get(name) match {
+                case Some(t) => if (!keysOn) Nil else TapScriptAuthor.displayName(t).toList
+                case None => Option(outcome(name)).map(_.authors).getOrElse(Nil)
+            }
+        def userExists(n: String): Boolean = users.contains(UserStore.normalize(n))
+        def labels(name: String): List[String] =
+            recordedTaps.get(name) match {
+                case Some(t) => if (!keysOn) Nil else TapScriptAuthor.ownerStyleLabel(t, userExists).toList
+                case None => author(name).map(a => editorLabel(a, userExists)).filter(_ != null)
+            }
+        // How the next-release groups read an author: a recorded user or key
+        // is that one identity (never ambiguous); history and unrecorded taps
+        // as v1.65.0 reads a version author.
+        def editorOf(tapName: String, a: String): List[Resolution] =
+            recordedTaps.get(tapName) match {
+                case Some(t) if t.scriptAuthorKind == TapScriptAuthor.KindUser || t.scriptAuthorKind == TapScriptAuthor.KindKey =>
+                    TapScriptAuthor.identitiesOf(t, findUser, keys.byLabel)
+                case _ => TapPrincipal.editorWith(a, findUser, keys.byLabel)
+            }
         val enforced = scan(
             taps,
             stores.readPipeline,
@@ -464,7 +492,7 @@ object TapOwnerScopeScan {
             () => narrowingPossible(),
             name => labels(name)
         )
-        val later0 = nextReleaseFindings(taps, enforced, stores.readPipeline, findUser, keys.byLabel, author)
+        val later0 = nextReleaseFindings(taps, enforced, stores.readPipeline, findUser, keys.byLabel, author, editorOf)
         // Round 3: a callback tap whose script's last author is no longer in
         // its kept history (warned; narrows nothing this release).
         val skip = (enforced.unreadable ++ later0.unreadable).toSet
@@ -501,7 +529,8 @@ object TapOwnerScopeScan {
         readPipeline: String => PipelineConfig,
         findUser: String => Option[User],
         keyByLabel: String => Option[ResolvedKey],
-        authors: String => List[String]
+        authors: String => List[String],
+        editorOf: (String, String) => List[Resolution] = null
     ): Result = {
         val held = enforced.findings.filter(f => f.group == OwnerUnresolved || f.group == ReadsNarrowed).map(_.tap).toSet
         val skip = enforced.unreadable.toSet ++ held
@@ -531,7 +560,7 @@ object TapOwnerScopeScan {
                     else {
                         // Each author the run is held to; one finding per group.
                         val per = Option(authors(t.name)).getOrElse(Nil).flatMap { a =>
-                            val rs = TapPrincipal.editorWith(a, findUser, keyByLabel)
+                            val rs = if (editorOf != null) editorOf(t.name, a) else TapPrincipal.editorWith(a, findUser, keyByLabel)
                             if (rs.contains(Unresolved))
                                 List(finding(EditorUnresolved, "its last script editor " + q(a) + " no longer exists"))
                             else if (rs.size > 1)

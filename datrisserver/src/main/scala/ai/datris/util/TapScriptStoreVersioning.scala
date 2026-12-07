@@ -62,12 +62,13 @@ object TapScriptStoreVersioning {
     }
 
     /** True when the two configs differ only in server-managed churn (version,
-      * timestamps, owner label, run and test-run status, retry counter). */
+      * timestamps, owner label, run and test-run status, retry counter, the
+      * recorded script author and its kind). */
     def sameDefinition(stored: TapConfig, incoming: TapConfig): Boolean =
         stored != null && incoming != null &&
             VersionDiff.configDiff(definitionJson(stored), definitionJson(incoming)).isEmpty
 
-    private val VolatileFields = Set("version", "createdAt", "updatedAt", "createdByKeyLabel", "retryCount")
+    private val VolatileFields = Set("version", "createdAt", "updatedAt", "createdByKeyLabel", "retryCount", "scriptAuthor", "scriptAuthorKind")
 
     private def definitionJson(t: TapConfig): String = {
         val o: JsonObject = new Gson().toJsonTree(t).getAsJsonObject

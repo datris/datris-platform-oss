@@ -1114,7 +1114,8 @@ object TapAPIController {
         writeVersioned: (TapConfig, String, String) => TapConfig,
         // The author of the tap's last script change ([[TapLastEditor]]);
         // None: none. May throw. Read only for a tap whose last run used the
-        // callback, while API keys are on.
+        // callback, while API keys are on, and only for a tap with no recorded
+        // script author (a recorded one is read from the tap, TapScriptAuthor).
         lastEditor: String => List[String] = _ => Nil,
         // What the last-script-editor lookup found; null: derived from `lastEditor`.
         authorOutcome: String => TapLastEditor.Outcome = null
@@ -1882,7 +1883,7 @@ class TapAPIController {
       * `inferredDependsOn`; nothing is written and the checked config is
       * returned. */
     private def saveTapCore(
-        tapConfig: TapConfig,
+        body: TapConfig,
         changeNote: String,
         request: HttpServletRequest,
         restored: Boolean,
@@ -1891,8 +1892,14 @@ class TapAPIController {
         io: TapAPIController.TapSaveIO,
         revertCheck: Boolean = false
     ): Either[ResponseEntity[String], TapConfig] = {
-        if (tapConfig.name == null || tapConfig.name.isEmpty)
+        if (body.name == null || body.name.isEmpty)
             throw new DatrisException("Tap name is required")
+        // The script author is server-owned (plans/stories/tap-script-author-field.md):
+        // whatever the body (or an imported archive) names is dropped before
+        // anything else; the write takes the stored pair, names the caller
+        // (TapScriptAuthor.by), and TapScriptAuthor.settle decides on the tap
+        // the writer re-reads.
+        val tapConfig = body.copy(scriptAuthor = null, scriptAuthorKind = null)
 
         // The stored tap as the guard reads it, shared with the script
         // reference rule below (one read for both); and the tap and pipeline
@@ -2274,7 +2281,8 @@ class TapAPIController {
         // live run, retry and test state written are the tap's under the
         // lock. Only the re-read, re-check and write are held.
         val saved =
-            if (versionRestore.isEmpty && existing == null) io.writeVersioned(stamped, note, VersionActor.resolve(request))
+            if (versionRestore.isEmpty && existing == null)
+                TapScriptAuthor.by(VersionActor.author(request)) { io.writeVersioned(stamped, note, VersionActor.resolve(request)) }
             else if (versionRestore.isEmpty) {
                 // An update (plans/stories/tap-writes-serialised.md, Decision 3):
                 // under the tap's lock, just before the write, the tap is read
@@ -2308,6 +2316,8 @@ class TapAPIController {
                             source = if (sourceCarried) fresh.source else stamped.source,
                             dependsOn = if (dependsOnCarried) fresh.dependsOn else stamped.dependsOn
                         )
+                        // The stored script author too (server-owned): a code
+                        // change names the caller through TapScriptAuthor.by below.
                         val toWrite = TapConfigIO.serverOwnedOf(fresh)(carried)
                         val freshGate = if (gated) TapCronGate.checkWith(fresh, configToSave, gateIds.known) else None
                         freshGate match {
@@ -2315,7 +2325,7 @@ class TapAPIController {
                                 Left(ResponseEntity.status(HttpStatus.CONFLICT).body[String]("{\"error\": \"" + msg.replace("\"", "'") + "\"}"))
                             case None =>
                                 if (TapScriptStoreVersioning.sameDefinition(fresh, toWrite)) Right(fresh)
-                                else Right(io.writeVersioned(toWrite, note, actor))
+                                else Right(TapScriptAuthor.by(VersionActor.author(request)) { io.writeVersioned(toWrite, note, actor) })
                         }
                     }
                 } match {
@@ -2334,7 +2344,11 @@ class TapAPIController {
                             logger.warn("Restore of tap " + LogSafe.text(tapConfig.name) + " rejected at write: HTTP " + refused.getStatusCode.value)
                             return Left(refused)
                         }
-                    io.writeVersioned(EntityVersionAPIController.tapRestoreWriteConfig(stamped, fresh), note, VersionActor.resolve(request))
+                    // The live author (tapRestoreCandidate); the restorer when the
+                    // restored code differs from the live code (settle decides).
+                    TapScriptAuthor.by(VersionActor.author(request)) {
+                        io.writeVersioned(EntityVersionAPIController.tapRestoreWriteConfig(stamped, fresh), note, VersionActor.resolve(request))
+                    }
                 }
         Right(saved)
     }
@@ -2522,6 +2536,7 @@ class TapAPIController {
                 // kept, and the gate is asked again of that tap.
                 plan(existing, identities(_))
                 val actor = VersionActor.resolve(request)
+                val author = VersionActor.author(request)
                 TapScriptIdentities.underTapLock(existing.name) {
                     val fresh = io.readTap(existing.name)
                     if (fresh == null || !TapConfigIO.sameTap(existing, fresh))
@@ -2537,7 +2552,7 @@ class TapAPIController {
                             case Some(msg) => Some(msg)
                             case None =>
                                 plan(fresh, identities.known) match {
-                                    case (repointed, Some(n)) => io.writeVersioned(repointed, n, actor); None
+                                    case (repointed, Some(n)) => TapScriptAuthor.by(author) { io.writeVersioned(repointed, n, actor) }; None
                                     // A plain write may not move the tap to another
                                     // reference (review of 87381b69, finding 3): the same
                                     // bytes at a new path leave the tap where it is.
@@ -2707,7 +2722,7 @@ class TapAPIController {
                     if (fresh == null || !TapConfigIO.sameTap(existing, fresh)) Left(TapAPIController.tapReplacedDuringSave(tapName))
                     else if (TapAPIController.accessChanged(existing, fresh) || !TapLastEditor.sameCode(existing, fresh))
                         Left(TapAPIController.tapChangedDuringWrite(tapName))
-                    else Right(io.writeVersioned(fresh, TapLastEditor.TakeOverNote, actor))
+                    else Right(TapScriptAuthor.by(VersionActor.author(request)) { io.writeVersioned(fresh, TapLastEditor.TakeOverNote, actor) })
                 }
                 outcome match {
                     case Left(refused) => return refused
@@ -2815,7 +2830,8 @@ class TapAPIController {
                             } else
                                 repoint(fresh, identities.known, gateIds.known, _.copy(inferredDependsOn = inferredDependsOn)) match {
                                     case Left(msg) => Some(msg)
-                                    case Right((toWrite, Some(note))) => io.writeVersioned(toWrite, note, actor); written.set(true); None
+                                    case Right((toWrite, Some(note))) =>
+                                        TapScriptAuthor.by(VersionActor.author(request)) { io.writeVersioned(toWrite, note, actor) }; written.set(true); None
                                     // A plain write only when the code is the same (a
                                     // stamp); never another reference without a version.
                                     case Right((toWrite, None)) if TapLastEditor.sameCode(fresh, toWrite) => io.write(toWrite); None
@@ -2978,15 +2994,23 @@ class TapAPIController {
                 else null
             // The last script editor holds the tap's callback reads whoever
             // owns it: the answer says so (whole-branch review A1).
+            // A tap carrying a recorded script author (TapScriptAuthor) is
+            // answered from the tap: no version history is read for it.
+            val recordedAuthor = TapScriptAuthor.recorded(tap)
             var editorsRead: Option[List[(String, List[ai.datris.auth.TapPrincipal.Resolution])]] = None
             val lastEditor = () => {
                 if (editorsRead.isEmpty)
-                    editorsRead = Some(io.lastEditor(name).map(a => (a, ai.datris.auth.TapPrincipal.editorEnforcedWith(a, io.findUser, io.keyByLabel))))
+                    editorsRead = Some(
+                        if (recordedAuthor)
+                            TapScriptAuthor.displayName(tap).toList.map(a => (a, TapScriptAuthor.identitiesOf(tap, io.findUser, io.keyByLabel)))
+                        else io.lastEditor(name).map(a => (a, ai.datris.auth.TapPrincipal.editorEnforcedWith(a, io.findUser, io.keyByLabel)))
+                    )
                 editorsRead.get
             }
             heldByNow = TapOwnerChange.heldBy(tap, newLabel, lastEditor).map(_._1)
             val authorOutcome = () =>
-                if (io.authorOutcome != null) io.authorOutcome(name)
+                if (recordedAuthor) TapScriptAuthor.recordedOutcome(tap)
+                else if (io.authorOutcome != null) io.authorOutcome(name)
                 else null
             val warnings = TapOwnerChange.decide(tap, newLabel, resolution, storedTarget, io.secretOwner, lastEditor, authorOutcome) match {
                 case TapOwnerChange.Refused(reason) => return answer(HttpStatus.CONFLICT, reason)

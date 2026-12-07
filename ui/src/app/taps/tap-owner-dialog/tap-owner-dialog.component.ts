@@ -53,6 +53,10 @@ export class TapOwnerDialogComponent implements OnInit {
   @Input() name = '';
   /** The tap's stored owner (`createdByKeyLabel`, raw). */
   @Input() currentOwner: string | null | undefined = null;
+  /** The tap's recorded script author (`scriptAuthor`, raw): who last changed its code. */
+  @Input() scriptAuthor: string | null | undefined = null;
+  /** Its kind (`scriptAuthorKind`): 'user' | 'key' | 'history' | 'none', or absent (not recorded yet). */
+  @Input() scriptAuthorKind: string | null | undefined = null;
   /** The dialog was dismissed (after a change too). */
   @Output() closed = new EventEmitter<void>();
   /** Emitted once per 200 answer with `changed: true`; carries the answer. */
@@ -98,6 +102,24 @@ export class TapOwnerDialogComponent implements OnInit {
   }
 
   get currentLabel(): string { return ownerLabel(this.currentOwner); }
+
+  /** The read-only "Script author" line, or '' when the tap carries no user,
+   *  key or history author. A user or key reads as an owner does; a history
+   *  author (a version author recorded from the tap's history, which may be a
+   *  user's name or a key's label) is shown as stored. */
+  get scriptAuthorLabel(): string {
+    const author = (this.scriptAuthor ?? '').trim();
+    if (!author) return '';
+    switch (this.scriptAuthorKind) {
+      case 'user':
+      case 'key':
+        return ownerLabel(author);
+      case 'history':
+        return author;
+      default:
+        return '';
+    }
+  }
 
   userOptionText(u: UserListItem): string {
     return u.username + ' (' + u.role + (u.restricted ? ', restricted' : '') + ')';

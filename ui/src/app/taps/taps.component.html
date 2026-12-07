@@ -616,6 +616,8 @@
   *ngIf="ownerTap"
   [name]="ownerTap"
   [currentOwner]="ownerTapCurrent"
+  [scriptAuthor]="ownerTapScriptAuthor"
+  [scriptAuthorKind]="ownerTapScriptAuthorKind"
   (changed)="onOwnerChanged()"
   (closed)="closeOwner()">
 </app-tap-owner-dialog>

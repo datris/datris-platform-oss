@@ -95,7 +95,24 @@ object TapRunner {
           * none). May throw. */
         def resolveLastEditor(tapName: String): List[ai.datris.auth.TapPrincipal.Resolution] =
             TapLastEditor.live.identities(tapName)
+
+        /** Who last changed the tap's code, as the run is held to it
+          * (plans/stories/tap-script-author-field.md): a tap carrying a
+          * recorded author is that identity, with no version read
+          * ([[ai.datris.auth.TapPrincipal.authorWith]] over the live user and
+          * key stores; `none` is nobody); a tap not recorded yet is v1.65.0's
+          * derivation, [[resolveLastEditor]]. May throw. */
+        def resolveScriptAuthor(tap: TapConfig): List[ai.datris.auth.TapPrincipal.Resolution] = scriptAuthorOf(tap, this)
     }
+
+    /** The rule of [[Effects.resolveScriptAuthor]]: a recorded tap over the
+      * live user and key stores, an unrecorded one through
+      * `fx.resolveLastEditor`. A run calls it directly (effects proxies that
+      * answer only the v1.65.0 calls keep working); [[heldTo]] asks
+      * `fx.resolveScriptAuthor`, which defaults to it. */
+    private def scriptAuthorOf(tap: TapConfig, fx: Effects): List[ai.datris.auth.TapPrincipal.Resolution] =
+        if (TapScriptAuthor.recorded(tap)) TapScriptAuthor.identitiesOf(tap, n => UserStore.find(n), l => APIKeyValidator.resolveByLabel(l))
+        else fx.resolveLastEditor(tap.name)
 
     private def ownerUncheckable(tap: TapConfig, why: String): DatrisException =
         new DatrisException("Tap '" + tap.name + "' was not run: its owner could not be checked (" + why + ")")
@@ -154,7 +171,8 @@ object TapRunner {
       *  - test: the caller only (capabilities and limits); owner and last
       *    editor are not read.
       *  - any other run of a stored tap: the owner and the last editor
-      *    ([[Effects.resolveLastEditor]]); an owner that no longer exists holds
+      *    ([[Effects.resolveScriptAuthor]]: the recorded script author, else
+      *    [[Effects.resolveLastEditor]]); an owner that no longer exists holds
       *    reads to the tap's own catalog; a last editor that no longer exists
       *    narrows nothing in this release; a manual run adds the caller's
       *    catalog and ownership limits, never its missing capabilities.
@@ -162,7 +180,7 @@ object TapRunner {
       * decided by the route gate, which lets it through as would-deny.
       * A store failure throws. */
     def heldTo(tap: TapConfig, mode: String, actingAs: Option[ai.datris.model.ResolvedKey], fx: Effects): ai.datris.auth.TapRunTokens.HeldTo =
-        heldToWith(tap, mode, actingAs, () => ownerOf(tap, fx), () => fx.resolveLastEditor(tap.name))
+        heldToWith(tap, mode, actingAs, () => ownerOf(tap, fx), () => fx.resolveScriptAuthor(tap))
 
     private def heldToWith(
         tap: TapConfig,
@@ -317,7 +335,7 @@ object TapRunner {
 
             // Who the callback reads are held to (E1 a, E1b): decided before the
             // script runs; a failed lookup fails the run here.
-            val held = heldToWith(tapConfig, mode, actingAs, owner, () => fx.resolveLastEditor(tapConfig.name))
+            val held = heldToWith(tapConfig, mode, actingAs, owner, () => scriptAuthorOf(tapConfig, fx))
 
             // Incremental-sync state from the last committed run (null on first run /
             // non-incremental taps). Read for test runs too — a test should exercise

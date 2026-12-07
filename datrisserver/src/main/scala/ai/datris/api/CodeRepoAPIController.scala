@@ -166,11 +166,15 @@ class CodeRepoAPIController {
                         // Only the pin moves, on the tap read under its lock: an
                         // edit made during the repository reads is kept, and a
                         // tap deleted (or replaced) meanwhile is not written.
-                        val applied = TapConfigIO
-                            .updateVersioned(tapName, "pulled external repo edits (" + headSha.take(9) + ")", VersionActor.resolve(request))(
-                                CodeRepoAPIController.driftPullDelta(tap, headSha)
-                            )
-                            .isDefined
+                        // The puller becomes the script author
+                        // (TapScriptAuthor.settle decides, on the tap re-read).
+                        val applied = ai.datris.util.TapScriptAuthor.by(VersionActor.author(request)) {
+                            TapConfigIO
+                                .updateVersioned(tapName, "pulled external repo edits (" + headSha.take(9) + ")", VersionActor.resolve(request))(
+                                    CodeRepoAPIController.driftPullDelta(tap, headSha)
+                                )
+                                .isDefined
+                        }
                         if (applied) result.addProperty("applied", true)
                         else {
                             logger.info("Drift pull of tap '" + tapName + "': the tap changed meanwhile; its pin was not moved")

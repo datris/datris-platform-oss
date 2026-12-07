@@ -398,6 +398,11 @@ object EntityVersionAPIController {
                 catalog = live.catalog,
                 createdAt = live.createdAt,
                 createdByKeyLabel = live.createdByKeyLabel,
+                // The snapshot's script author is never restored (Decision 6):
+                // the live pair, and TapScriptAuthor.settle records the
+                // restorer when the restored code differs.
+                scriptAuthor = live.scriptAuthor,
+                scriptAuthorKind = live.scriptAuthorKind,
                 enabled = live.enabled,
                 lastRunStatus = live.lastRunStatus,
                 lastRunTime = live.lastRunTime,

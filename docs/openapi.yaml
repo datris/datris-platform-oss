@@ -1245,6 +1245,33 @@ components:
           type: boolean
           readOnly: true
           description: True when the script of the last real run read platform data through the tap callback during that run. Server-stamped; ignored in a save body. Reported by the `tap.owner_scope` self-check only. False on taps not run since the field was introduced
+        scriptAuthor:
+          type: string
+          nullable: true
+          readOnly: true
+          description: >-
+            Who last changed the code this tap runs (its last script editor),
+            whose access its callback reads are held to beside the owner's
+            while API keys are on: session:<username> for a user, an API key
+            label for a key, or a version author for kind history; null for
+            kind none or when not recorded yet. Server-owned: set when someone
+            changes the code (script, packages, HTTP endpoint, commit, version
+            restore, creation) or takes the script over, never by the
+            platform's own identities; ignored in a save body; cleared on
+            catalog export.
+        scriptAuthorKind:
+          type: string
+          nullable: true
+          readOnly: true
+          enum: [user, key, history, none]
+          description: >-
+            The kind of scriptAuthor. user and key name one identity each;
+            history is a version author recorded from the tap's history when
+            the server first starts on this release, read as the user of that
+            name if one exists, otherwise the key of that label; none means no
+            person or key has changed the code. Absent on a tap not recorded
+            yet, whose last script editor is then read from its version
+            history. Server-owned, like scriptAuthor.
         retryCount:
           type: integer
           readOnly: true
@@ -5634,7 +5661,8 @@ paths:
                   type: boolean
                   description: >-
                     Take over the stored tap's script: the caller becomes the
-                    tap's last script editor. With the same content, or with
+                    tap's last script editor, recorded on the tap as
+                    scriptAuthor (kind user or key). With the same content, or with
                     no script (then `script` may be omitted), one version of
                     the unchanged tap and nothing stored; with other content,
                     an ordinary replacement. An explicit action; an ordinary
@@ -6326,8 +6354,12 @@ paths:
                     description: >-
                       The last script editors that still hold the tap's
                       callback reads after the change (the one that last
-                      changed its script, or every author of the versions in
-                      view when that is not established), each only when it
+                      changed its script, as the tap records it in
+                      scriptAuthor, a user by username and a key by label; or,
+                      for a tap whose code was last changed before the upgrade
+                      that records the author and whose history does not
+                      establish one, every author of the versions in view),
+                      each only when it
                       narrows reads and is not the new owner. Empty when
                       none; absent when nothing was changed.
                     items:

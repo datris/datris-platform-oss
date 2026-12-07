@@ -119,6 +119,29 @@ object TapPrincipal {
                 case None => List(resolveEnforcedWith(author, findUser, keyByLabel))
             }
 
+    /** The identities a tap's RECORDED script author stands for
+      * (plans/stories/tap-script-author-field.md): `user` is that one user
+      * (`session:<username>`; a deleted user is [[Unresolved]]), `key` is that
+      * one key and never a user of the same name (a revoked or unknown key is
+      * [[Unresolved]]), `history` (a version author the backfill copied) is
+      * read as v1.65.0 reads it ([[editorEnforcedWith]]), `none` and a blank
+      * author are nobody (Nil, no read). Any other kind is read as `history`.
+      * A read that fails throws. */
+    def authorWith(label: String, kind: String, findUser: String => Option[User], keyByLabel: String => Option[ResolvedKey]): List[Resolution] =
+        kind match {
+            case "none" => Nil
+            case _ if blank(label) => Nil
+            case "user" =>
+                val username = if (label.startsWith(SessionPrefix)) label.substring(SessionPrefix.length) else label
+                if (username.trim.isEmpty) List(Unresolved)
+                else List(findUser(username).map(u => Resolved(APIKeyValidator.resolveFromSession(u)): Resolution).getOrElse(Unresolved))
+            case "key" => List(keyByLabel(label).map(k => Resolved(k): Resolution).getOrElse(Unresolved))
+            case _ => editorEnforcedWith(label, findUser, keyByLabel)
+        }
+
+    /** Live [[authorWith]]. */
+    def author(label: String, kind: String): List[Resolution] = authorWith(label, kind, UserStore.find, APIKeyValidator.resolveByLabel)
+
     /** Live [[editorEnforcedWith]]. */
     def editorEnforced(author: String): List[Resolution] = editorEnforcedWith(author, UserStore.find, APIKeyValidator.resolveByLabel)
 

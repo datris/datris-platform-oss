@@ -94,7 +94,19 @@ case class TapConfig(
     // changes nothing about a run. Kept as stored on a save (bodies are
     // ignored, like `lastTestRun*`), kept on a version restore, cleared on
     // catalog export. Absent on taps not run since the upgrade → false.
-    lastRunUsedCallback: Boolean = false
+    lastRunUsedCallback: Boolean = false,
+    // Server-owned: who last changed the code this tap runs (TapScriptAuthor),
+    // the identity its callback reads are held to beside the owner.
+    // `scriptAuthorKind`: "user" (`scriptAuthor` = session:<username>), "key"
+    // (an API key label), "history" (a version author recorded by the startup
+    // backfill, read by v1.65.0's bare-name rule) or "none" (no person or key
+    // changed the code; `scriptAuthor` null). Absent (null) = not recorded
+    // yet: derived from the version history (TapLastEditor). Set only by
+    // TapScriptAuthor.settle inside TapConfigIO.writeVersionedWith and by the
+    // backfill; a save body naming either is ignored, like `createdByKeyLabel`;
+    // cleared on catalog export. Flat strings for the Gson round-trip.
+    scriptAuthor: String = null,
+    scriptAuthorKind: String = null
 ) {
 
     /** True when this tap is a user-hosted HTTP endpoint rather than a
