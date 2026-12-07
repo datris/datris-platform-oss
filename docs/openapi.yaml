@@ -7323,13 +7323,15 @@ paths:
         Performs the original request by replaying it through the normal
         request chain, attributed to the approver. With API keys on it runs
         with the requester's own current access (the requesting API key, or
-        the user an in-platform chat acted for), further limited to the
-        approver's catalogs when the approver is a restricted user; a request
-        made under the UI's own key, and any request with API keys off, runs
-        with full access limited to a restricted approver's catalogs, as
-        before. Never permitted from an
-        agent-initiated request. Refused as stale (409) if the target
-        pipeline or tap changed since the action was queued.
+        the user an in-platform chat acted for). An approver who is a
+        restricted user (limited to specific catalogs) may not approve a
+        request made with an agent's API key (403 `approver_restricted`; the
+        approval stays pending), and their approval of another user's chat
+        request runs within what both users may do; a request made under the
+        UI's own key, and any request with API keys off, runs with full access
+        limited to a restricted approver's catalogs, as before. Never
+        permitted from an agent-initiated request. Refused as stale (409) if
+        the target pipeline or tap changed since the action was queued.
       parameters:
         - in: path
           name: id
@@ -7350,7 +7352,13 @@ paths:
             store is unreachable. A signed-in user without the role gets `403`
             `Insufficient role`.
         '403':
-          description: 'Agent-initiated request. Body: `{"error": "agents may not decide approvals"}`'
+          description: >-
+            Agent-initiated request (`{"error": "agents may not decide approvals"}`);
+            or, with API keys on, an approver limited to specific catalogs
+            approving a request made with an agent's API key:
+            `{"error": "This request was made with an agent's API key. A user who is not limited to specific catalogs must approve it. It is still pending.", "errorKind": "approver_restricted"}`.
+            Nothing runs and the approval stays `pending`; a user who is not
+            limited to specific catalogs can approve it.
         '404':
           description: 'No approval with this id (`{"error": "no approval <id>"}`), or agent policy is disabled (`{"error": "agent policy is disabled", "enabled": false}`)'
         '409':
@@ -7365,8 +7373,10 @@ paths:
             401 (`errorKind` `requester_key_invalid` or `requester_user_gone`)
             when the requesting key was revoked or replaced, or the requesting
             chat's user was deleted; 503 (`requester_unchecked`) when the
-            requester or the approval could not be checked. In those cases
-            nothing was run.
+            requester or the approval could not be checked; 403
+            (`approver_restricted`) when the approver became limited to
+            specific catalogs between the approve and the replay. In those
+            cases nothing was run.
   /api/v1/approvals/{id}/reject:
     post:
       tags: [Agent Policy]

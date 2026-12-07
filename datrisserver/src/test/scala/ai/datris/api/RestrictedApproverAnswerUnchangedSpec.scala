@@ -29,12 +29,14 @@ import scala.collection.JavaConverters._
   * requester's access (plans/stories/approval-by-restricted-approver-holds-requester-scope.md),
   * PART R (owner ruling 2026-12-01: D1 (b), the warning only in this
   * release). Backward compat, Part R: "no request is answered differently,
-  * no stored field, no config key". PINS: deciding, replaying and answering
-  * an approval by a restricted approver is exactly as on v1.64.0 (fca0f83d;
-  * the replay path is unchanged between v1.64.0 and dad6405e). These pass
-  * before and after Part R; Part E changes the four approvals below
-  * (refused up front for a key, narrowed for another user's chat); rejecting
-  * and the second approve stay as they are.
+  * no stored field, no config key". Re-pinned for Part E
+  * (plans/stories/approval-restricted-approver-enforced.md): an agent key's
+  * request approved by a restricted user is refused (403
+  * `approver_restricted` and still pending with API keys on around
+  * `approve`; failed 403 at the replay when the up-front check does not
+  * fire), and another user's chat is held to both users' access. The answer
+  * keeps the v1.64.0 shape (no new field); rejecting and the second approve
+  * stay as they are.
   *
   * End to end as ApprovalReplayRestrictedApproverSpec (left unedited, its two
   * "released behaviour ..." tests are the story's own pins):
@@ -205,12 +207,18 @@ class RestrictedApproverAnswerUnchangedSpec extends AnyFunSuite with BeforeAndAf
     }
 
     private def approveAs(approver: User, id: String) = asApprover(approver)(r => new ApprovalsAPIController().approve(id, r))
+
+    /** Approve with API keys on around `approve`: the up-front refusal can fire. */
+    private def approveKeysOn(approver: User, id: String) = {
+        ScopeDenialFixtures.install(serverEnv)
+        val (req, _) = ScopeDenialFixtures.request(null, "POST", "/api/v1/approvals/x")
+        UserContext.set(approver)
+        try new ApprovalsAPIController().approve(id, req)
+        finally { UserContext.clear(); ScopeDenialFixtures.install(approveEnv) }
+    }
     private def rejectAs(approver: User, id: String) = asApprover(approver)(r => new ApprovalsAPIController().reject(id, "{\"note\":\"no\"}", r))
 
     private def record(id: String) = fake.doc(id).getOrElse(fail("no record " + id))
-
-    /** The identity v1.64.0 attached to the replay of an approval by a restricted user. */
-    private def released(u: User): ResolvedKey = TenantInterceptor.onBehalfOfIdentity(uiLegacy, u)
 
     /** The fields of the answer to an executed or failed approval on v1.64.0
       * (`PendingAction.toPublicJson` with no resource name, version, incident
@@ -259,18 +267,23 @@ class RestrictedApproverAnswerUnchangedSpec extends AnyFunSuite with BeforeAndAf
 
     private def answerOf(res: org.springframework.http.ResponseEntity[String]) = JsonParser.parseString(res.getBody).getAsJsonObject
 
+    /** The answer has the v1.64.0 shape. `approver_restricted` appears in it
+      * only when the replay's own result body carries it. `consumed`: the
+      * replay reached the route and used the token (`replayConsumedAt`); a
+      * replay refused in TenantInterceptor or at the gate does not. */
     private def assertAnsweredAsReleased(
         id: String,
         res: org.springframework.http.ResponseEntity[String],
         status: Int,
         state: String,
         resultStatus: Int,
-        resultBody: String
+        resultBody: String,
+        consumed: Boolean = true
     ): Unit = {
         assert(res.getStatusCode.value == status, res.getStatusCode + " " + res.getBody)
         val body = answerOf(res)
         assert(body.keySet.asScala.toSet == DecidedFields, "answer fields: " + body.keySet)
-        assert(!res.getBody.contains("approver_restricted"), res.getBody)
+        if (!resultBody.contains("approver_restricted")) assert(!res.getBody.contains("approver_restricted"), res.getBody)
         assert(body.get("state").getAsString == state && body.get("decidedBy").getAsString == "olga", res.getBody)
         assert(body.get("resultStatus").getAsInt == resultStatus && body.get("resultBody").getAsString == resultBody, res.getBody)
         assert(
@@ -278,40 +291,50 @@ class RestrictedApproverAnswerUnchangedSpec extends AnyFunSuite with BeforeAndAf
             "the answer is the stored approval's public JSON"
         )
         val d = record(id)
-        assert(d.keySet.asScala.toSet == StoredFields, "stored fields: " + d.keySet)
+        val stored = if (consumed) StoredFields else StoredFields - "replayConsumedAt"
+        assert(d.keySet.asScala.toSet == stored, "stored fields: " + d.keySet)
         assert(d.getString("state") == state && d.getInteger("resultStatus") == resultStatus && d.getString("resultBody") == resultBody, d.toJson)
     }
 
-    // ================================================================ approved by a restricted user: as on v1.64.0
-
-    test("unchanged in this release: an agent key's request approved by a restricted user runs with the approver's identity and is answered as on v1.64.0") {
-        queueDelete("pa_pin_ops", keyActor(opsAgent), "sales_orders")
-        val res = approveAs(olga, "pa_pin_ops")
-        assertAnsweredAsReleased("pa_pin_ops", res, 200, PendingAction.Executed, 200, PipelineAPIController.deleteResponseBody(Nil, None))
-        assert(deleted.asScala.toList == List("sales_orders"))
-        assert(lastIdentity.contains(released(olga)), String.valueOf(lastIdentity))
-        assert(lastOwnerLabel.contains("session:olga"), String.valueOf(lastOwnerLabel))
+    /** Refused up front: 403 with exactly the refusal body; still pending,
+      * never decided, no token, nothing replayed. */
+    private def assertRefusedUpFront(id: String, res: org.springframework.http.ResponseEntity[String]): Unit = {
+        assert(res.getStatusCode.value == 403, res.getStatusCode + " " + res.getBody)
+        assert(answerOf(res) == JsonParser.parseString(TenantInterceptor.ApproverRestrictedBody), res.getBody)
+        val d = record(id)
+        assert(d.getString("state") == PendingAction.Pending, d.toJson)
+        for (f <- Seq("decidedBy", "decidedAt", "replayTokenHash", "replayConsumedAt", "executedAt", "resultStatus", "resultBody"))
+            assert(!d.containsKey(f), f + " is set: " + d.toJson)
+        assert(replays.isEmpty && deleted.isEmpty && lastIdentity.isEmpty)
     }
 
-    test("unchanged in this release: outside the restricted approver's catalogs the replay ends failed with not found, answered as on v1.64.0") {
+    // ================================================================ approved by a restricted user: refused or held to both
+
+    test("enforced: an agent key's request approved by a restricted user is refused 403 approver_restricted and stays pending") {
+        queueDelete("pa_pin_ops", keyActor(opsAgent), "sales_orders")
+        assertRefusedUpFront("pa_pin_ops", approveKeysOn(olga, "pa_pin_ops"))
+    }
+
+    test("enforced: outside the restricted approver's catalogs, with the up-front check not firing, the replay ends failed 403 approver_restricted") {
         queueDelete("pa_pin_fin", keyActor(opsAgent), "fin_ledger")
         val res = approveAs(olga, "pa_pin_fin")
-        assertAnsweredAsReleased("pa_pin_fin", res, 502, PendingAction.Failed, 404, PipelineAPIController.pipelineNotFound("fin_ledger").getBody)
-        assert(deleted.isEmpty)
+        assertAnsweredAsReleased("pa_pin_fin", res, 502, PendingAction.Failed, 403, TenantInterceptor.ApproverRestrictedBody, consumed = false)
+        assert(deleted.isEmpty && lastIdentity.isEmpty)
     }
 
-    test("unchanged in this release: a key limited to what it created deleting its own pipeline, approved by a restricted user, runs") {
+    test("enforced: a key limited to what it created deleting its own pipeline, approved by a restricted user, is refused 403 and stays pending") {
         queueDelete("pa_pin_self", keyActor(selfDeleter), "self_sales")
-        val res = approveAs(olga, "pa_pin_self")
-        assertAnsweredAsReleased("pa_pin_self", res, 200, PendingAction.Executed, 200, PipelineAPIController.deleteResponseBody(Nil, None))
-        assert(deleted.asScala.toList == List("self_sales"))
+        assertRefusedUpFront("pa_pin_self", approveKeysOn(olga, "pa_pin_self"))
     }
 
-    test("unchanged in this release: another user's chat approved by a restricted user runs with the approver's identity") {
+    test("enforced: a viewer's chat approved by a restricted user is held to both: the delete is refused at the gate and the approval ends failed 403") {
         queueDelete("pa_pin_chat", chatActor(ai.datris.config.ChatAuthorityFixtures.vic), "sales_orders")
         val res = approveAs(olga, "pa_pin_chat")
-        assertAnsweredAsReleased("pa_pin_chat", res, 200, PendingAction.Executed, 200, PipelineAPIController.deleteResponseBody(Nil, None))
-        assert(lastIdentity.contains(released(olga)), String.valueOf(lastIdentity))
+        val resultBody = record("pa_pin_chat").getString("resultBody")
+        assertAnsweredAsReleased("pa_pin_chat", res, 502, PendingAction.Failed, 403, resultBody, consumed = false)
+        assert(JsonParser.parseString(resultBody).getAsJsonObject.get("errorKind").getAsString == "capability_denied", resultBody)
+        assert(deleted.isEmpty)
+        assert(lastIdentity.exists(rk => rk.label == "session:olga" && !rk.matchesResourceAction("pipeline", "delete")), String.valueOf(lastIdentity))
     }
 
     test("unchanged: a restricted user rejecting an agent key's request; nothing is replayed") {
@@ -324,9 +347,13 @@ class RestrictedApproverAnswerUnchangedSpec extends AnyFunSuite with BeforeAndAf
 
     test("unchanged: approving the same approval twice answers 409 the second time and replays once") {
         queueDelete("pa_pin_twice", keyActor(opsAgent), "sales_orders")
-        assert(approveAs(olga, "pa_pin_twice").getStatusCode.value == 200)
-        val again = approveAs(olga, "pa_pin_twice")
+        // the first approval by an unrestricted editor (a restricted user's is refused 403 now)
+        assert(approveAs(ai.datris.config.ChatAuthorityFixtures.ed, "pa_pin_twice").getStatusCode.value == 200)
+        val again = approveAs(ai.datris.config.ChatAuthorityFixtures.ed, "pa_pin_twice")
         assert(again.getStatusCode.value == 409, again.getBody)
+        // a restricted user approving the decided approval also gets 409, not 403
+        val third = approveKeysOn(olga, "pa_pin_twice")
+        assert(third.getStatusCode.value == 409, third.getBody)
         assert(replays.size == 1 && deleted.asScala.toList == List("sales_orders"), replays.toString)
     }
 }

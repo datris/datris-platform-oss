@@ -212,11 +212,12 @@ class ReplayRequesterIdentitySpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(deleteStatus(o, fin) == 200)
     }
 
-    test("a restricted approver's approval runs with the approver's own identity, as before, and is held to the approver's catalogs") {
+    test("a restricted approver's approval of an agent key's request is refused 403 approver_restricted before anything runs") {
         val o = replay(deleteAction("pa_bob", keyActor(oldAgent), fin.name), approver = "bob")
-        assertRuns(o, "replay")
-        assert(o.identity.contains(TenantInterceptor.onBehalfOfIdentity(uiLegacy, bob)), String.valueOf(o.identity))
-        assert(deleteStatus(o, fin) != 200)
+        assert(!o.tenant, "the replay must not reach a handler")
+        assert(o.resp.status == 403 && o.resp.body == TenantInterceptor.ApproverRestrictedBody, o.resp.status + " " + o.resp.body)
+        assert(o.identity.isEmpty, "no identity is attached: " + o.identity)
+        assert(store.consumed.isEmpty, "the token is not used")
     }
 
     // ================================================================ D4: a requester that no longer exists

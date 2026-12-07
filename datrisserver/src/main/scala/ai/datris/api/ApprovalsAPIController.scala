@@ -6,8 +6,8 @@ Copyright (C) 2026 Datris (https://datris.ai)
  */
 
 import ai.datris.audit.{AuditActor, AuditLog}
-import ai.datris.config.RequiresRole
-import ai.datris.model.UserContext
+import ai.datris.config.{RequiresRole, TenantInterceptor}
+import ai.datris.model.{DatrisEnvironment, UserContext}
 import ai.datris.policy._
 import ai.datris.util.TokenHash
 import com.google.common.base.Throwables
@@ -22,7 +22,10 @@ import java.time.Instant
 /** Pending agent actions parked by the policy, and the human decisions on
   * them. Agents see only what they queued; people see everything. Deciding
   * is for administrators (with API keys turned off, editors can decide too)
-  * — and never for an agent, whatever key it holds. */
+  * — and never for an agent, whatever key it holds. A user limited to
+  * specific catalogs may not approve a request made with an agent's API key
+  * (403 `approver_restricted`, it stays pending); their approval of another
+  * user's chat runs within what both users may do. */
 @RestController
 @RequestMapping(Array("/api/v1/approvals"))
 class ApprovalsAPIController {
@@ -117,6 +120,16 @@ class ApprovalsAPIController {
                     )
                     return ResponseEntity.status(HttpStatus.CONFLICT).body[String](gson.toJson(out))
                 case _ =>
+            }
+
+            // A request made with an agent's API key needs an approver who is
+            // not limited to specific catalogs; nothing changes, it stays pending.
+            if (TenantInterceptor.needsUnrestrictedApprover(pa, UserContext.get(), DatrisEnvironment.values.useApiKeys)) {
+                val md = decisionMd(pa)
+                md.addProperty("errorKind", TenantInterceptor.ApproverRestrictedErrorKind)
+                AuditLog.record(request, "approval", "approve", "approval", pa.id, outcome = "denied", httpStatus = 403, metadata = md)
+                logger.info("Approval " + pa.id + " (" + pa.action + ") refused for " + approverLabel(request) + ": approver is limited to specific catalogs")
+                return ResponseEntity.status(HttpStatus.FORBIDDEN).body[String](TenantInterceptor.ApproverRestrictedBody)
             }
 
             val approver = approverLabel(request)

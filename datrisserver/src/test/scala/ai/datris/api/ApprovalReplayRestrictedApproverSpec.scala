@@ -28,15 +28,18 @@ import scala.collection.JavaConverters._
 
 /** Story: an approved agent action runs with the requester's access
   * (plans/stories/approval-replay-requester-scope.md), owner decision D1 (a),
-  * for an approver who is a restricted user (limited to some catalogs). Such
-  * a replay runs as it did on v1.61.0: with the approver's own identity (their
-  * narrowed session bundle through the carrier), so every check a restricted
-  * session meets limits it, and what it creates belongs to the approver.
-  * Nothing else limits it. The requester is still checked first: a requesting
-  * key that is gone or replaced, or a chat user who is gone, refuses 401 and
-  * an unreadable store 503, before anything runs. An approver who is not
-  * restricted: the replay runs with the requester's identity
-  * (ApprovalReplayRequesterScopeSpec).
+  * for an approver who is a restricted user (limited to some catalogs).
+  * Re-pinned for plans/stories/approval-restricted-approver-enforced.md: a
+  * request made with an agent's API key is refused for such an approver: up
+  * front by `approve` with API keys on ([[approveKeysOn]]: 403
+  * `approver_restricted`, still pending), and at the replay when the up-front
+  * check does not fire ([[approveAs]], keys off around `approve`: the approval
+  * ends failed 403 `approver_restricted`, nothing runs). Another user's chat
+  * runs with the approver's identity held to that user's. The requester is
+  * still checked first at the replay: a requesting key that is gone or
+  * replaced, or a chat user who is gone, refuses 401 and an unreadable store
+  * 503, before anything runs. An approver who is not restricted: the replay
+  * runs with the requester's identity (ApprovalReplayRequesterScopeSpec).
   *
   * End to end as in ApprovalReplayRequesterScopeSpec:
   * `ApprovalsAPIController.approve` with the approval in
@@ -262,7 +265,35 @@ class ApprovalReplayRestrictedApproverSpec extends AnyFunSuite with BeforeAndAft
         finally UserContext.clear()
     }
 
+    /** Approve with API keys on around `approve` (the server's real
+      * setting): the up-front refusal can fire. A refused approve never
+      * reaches `PolicyReplay.uiApiKey`. */
+    private def approveKeysOn(approver: User, id: String) = {
+        ScopeDenialFixtures.install(serverEnv)
+        val (req, _) = ScopeDenialFixtures.request(null, "POST", "/api/v1/approvals/" + id + "/approve")
+        UserContext.set(approver)
+        try new ApprovalsAPIController().approve(id, req)
+        finally { UserContext.clear(); ScopeDenialFixtures.install(approveEnv) }
+    }
+
     private def record(id: String) = fake.doc(id).getOrElse(fail("no record " + id))
+
+    /** Refused up front: 403 approver_restricted, still pending, never decided, nothing replayed. */
+    private def assertStillPending(id: String, res: org.springframework.http.ResponseEntity[String]): Unit = {
+        assert(res.getStatusCode.value == 403, s"${res.getStatusCode} ${res.getBody}")
+        assert(res.getBody == TenantInterceptor.ApproverRestrictedBody, res.getBody)
+        val d = record(id)
+        assert(d.getString("state") == PendingAction.Pending, d.toJson)
+        assert(d.get("decidedBy") == null && d.get("replayTokenHash") == null, d.toJson)
+        assert(deleted.isEmpty && handled.isEmpty && lastIdentity.isEmpty, "nothing ran: " + lastIdentity)
+    }
+
+    /** Refused at the replay (the up-front check did not fire): failed 403 approver_restricted, nothing ran. */
+    private def assertRefusedAtReplay(id: String, res: org.springframework.http.ResponseEntity[String]): Unit = {
+        assertFailed(id, res, 403)
+        assert(record(id).getString("resultBody") == TenantInterceptor.ApproverRestrictedBody, record(id).toJson)
+        assert(deleted.isEmpty && handled.isEmpty && lastIdentity.isEmpty, "nothing ran: " + lastIdentity)
+    }
 
     private def assertFailed(id: String, res: org.springframework.http.ResponseEntity[String], status: Int): Unit = {
         assert(res.getStatusCode.value == 502, s"${res.getStatusCode} ${res.getBody}")
@@ -304,7 +335,7 @@ class ApprovalReplayRestrictedApproverSpec extends AnyFunSuite with BeforeAndAft
     }
 
     test(
-        "a restricted editor's session sent with an API key that holds approval:decide reaches approve with capabilities enforced; the approval is the editor's and runs with the editor's identity"
+        "a restricted editor's session sent with an API key that holds approval:decide reaches approve with capabilities enforced; an agent key's request is refused 403 and stays pending"
     ) {
         queueDelete("pa_decider", keyActor(opsAgent), "sales_orders")
         ScopeDenialFixtures.install(serverEnv)
@@ -317,13 +348,10 @@ class ApprovalReplayRestrictedApproverSpec extends AnyFunSuite with BeforeAndAft
             assert(new CapabilityInterceptor().preHandle(r, resp.response, handlerOf(new ApprovalsAPIController, "approve")), resp.status + " " + resp.body)
             // the gate decided on the key, not on the editor's session bundle
             assert(ai.datris.auth.ResolvedKeyAccess.fromRequest(r).map(_.label).contains("decider"))
-            ScopeDenialFixtures.install(approveEnv)
+            // API keys stay on (serverEnv): the up-front refusal answers
             val res = new ApprovalsAPIController().approve("pa_decider", r)
-            assertRan("pa_decider", res)
-        } finally UserContext.clear()
-        assert(record("pa_decider").getString("decidedBy") == "olga", record("pa_decider").toJson)
-        assert(deleted.asScala.toList == List("sales_orders"))
-        assert(lastIdentity.contains(v161Identity(uiLegacy, olga)), String.valueOf(lastIdentity))
+            assertStillPending("pa_decider", res)
+        } finally { UserContext.clear(); ScopeDenialFixtures.install(approveEnv) }
     }
 
     // ================================================================ the identity: v1.61.0's
@@ -352,22 +380,20 @@ class ApprovalReplayRestrictedApproverSpec extends AnyFunSuite with BeforeAndAft
         assert(lastIdentity.exists(_.restrictedSession), String.valueOf(lastIdentity))
     }
 
-    test("a key's approval by a restricted user runs with the identity v1.61.0 attached, owned and audited as the approver's") {
+    test("a key's approval by a restricted user is refused 403 and stays pending, audited as one denied approve and no replay row") {
         queueDelete("pa_ops_own", keyActor(opsAgent), "sales_orders")
-        assertRan("pa_ops_own", approveAs(olga, "pa_ops_own"))
-        assertApproverIdentity(olga)
-        assert(lastOwnerLabel.contains("session:olga"), String.valueOf(lastOwnerLabel))
-        val rows = audit.asScala.toList.filter(e => e.category != "security" && e.metadata.exists(_.has("approvalId")))
+        assertStillPending("pa_ops_own", approveKeysOn(olga, "pa_ops_own"))
+        assert(!audit.asScala.exists(_.metadata.exists(_.has("approvalId"))), "no replay row: " + audit)
+        val rows = audit.asScala.toList.filter(e => e.category == "approval")
         assert(rows.size == 1, audit.toString)
         val row = rows.head
-        assert(row.actor.label == "session:olga", row.actor.toString)
+        assert(row.action == "approve" && row.outcome == "denied" && row.httpStatus.contains(403), row.toString)
         val md = row.metadata.get
-        assert(md.get("approvalId").getAsString == "pa_ops_own", md.toString)
         assert(md.get("originalActor").getAsString == "ops-agent", md.toString)
-        assert(md.get("approvedBy").getAsString == "olga", md.toString)
+        assert(md.get("errorKind").getAsString == TenantInterceptor.ApproverRestrictedErrorKind, md.toString)
     }
 
-    test("a chat's approval by a restricted user runs with the identity v1.61.0 attached") {
+    test("a chat's approval by a restricted user who holds what the requesting user holds runs with the approver's identity (the fold changes nothing)") {
         queueDelete("pa_olga_sales_oona", chatActor(olga), "sales_orders")
         assertRan("pa_olga_sales_oona", approveAs(oona, "pa_olga_sales_oona"))
         assert(deleted.asScala.toList == List("sales_orders"))
@@ -405,35 +431,35 @@ class ApprovalReplayRestrictedApproverSpec extends AnyFunSuite with BeforeAndAft
 
     // ================================================================ held to the approver's catalogs
 
-    test("a restricted approver approving a delete in a catalog they hold no grant on, for an unscoped key, is refused with not found") {
+    test(
+        "a restricted approver approving a delete in a catalog they hold no grant on, for an unscoped key, is refused at the replay with approver_restricted"
+    ) {
         queueDelete("pa_ops_fin", keyActor(opsAgent), "fin_ledger")
         val res = approveAs(olga, "pa_ops_fin")
         assert(deleted.isEmpty, "a Sales-only approver had a Finance pipeline deleted")
-        assertFailed("pa_ops_fin", res, 404)
-        assert(record("pa_ops_fin").getString("resultBody") == notFoundBody("fin_ledger"))
-        assertApproverIdentity(olga)
+        assertRefusedAtReplay("pa_ops_fin", res)
     }
 
-    test("a catalog-limited key's delete in a catalog the restricted approver only views is refused with not found") {
+    test("a catalog-limited key's delete in a catalog the restricted approver only views is refused at the replay with approver_restricted") {
         queueDelete("pa_sales_by_pia", keyActor(salesDeleter), "sales_orders")
-        assertFailed("pa_sales_by_pia", approveAs(pia, "pa_sales_by_pia"), 404)
-        assert(record("pa_sales_by_pia").getString("resultBody") == notFoundBody("sales_orders"))
-        assert(deleted.isEmpty)
+        assertRefusedAtReplay("pa_sales_by_pia", approveAs(pia, "pa_sales_by_pia"))
     }
 
-    test("a restricted user's chat approved by a restricted user who only views the catalog is refused with not found") {
+    test("a restricted user's chat approved by a restricted user who only views the catalog is refused at the gate: the fold keeps no delete") {
         queueDelete("pa_olga_sales_pia", chatActor(olga), "sales_orders")
-        assertFailed("pa_olga_sales_pia", approveAs(pia, "pa_olga_sales_pia"), 404)
+        assertFailed("pa_olga_sales_pia", approveAs(pia, "pa_olga_sales_pia"), 403)
+        val reason = JsonParser.parseString(record("pa_olga_sales_pia").getString("resultBody")).getAsJsonObject
+        assert(reason.get("errorKind").getAsString == "capability_denied" && reason.get("key").getAsString == "session:pia", reason.toString)
         assert(deleted.isEmpty)
     }
 
-    test("a key's approved request on a route the restricted approver's bundle does not hold is refused at the gate, audited with the approval and requester") {
+    test("a key's approved request approved by a restricted user is refused at the replay before the gate, audited with the approval and requester") {
         queueSecretWrite("pa_sw_olga", keyActor(secretWriter))
         val res = approveAs(olga, "pa_sw_olga")
         assert(handled.isEmpty, "a secret was written beyond the approver's own access")
         assertFailed("pa_sw_olga", res, 403)
         val reason = JsonParser.parseString(record("pa_sw_olga").getString("resultBody")).getAsJsonObject
-        assert(reason.get("errorKind").getAsString == "capability_denied" && reason.get("key").getAsString == "session:olga", reason.toString)
+        assert(reason.get("errorKind").getAsString == TenantInterceptor.ApproverRestrictedErrorKind, reason.toString)
         val denied = gateDenials
         assert(denied.size == 1, audit.toString)
         val md = denied.head.metadata.get
@@ -452,114 +478,117 @@ class ApprovalReplayRestrictedApproverSpec extends AnyFunSuite with BeforeAndAft
     private def catalogNotFound(c: String): String = RestrictedCatalogRules.catalogNotFound(c).getBody
 
     test(
-        "an unscoped key's save or move into a catalog the restricted approver holds no grant on ends failed with not found; into the approver's catalog it runs"
+        "an unscoped key's save or move approved by a restricted user ends failed 403 approver_restricted, into the approver's catalog or not"
     ) {
         @volatile var saving: PipelineConfig = null
         check = r => PipelineAPIController.catalogForSave(r, saving, pipelines.get(saving.name).orNull).left.toOption.map(entity)
 
         saving = PipelineConfig(name = "fin_new", catalog = "Finance")
         queueRequest("pa_save_fin", keyActor(oldAgent), "POST", CreatePath, saveBody(saving), "pipeline:create")
-        assertFailed("pa_save_fin", approveAs(olga, "pa_save_fin"), 404)
-        assert(record("pa_save_fin").getString("resultBody") == catalogNotFound("Finance"))
-        assertApproverIdentity(olga)
+        assertRefusedAtReplay("pa_save_fin", approveAs(olga, "pa_save_fin"))
 
         saving = PipelineConfig(name = "sales_orders", catalog = "Finance")
         queueRequest("pa_move_fin", keyActor(oldAgent), "POST", CreatePath, saveBody(saving), "pipeline:create")
-        assertFailed("pa_move_fin", approveAs(olga, "pa_move_fin"), 404)
-        assert(record("pa_move_fin").getString("resultBody") == catalogNotFound("Finance"))
-        assert(handled.isEmpty, handled.toString)
+        assertRefusedAtReplay("pa_move_fin", approveAs(olga, "pa_move_fin"))
 
         saving = PipelineConfig(name = "sales_new", catalog = "Sales")
         queueRequest("pa_save_sales", keyActor(oldAgent), "POST", CreatePath, saveBody(saving), "pipeline:create")
-        assertRan("pa_save_sales", approveAs(olga, "pa_save_sales"))
-        assert(handled.asScala.toList == List("POST " + CreatePath))
-        assert(lastOwnerLabel.contains("session:olga"), String.valueOf(lastOwnerLabel))
+        assertRefusedAtReplay("pa_save_sales", approveAs(olga, "pa_save_sales"))
     }
 
-    test("an unscoped key's catalog-level operation on a catalog the restricted approver holds no grant on ends failed with not found") {
+    test("an unscoped key's catalog-level operation approved by a restricted user ends failed 403 approver_restricted, the approver's catalog or not") {
         @volatile var catalog = ""
         check = r => RestrictedCatalogRules.catalogRefusal(r, catalog, "delete").map(entity)
 
         catalog = "Finance"
         queueRequest("pa_cat_fin", keyActor(oldAgent), "PUT", "/api/v1/catalog/Finance", "{\"newName\":\"Fin2\"}", "pipeline:update")
-        assertFailed("pa_cat_fin", approveAs(olga, "pa_cat_fin"), 404)
-        assert(record("pa_cat_fin").getString("resultBody") == catalogNotFound("Finance"))
-        assertApproverIdentity(olga)
-        assert(handled.isEmpty, handled.toString)
+        assertRefusedAtReplay("pa_cat_fin", approveAs(olga, "pa_cat_fin"))
 
         catalog = "Sales"
         queueRequest("pa_cat_sales", keyActor(oldAgent), "PUT", "/api/v1/catalog/Sales", "{\"newName\":\"Sales2\"}", "pipeline:update")
-        assertRan("pa_cat_sales", approveAs(olga, "pa_cat_sales"))
+        assertRefusedAtReplay("pa_cat_sales", approveAs(olga, "pa_cat_sales"))
     }
 
     private def renamePath(p: String): String = "/api/v1/pipelines/" + p + "/rename"
 
-    test("an unscoped key's named-pipeline action outside the restricted approver's grants ends failed with not found") {
+    test("an unscoped key's named-pipeline action approved by a restricted user ends failed 403 approver_restricted, inside the approver's grants or not") {
         @volatile var target = ""
         check = r => PipelineAPIController.refusalFor(r, target, pipelines(target), "delete").map(entity)
 
         target = "fin_ledger"
         queueRequest("pa_rename_fin", keyActor(oldAgent), "POST", renamePath(target), "{\"newName\":\"x\"}", "pipeline:delete")
-        assertFailed("pa_rename_fin", approveAs(olga, "pa_rename_fin"), 404)
-        assert(record("pa_rename_fin").getString("resultBody") == notFoundBody("fin_ledger"))
-        assertApproverIdentity(olga)
-        assert(handled.isEmpty, handled.toString)
+        assertRefusedAtReplay("pa_rename_fin", approveAs(olga, "pa_rename_fin"))
 
         target = "sales_orders"
         queueRequest("pa_rename_sales", keyActor(oldAgent), "POST", renamePath(target), "{\"newName\":\"y\"}", "pipeline:delete")
-        assertRan("pa_rename_sales", approveAs(olga, "pa_rename_sales"))
+        assertRefusedAtReplay("pa_rename_sales", approveAs(olga, "pa_rename_sales"))
     }
 
-    // ================================================================ runs inside the approver's grants
+    // ================================================================ inside the approver's grants: refused, then an unrestricted user approves
 
-    test("the same unscoped key's delete inside the restricted approver's grants runs") {
+    test(
+        "the same unscoped key's delete inside the restricted approver's grants is refused 403 and stays pending; an unrestricted editor then runs it as the key"
+    ) {
         queueDelete("pa_ops_sales", keyActor(opsAgent), "sales_orders")
-        assertRan("pa_ops_sales", approveAs(olga, "pa_ops_sales"))
+        assertStillPending("pa_ops_sales", approveKeysOn(olga, "pa_ops_sales"))
+        assertRan("pa_ops_sales", approveAs(ed, "pa_ops_sales"))
         assert(deleted.asScala.toList == List("sales_orders"))
+        assert(lastIdentity.contains(opsAgent) && lastOwnerLabel.contains("ops-agent"), lastIdentity + " " + lastOwnerLabel)
     }
 
-    test("a key limited to what it created, deleting its own pipeline in a catalog the restricted approver owns, runs") {
+    test(
+        "a key limited to what it created, deleting its own pipeline in a catalog the restricted approver owns, is refused 403 and stays pending; an admin then runs it as the key"
+    ) {
         queueDelete("pa_self_own", keyActor(selfDeleter), "self_sales")
-        assertRan("pa_self_own", approveAs(olga, "pa_self_own"))
+        assertStillPending("pa_self_own", approveKeysOn(olga, "pa_self_own"))
+        assertRan("pa_self_own", approveAs(root, "pa_self_own"))
         assert(deleted.asScala.toList == List("self_sales"))
-        assertApproverIdentity(olga)
+        assert(lastIdentity.contains(selfDeleter) && lastOwnerLabel.contains("self-deleter"), lastIdentity + " " + lastOwnerLabel)
     }
 
     private val salesTap = TapConfig(name = "sales_feed", description = "d", targetPipeline = "sales_orders", catalog = "Sales", createdByKeyLabel = "someone")
 
-    test("a key with no pipeline capability whose approved tap run feeds a pipeline in the restricted approver's catalog runs") {
+    test(
+        "a key with no pipeline capability whose tap run feeds a pipeline in the restricted approver's catalog is refused 403 and stays pending; an unrestricted editor then runs it as the key"
+    ) {
         check = r =>
             TapAPIController.scopeRefusal(r, salesTap, "run").orElse(TapAPIController.targetPipelineRefusal(r, salesTap, pipelines.apply)).map(entity)
         assert(!tapRunner.capabilities.exists(_.resource == "pipeline"))
         queueRequest("pa_tap_run", keyActor(tapRunner), "POST", "/api/v1/tap/run", "{\"name\":\"sales_feed\",\"mode\":\"run\"}", "tap:run")
-        assertRan("pa_tap_run", approveAs(olga, "pa_tap_run"))
+        assertStillPending("pa_tap_run", approveKeysOn(olga, "pa_tap_run"))
+        assertRan("pa_tap_run", approveAs(ed, "pa_tap_run"))
         assert(handled.asScala.toList == List("POST /api/v1/tap/run"))
-        assertApproverIdentity(olga)
+        assert(lastIdentity.contains(tapRunner) && lastOwnerLabel.contains("tap-runner"), lastIdentity + " " + lastOwnerLabel)
     }
 
-    // ================================================================ released behaviour for an approver limited to some catalogs
+    // ================================================================ v1.65.0 behaviour that changed (Backward compat)
 
     test(
-        "released behaviour for an approver limited to some catalogs: a key limited to another catalog saving a pipeline into the approver's catalog runs, owned by the approver"
+        "changed from v1.65.0: a key limited to another catalog saving a pipeline into the approver's catalog is refused 403 and stays pending; an admin's approval ends failed with the key's own refusal"
     ) {
         assert(!finCreator.grants("pipeline", "create", Map("catalog" -> "Sales")))
         val saving = PipelineConfig(name = "sales_new", catalog = "Sales")
-        check = r => PipelineAPIController.catalogForSave(r, saving, null).left.toOption.map(entity)
+        // the save's catalog rules, then the key's own target scope (POST /pipeline's save guard)
+        check = r =>
+            PipelineAPIController.catalogForSave(r, saving, null).left.toOption.map(entity)
+                .orElse(PipelineAPIController.keyTargetRefusal(r, saving, null).map(entity))
         queueRequest("pa_fc_save", keyActor(finCreator), "POST", CreatePath, saveBody(saving), "pipeline:create")
-        assertRan("pa_fc_save", approveAs(olga, "pa_fc_save"))
-        assert(handled.asScala.toList == List("POST " + CreatePath))
-        assert(lastOwnerLabel.contains("session:olga"), String.valueOf(lastOwnerLabel))
-        assertApproverIdentity(olga)
+        assertStillPending("pa_fc_save", approveKeysOn(olga, "pa_fc_save"))
+        assertFailed("pa_fc_save", approveAs(root, "pa_fc_save"), 403)
+        assert(handled.isEmpty, handled.toString)
+        assert(lastIdentity.contains(finCreator), String.valueOf(lastIdentity))
     }
 
     test(
-        "released behaviour for an approver limited to some catalogs: a key that may delete a pipeline but not read it deletes it when the approver owns its catalog"
+        "changed from v1.65.0: a key that may delete a pipeline but not read it is refused 403 and stays pending; an admin's approval ends failed with the key's own refusal"
     ) {
-        assert(directRefusal(finReader, "sales_orders").isDefined, "a direct call by the key is refused")
+        val direct = directRefusal(finReader, "sales_orders")
+        assert(direct.isDefined, "a direct call by the key is refused")
         queueDelete("pa_fin_reader", keyActor(finReader), "sales_orders")
-        assertRan("pa_fin_reader", approveAs(olga, "pa_fin_reader"))
-        assert(deleted.asScala.toList == List("sales_orders"))
-        assertApproverIdentity(olga)
+        assertStillPending("pa_fin_reader", approveKeysOn(olga, "pa_fin_reader"))
+        assertFailed("pa_fin_reader", approveAs(root, "pa_fin_reader"), direct.get._1)
+        assert(record("pa_fin_reader").getString("resultBody") == direct.get._2)
+        assert(deleted.isEmpty)
     }
 
     // ================================================================ the route gate's audit row
