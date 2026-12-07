@@ -1152,7 +1152,11 @@ components:
             processed once across re-runs.
         lastRunStatus:
           type: string
-          enum: [success, failure]
+          enum: [running, success, no_records, failure]
+          description: >-
+            Outcome of the last real run; `running` while one is in progress.
+            A run interrupted by a server restart is stored as `failure` (see
+            `lastRunInstance`).
         lastRunTime:
           type: string
         lastRunRecordCount:
@@ -1241,6 +1245,20 @@ components:
           type: boolean
           readOnly: true
           description: True only when the last failed run provably fed nothing downstream (the script errored before any pipeline submission), so an automatic re-run cannot double-write
+        lastRunInstance:
+          type: string
+          nullable: true
+          readOnly: true
+          description: >-
+            Server-stamped while a real run is in progress (`lastRunStatus`
+            `running`): the id of the server process running it, cleared when
+            the run ends. A tap still marked running by an earlier server
+            process when the server starts, or by this process with no run of
+            it in progress, is stored as `lastRunStatus` `failure` with
+            `lastRunError` "The server restarted while this run was in
+            progress; its outcome was not recorded" and `lastRunRetrySafe`
+            false, and runs at its next scheduled time. Ignored in a save
+            body; cleared on catalog export.
         lastRunUsedCallback:
           type: boolean
           readOnly: true
@@ -2189,7 +2207,7 @@ paths:
       tags: [Pipelines]
       summary: Rename a catalog
       description: |
-        Relabels every tap and pipeline whose `catalog` equals `name` to `newName`, each through a versioned write (one new definition version per member, with a change note naming the rename and the actor). Every hidden placeholder of the catalog (a `__catalog__*` tap whose `catalog` field is `name`, or whose name suffix is `name` when that field is empty) is removed, and `__catalog__<newName>` is created with `catalog=newName`. A member already moved out of `name` by a concurrent change is listed under `failed` ("no longer in catalog"), and placeholders are left untouched when no member moved. A rename never merges: if `newName` already exists (any tap or pipeline carries it, or it has a placeholder; matched case-sensitively) the request is refused with 409 and nothing changes. To combine catalogs, move their items. Not transactional: members that fail are listed under `failed` and the rest still move (207). API keys whose capabilities are scoped `catalog=<name>` are listed under `affectedKeys`; their scopes are not rewritten. Catalog operations (rename, detach, cascade) are serialized server-side, so concurrent requests run one after another and the later one sees the earlier one's result. Requires `pipeline:update`; each member is also checked against the key's owner and catalog scopes where it is now, and, for an API key, `create` or `update` in scope (`tap:` or `pipeline:` by member type) under `newName`. The scope check is all or nothing: if any member (or, for a catalog with only a placeholder, the placeholder) is refused, the request answers 403 and nothing changes, so a key limited to one catalog cannot rename it. The 403 names the first refused member only when the key may read it. Refused with 409 while an ordered enable of the catalog (`POST /api/v1/catalog/{name}/enable-ordered`) is running.
+        Relabels every tap and pipeline whose `catalog` equals `name` to `newName`, each through a versioned write (one new definition version per member, with a change note naming the rename and the actor). Every hidden placeholder of the catalog (a `__catalog__*` tap whose `catalog` field is `name`, or whose name suffix is `name` when that field is empty) is removed, and `__catalog__<newName>` is created with `catalog=newName`. A member already moved out of `name` by a concurrent change is listed under `failed` ("no longer in catalog"), and placeholders are left untouched when no member moved. Each tap member is re-read and moved under its own write lock: a tap moved to another catalog, given another owner, or deleted and created again after it was checked is left as it is and listed under `failed` ("Tap <name> changed while the catalog was being renamed; send the request again"); a run status or edit stored meanwhile is kept. A placeholder name taken by a tap meanwhile is listed under `failed` and that tap is not overwritten. A rename never merges: if `newName` already exists (any tap or pipeline carries it, or it has a placeholder; matched case-sensitively) the request is refused with 409 and nothing changes. To combine catalogs, move their items. Not transactional: members that fail are listed under `failed` and the rest still move (207). API keys whose capabilities are scoped `catalog=<name>` are listed under `affectedKeys`; their scopes are not rewritten. Catalog operations (rename, detach, cascade) are serialized server-side, so concurrent requests run one after another and the later one sees the earlier one's result. Requires `pipeline:update`; each member is also checked against the key's owner and catalog scopes where it is now, and, for an API key, `create` or `update` in scope (`tap:` or `pipeline:` by member type) under `newName`. The scope check is all or nothing: if any member (or, for a catalog with only a placeholder, the placeholder) is refused, the request answers 403 and nothing changes, so a key limited to one catalog cannot rename it. The 403 names the first refused member only when the key may read it. Refused with 409 while an ordered enable of the catalog (`POST /api/v1/catalog/{name}/enable-ordered`) is running.
       parameters:
         - name: name
           in: path
@@ -2245,7 +2263,7 @@ paths:
       tags: [Pipelines]
       summary: Delete a catalog (detach or cascade)
       description: |
-        `mode=detach` (default) clears `catalog` on every member so it appears under Uncataloged, through a versioned write per member. `mode=cascade` deletes every member tap and pipeline, including each pipeline's destination data, and requires `confirm` equal to `name`. Both remove every placeholder of the catalog (matched by its `catalog` field, or by name suffix when that field is empty). A member already moved out of `name` by a concurrent change is listed under `failed`. Not transactional: failed members are listed under `failed` (207). Catalog operations (rename, detach, cascade) are serialized server-side, so concurrent requests run one after another and the later one sees the earlier one's result. Requires `pipeline:delete`; each member is also checked against the key's owner and catalog scopes. Detach is all or nothing on scope. A catalog that holds only its placeholder lands nothing in Uncataloged, so only the placeholder is scope-checked where it is (403 on denial). For a catalog with members an API key also needs `create`, `update` or `delete` in scope (`tap:` or `pipeline:` by member type) on each member in Uncataloged, and if any member is refused the request answers 403 and nothing changes, so a key limited to one catalog cannot detach it while it holds items; the 403 names the first refused member only when the key may read it. Cascade keeps a per-member result: refused members are listed under `failed` and the placeholder is left untouched. In cascade mode, if any tap delete fails, the catalog's pipelines are not deleted and are reported under `failed`. A cascade response also carries `warnings` (always present, possibly empty): one entry per deleted pipeline that needs a follow-up, such as a Unity Catalog table Datris could not drop, a vector container, table or collection kept because another pipeline still names it (it is dropped with the last one), or a vector collection or class, table, collection or object-store files the store could not remove (the pipeline is still listed under `deleted`); warnings never change the status code. Refused with 409 while an ordered enable of the catalog (`POST /api/v1/catalog/{name}/enable-ordered`) is running.
+        `mode=detach` (default) clears `catalog` on every member so it appears under Uncataloged, through a versioned write per member. `mode=cascade` deletes every member tap and pipeline, including each pipeline's destination data, and requires `confirm` equal to `name`. Both remove every placeholder of the catalog (matched by its `catalog` field, or by name suffix when that field is empty). A member already moved out of `name` by a concurrent change is listed under `failed`. In detach mode each tap member is re-read and detached under its own write lock: a tap moved, given another owner, or deleted and created again after it was checked is left as it is and listed under `failed` ("Tap <name> changed while the catalog was being removed; send the request again"); a run status or edit stored meanwhile is kept. Not transactional: failed members are listed under `failed` (207). Catalog operations (rename, detach, cascade) are serialized server-side, so concurrent requests run one after another and the later one sees the earlier one's result. Requires `pipeline:delete`; each member is also checked against the key's owner and catalog scopes. Detach is all or nothing on scope. A catalog that holds only its placeholder lands nothing in Uncataloged, so only the placeholder is scope-checked where it is (403 on denial). For a catalog with members an API key also needs `create`, `update` or `delete` in scope (`tap:` or `pipeline:` by member type) on each member in Uncataloged, and if any member is refused the request answers 403 and nothing changes, so a key limited to one catalog cannot detach it while it holds items; the 403 names the first refused member only when the key may read it. Cascade keeps a per-member result: refused members are listed under `failed` and the placeholder is left untouched. In cascade mode, if any tap delete fails, the catalog's pipelines are not deleted and are reported under `failed`. A cascade response also carries `warnings` (always present, possibly empty): one entry per deleted pipeline that needs a follow-up, such as a Unity Catalog table Datris could not drop, a vector container, table or collection kept because another pipeline still names it (it is dropped with the last one), or a vector collection or class, table, collection or object-store files the store could not remove (the pipeline is still listed under `deleted`); warnings never change the status code. Refused with 409 while an ordered enable of the catalog (`POST /api/v1/catalog/{name}/enable-ordered`) is running.
       parameters:
         - name: name
           in: path
@@ -2600,7 +2618,12 @@ paths:
         touched, definition versions and stored CodeGen scripts (with their
         history) move to the new name, an incremental pull keeps its position,
         and every tap whose targetPipeline is the old name is re-pointed
-        (taps the caller cannot see are re-pointed but never named). Needs the
+        (taps the caller cannot see are re-pointed but never named). Each tap
+        is re-read and re-pointed under its own write lock, keeping a run
+        status or edit stored meanwhile; a tap pointed at another pipeline,
+        given another owner, or deleted and created again during the rename
+        is not re-pointed and is named in `warnings` (counted, not named,
+        when the caller cannot see it). Needs the
         access a delete needs (own on the pipeline's catalog, or
         `pipeline:delete` for an API key). A rename that stopped part way is
         finished by sending it again. Audited as `pipeline` / `rename` on the
@@ -5256,7 +5279,11 @@ paths:
             `{"error": "Tap '<name>' kept changing while it was being saved;
             nothing was saved. Try again."}`. Nothing is written. Tags, source
             and dependsOn a body omits are taken from the tap as stored when
-            it is written.
+            it is written. Also a create of a name another create took while
+            this one was in progress: `{"error": "Tap '<name>' could not be
+            created: a tap named <name> was created while this save was in
+            progress; nothing was saved. Reload the tap and save again."}`;
+            the first tap, its owner and its version 1 are kept.
     delete:
       tags: [Taps]
       summary: Delete a tap
@@ -6719,9 +6746,12 @@ paths:
             The snapshot's script differs from the one that last passed a test while a
             cron is set (test-before-cron); or the version's changed `dependsOn` closes a
             dependency cycle (the body also carries `cycle`); or the tap was created,
-            deleted, moved, given another owner, or enabled or disabled while the restore was
-            being checked: `Tap '<name>' changed while it was being restored; nothing was
-            restored. Try again.` Body is `{"error": "..."}`. Nothing is restored.
+            deleted, moved, given another owner, enabled or disabled, pointed at another
+            pipeline, or deleted and created again while the restore was being checked or
+            between that check and its write: `Tap '<name>' changed while it was being
+            restored; nothing was restored. Try again.` Body is `{"error": "..."}`. Nothing
+            is restored. A run status written meanwhile is not a change: it is kept and the
+            version is restored on top of it.
         '500':
           description: Error
 

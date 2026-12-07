@@ -6,7 +6,7 @@ Copyright (C) 2026 Datris (https://datris.ai)
  */
 
 import com.google.gson.Gson
-import ai.datris.model.{DatrisEnvironment, EntityVersion}
+import ai.datris.model.{DatrisEnvironment, EntityVersion, TapConfig}
 import org.slf4j.LoggerFactory
 
 /** One-time, idempotent migration: seed version 1 in the `<env>-tap-version` /
@@ -40,27 +40,50 @@ object VersionBackfill {
     private def seedTaps(env: DatrisEnvironment): Unit = {
         if (env.tapTableName == null) return
         val table = env.tapVersionTableName
+        val seeded = seedTapsWith(
+            TapConfigIO.readAll(env.tapTableName),
+            n => EntityVersionIO.latestVersion(table, n),
+            v => EntityVersionIO.append(table, v)
+        )
+        if (seeded > 0) logger.info("Version backfill: seeded v1 for " + seeded + " existing tap(s)")
+    }
+
+    /** [[seedTaps]] over seams (plans/stories/tap-definition-writes-serialised.md,
+      * N7): each tap's "no version yet" check and its seed append run under
+      * that tap's lock, so a first save of the same tap (which seeds lazily
+      * under the same lock) never writes a second version 1. A tap whose
+      * seed fails is logged and the next tap is still seeded. Returns how
+      * many taps were seeded. */
+    private[util] def seedTapsWith(taps: Seq[TapConfig], latestVersion: String => Int, append: EntityVersion => Unit): Int = {
         var seeded = 0
-        TapConfigIO.readAll(env.tapTableName).foreach { tap =>
-            if (tap != null && EntityVersionIO.latestVersion(table, tap.name) == 0) {
-                val v = if (tap.version > 0) tap.version else 1
-                EntityVersionIO.append(
-                    table,
-                    EntityVersion(
-                        key = EntityVersionIO.docKey(tap.name, v),
-                        entityName = tap.name,
-                        version = v,
-                        config = gson.toJson(tap),
-                        scriptPath = tap.scriptPath,
-                        changeNote = "(seeded from pre-versioning state)",
-                        createdAt = if (tap.updatedAt != null) tap.updatedAt else now(env),
-                        createdBy = "system"
-                    )
-                )
-                seeded += 1
+        taps.filter(_ != null).foreach { tap =>
+            try {
+                val stamp = if (tap.updatedAt != null) tap.updatedAt else now(DatrisEnvironment.current)
+                val wrote = TapConfigIO.withTapLock(tap.name) {
+                    if (latestVersion(tap.name) != 0) false
+                    else {
+                        val v = if (tap.version > 0) tap.version else 1
+                        append(
+                            EntityVersion(
+                                key = EntityVersionIO.docKey(tap.name, v),
+                                entityName = tap.name,
+                                version = v,
+                                config = gson.toJson(tap),
+                                scriptPath = tap.scriptPath,
+                                changeNote = "(seeded from pre-versioning state)",
+                                createdAt = stamp,
+                                createdBy = "system"
+                            )
+                        )
+                        true
+                    }
+                }
+                if (wrote) seeded += 1
+            } catch {
+                case e: Exception => logger.warn("Version backfill: tap '" + tap.name + "' was not seeded: " + e.getMessage)
             }
         }
-        if (seeded > 0) logger.info("Version backfill: seeded v1 for " + seeded + " existing tap(s)")
+        seeded
     }
 
     private def seedPipelines(env: DatrisEnvironment): Unit = {

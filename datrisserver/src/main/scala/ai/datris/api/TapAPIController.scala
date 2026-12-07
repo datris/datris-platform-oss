@@ -2511,34 +2511,42 @@ class TapAPIController {
             case ex: Exception => logger.warn("Tap run-log cleanup failed for " + name + ": " + ex.getMessage)
         }
 
-        // Definition versions: hard-delete every snapshot for this tap AND
-        // GC the script objects they pinned (now that we have the index to
-        // do it cleanly). Only script objects no stored tap references that
-        // are the tap's own, or were written under a name no stored tap has,
-        // are deleted (the same listing as above); any other reference is
-        // left in place.
-        try {
-            TapScriptGenerator.deleteTapScripts(
-                name,
-                EntityVersionIO.deleteAllForEntity(DatrisEnvironment.current.tapVersionTableName, name),
-                // the script step above already answered for the current reference
-                alreadyReported = Option(existing).filter(e => TapCodeStore.forTap(e) == MinioCodeStore).flatMap(e => Option(e.scriptPath)).toSet,
-                allTaps = listing
-            )
-        } catch {
-            case ex: Exception => logger.warn("Tap version cleanup failed for " + name + ": " + ex.getMessage)
-        }
-
-        // Incremental-sync state: a recreated tap with the same name must start
-        // from scratch, not inherit the old tap's cursor.
-        // State row and document go under the tap's lock, so a run or test
-        // finishing now either lands before the delete or finds the tap gone.
+        // Definition versions, incremental-sync state and the document go
+        // under the tap's lock together (plans/stories/tap-definition-writes-serialised.md,
+        // N6): a save or a run finishing now either lands before the delete
+        // (and its version row is deleted with the rest) or finds the tap
+        // gone. A recreated tap with the same name starts from scratch: no
+        // inherited history, no inherited cursor.
+        var versionPaths: Seq[String] = Nil
+        var versionsDeleted = false
         TapConfigIO.withTapLock(name) {
+            try {
+                versionPaths = EntityVersionIO.deleteAllForEntity(DatrisEnvironment.current.tapVersionTableName, name)
+                versionsDeleted = true
+            } catch { case ex: Exception => logger.warn("Tap version cleanup failed for " + name + ": " + ex.getMessage) }
+
             try TapStateIO.delete(name)
             catch { case ex: Exception => logger.warn("Tap state cleanup failed for " + name + ": " + ex.getMessage) }
 
             TapConfigIO.delete(DatrisEnvironment.current.tapTableName, name)
         }
+        // Then, with no tap lock held (object-store reads, the tap listing):
+        // GC the script objects the deleted versions pinned. Only script
+        // objects no stored tap references that are the tap's own, or were
+        // written under a name no stored tap has, are deleted (the same
+        // listing as above); any other reference is left in place.
+        if (versionsDeleted)
+            try {
+                TapScriptGenerator.deleteTapScripts(
+                    name,
+                    versionPaths,
+                    // the script step above already answered for the current reference
+                    alreadyReported = Option(existing).filter(e => TapCodeStore.forTap(e) == MinioCodeStore).flatMap(e => Option(e.scriptPath)).toSet,
+                    allTaps = listing
+                )
+            } catch {
+                case ex: Exception => logger.warn("Tap version cleanup failed for " + name + ": " + ex.getMessage)
+            }
         TapTestPreviewCache.drop(name)
         if (existing == null) None else Some(warnings.result())
     }
