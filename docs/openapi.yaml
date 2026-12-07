@@ -1155,7 +1155,8 @@ components:
           enum: [running, success, no_records, failure]
           description: >-
             Outcome of the last real run; `running` while one is in progress.
-            A run interrupted by a server restart is stored as `failure` (see
+            A run interrupted by a server restart, or whose final status could
+            not be written, is stored as `failure` (see
             `lastRunInstance`).
         lastRunTime:
           type: string
@@ -1253,12 +1254,15 @@ components:
             Server-stamped while a real run is in progress (`lastRunStatus`
             `running`): the id of the server process running it, cleared when
             the run ends. A tap still marked running by an earlier server
-            process when the server starts, or by this process with no run of
-            it in progress, is stored as `lastRunStatus` `failure` with
-            `lastRunError` "The server restarted while this run was in
-            progress; its outcome was not recorded" and `lastRunRetrySafe`
-            false, and runs at its next scheduled time. Ignored in a save
-            body; cleared on catalog export.
+            process when the server starts is stored as `lastRunStatus`
+            `failure` with `lastRunError` "The server restarted while this run
+            was in progress; its outcome was not recorded". A tap marked
+            running by this process with no run of it in progress (its final
+            status write failed) is stored the same way by the scheduler with
+            `lastRunError` "This run's final status could not be recorded; its
+            outcome is unknown". Either way `lastRunRetrySafe` is false and the
+            tap runs at its next scheduled time. Ignored in a save body;
+            cleared on catalog export.
         lastRunUsedCallback:
           type: boolean
           readOnly: true

@@ -76,6 +76,8 @@ class TapRunningResetSpec extends AnyFunSuite with BeforeAndAfterEach {
     // ---------------------------------------------------------------- fixtures
 
     private val RestartText = "The server restarted while this run was in progress; its outcome was not recorded"
+    // Lead ruling (review item 4): a tick-rule reset names the real cause.
+    private val TickText = "This run's final status could not be recorded; its outcome is unknown"
     private val Other = "another-jvm-0001"
 
     private def fmt = {
@@ -121,9 +123,9 @@ class TapRunningResetSpec extends AnyFunSuite with BeforeAndAfterEach {
     }
 
     /** What a reset writes over `t`: the run fields of Decision 6 only. */
-    private def assertReset(before: TapConfig, after: TapConfig): Unit = {
+    private def assertReset(before: TapConfig, after: TapConfig, message: String = RestartText): Unit = {
         assert(after.lastRunStatus == "failure", after.toString)
-        assert(after.lastRunError == RestartText, after.lastRunError)
+        assert(after.lastRunError == message, after.lastRunError)
         assert(!after.lastRunRetrySafe, "not retry-safe: " + after)
         val same = after.copy(lastRunStatus = before.lastRunStatus, lastRunError = before.lastRunError, lastRunRetrySafe = before.lastRunRetrySafe)
         // lastRunInstance may be cleared by the reset; nothing else changes.
@@ -198,7 +200,7 @@ class TapRunningResetSpec extends AnyFunSuite with BeforeAndAfterEach {
             assert(onTickWith(Seq(t), s.read, s.write) == Seq(n))
             assert(c.lines.size == 1, c.lines.toString)
         }
-        assertReset(t, s.stored(n))
+        assertReset(t, s.stored(n), TickText)
     }
 
     test("a tick leaves a tap marked running by this instance while its run is live") {
@@ -340,7 +342,7 @@ class TapRunningResetSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(!isLive(n), "the run unregistered although its final write failed")
         val s = new Store(left)
         assert(onTickWith(Seq(left), s.read, s.write) == Seq(n))
-        assertReset(left, s.stored(n))
+        assertReset(left, s.stored(n), TickText)
     }
 
     test("wiring: startup resets beside the version backfill; the scheduler's tick resets first") {

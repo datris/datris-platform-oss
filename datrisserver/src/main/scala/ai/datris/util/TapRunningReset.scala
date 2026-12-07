@@ -26,7 +26,9 @@ import scala.util.control.NonFatal
   * tap is read again and written only when its mark is still the one seen
   * (same tap, status, `lastRunTime` and instance) and, for the tick rule,
   * no run is live; so a run that ends while the reset waits keeps its real
-  * outcome. It writes `lastRunStatus = "failure"`, [[RestartMessage]],
+  * outcome. It writes `lastRunStatus = "failure"`, [[RestartMessage]] (the
+  * startup rule) or [[TickMessage]] (the tick rule: nothing restarted, the
+  * run's final status write failed),
   * `lastRunRetrySafe = false` and clears the instance; the retry count, the
   * cron anchor (`lastRunTime`) and everything else are kept. One WARN per
   * tap; no run-log row, incident or retry. The reset tap fires at its next
@@ -35,6 +37,10 @@ object TapRunningReset {
     private val logger: Logger = LoggerFactory.getLogger(getClass)
 
     val RestartMessage = "The server restarted while this run was in progress; its outcome was not recorded"
+
+    /** The tick rule's error: this process is still up, but the run's final
+      * status could not be written. */
+    val TickMessage = "This run's final status could not be recorded; its outcome is unknown"
 
     private def realRead: String => TapConfig = n => TapConfigIO.read(DatrisEnvironment.current.tapTableName, n)
     private def realWrite: TapConfig => Unit = t => TapConfigIO.write(t)
@@ -74,7 +80,12 @@ object TapRunningReset {
             TapConfigIO.updateStored(seen.name, read, write) { stored =>
                 if (sameMark(seen, stored) && !(tick && TapRunner.isLive(seen.name))) {
                     reset = true
-                    stored.copy(lastRunStatus = "failure", lastRunError = RestartMessage, lastRunRetrySafe = false, lastRunInstance = null)
+                    stored.copy(
+                        lastRunStatus = "failure",
+                        lastRunError = if (tick) TickMessage else RestartMessage,
+                        lastRunRetrySafe = false,
+                        lastRunInstance = null
+                    )
                 } else stored
             }
         catch {
