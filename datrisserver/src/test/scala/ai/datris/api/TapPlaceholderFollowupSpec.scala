@@ -79,6 +79,25 @@ class TapPlaceholderFollowupSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(!fs.exists(_.rule == 6), fs.toString)
     }
 
+    // Follow-up review of cc3c88e2, note 4: a path in an earlier prefix's
+    // pipelines folder that lies in the current area is inside (as rules 3
+    // and 5 judge it).
+    test("repoInAnyArea: a path in an earlier prefix's pipelines folder that lies in the current area is inside") {
+        assert(TapReferenceRules.repoInAnyArea("taps/pipelines/x.py", "", Seq("taps/")))
+        assert(TapReferenceRules.repoInArea("taps/pipelines/x.py", ""), "rules 3 and 5 accept it too")
+        assert(!TapReferenceRules.repoInAnyArea("pipelines/x.py", "", Seq("taps/")), "the current prefix's own pipelines folder stays outside")
+    }
+
+    // Follow-up review of cc3c88e2, note 3: ownRepo mirrors repoInAnyArea.
+    test("ownRepo: the tap's file at the current prefix is its own even under an earlier prefix's pipelines folder") {
+        assert(ai.datris.util.TapScriptOwnership.ownRepo("t", "pipelines/taps/t.py", Seq("pipelines/taps/", "")))
+        assert(!ai.datris.util.TapScriptOwnership.ownRepo("t", "pipelines/t.py", Seq("pipelines/taps/", "")))
+        // a tap name reaching into the current prefix's own pipelines folder still owns nothing there
+        assert(!ai.datris.util.TapScriptOwnership.ownRepo("pipelines/x", "pipelines/taps/pipelines/x.py", Seq("pipelines/taps/", "")))
+        assert(ai.datris.util.TapScriptOwnership.ownRepo("t", "old/t.py", Seq("pipelines/taps/", "old/")))
+        assert(!ai.datris.util.TapScriptOwnership.ownRepo("t", "taps/prod/pipelines/t.py", Seq("taps/prod/", "taps/prod/pipelines/")))
+    }
+
     test("pin: with no earlier prefix repoInAnyArea is repoInArea") {
         for (p <- Seq("datris/t.py", "datris/pipelines/x.py", "elsewhere/t.py", "datris//t.py"))
             assert(TapReferenceRules.repoInAnyArea(p, "datris/", Nil) == TapReferenceRules.repoInArea(p, "datris/"), p)

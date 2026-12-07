@@ -92,8 +92,18 @@ class TapGoneAuthorRunSpec extends AnyFunSuite with BeforeAndAfterEach {
     private val Refused = List("GET /api/v1/pipeline/{name} -> 403 (refused by the last editor)")
     private val ScriptError = "Traceback: requests.exceptions.HTTPError: 403 Client Error"
 
-    private def failed(refusals: List[String]): TapScriptResult =
-        TapScriptResult(null, 0, ScriptError, logs = "script log", usedCallback = true, callbackRefusals = refusals)
+    private val NonRead = List("POST /api/v1/pipeline answered 403: the run token does not allow POST /api/v1/pipeline")
+
+    private def failed(refusals: List[String], byLimit: Boolean = true): TapScriptResult =
+        TapScriptResult(
+            null,
+            0,
+            ScriptError,
+            logs = "script log",
+            usedCallback = true,
+            callbackRefusals = refusals,
+            limitRefusedReads = byLimit && refusals.nonEmpty
+        )
 
     private def succeeded(refusals: List[String]): TapScriptResult = {
         val f = Files.createTempFile(root, "staged", ".ndjson")
@@ -105,7 +115,8 @@ class TapGoneAuthorRunSpec extends AnyFunSuite with BeforeAndAfterEach {
             logs = "",
             columns = java.util.Arrays.asList("id"),
             usedCallback = true,
-            callbackRefusals = refusals
+            callbackRefusals = refusals,
+            limitRefusedReads = refusals.nonEmpty
         )
     }
 
@@ -144,11 +155,18 @@ class TapGoneAuthorRunSpec extends AnyFunSuite with BeforeAndAfterEach {
             assert(!stamped.lastRunRetrySafe, "a retry hits the same hold: not retry-safe")
             assert(stamped.lastRunUsedCallback)
             val err = stamped.lastRunError
-            assert(err.startsWith("Tap '" + t.name + "' failed because the user or key that last changed its script no longer exists"), err)
-            assert(err.contains("take the script over") && err.contains("takeOverScript: true"), err)
-            assert(err.contains("not retried automatically"), err)
+            assert(
+                err.startsWith(
+                    "Tap '" + t.name + "': its script's reads of pipelines and taps are refused because the user or key that last changed its script no longer exists"
+                ),
+                err
+            )
+            // follow-up review 1: no claim that the refused read caused the failure
+            assert(!err.contains("failed because"), err)
+            assert(err.contains("takes the script over") && err.contains("takeOverScript: true"), err)
+            assert(err.contains("not retried automatically until"), err)
             assert(err.endsWith("Script error: " + ScriptError), "the script's own error is kept after the sentence: " + err)
-            assert(r.error == err && r.readsHeldByGoneAuthor, r.toString)
+            assert(r.error == err && r.readsHeldByGoneAuthor && r.scriptError == ScriptError, r.toString)
             assert(fx.runLogs.last.status == "failure" && fx.runLogs.last.error == err, fx.runLogs.last.toString)
             assert(fx.runLogs.last.logs.contains("Platform reads refused for this run"), "the refused read stays on the run log")
             assert(fx.submits.isEmpty)
@@ -158,14 +176,18 @@ class TapGoneAuthorRunSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     test("the decision reads the run's held identities and refused reads, never the error text") {
         val goneHeld = TapRunTokens.HeldTo(reads = Seq(admin), limits = Seq(TapRunTokens.NoReads))
-        assert(TapRunner.readsHeldByGoneAuthor(goneHeld, TapScriptResult(null, 0, "anything", callbackRefusals = Refused)))
+        assert(TapRunner.readsHeldByGoneAuthor(goneHeld, TapScriptResult(null, 0, "anything", callbackRefusals = Refused, limitRefusedReads = true)))
         assert(!TapRunner.readsHeldByGoneAuthor(goneHeld, TapScriptResult(null, 0, "403 Forbidden")), "no refused read")
+        assert(
+            !TapRunner.readsHeldByGoneAuthor(goneHeld, TapScriptResult(null, 0, "x", callbackRefusals = Refused)),
+            "refusals none of which is a read refused by a limit do not count"
+        )
         val ownCatalog = TapRunTokens.HeldTo(reads = Nil, limits = Seq(TapRunTokens.ownCatalog("Sales")))
         assert(
-            !TapRunner.readsHeldByGoneAuthor(ownCatalog, TapScriptResult(null, 0, "x", callbackRefusals = Refused)),
+            !TapRunner.readsHeldByGoneAuthor(ownCatalog, TapScriptResult(null, 0, "x", callbackRefusals = Refused, limitRefusedReads = true)),
             "an owner that no longer exists is not this rule"
         )
-        assert(!TapRunner.readsHeldByGoneAuthor(TapRunTokens.HeldTo(), TapScriptResult(null, 0, "x", callbackRefusals = Refused)))
+        assert(!TapRunner.readsHeldByGoneAuthor(TapRunTokens.HeldTo(), TapScriptResult(null, 0, "x", callbackRefusals = Refused, limitRefusedReads = true)))
     }
 
     test("settleCronRun: a flagged run asks no fix suggestion (no model call, no incident); any other failed run still does") {
@@ -219,5 +241,99 @@ class TapGoneAuthorRunSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(holdsNoReads(held))
         assert(r.error == null && !r.readsHeldByGoneAuthor, String.valueOf(r.error))
         assert(fx.tapWrites.last.lastRunStatus == "success" && fx.submits.toList == List(target.name), fx.tapWrites.last.toString)
+    }
+
+    // ---------------------------------------------------------------- follow-up review of cc3c88e2
+
+    private def withEnforcement[T](enforce: Boolean)(body: => T): T = {
+        val saved = ai.datris.config.CapabilityInterceptor.enforceOverride
+        ai.datris.config.CapabilityInterceptor.enforceOverride = Some(enforce)
+        try body
+        finally ai.datris.config.CapabilityInterceptor.enforceOverride = saved
+    }
+
+    /** The refusals a held token records for the given answers. */
+    private def refusalsFor(held: TapRunTokens.HeldTo, answers: (String, String, Option[(String, String)])*): List[TapRunTokens.Refusal] = {
+        val token = TapRunTokens.issue("refusal-spec", None, 60, held)
+        answers.foreach { case (m, route, req) => TapRunTokens.noteAnswer(token, m, route, 403, req) }
+        TapRunTokens.revokeWithRefusals(token)._2
+    }
+
+    private val goneHeld = TapRunTokens.HeldTo(reads = Seq(admin), limits = Seq(TapRunTokens.NoReads))
+
+    /** A narrowing owner that holds pipeline and tap read but no query. */
+    private val noQueryOwner: ResolvedKey =
+        ResolvedKey(None, "no-query", Capability.parseList(Seq("pipeline:read", "tap:read")), isLegacyFullAccess = false)
+
+    test("byLimit: a pipeline or tap read the gone-author hold refused is a limit refusal") {
+        withEnforcement(true) {
+            val rs = refusalsFor(goneHeld, ("GET", "/api/v1/pipeline/{name}", Some("pipeline" -> "read")), ("GET", "/api/v1/taps", Some("tap" -> "read")))
+            assert(rs.size == 2 && rs.forall(_.byLimit), rs.toString)
+        }
+    }
+
+    test("byLimit: a refused write or chat route is never a limit refusal") {
+        withEnforcement(true) {
+            val rs = refusalsFor(goneHeld, ("POST", "/api/v1/pipeline", Some("pipeline" -> "create")), ("POST", "/api/v1/chat", None))
+            assert(rs.size == 2 && rs.forall(!_.byLimit), rs.toString)
+        }
+    }
+
+    test("byLimit: a read refused only because the owner lacks the capability is not a limit refusal") {
+        withEnforcement(true) {
+            val held = TapRunTokens.HeldTo(reads = Seq(noQueryOwner), limits = Seq(TapRunTokens.NoReads))
+            val rs = refusalsFor(held, ("POST", "/api/v1/query/postgres", Some("query" -> "postgres")))
+            assert(rs.size == 1 && !rs.head.byLimit, rs.toString)
+            assert(rs.head.why.contains("does not hold query:postgres"), rs.head.why)
+        }
+    }
+
+    test("pin: a gone-author run whose only refusal is not a read, then fails, keeps today's retry-safe failure and plain error") {
+        val t = tapNamed("gone-author-non-read")
+        val (fx, r, held) = run(t, List(Unresolved), failed(NonRead, byLimit = false))
+        assert(holdsNoReads(held))
+        val stamped = fx.tapWrites.last
+        assert(stamped.lastRunRetrySafe && stamped.lastRunError == ScriptError, stamped.toString)
+        assert(!r.readsHeldByGoneAuthor && TapScheduler.suggestsFix(Some(r)))
+    }
+
+    test("pin: a gone-author run whose only refused read is one the owner lacks the capability for keeps today's retry-safe failure") {
+        val t = tapNamed("gone-author-lacking")
+        val lacking = List("POST /api/v1/query/postgres answered 403: the tap's owner does not hold query:postgres")
+        val (fx, r, held) = run(t, List(Unresolved), failed(lacking, byLimit = false))
+        assert(holdsNoReads(held))
+        val stamped = fx.tapWrites.last
+        assert(stamped.lastRunRetrySafe && stamped.lastRunError == ScriptError, stamped.toString)
+        assert(!r.readsHeldByGoneAuthor && TapScheduler.suggestsFix(Some(r)))
+    }
+
+    test("the audit row of a flagged cron run leads with the script's own error") {
+        val savedRunner = TapScheduler.cronRunner
+        val long = "E" * 450
+        TapScheduler.cronRunner = _ =>
+            TapScriptResult(null, 0, TapRunner.goneAuthorError(tapNamed("audit-held"), long), readsHeldByGoneAuthor = true, scriptError = long)
+        try TapScheduler.cronRunAudited(tapNamed("audit-held"))
+        finally TapScheduler.cronRunner = savedRunner
+        val row = audit.synchronized(audit.toList).filter(e => e.action == "run" && e.resourceName.contains("audit-held")).last
+        val msg = row.errorMessage.getOrElse(fail("no error message: " + row))
+        assert(row.outcome == "failure" && msg.startsWith("Script error: " + long), msg)
+    }
+
+    test("log-only: a gone-author token's list read answers nothing and an item read is refused; enforce mode refuses both") {
+        val token = TapRunTokens.issue("log-only-gone", None, 60, goneHeld)
+        val cb = TapRunTokens.resolve(token).getOrElse(fail("no token"))
+        TapRunTokens.revoke(token)
+        val stored = List(PipelineConfig(name = "ledger", catalog = "Sales", createdByKeyLabel = "session:ada"))
+        def gate(enforce: Boolean, path: String): Boolean = withEnforcement(enforce) {
+            val (r, attrs) = ai.datris.config.ChatAuthorityFixtures.request("GET", path)
+            attrs.put(ai.datris.config.TenantInterceptor.ResolvedKeyAttr, cb)
+            val resp = new ai.datris.config.ReplayScopeFixtures.Resp
+            new ai.datris.config.CapabilityInterceptor().preHandle(r, resp.response, ai.datris.config.ReplayScopeFixtures.handler)
+        }
+        assert(!gate(enforce = true, "/api/v1/pipelines"), "enforce: the list read is refused at the route gate")
+        assert(gate(enforce = false, "/api/v1/pipelines"), "log-only: the list read is answered")
+        val (req, _) = ScopeDenialFixtures.request(cb, "GET", "/api/v1/pipelines")
+        assert(ai.datris.api.PipelineAPIController.visiblePipelines(req, stored).isEmpty, "log-only: the list answers nothing")
+        assert(ai.datris.api.PipelineAPIController.refusalFor(req, "ledger", stored.head, "read").isDefined, "an item read is refused")
     }
 }

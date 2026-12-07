@@ -162,19 +162,20 @@ object TapReferenceRules {
 
     /** True when `p` is a repository path inside the tap script area for
       * the current path prefix `prefix` or any of the recorded earlier
-      * prefixes `earlier`: not in the `pipelines` folder of ANY of those
-      * prefixes (as [[ai.datris.util.TapScriptOwnership.ownRepo]] judges),
-      * and inside one of them ([[repoInArea]]). An earlier prefix of "" or
-      * "/" means the repository root was the script area (scripts stored
-      * before a prefix was set), still minus every prefix's `pipelines`
-      * folder. The area rule 6, the doctor scan's outside-area group and the
-      * code repository store's read warning judge a script already stored
-      * by this. Rules 3 and 5 (a new or changed reference) use the current
-      * prefix only ([[repoInArea]]).
-      * A path inside the current prefix's own area is always inside, even
-      * when the current prefix sits under the `pipelines` folder of an
-      * earlier one (earlier "" and current `pipelines/taps/`): v1.65.0
-      * accepted it. */
+      * prefixes `earlier`: inside the current prefix's area ([[repoInArea]],
+      * which leaves out its own `pipelines` folder), or inside an earlier
+      * prefix's area while not in the `pipelines` folder of ANY of those
+      * prefixes (as [[ai.datris.util.TapScriptOwnership.ownRepo]] judges).
+      * So a path inside the current area is inside even when it lies in an
+      * earlier prefix's `pipelines` folder (earlier "" and current
+      * `pipelines/taps/`, or current "" and earlier `taps/` with
+      * `taps/pipelines/x.py`), as rules 3 and 5 judge it; v1.65.0 accepted
+      * it. An earlier prefix of "" or "/" means the repository root was the
+      * script area (scripts stored before a prefix was set). The area rule
+      * 6, the doctor scan's outside-area group and the code repository
+      * store's read warning judge a script already stored by this. Rules 3
+      * and 5 (a new or changed reference) use the current prefix only
+      * ([[repoInArea]]). */
     def repoInAnyArea(p: String, prefix: String, earlier: Seq[String]): Boolean = {
         val before = Option(earlier).getOrElse(Nil).filter(_ != null)
         val all = prefix +: before

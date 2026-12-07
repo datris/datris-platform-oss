@@ -120,8 +120,12 @@ object TapRunTokens {
 
     /** One refused callback answer, kept on the live token for the run log
       * (lead ruling 5). `route` is the route pattern (no item names), `why`
-      * names the identity kind and what it lacks. */
-    final case class Refusal(method: String, route: String, status: Int, why: String) {
+      * names the identity kind and what it lacks. `byLimit` is true only for
+      * a refused READ that no identity the run is held to lacks the
+      * capability for, so a catalog or ownership limit (or the
+      * [[NoReads]] hold) refused it; false for a write, a chat or unmapped
+      * route, and a read some identity lacks the capability for. */
+    final case class Refusal(method: String, route: String, status: Int, why: String, byLimit: Boolean = false) {
         def line: String = method + " " + route + " answered " + status + ": " + why
     }
 
@@ -303,7 +307,8 @@ object TapRunTokens {
             val routeText = String.valueOf(method) + " " + Option(route).filter(_.nonEmpty).getOrElse("(route)")
             val isRead = required.exists(reads.contains)
             val why = if (isRead) refusalWhy(t.heldTo, required, hidden) else "the run token does not allow " + routeText
-            val r = Refusal(String.valueOf(method), Option(route).filter(_.nonEmpty).getOrElse("(route)"), status, why)
+            val byLimit = isRead && lackingOf(t.heldTo, required).isEmpty
+            val r = Refusal(String.valueOf(method), Option(route).filter(_.nonEmpty).getOrElse("(route)"), status, why, byLimit)
             if (!t.refusals.contains(r)) t.refusals.add(r)
         } catch { case e: Throwable if scala.util.control.NonFatal(e) => () }
 
@@ -311,14 +316,7 @@ object TapRunTokens {
       * capability; otherwise those limited to catalogs or to what they
       * created. Plain words, no names. */
     private[auth] def refusalWhy(h: HeldTo, required: Option[(String, String)], hidden: Boolean): String = {
-        // Under CAPABILITY_ENFORCEMENT=log-only a missing capability is logged
-        // and answered, so a refused read was refused by a limit (round 3, B).
-        val lacking =
-            if (!ai.datris.config.CapabilityInterceptor.enforcing) Nil
-            else
-                required.toSeq.flatMap { case (r, a) =>
-                    h.narrowingReads.filterNot(rk => CallerVisibility.holdsAny(rk, r, a)).map(rk => (rk, r + ":" + a))
-                }
+        val lacking = lackingOf(h, required)
         if (lacking.nonEmpty)
             lacking.map { case (rk, cap) => "the tap's " + h.kindOf(rk) + " does not hold " + cap }.distinct.mkString("; ")
         else {
@@ -329,6 +327,17 @@ object TapRunTokens {
             (if (hidden) "not found, or outside what " else "outside what ") + who + " may read (limited to catalogs or to what it created)"
         }
     }
+
+    /** The narrowing identities that lack the route's capability, with it.
+      * Under CAPABILITY_ENFORCEMENT=log-only a missing capability is logged
+      * and answered, so a refused read was refused by a limit (round 3, B):
+      * none. */
+    private def lackingOf(h: HeldTo, required: Option[(String, String)]): Seq[(ResolvedKey, String)] =
+        if (!ai.datris.config.CapabilityInterceptor.enforcing) Nil
+        else
+            required.toSeq.flatMap { case (r, a) =>
+                h.narrowingReads.filterNot(rk => CallerVisibility.holdsAny(rk, r, a)).map(rk => (rk, r + ":" + a))
+            }
 
     def isTapLabel(label: String): Boolean = label != null && label.startsWith(LabelPrefix)
 

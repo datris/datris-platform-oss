@@ -133,7 +133,10 @@ object TapScheduler {
             // A run that failed or was refused is not audited as a success.
             // The error text is the one stored on the tap as its last-run error
             // (secret values already masked by the script runner), bounded.
-            val failed = if (result == null) Some("the run returned no result") else Option(result.error)
+            val failed =
+                if (result == null) Some("the run returned no result")
+                else if (result.readsHeldByGoneAuthor && result.scriptError != null) Some(TapRunner.goneAuthorAuditText(result.scriptError))
+                else Option(result.error)
             if (failed.isEmpty) ai.datris.audit.AuditLog.system("tap", "run", "tap", tap.name, md)
             else
                 ai.datris.audit.AuditLog.system(

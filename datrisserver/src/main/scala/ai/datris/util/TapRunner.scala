@@ -440,7 +440,7 @@ object TapRunner {
                     scriptCommitSha = tapConfig.scriptCommitSha,
                     queuedMs = result.queuedMs
                 )
-                return if (goneAuthor) result.copy(error = error, readsHeldByGoneAuthor = true) else result
+                return if (goneAuthor) result.copy(error = error, readsHeldByGoneAuthor = true, scriptError = result.error) else result
             }
 
             if (result.recordCount == 0) {
@@ -645,20 +645,29 @@ object TapRunner {
 
     /** True when the run was held by the gone-script-author rule (its token
       * carries [[ai.datris.auth.TapRunTokens.NoReads]]) and the callback
-      * refused at least one of its reads. Decided from the run's own held
-      * identities and refusal list, never from the script's error text. */
+      * refused at least one of its reads by a limit
+      * ([[TapScriptResult.limitRefusedReads]]: not a write, a chat route, or
+      * a read an identity behind the run lacks the capability for). Decided
+      * from the run's own held identities and refusals, never from the
+      * script's error text. */
     private[util] def readsHeldByGoneAuthor(held: ai.datris.auth.TapRunTokens.HeldTo, result: TapScriptResult): Boolean =
-        held != null && result != null && Option(result.callbackRefusals).exists(_.nonEmpty) &&
+        held != null && result != null && result.limitRefusedReads &&
             Option(held.limits).getOrElse(Nil).exists(rk => rk != null && rk.label == ai.datris.auth.TapRunTokens.NoReadsLabel)
 
     /** The run error of a failed run held by the gone-script-author rule whose
-      * reads were refused: one sentence saying why and naming the remedy,
-      * then the script's own error. */
+      * reads were refused: one sentence saying what holds it and naming the
+      * remedy (true whether or not the refused read is why the script
+      * failed), then the script's own error. */
     private[util] def goneAuthorError(tap: TapConfig, scriptError: String): String =
-        "Tap '" + tap.name + "' failed because the user or key that last changed its script no longer exists, so the platform refuses every " +
-            "pipeline and tap read of its script and the run is not retried automatically; have a current user or key that holds the reads take the " +
-            "script over (Take over the script in the tap's Change owner dialog, or POST /api/v1/tap/script with takeOverScript: true). Script error: " +
+        "Tap '" + tap.name + "': its script's reads of pipelines and taps are refused because the user or key that last changed its script " +
+            "no longer exists, and a failed run is not retried automatically until a current user or key that holds the reads takes the script " +
+            "over (Take over the script in the tap's Change owner dialog, or POST /api/v1/tap/script with takeOverScript: true). Script error: " +
             scriptError
+
+    /** The audit text of such a run: the script's own error first, so the
+      * bounded audit row keeps most of it, then a short reason. */
+    private[util] def goneAuthorAuditText(scriptError: String): String =
+        "Script error: " + scriptError + " (pipeline and tap reads refused: the script's last editor no longer exists; take the script over)"
 
     /** The script's logs with the callback reads its held token refused
       * appended (lead ruling 5): method, route pattern, status, and which

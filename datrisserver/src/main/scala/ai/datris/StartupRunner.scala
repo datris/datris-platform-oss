@@ -519,7 +519,7 @@ class StartupRunner extends ApplicationRunner {
                 )
             else
                 logger.warn(
-                    "TAP_MAX_OUTPUT_MB=" + tapMaxOutputMB + " is deprecated; it is honoured as the per-run payload disk budget for this release. " +
+                    "TAP_MAX_OUTPUT_MB=" + tapMaxOutputMB + " is deprecated; it is still honoured as the per-run payload disk budget and goes away in a later release. " +
                         "Rename it to PIPELINE_MAX_PAYLOAD_MB (MB, 0 = unlimited, default " + StagingArea.DefaultPayloadBudgetMB + ")."
                 )
         }
