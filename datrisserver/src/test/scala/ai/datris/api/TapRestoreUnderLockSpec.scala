@@ -211,8 +211,13 @@ class TapRestoreUnderLockSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(s.description == "restored", "the restored definition is stored: " + s)
         assert(s.lastRunStatus == "success" && s.lastRunRecordCount == 12 && s.retryCount == 0, "the run's final status is kept: " + s)
         assert(s.lastRunTime == "2026-12-01 09:05:00", s.toString)
-        assert(w.versions(n).size == before + 1, "one restore version: " + w.versions(n).map(_.changeNote))
-        assert(w.versions(n).last.changeNote == "restored from version 3")
+        // The live tap has no version rows yet (pre-versioning), so the writer's
+        // lazy seed records its pre-edit state as v4; then exactly one restore version.
+        assert(before == 0, "the World starts with no version rows")
+        assert(
+            w.versions(n).map(v => (v.version, v.changeNote)) == List((4, "(seeded from pre-versioning state)"), (5, "restored from version 3")),
+            "the lazy seed and exactly one restore version: " + w.versions(n).map(v => (v.version, v.changeNote))
+        )
         assert((s.scriptAuthor, s.scriptAuthorKind) == ("rag-k", "key"), "the platform's restore of the same code keeps the author pair: " + s)
     }
 
