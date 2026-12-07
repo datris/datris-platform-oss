@@ -289,6 +289,11 @@ class RestrictedApproverRefusalSpec extends AnyFunSuite with BeforeAndAfterEach 
     private val RefusalMessage =
         "This request was made with an agent's API key. A user who is not limited to specific catalogs must approve it. It is still pending."
 
+    /** The replay-side refusal's message (lead ruling, review follow-up:
+      * the approval ends failed there, so it does not say "still pending"). */
+    private val ReplayRefusalMessage =
+        "This request was made with an agent's API key. A user who is not limited to specific catalogs must approve it. This approval was not carried out; ask the agent to request it again."
+
     private def json(s: String): JsonObject = JsonParser.parseString(s).getAsJsonObject
 
     private def approvalRows(id: String): List[AuditEntry] =
@@ -476,7 +481,7 @@ class RestrictedApproverRefusalSpec extends AnyFunSuite with BeforeAndAfterEach 
         val d = record("pa_replay_side")
         val body = json(d.getString("resultBody"))
         assert(body.get("errorKind").getAsString == "approver_restricted", d.toJson)
-        assert(body.get("error").getAsString == RefusalMessage, d.toJson)
+        assert(body.get("error").getAsString == ReplayRefusalMessage, d.toJson)
         assert(deleted.isEmpty && lastIdentity.isEmpty, "nothing ran: " + lastIdentity)
         assert(!d.containsKey("replayConsumedAt"), "the token was not used: " + d.toJson)
         // the existing replay-refused denial: approval id and requester
@@ -520,6 +525,21 @@ class RestrictedApproverRefusalSpec extends AnyFunSuite with BeforeAndAfterEach 
         // re-derivation of ApprovalReplayRestrictedApproverSpec L424: the delete is refused (now at the gate)
         assertFailed("pa_fold_pia", res, 403, 404)
         assert(deleted.isEmpty)
+    }
+
+    test(
+        "Acceptance 5 (review follow-up): a folded chat replay passes the route gate and is stopped by the controller's catalog check: failed 404, nothing deleted"
+    ) {
+        // ed (unrestricted editor) asks for a Finance delete; olga (owns Sales) approves
+        queueDelete("pa_fold_ed_fin", chatActor(ed), "fin_ledger")
+        val res = approveAs(olga, "pa_fold_ed_fin")
+        assertFailed("pa_fold_ed_fin", res, 404)
+        assert(
+            record("pa_fold_ed_fin").getString("resultBody") == PipelineAPIController.pipelineNotFound("fin_ledger").getBody,
+            record("pa_fold_ed_fin").toJson
+        )
+        assert(deleted.isEmpty, "a Sales-only approver had a Finance pipeline deleted")
+        assert(lastIdentity.contains(folded(olga, ed)), String.valueOf(lastIdentity))
     }
 
     test("Acceptance 5 (passes today and after): inside both users' access the chat request runs, owned by session:<approver>") {

@@ -46,7 +46,7 @@ import scala.collection.JavaConverters._
   * `CapabilityInterceptor`, `PolicyInterceptor`, `RoleEnforcementInterceptor`
   * and `AuditInterceptor` with API keys on, then DELETE /pipeline's real
   * `PipelineAPIController.deleteRefusal`. */
-class RestrictedApproverAnswerUnchangedSpec extends AnyFunSuite with BeforeAndAfterEach {
+class RestrictedApproverAnswerShapeSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     /** Limited to what it created. */
     private val selfDeleter: ResolvedKey =
@@ -318,7 +318,7 @@ class RestrictedApproverAnswerUnchangedSpec extends AnyFunSuite with BeforeAndAf
     test("enforced: outside the restricted approver's catalogs, with the up-front check not firing, the replay ends failed 403 approver_restricted") {
         queueDelete("pa_pin_fin", keyActor(opsAgent), "fin_ledger")
         val res = approveAs(olga, "pa_pin_fin")
-        assertAnsweredAsReleased("pa_pin_fin", res, 502, PendingAction.Failed, 403, TenantInterceptor.ApproverRestrictedBody, consumed = false)
+        assertAnsweredAsReleased("pa_pin_fin", res, 502, PendingAction.Failed, 403, TenantInterceptor.ApproverRestrictedReplayBody, consumed = false)
         assert(deleted.isEmpty && lastIdentity.isEmpty)
     }
 

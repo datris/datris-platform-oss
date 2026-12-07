@@ -291,7 +291,7 @@ class ApprovalReplayRestrictedApproverSpec extends AnyFunSuite with BeforeAndAft
     /** Refused at the replay (the up-front check did not fire): failed 403 approver_restricted, nothing ran. */
     private def assertRefusedAtReplay(id: String, res: org.springframework.http.ResponseEntity[String]): Unit = {
         assertFailed(id, res, 403)
-        assert(record(id).getString("resultBody") == TenantInterceptor.ApproverRestrictedBody, record(id).toJson)
+        assert(record(id).getString("resultBody") == TenantInterceptor.ApproverRestrictedReplayBody, record(id).toJson)
         assert(deleted.isEmpty && handled.isEmpty && lastIdentity.isEmpty, "nothing ran: " + lastIdentity)
     }
 

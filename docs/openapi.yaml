@@ -7374,9 +7374,10 @@ paths:
             when the requesting key was revoked or replaced, or the requesting
             chat's user was deleted; 503 (`requester_unchecked`) when the
             requester or the approval could not be checked; 403
-            (`approver_restricted`) when the approver became limited to
-            specific catalogs between the approve and the replay. In those
-            cases nothing was run.
+            (`approver_restricted`, `resultBody` `{"error": "This request was made with an agent's API key. A user who is not limited to specific catalogs must approve it. This approval was not carried out; ask the agent to request it again.", "errorKind": "approver_restricted"}`)
+            when the approver became limited to specific catalogs between the
+            approve and the replay, or an earlier-version instance approved
+            it. In those cases nothing was run.
   /api/v1/approvals/{id}/reject:
     post:
       tags: [Agent Policy]

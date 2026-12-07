@@ -143,11 +143,17 @@ object TenantInterceptor {
       * approving a request made with an agent's API key. */
     val ApproverRestrictedErrorKind: String = "approver_restricted"
 
-    /** Body of that 403: from `ApprovalsAPIController.approve` (the approval
-      * stays pending) and from a verified replay ([[replayIdentity]]). */
+    /** Body of that 403 from `ApprovalsAPIController.approve`: the approval
+      * stays pending. */
     val ApproverRestrictedBody: String =
         "{\"error\":\"This request was made with an agent's API key. A user who is not limited to specific catalogs must approve it. It is still pending.\",\"errorKind\":\"" +
             ApproverRestrictedErrorKind + "\"}"
+
+    /** Body of the same refusal from a verified replay ([[replayIdentity]]):
+      * the approval was already decided and ends failed, so it is not pending
+      * and cannot be approved again. Same `errorKind`. */
+    val ApproverRestrictedReplayBody: String =
+        "{\"error\":\"This request was made with an agent's API key. A user who is not limited to specific catalogs must approve it. This approval was not carried out; ask the agent to request it again.\",\"errorKind\":\"" + ApproverRestrictedErrorKind + "\"}"
 
     /** Body of the 503 a verified approval replay gets when the key store or
       * the user store could not be read to check its requester. */
@@ -179,7 +185,7 @@ object TenantInterceptor {
       * `approver` is None when no person is named (user sign-in off). For a
       * chat or a key approved by a restricted user (limited to some
       * catalogs), the requester is checked as above first (401/503); then a
-      * key requester is refused 403 [[ApproverRestrictedBody]] (approve
+      * key requester is refused 403 [[ApproverRestrictedReplayBody]] (approve
       * refuses it up front, so this is reached only when the approver became
       * restricted after the click, or an older instance approved it), and a
       * chat runs with the approver's identity held to the requesting user's
@@ -225,7 +231,7 @@ object TenantInterceptor {
                 // An agent key's request needs an approver who is not
                 // restricted (approve refuses it up front; this catches an
                 // approver restricted since the click, or an older instance).
-                if (!chat) Left((HttpServletResponse.SC_FORBIDDEN, ApproverRestrictedBody, "approval approver is limited to specific catalogs"))
+                if (!chat) Left((HttpServletResponse.SC_FORBIDDEN, ApproverRestrictedReplayBody, "approval approver is limited to specific catalogs"))
                 // Another user's chat: what both the approver and the
                 // requesting user may do.
                 else Right(heldToRequester(approverIdentity(carrier, approver), rq))
@@ -268,7 +274,7 @@ object TenantInterceptor {
       * (chats are folded with [[heldToRequester]], not refused). Pure.
       * `ApprovalsAPIController.approve` refuses such an approval up front
       * (403 [[ApproverRestrictedBody]], still pending); [[replayIdentity]]
-      * refuses the replay the same way. */
+      * refuses the replay the same way ([[ApproverRestrictedReplayBody]]). */
     private[datris] def needsUnrestrictedApprover(pa: PendingAction, approver: Option[User], useApiKeys: Boolean): Boolean =
         useApiKeys && approver.exists(_.isRestricted) && agentKeyRequester(pa)
 

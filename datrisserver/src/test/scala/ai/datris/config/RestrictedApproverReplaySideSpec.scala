@@ -32,11 +32,11 @@ import scala.collection.mutable
   * `TenantInterceptor.replayIdentity` is called directly (pure, with the
   * lookups passed in), and the real `TenantInterceptor.preHandle` /
   * `PolicyInterceptor.preHandle` are driven on the replay as
-  * `PolicyReplay.execute` sends it (as RestrictedApproverWarnLogSpec does).
+  * `PolicyReplay.execute` sends it (as RestrictedApproverReplayOutcomeSpec does).
   *
   * The refusal body is matched on its JSON (`errorKind`
   * `approver_restricted`, the story's message), not on the story's new
-  * constant `TenantInterceptor.ApproverRestrictedBody`, so this file compiles
+  * constant `TenantInterceptor.ApproverRestrictedReplayBody`, so this file compiles
   * before the change (RestrictedApproverRefusalSpec reads the constant
   * reflectively). */
 class RestrictedApproverReplaySideSpec extends AnyFunSuite with BeforeAndAfterEach {
@@ -58,8 +58,10 @@ class RestrictedApproverReplaySideSpec extends AnyFunSuite with BeforeAndAfterEa
 
     private val Token = "tok-restricted-enforced-0001"
 
+    /** The replay-side refusal's message (lead ruling, review follow-up: the
+      * approval ends failed there, so it does not say "still pending"). */
     private val RefusalMessage =
-        "This request was made with an agent's API key. A user who is not limited to specific catalogs must approve it. It is still pending."
+        "This request was made with an agent's API key. A user who is not limited to specific catalogs must approve it. This approval was not carried out; ask the agent to request it again."
 
     private def keysOnEnv: DatrisEnvironment =
         InMemoryUserDb.env(useAuditLog = true).copy(useApiKeys = true, useAgentPolicy = true)

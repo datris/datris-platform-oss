@@ -1670,6 +1670,27 @@ class DoctorServiceSpec extends AnyFunSuite {
         assert(!r.detail.contains("olga") && !r.detail.contains("rootf"), r.detail)
     }
 
+    test("approvals.restricted_approver names up to 10 log-only editors, then 'and N more', and states the total") {
+        val many = (1 to 12).toList.map(i =>
+            User(
+                "editor-" + "%02d".format(i),
+                "h",
+                User.RoleEditor,
+                null,
+                null,
+                null,
+                restricted = true,
+                catalogGrants = InMemoryUserDb.grants("Sales" -> "own")
+            )
+        )
+        val r = restrictedApproverRow(approverProbes(unrestricted ++ many, logOnly = true))
+        assert(r.status == "ok", r.toString)
+        assert(r.detail.contains("lets 12 editor(s)"), "states the total: " + r.detail)
+        assert(r.detail.contains("editor-10 and 2 more"), "names 10, then the rest as a count: " + r.detail)
+        assert(!r.detail.contains("editor-11") && !r.detail.contains("editor-12"), r.detail)
+        assert(r.namelessDetail.contains("12") && !r.namelessDetail.contains("editor-"), r.namelessDetail)
+    }
+
     test("approvals.restricted_approver: log-only with the agent policy, API keys and user sign-in on and a restricted editor is ok and says why") {
         val r = restrictedApproverRow(approverProbes(unrestricted :+ bob, logOnly = true))
         assert(r.status == "ok" && r.severity == "ok", r.toString)

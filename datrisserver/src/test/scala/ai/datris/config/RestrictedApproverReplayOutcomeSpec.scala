@@ -50,7 +50,7 @@ import scala.collection.mutable
   * both users' access (another user's chat: `heldToRequester`), and no
   * approval replay writes a WARN line. The not-affected cases run as on
   * v1.64.0. */
-class RestrictedApproverWarnLogSpec extends AnyFunSuite with BeforeAndAfterEach {
+class RestrictedApproverReplayOutcomeSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     /** Restricted editor: owns Finance, views Sales. */
     private val pia: User =
@@ -152,7 +152,7 @@ class RestrictedApproverWarnLogSpec extends AnyFunSuite with BeforeAndAfterEach 
     private def assertRefused(o: Outcome, id: String, what: String): Unit = {
         assert(!o.tenant && !o.policy, what + ": expected the refusal, got the identity " + o.identity)
         assert(o.resp.status == 403, what + ": " + o.resp.status + " " + o.resp.body)
-        assert(o.resp.body == TenantInterceptor.ApproverRestrictedBody, what + ": " + o.resp.body)
+        assert(o.resp.body == TenantInterceptor.ApproverRestrictedReplayBody, what + ": " + o.resp.body)
         assert(o.identity.isEmpty, what + ": no identity attached: " + o.identity)
         assert(!store.consumed.contains(id), what + ": the token was used")
     }
