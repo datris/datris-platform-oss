@@ -1,6 +1,8 @@
 """plans/stories/tap-runs-hold-owner-scope.md: the server's new `tap.owner_scope`
-row (warn at most in this release) reaches `datris doctor` unchanged, and the
-CLI needs no change for it.
+row reaches `datris doctor` unchanged, and the CLI needs no change for it
+(re-pinned by plans/stories/tap-run-warned-rules-enforced.md: the row may be
+an error now; its warn form, a tap whose target pipeline does not exist, is
+pinned here).
 
 These pin what the story says about the Python side ("No Python change:
 merge_report passes server rows through, and run_doctor returns them"), so
@@ -23,8 +25,8 @@ from test_doctor import FakeRunner  # noqa: E402
 
 OWNER_ROW = doc.result(
     "tap.owner_scope", "warn",
-    "2 tap(s) will read or feed less in the next release: rita-finance -> finance-ledger (session:rita); "
-    "orphan -> sales-orders (gone-agent)",
+    "2 tap(s) to look at: taps of a limited owner whose target pipeline does not exist (2): "
+    "rita-finance -> finance-ledger (session:rita), orphan -> sales-orders (gone-agent)",
     "Point each tap at a pipeline its owner may load into, or have an administrator change the tap's owner "
     "(Catalog, the tap's Change owner action, or POST /api/v1/tap/owner) to a user or key that may load into the target.",
     surface="server", ms=3,

@@ -138,11 +138,20 @@ object TapOwnerScopeReport {
       * (`action` [[FeedOutsideOwnerAction]] or [[OwnerUnresolvedAction]];
       * `message` the run's error). One WARN line and one `tap/<action>`
       * audit row (outcome `denied`, metadata `rule`, `pipeline`, `owner`,
-      * `trigger`, `enforced: true`; actor: the caller of a manual run, the
-      * system otherwise): for a scheduled run or retry (`trigger` "cron") at
-      * most once per tap, rule and owner a UTC day; for any other run every
-      * time. Never throws. */
-    def feedRefused(tap: TapConfig, action: String, trigger: String, message: String, actingAs: Option[ResolvedKey] = None): Unit =
+      * `trigger`, `enforced: true`, and `reason` when given: `owner-load-checked`
+      * for an owner whose loads are checked but which is not limited, E9;
+      * `owner-label-is-key` for an owner `anonymous` that is a live key's
+      * label, E7; actor: the caller of a manual run, the system otherwise):
+      * for a scheduled run or retry (`trigger` "cron") at most once per tap,
+      * rule and owner a UTC day; for any other run every time. Never throws. */
+    def feedRefused(
+        tap: TapConfig,
+        action: String,
+        trigger: String,
+        message: String,
+        actingAs: Option[ResolvedKey] = None,
+        reason: String = null
+    ): Unit =
         safe("feed refused") {
             if (tap == null) return
             val scheduled = trigger == "cron"
@@ -153,6 +162,7 @@ object TapOwnerScopeReport {
             )
             val md = metadata(action, tap.targetPipeline, "owner" -> tap.createdByKeyLabel, enforced = true)
             md.addProperty("trigger", trigger)
+            if (reason != null) md.addProperty("reason", reason)
             submitDenied(tap, action, actorOf(trigger, actingAs), md)
         }
 

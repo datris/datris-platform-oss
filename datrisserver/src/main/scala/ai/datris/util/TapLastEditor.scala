@@ -249,14 +249,15 @@ object TapLastEditor {
         def lastScriptAuthors(tapName: String): List[String] = outcome(tapName).authors
 
         /** The identities the last script editors stand for, as a run is held
-          * to them ([[TapPrincipal.editorEnforcedWith]] of each). Throws on a
-          * store failure. */
+          * to them ([[TapPrincipal.editorWith]] of each: a name that is both a
+          * user and a live key is both; one that is neither is `Unresolved`).
+          * Throws on a store failure. */
         def identitiesWith(
             tapName: String,
             findUser: String => Option[User],
             keyByLabel: String => Option[ResolvedKey]
         ): List[TapPrincipal.Resolution] =
-            lastScriptAuthors(tapName).flatMap(a => TapPrincipal.editorEnforcedWith(a, findUser, keyByLabel))
+            lastScriptAuthors(tapName).flatMap(a => TapPrincipal.editorWith(a, findUser, keyByLabel))
 
         /** Live [[identitiesWith]]. */
         def identities(tapName: String): List[TapPrincipal.Resolution] =

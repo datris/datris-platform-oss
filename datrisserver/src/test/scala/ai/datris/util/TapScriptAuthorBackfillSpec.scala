@@ -94,14 +94,16 @@ class TapScriptAuthorBackfillSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     // ================================================================ Acceptance
 
-    test("an established history author is recorded as history and resolves as on v1.65.0") {
+    test("an established history author is recorded as history and resolves by the one editor rule (user and key of that name)") {
         val s = new Store(tap("a"))
         s.run(Map("a" -> established))
         assert(s.pair("a") == ("shared", "history"), s.pair("a").toString)
-        // v1.65.0 read a bare name as the stored user of that name first
-        val v165 = TapPrincipal.editorEnforcedWith("shared", findUser, keyByLabel)
-        assert(v165 == List(TapPrincipal.Resolved(ai.datris.util.APIKeyValidator.resolveFromSession(sharedUser))))
-        assert(noHistory.identitiesWith(s.taps("a"), findUser, keyByLabel) == v165)
+        // Re-pinned by plans/stories/tap-run-warned-rules-enforced.md (E6 b enforced for kind history):
+        // v1.65.0 read a bare name as the stored user of that name only; a name that is both a user and a
+        // live key now stands for both.
+        val both = TapPrincipal.editorWith("shared", findUser, keyByLabel)
+        assert(both == List(TapPrincipal.Resolved(ai.datris.util.APIKeyValidator.resolveFromSession(sharedUser)), TapPrincipal.Resolved(sharedKey)))
+        assert(noHistory.identitiesWith(s.taps("a"), findUser, keyByLabel) == both)
     }
 
     test("a tap with no person or key author is recorded none") {

@@ -89,10 +89,11 @@ object TapRunner {
         def resolveOwner(label: String): ai.datris.auth.TapPrincipal.Resolution = ai.datris.auth.TapPrincipal.resolve(label)
 
         /** The identities the tap's last script editor stands for, as a run
-          * is held to it in this release ([[ai.datris.auth.TapPrincipal.editorEnforcedWith]]
-          * over the author of the newest version that changed the script,
-          * platform authors skipped: [[TapLastEditor]]; Nil when there is
-          * none). May throw. */
+          * is held to it ([[ai.datris.auth.TapPrincipal.editorWith]] over the
+          * author of the newest version that changed the script, platform
+          * authors skipped: [[TapLastEditor]]; a name that is both a user and a
+          * live key is both; an author that no longer exists is `Unresolved`;
+          * Nil when there is none). May throw. */
         def resolveLastEditor(tapName: String): List[ai.datris.auth.TapPrincipal.Resolution] =
             TapLastEditor.live.identities(tapName)
 
@@ -123,26 +124,45 @@ object TapRunner {
       * script runs: Some((audit action, run error)) when the run is refused,
       * None when it may go on. Only a tap with a target is checked; a catalog
       * placeholder tap never is. The owner is resolved once
-      * ([[Effects.resolveOwner]]); the target is read once, and only for a
-      * limited owner whose loads are checked. Refused: an owner that no longer
-      * exists ([[TapOwnerScopeScan.ownerUnresolved]], E10), and a limited
-      * owner that may not load into the stored target
-      * ([[TapOwnerScopeScan.feedOutsideOwner]], the predicate the doctor row
-      * uses). A target not stored is left to the feed. A store failure, or a
-      * lookup that answers nothing, throws. */
-    private[util] def feedRefusal(tap: TapConfig, fx: Effects): Option[(String, String)] = feedRefusalWith(tap, () => ownerOf(tap, fx), fx)
+      * ([[Effects.resolveOwner]]: with API keys on, an owner `anonymous` that
+      * is also a live key's label is that key, E7); the target is read once,
+      * and only for an owner whose loads are checked. Refused: an owner that
+      * no longer exists ([[TapOwnerScopeScan.ownerUnresolved]], E10), and an
+      * owner whose loads are checked that may not load into the stored target
+      * ([[TapOwnerScopeScan.feedOutsideOwner]] for a limited owner,
+      * [[TapOwnerScopeScan.feedOutsideLoadChecked]] for one that is not, E9:
+      * the predicates the doctor row uses). A target not stored is left to the
+      * feed. A store failure, or a lookup that answers nothing, throws. */
+    private[util] def feedRefusal(tap: TapConfig, fx: Effects): Option[(String, String)] =
+        feedRefusalWith(tap, () => ownerOf(tap, fx), fx).map(r => (r.action, r.message))
 
-    private def feedRefusalWith(tap: TapConfig, owner: () => ai.datris.auth.TapPrincipal.Resolution, fx: Effects): Option[(String, String)] = {
+    /** A feed refusal: the audit action, the run error, and the audit
+      * `reason` metadata (null when the action says it all). */
+    private final case class FeedRefusal(action: String, message: String, reason: String)
+
+    /** Audit `reason` of an E9 refusal: the owner's loads are checked but it is not limited. */
+    val OwnerLoadCheckedReason = "owner-load-checked"
+
+    /** Audit `reason` of an E7 refusal: the owner label `anonymous` is a live key's label. */
+    val OwnerLabelIsKeyReason = "owner-label-is-key"
+
+    private def feedRefusalWith(tap: TapConfig, owner: () => ai.datris.auth.TapPrincipal.Resolution, fx: Effects): Option[FeedRefusal] = {
         if (tap == null || tap.targetPipeline == null || tap.targetPipeline.trim.isEmpty || TapOwnerScopeScan.placeholder(tap)) return None
         owner() match {
             case o if TapOwnerScopeScan.ownerUnresolved(o) =>
-                Some(TapOwnerScopeReport.OwnerUnresolvedAction -> TapOwnerScopeReport.ownerUnresolvedError(tap))
-            case o @ ai.datris.auth.TapPrincipal.Resolved(rk)
-                if rk != null && ai.datris.auth.CallerVisibility.limited(rk) && ai.datris.auth.CallerVisibility.loadChecked(rk) =>
+                Some(FeedRefusal(TapOwnerScopeReport.OwnerUnresolvedAction, TapOwnerScopeReport.ownerUnresolvedError(tap), null))
+            case o @ ai.datris.auth.TapPrincipal.Resolved(rk) if rk != null && ai.datris.auth.CallerVisibility.loadChecked(rk) =>
                 val target = fx.readPipeline(tap.targetPipeline)
-                if (TapOwnerScopeScan.feedOutsideOwner(o, target))
-                    Some(TapOwnerScopeReport.FeedOutsideOwnerAction -> TapOwnerScopeReport.feedOutsideOwnerError(tap))
-                else None
+                val limitedOwner = TapOwnerScopeScan.feedOutsideOwner(o, target)
+                if (limitedOwner || TapOwnerScopeScan.feedOutsideLoadChecked(o, target)) {
+                    // An owner `anonymous` is full access unless the key store
+                    // answered for that label (E7): it resolved to that key.
+                    val reason =
+                        if (tap.createdByKeyLabel == "anonymous") OwnerLabelIsKeyReason
+                        else if (!limitedOwner) OwnerLoadCheckedReason
+                        else null
+                    Some(FeedRefusal(TapOwnerScopeReport.FeedOutsideOwnerAction, TapOwnerScopeReport.feedOutsideOwnerError(tap), reason))
+                } else None
             case _ => None
         }
     }
@@ -152,6 +172,7 @@ object TapRunner {
     val EditorKind = "last editor"
     val CallerKind = "caller"
     val GoneOwnerKind = "owner (it no longer exists, so reads stay in the tap's own catalog)"
+    val GoneEditorKind = "last editor (it no longer exists, so reads stay in the tap's own catalog)"
 
     /** Who a run of `tap` in `mode` is held to on the callback
       * (plans/stories/tap-runs-hold-owner-scope-enforced.md, E1 a, E1b, E2-E5,
@@ -164,10 +185,11 @@ object TapRunner {
       *    editor are not read.
       *  - any other run of a stored tap: the owner and the last editor
       *    ([[Effects.resolveScriptAuthor]]: the recorded script author, else
-      *    [[Effects.resolveLastEditor]]); an owner that no longer exists holds
-      *    reads to the tap's own catalog; a last editor that no longer exists
-      *    narrows nothing in this release; a manual run adds the caller's
-      *    catalog and ownership limits, never its missing capabilities.
+      *    [[Effects.resolveLastEditor]]); an owner or a last editor that no
+      *    longer exists holds reads to the tap's own catalog (E10, E6 d); a
+      *    name that is both a user and a live key holds reads to both (E6 b);
+      *    a manual run adds the caller's catalog and ownership limits, never
+      *    its missing capabilities.
       * Capability narrowing under `CAPABILITY_ENFORCEMENT=log-only` (E2) is
       * decided by the route gate, which lets it through as would-deny.
       * A store failure throws. */
@@ -190,16 +212,21 @@ object TapRunner {
         val o = owner()
         val ownerKey = o match { case Resolved(rk) if rk != null => Seq(rk); case _ => Nil }
         val gone = if (o == Unresolved) Seq(ai.datris.auth.TapRunTokens.ownCatalog(tap.catalog)) else Nil
-        val editors =
-            try Option(editor()).getOrElse(Nil).collect { case Resolved(rk) if rk != null => rk }
+        val identities =
+            try Option(editor()).getOrElse(Nil)
             catch {
                 case e: Exception =>
                     throw new DatrisException("Tap '" + tap.name + "' was not run: its last editor could not be checked (" + e.getMessage + ")")
             }
+        val editors = identities.collect { case Resolved(rk) if rk != null => rk }
+        // A last editor that no longer exists holds reads to the tap's own
+        // catalog (E6 d), as an owner that no longer exists does (once).
+        val goneEditor =
+            if (gone.isEmpty && identities.contains(Unresolved)) Seq(ai.datris.auth.TapRunTokens.ownCatalog(tap.catalog)) else Nil
         // A label held in two roles keeps the first kind named.
-        val kinds = (caller.toSeq.map(_.label -> CallerKind) ++ gone.map(_.label -> GoneOwnerKind) ++ editors.map(_.label -> EditorKind) ++
-            ownerKey.map(_.label -> OwnerKind)).toMap
-        HeldTo(reads = ownerKey ++ editors, limits = gone ++ caller.toSeq, kinds = kinds)
+        val kinds = (caller.toSeq.map(_.label -> CallerKind) ++ gone.map(_.label -> GoneOwnerKind) ++ goneEditor.map(_.label -> GoneEditorKind) ++
+            editors.map(_.label -> EditorKind) ++ ownerKey.map(_.label -> OwnerKind)).toMap
+        HeldTo(reads = ownerKey ++ editors, limits = gone ++ goneEditor ++ caller.toSeq, kinds = kinds)
     }
 
     object ProductionEffects extends Effects {
@@ -303,7 +330,7 @@ object TapRunner {
             val owner = () => { if (ownerRead.isEmpty) ownerRead = Some(ownerOf(tapConfig, fx)); ownerRead.get }
             val refused = if (push) feedRefusalWith(tapConfig, owner, fx) else None
             if (refused.isDefined) {
-                val (action, msg) = refused.get
+                val FeedRefusal(action, msg, reason) = refused.get
                 val durationMs = System.currentTimeMillis() - startMs
                 // Structural: a retry hits the same wall, so it is not retry-safe.
                 fx.updateRunState(
@@ -321,7 +348,7 @@ object TapRunner {
                     )
                 )
                 writeRunLog(tapConfig.name, now, "failure", 0, null, null, msg, mode, durationMs, scriptCommitSha = tapConfig.scriptCommitSha)
-                TapOwnerScopeReport.feedRefused(tapConfig, action, trigger, msg, actingAs)
+                TapOwnerScopeReport.feedRefused(tapConfig, action, trigger, msg, actingAs, reason)
                 return TapScriptResult(null, 0, msg)
             }
 

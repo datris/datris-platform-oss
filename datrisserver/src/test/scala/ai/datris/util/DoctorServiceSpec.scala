@@ -1229,7 +1229,18 @@ class DoctorServiceSpec extends AnyFunSuite {
         val errors = Seq(
             TapOwnerScopeScan.Result(ownerFindings, Nil),
             TapOwnerScopeScan.Result(ownerFindings, List("t-flaky")),
-            TapOwnerScopeScan.Result((1 to 300).toList.map(i => ownerFinding(TapOwnerScopeScan.FeedOutsideOwner, "t" + i, "p" + i, "session:u" + i)), Nil)
+            TapOwnerScopeScan.Result((1 to 300).toList.map(i => ownerFinding(TapOwnerScopeScan.FeedOutsideOwner, "t" + i, "p" + i, "session:u" + i)), Nil),
+            // Re-pinned by plans/stories/tap-run-warned-rules-enforced.md: the four groups v1.65.0 listed for
+            // the next release (was in `notRefused`) are refused or held now.
+            TapOwnerScopeScan.Result(
+                List(
+                    TapOwnerScopeScan.FeedOutsideLoadChecked,
+                    TapOwnerScopeScan.EditorUnresolved,
+                    TapOwnerScopeScan.EditorSharedName,
+                    TapOwnerScopeScan.ReservedLabelKey
+                ).map(g => ownerFinding(g, "t-" + g, "p", "rag-builder")),
+                Nil
+            )
         )
         for (in <- errors) {
             val r = DoctorService.runOne(ownerScopeCheck(ownerScopeProbes(in)))
@@ -1238,8 +1249,7 @@ class DoctorServiceSpec extends AnyFunSuite {
         val notRefused = Seq(
             TapOwnerScopeScan.Result(Nil, Nil),
             TapOwnerScopeScan.Result(Nil, List("t-flaky")),
-            TapOwnerScopeScan.Result(List(ownerFinding(TapOwnerScopeScan.TargetMissing, "rita-early", "not-created-yet", "session:rita")), Nil),
-            TapOwnerScopeScan.Result(TapOwnerScopeScan.NextRelease.toList.map(g => ownerFinding(g, "t-" + g, "p", "rag-builder")), Nil)
+            TapOwnerScopeScan.Result(List(ownerFinding(TapOwnerScopeScan.TargetMissing, "rita-early", "not-created-yet", "session:rita")), Nil)
         )
         for (in <- notRefused) {
             val r = DoctorService.runOne(ownerScopeCheck(ownerScopeProbes(in)))

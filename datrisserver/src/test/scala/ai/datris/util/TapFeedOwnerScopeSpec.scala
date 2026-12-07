@@ -41,9 +41,10 @@ import scala.collection.mutable
   *    enabled flag or schedule; a tap with no target has nothing to refuse.
   *  - A store failure while resolving the owner fails the run (the lookup is
   *    on the run thread now), and nothing is fed.
-  *  - Pins: a load-checked owner that is not limited (the rag-builder shape)
-  *    still feeds in this release (E9: the scan is widened one release before
-  *    that owner is refused); a catalog placeholder tap is never refused (E5).
+  *  - A load-checked owner that is not limited (the rag-builder shape) is
+  *    refused the same way when it may not load into the target (E9, enforced
+  *    by plans/stories/tap-run-warned-rules-enforced.md; v1.65.0 only listed
+  *    it); a catalog placeholder tap is never refused (E5).
   *
   * Driven like TapFeedOwnerReportSpec: TapRunner.effects and
   * TapScriptRunner.executeOverride, no Mongo, no MinIO, no sidecar.
@@ -300,11 +301,14 @@ class TapFeedOwnerScopeSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(fx.ownerReads.get == 0 && fx.submits.isEmpty && fx.tapWrites.isEmpty)
     }
 
-    test("pin (E9): a load-checked owner that is not limited (rag-builder shape) still feeds a pipeline it did not create, in this release") {
+    // Re-pinned by plans/stories/tap-run-warned-rules-enforced.md (E9 enforced); was: "pin (E9): a
+    // load-checked owner that is not limited (rag-builder shape) still feeds a pipeline it did not
+    // create, in this release".
+    test("pin (E9): a load-checked owner that is not limited (rag-builder shape) is refused a pipeline it did not create, and feeds its own") {
         val t = tapNamed("rag-other", "rag-builder", target = "finance-ledger")
         for ((what, trigger, shape) <- coveredRuns) {
             val (fx, r) = runWith(shape(t), trigger = trigger)
-            assert(r.error == null && fx.submits.toList == List("finance-ledger"), what + ": " + r.error)
+            assert(r.error != null && r.error.contains(OwnerMayNotLoad) && fx.submits.isEmpty, what + ": " + r.error)
         }
         val own = tapNamed("rag-own", "rag-builder", target = "rag-docs")
         val (fx, r) = runWith(own)

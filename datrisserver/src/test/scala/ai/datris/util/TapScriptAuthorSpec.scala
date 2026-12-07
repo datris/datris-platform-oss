@@ -380,9 +380,15 @@ class TapScriptAuthorSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(!CallerVisibility.holdsAny(callback(w.world.tap(base.name), new RunFx(w.world)), "query", "postgres"), "held to the key's missing query")
     }
 
-    test("authorWith: user and key are one identity each; history reads a bare name as v1.65.0 does; none is nobody") {
+    // Re-pinned by plans/stories/tap-run-warned-rules-enforced.md (E6 b enforced for kind history): was
+    // "history reads a bare name as v1.65.0 does" (the user of that name only, editorEnforcedWith).
+    test("authorWith: user and key are one identity each; history reads a bare name by the one editor rule (user and key); none is nobody") {
         assert(TapPrincipal.authorWith("session:shared", "user", findUser, keys.get) == List(Resolved(APIKeyValidator.resolveFromSession(sharedUser))))
-        assert(TapPrincipal.authorWith("shared", "history", findUser, keys.get) == TapPrincipal.editorEnforcedWith("shared", findUser, keys.get))
+        assert(TapPrincipal.authorWith("shared", "history", findUser, keys.get) == TapPrincipal.editorWith("shared", findUser, keys.get))
+        assert(
+            TapPrincipal.authorWith("shared", "history", findUser, keys.get) ==
+                List(Resolved(APIKeyValidator.resolveFromSession(sharedUser)), Resolved(sharedKey))
+        )
         assert(TapPrincipal.authorWith("sales-reader", "history", findUser, keys.get) == List(Resolved(salesReader)))
         assert(TapPrincipal.authorWith(null, "none", findUser, keys.get) == Nil)
     }

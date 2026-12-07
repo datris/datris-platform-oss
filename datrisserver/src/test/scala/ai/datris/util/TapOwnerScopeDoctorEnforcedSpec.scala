@@ -204,13 +204,15 @@ class TapOwnerScopeDoctorEnforcedSpec extends AnyFunSuite with BeforeAndAfterEac
 
     // ================================================================ E9: the scan widened for a load-checked owner that is not limited
 
-    test("E9: a tap whose load-checked owner is not limited (rag-builder shape) and may not load into its target is listed, as a warning (not refused yet)") {
+    // Re-pinned by plans/stories/tap-run-warned-rules-enforced.md (E9 enforced); was: "... is listed,
+    // as a warning (not refused yet)".
+    test("E9: a tap whose load-checked owner is not limited (rag-builder shape) and may not load into its target is listed, as an error") {
         val res = scanned(tap("rag-into-finance", "rag-builder", "finance-ledger"))
         val mine = res.findings.filter(_.tap == "rag-into-finance")
-        assert(mine.nonEmpty, "listed one release before such an owner is refused: " + res)
-        assert(!mine.exists(_.group == FeedOutsideOwner), "not in the refused feed group: " + mine)
+        assert(mine.exists(_.group == FeedOutsideLoadChecked), "listed in its own group: " + res)
+        assert(!mine.exists(_.group == FeedOutsideOwner), "not in the limited owner's feed group: " + mine)
         val r = row(res)
-        assert(r.status == "warn" && r.detail.contains("rag-into-finance"), r.toString)
+        assert(isError(r) && r.detail.contains("rag-into-finance"), r.toString)
     }
 
     test("pin (E9): the same owner feeding a pipeline it created is not listed") {
@@ -243,32 +245,34 @@ class TapOwnerScopeDoctorEnforcedSpec extends AnyFunSuite with BeforeAndAfterEac
         assert(row(res).detail.contains(t.name))
     }
 
+    // Re-pinned by plans/stories/tap-run-warned-rules-enforced.md (E6 b enforced); was: "... is
+    // listed, as a warning for the next release (both must allow each read)".
     test(
-        "E6 (b): a last editor whose bare name is both an unrestricted user and a key lacking a query is listed, as a warning for the next release (both must allow each read)"
+        "E6 (b): a last editor whose bare name is both an unrestricted user and a key lacking a query is listed, as an error (both must allow each read)"
     ) {
         val shared = User("shared", "h", User.RoleEditor, null, null, null)
         val sharedKey = ScopeDenialFixtures.key("shared", "pipeline:read", "tap:read", "tap:update")
         val t = tap("edited-by-shared", "session:ada", "sales-orders", used = true)
         val res = TapOwnerScopeScan.scanWith(new Stores(List(t), List(ada, shared), List(sharedKey), Map(t.name -> "shared")))
-        // Lead ruling (a), 2026-12-01: E6 (b) is reported this release and enforced in the next, so the tap is
-        // listed in its own warning group, not under the refused reads group.
+        // The tap is listed in its own group (now refused), not under the reads group.
         val mine = res.findings.filter(f => f.tap == t.name && f.group == EditorSharedName)
         assert(mine.size == 1 && mine.head.reason.contains("cannot query data"), res.toString)
         assert(!res.findings.exists(f => f.tap == t.name && f.group == ReadsNarrowed), res.toString)
         val r = row(res)
-        assert(r.status == "warn" && r.detail.contains("next release"), r.toString)
+        assert(isError(r) && !r.detail.contains("next release"), r.toString)
     }
 
-    test("E7 (b): with API keys on, a tap owned by 'anonymous' while a key of that name lacks a query is listed, as a warning for the next release") {
+    // Re-pinned by plans/stories/tap-run-warned-rules-enforced.md (E7 enforced); was: "... is listed,
+    // as a warning for the next release".
+    test("E7 (b): with API keys on, a tap owned by 'anonymous' while a key of that name lacks a query is listed, as an error") {
         val anonKey = ScopeDenialFixtures.key("anonymous", "pipeline:read", "tap:read", "tap:create")
         val t = tap("anon-owned", "anonymous", "sales-orders", used = true)
         val res = TapOwnerScopeScan.scanWith(new Stores(List(t), List(ada), List(anonKey), Map.empty))
-        // Lead ruling (a), 2026-12-01: E7's key-store-first lookup is reported this release and enforced in
-        // the next, so the tap is listed in its own warning group, not under the refused reads group.
+        // The tap is listed in its own group (now refused), not under the reads group.
         assert(res.findings.exists(f => f.tap == t.name && f.group == ReservedLabelKey), res.toString)
         assert(!res.findings.exists(f => f.tap == t.name && f.group == ReadsNarrowed), res.toString)
         val r = row(res)
-        assert(r.status == "warn" && r.detail.contains("next release"), r.toString)
+        assert(isError(r) && !r.detail.contains("next release"), r.toString)
     }
 
     test("pin (E7): with API keys off, a tap owned by 'anonymous' is not listed") {

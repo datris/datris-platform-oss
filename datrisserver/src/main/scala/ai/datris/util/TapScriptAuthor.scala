@@ -19,7 +19,8 @@ import ai.datris.util.TapConfigIO.updateStored
   *
   *  - Kinds: `user` (`session:<username>`), `key` (an API key label),
   *    `history` (a version author recorded by the startup [[backfill]], read
-  *    by v1.65.0's bare-name rule, [[TapPrincipal.editorEnforcedWith]]),
+  *    by the one editor rule, [[TapPrincipal.editorWith]]: a bare name that
+  *    is both a user and a live key is both),
   *    `none` (no person or key changed the code; the author is null). Null:
   *    not recorded yet; such a tap is derived from its version history as on
   *    v1.65.0 ([[TapLastEditor]], the fallback).
@@ -127,7 +128,7 @@ object TapScriptAuthor {
       *  - Otherwise `incoming`'s pair when it names the actor (the request
       *    lanes stamp it from `VersionActor.author`); else the actor itself:
       *    `session:<user>` as kind `user`, a bare name as kind `history` (read
-      *    as v1.65.0 reads a version author). Never the previous author.
+      *    by the one editor rule, TapPrincipal.editorWith). Never the previous author.
       * Pure. */
     def settle(stored: TapConfig, incoming: TapConfig, note: String, actor: String): TapConfig =
         if (incoming == null) incoming
@@ -190,7 +191,7 @@ object TapScriptAuthor {
       *    default the outcome's authors);
       *  - `fallbackIdentities`: when given, the identities those authors stand
       *    for (a run's `Effects.resolveLastEditor`); otherwise each author is
-      *    read by v1.65.0's rule ([[TapPrincipal.editorEnforcedWith]]).
+      *    read by the one editor rule ([[TapPrincipal.editorWith]]).
       * A fallback is called only for an unrecorded tap, and may throw. */
     class Lookup(
         fallbackOutcome: String => TapLastEditor.Outcome,
@@ -220,7 +221,7 @@ object TapScriptAuthor {
         ): List[TapPrincipal.Resolution] =
             if (recorded(tap)) identitiesOf(tap, findUser, keyByLabel)
             else if (fallbackIdentities != null) Option(fallbackIdentities(tap.name)).getOrElse(Nil)
-            else unrecordedAuthors(tap.name).flatMap(a => TapPrincipal.editorEnforcedWith(a, findUser, keyByLabel))
+            else unrecordedAuthors(tap.name).flatMap(a => TapPrincipal.editorWith(a, findUser, keyByLabel))
 
         /** Each author ([[authors]]) with the identities it stands for, as the
           * owner change reports them (`lastScriptEditors`). */
@@ -230,7 +231,7 @@ object TapScriptAuthor {
             keyByLabel: String => Option[ResolvedKey]
         ): List[(String, List[TapPrincipal.Resolution])] =
             if (recorded(tap)) displayName(tap).toList.map(a => (a, identitiesOf(tap, findUser, keyByLabel)))
-            else unrecordedAuthors(tap.name).map(a => (a, TapPrincipal.editorEnforcedWith(a, findUser, keyByLabel)))
+            else unrecordedAuthors(tap.name).map(a => (a, TapPrincipal.editorWith(a, findUser, keyByLabel)))
 
         /** The owner-style labels (`session:<user>` or a key label) of the
           * authors, as the doctor scan resolves labels ([[ownerStyleLabel]];

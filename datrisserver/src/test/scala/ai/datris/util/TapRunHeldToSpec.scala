@@ -307,13 +307,14 @@ class TapRunHeldToSpec extends AnyFunSuite with BeforeAndAfterEach {
         }
     }
 
-    // Lead ruling 1 (2026-12-01): E6 (d) is report-only this release. A last editor that no longer
-    // exists narrows nothing (the doctor lists the tap under its own warning group); was: reads held
-    // to the tap's own catalog.
-    test("a last editor that no longer exists (deleted user or revoked key) narrows nothing in this release (E6 d is report-only)") {
+    // Re-pinned by plans/stories/tap-run-warned-rules-enforced.md (E6 d enforced); was: "a last
+    // editor that no longer exists (deleted user or revoked key) narrows nothing in this release
+    // (E6 d is report-only)".
+    test("a last editor that no longer exists (deleted user or revoked key) holds the run to the tap's own catalog") {
         val t = tap("deleted-editor", "session:ada", catalog = "Marketing")
         val cb = callback(t, "run", None, new Fx(editors = Map(t.name -> List(Unresolved))))
-        assert(cb == todays(t), cb.capabilities.map(_.raw).toString)
+        assert(cb != todays(t), cb.capabilities.map(_.raw).toString)
+        assert(readsPipelinesIn(cb, "Marketing") && !readsPipelinesIn(cb, "Finance"), cb.capabilities.map(_.raw).toString)
     }
 
     test("pin: a version author that names no identity (system, agent, none) narrows nothing") {

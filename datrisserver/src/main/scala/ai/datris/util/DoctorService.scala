@@ -590,9 +590,12 @@ object DoctorService {
       * load into the target, an owner that no longer exists, callback reads
       * held to the owner's or last editor's access while API keys are on and,
       * for a missing capability alone, `CAPABILITY_ENFORCEMENT` is not
-      * log-only); otherwise `warn` for what is listed but not refused (a
-      * missing target, reads not applied in the current mode, the groups the
-      * next release enforces) and for taps it could not check; a scan that
+      * log-only; a load-checked owner that may not load into the target; a
+      * last script editor that no longer exists or whose name is both a user
+      * and a key; an owner `anonymous` that is a live key); otherwise `warn`
+      * for what is listed but not refused (a missing target, reads not
+      * applied in the current mode, a script author no longer in history)
+      * and for taps it could not check; a scan that
       * throws is a warn saying the check could not run. The detail names up
       * to [[TapOwnerScopeCheck.PerGroup]] taps per group and states each
       * group's total; the counts-only detail names none. */
@@ -626,12 +629,18 @@ object DoctorService {
                 try probes.capabilityLogOnly()
                 catch { case _: Exception => false }
             // Callback reads are held only while API keys are on (E3), and a
-            // missing capability alone only in enforce mode (E2).
-            def applied(f: TapOwnerScopeScan.Finding): Boolean =
-                f.group != TapOwnerScopeScan.ReadsNarrowed || (keysOn && (!logOnly || f.byLimits))
+            // missing capability alone only in enforce mode (E2). A last script
+            // editor that no longer exists holds reads to the tap's own catalog
+            // (a limit, applied in every mode while keys are on).
+            def applied(f: TapOwnerScopeScan.Finding): Boolean = f.group match {
+                case TapOwnerScopeScan.EditorUnresolved => keysOn
+                case g if TapOwnerScopeCheck.ReadGroups.contains(g) => keysOn && (!logOnly || f.byLimits)
+                case _ => true
+            }
             val (refused, other) = findings.partition(f => TapOwnerScopeCheck.Refused.contains(f.group) && applied(f))
             val notApplied = other.filter(_.group == TapOwnerScopeScan.ReadsNarrowed)
-            val (later, look) = other.filterNot(_.group == TapOwnerScopeScan.ReadsNarrowed).partition(f => TapOwnerScopeScan.NextRelease.contains(f.group))
+            val (notAppliedOther, look) =
+                other.filterNot(_.group == TapOwnerScopeScan.ReadsNarrowed).partition(f => TapOwnerScopeCheck.Refused.contains(f.group))
             def listed(in: List[TapOwnerScopeScan.Finding], names: Boolean): String =
                 if (!names) "(" + in.size + ")"
                 else
@@ -665,16 +674,18 @@ object DoctorService {
                 val lookPart =
                     if (look.isEmpty) Nil
                     else Seq(taps(look) + " tap(s) to look at: " + groupsOf(look, names).mkString("; "))
-                val laterPart =
-                    if (later.isEmpty) Nil
-                    else
-                        Seq(
-                            taps(later) + " tap(s) the next release refuses or holds (they run as before in this release): " + groupsOf(later, names).mkString(
-                                "; "
-                            )
-                        )
+                val notAppliedOtherPart =
+                    if (notAppliedOther.isEmpty) Nil
+                    else {
+                        val why =
+                            if (!keysOn) "not applied while API keys are off; applies when they are switched on"
+                            else "capability narrowing is logged, not applied, while CAPABILITY_ENFORCEMENT=log-only; catalog and ownership limits still apply"
+                        Seq(taps(notAppliedOther) + " tap(s) whose callback reads would be held (" + why + "): " + groupsOf(notAppliedOther, names).mkString(
+                            "; "
+                        ))
+                    }
                 val also = unreadableText(names)
-                (refusedPart ++ notAppliedPart ++ lookPart ++ laterPart).mkString("; ") + (if (also.isEmpty) "" else "; also " + also) +
+                (refusedPart ++ notAppliedPart ++ notAppliedOtherPart ++ lookPart).mkString("; ") + (if (also.isEmpty) "" else "; also " + also) +
                     (if (names) "" else TapOwnerScopeCheck.NamesHidden)
             }
             val fix =
@@ -692,8 +703,13 @@ object DoctorService {
                     "takeOverScript: true (no script needed), with an API key that holds the reads. Saving the tap unchanged does not, nor does storing the same script without " +
                     "takeOverScript, an enable or a schedule change; with API keys on and user sign-in off, changes made in the UI are not attributed to a person " +
                     "and neither set nor lift it. Each tap records who last changed its code (the tap's scriptAuthor), so the hold lasts however many versions follow; versions written by the platform (the recovery agent, the platform's own key, system, agent) neither set nor lift it. A tap created by the platform whose code no person or key changed has no last script editor. A tap whose code was last changed before the upgrade that records the author is read from its version history: when more than 25 versions by people or keys follow its last code change, the tap is held to every person or key in view until someone takes the script over to record one author; when no version naming a person or key is in its kept or read history, nobody but the owner holds the reads: take the script over to record who vouches for it (with user sign-in off, with an API key). " +
-                    "Last script editor no longer exists, or named both like a user and an API key: a current user or key that holds those reads changes the script or takes it over. " +
-                    "Owner 'anonymous' that is also an API key label: have an administrator change the tap's owner." +
+                    "Owner is an API key whose loads are checked but which is not limited, and it may not load into the target: give it load access to that pipeline, " +
+                    "point the tap at a pipeline it created, or have an administrator change the tap's owner as above. " +
+                    "Last script editor no longer exists (reads stay in the tap's own catalog), or its name is both a user and an API key (reads held to both): " +
+                    "a current user or key that holds the reads changes the script or takes it over (Take over the script, or POST /api/v1/tap/script with " +
+                    "takeOverScript: true); with user sign-in off and API keys on the UI cannot lift it, so call the API with an API key that holds the reads. " +
+                    "For a shared name, take it over as a user or key whose name is not shared, or revoke the key of that name. " +
+                    "Owner 'anonymous' that is also an API key label (its runs are that key's): have an administrator change the tap's owner as above." +
                     (if (unreadable.isEmpty) "" else " " + unreadableFix)
             val row = if (refused.nonEmpty) error(detail(names = true), fix) else warn(detail(names = true), fix)
             row.copy(namelessDetail = detail(names = false))
@@ -710,7 +726,20 @@ object DoctorService {
 
         /** The groups refused or held now (the row is an error when one has a
           * finding; callback reads only while they are applied). */
-        val Refused: Set[String] = Set(TapOwnerScopeScan.FeedOutsideOwner, TapOwnerScopeScan.OwnerUnresolved, TapOwnerScopeScan.ReadsNarrowed)
+        val Refused: Set[String] = Set(
+            TapOwnerScopeScan.FeedOutsideOwner,
+            TapOwnerScopeScan.OwnerUnresolved,
+            TapOwnerScopeScan.ReadsNarrowed,
+            TapOwnerScopeScan.FeedOutsideLoadChecked,
+            TapOwnerScopeScan.EditorUnresolved,
+            TapOwnerScopeScan.EditorSharedName,
+            TapOwnerScopeScan.ReservedLabelKey
+        )
+
+        /** Refused groups whose findings are held callback reads, applied only
+          * while API keys are on and, for a missing capability alone
+          * (`byLimits` false), when `CAPABILITY_ENFORCEMENT` is not log-only. */
+        val ReadGroups: Set[String] = Set(TapOwnerScopeScan.ReadsNarrowed, TapOwnerScopeScan.EditorSharedName, TapOwnerScopeScan.ReservedLabelKey)
 
         /** Report order, with what each group means. */
         val Groups: Seq[(String, String)] = Seq(
@@ -723,15 +752,15 @@ object DoctorService {
             TapOwnerScopeScan.TargetMissing ->
                 "taps of a limited owner whose target pipeline does not exist; their runs fail when they feed, a save by an API key whose loads are checked is refused until the pipeline exists, and once it exists runs feed it only if the owner may load into it",
             TapOwnerScopeScan.FeedOutsideLoadChecked ->
-                "taps owned by an API key whose loads are checked but which is not limited to a catalog, and which may not load into the target pipeline; they still feed it in this release, and the next release refuses their runs",
+                "taps owned by an API key whose loads are checked but which is not limited to a catalog, and which may not load into the target pipeline; every scheduled, retried or manual run is refused before its script runs and feeds nothing",
             TapOwnerScopeScan.EditorUnresolved ->
-                "taps whose script reads through the callback and whose last script editor no longer exists (a deleted user or a revoked key); the next release holds their callback reads to the tap's own catalog until a current user or key changes the script",
+                "taps whose script reads through the callback and whose last script editor no longer exists (a deleted user or a revoked key); their callback reads stay in the tap's own catalog until a current user or key changes the script or takes it over",
             TapOwnerScopeScan.EditorSharedName ->
-                "taps whose script reads through the callback and whose last script editor's name is both a user and an API key that reads less; the next release holds their reads to both",
+                "taps whose script reads through the callback and whose last script editor's name is both a user and an API key that reads less; their reads are held to both",
             TapOwnerScopeScan.ScriptAuthorUnknown ->
                 "taps whose code was last changed before the upgrade that records a tap's script author, whose script reads through the callback, and where no version naming a person or key is in the tap's kept history (older versions were removed or not read, or every change was made as the platform's own identity, such as the UI with user sign-in off); their reads are held to the owner only; take the script over to record one author who vouches for it, as a user or key that holds the reads (with user sign-in off, with an API key: POST /api/v1/tap/script with takeOverScript: true)",
             TapOwnerScopeScan.ReservedLabelKey ->
-                "taps whose owner 'anonymous' or last editor 'system' or 'agent' is also the label of an API key that reads or loads less; the next release resolves such a label to that key"
+                "taps whose owner 'anonymous' is also the label of an API key that reads or loads less; their runs are that key's: reads are held to it, and a run is refused before its script runs when that key may not load into the target pipeline"
         )
 
         private[util] def named(items: List[String]): String =

@@ -28,8 +28,10 @@ import scala.util.{Failure, Success, Try}
   * rule `TapAPIController.targetPipelineRefusal` applies to a caller.
   * An identity "narrows reads" ([[narrowsReads]]) when it is limited or when
   * it lacks some read the run token carries ([[TapRunTokens.Capabilities]]).
-  * Some groups are reported one release before they are enforced
-  * ([[NextRelease]]). Catalog placeholder taps ([[CatalogOps.Placeholder]])
+  * Every group but [[TargetMissing]] and [[ScriptAuthorUnknown]] is refused
+  * or held by the run rule ([[TapRunner]]), and the scan reads owners and
+  * authors through the same rules the run does, so the row and the run
+  * agree both ways. Catalog placeholder taps ([[CatalogOps.Placeholder]])
   * are never reported. */
 object TapOwnerScopeScan {
 
@@ -46,26 +48,26 @@ object TapOwnerScopeScan {
       * platform data through the callback (rule 2). */
     val ReadsNarrowed = "readsNarrowed"
 
-    /** Reported one release before it is enforced: the owner is an API key
-      * whose loads are checked but which is not limited (it may load only
-      * into what it created, with unscoped read), and it may not load into the
-      * stored target (E9). Runs still feed in this release. */
+    /** The owner is an API key whose loads are checked but which is not
+      * limited (it may load only into what it created, with unscoped read),
+      * and it may not load into the stored target (E9): every push run is
+      * refused before its script runs. */
     val FeedOutsideLoadChecked = "feedOutsideLoadChecked"
 
-    /** Reported one release before it is enforced: the tap's last run read
-      * through the callback and its last editor no longer exists (a deleted
-      * user, a revoked or unknown key; E6 d). */
+    /** The tap's last run read through the callback and its last script
+      * editor no longer exists (a deleted user, a revoked or unknown key; E6
+      * d): callback reads are held to the tap's own catalog. */
     val EditorUnresolved = "editorUnresolved"
 
-    /** Reported one release before it is enforced: the last editor's bare
-      * name is both a user and a non-revoked API key, and the key narrows
-      * reads where the user does not (E6 b). */
+    /** The last script editor's bare name (kind `history`, or an unrecorded
+      * tap) is both a user and a non-revoked API key, and the key narrows
+      * reads (E6 b): callback reads are held to both. */
     val EditorSharedName = "editorSharedName"
 
-    /** Reported one release before it is enforced: with API keys on, the
-      * owner `anonymous` or the last editor `system` / `agent` is also the
-      * label of a non-revoked API key, which narrows reads or may not load
-      * into the target (E7 b, the key-store-first lookup). */
+    /** With API keys on, the owner `anonymous` is also the label of a
+      * non-revoked API key, which narrows reads or may not load into the
+      * target (E7, the key-store-first lookup): the run is that key's (reads
+      * held to it; a push run refused when it may not load). */
     val ReservedLabelKey = "reservedLabelKey"
 
     /** Warned only: a tap with no recorded script author (changed before the
@@ -73,9 +75,6 @@ object TapOwnerScopeScan {
       * longer in its kept history, so its reads are held to nobody but the
       * owner. A tap carrying a recorded author is never listed. */
     val ScriptAuthorUnknown = "scriptAuthorUnknown"
-
-    /** The groups this release reports and does not enforce yet. */
-    val NextRelease: Set[String] = Set(FeedOutsideLoadChecked, EditorUnresolved, EditorSharedName, ReservedLabelKey)
 
     /** `owner` is the tap's `createdByKeyLabel` as stored (may be null);
       * `pipeline` its `targetPipeline` (may be null). `reason` says in plain
@@ -217,9 +216,9 @@ object TapOwnerScopeScan {
             case _ => false
         }
 
-    /** E9, reported only in this release: the owner is load-checked but not
-      * limited (the shipped "builds what it creates" key shape) and may not
-      * load into the stored target. Disjoint from [[feedOutsideOwner]]. */
+    /** E9: the owner is load-checked but not limited (the shipped "builds
+      * what it creates" key shape) and may not load into the stored target.
+      * Disjoint from [[feedOutsideOwner]]; refused by the same feed rule. */
     def feedOutsideLoadChecked(owner: Resolution, target: PipelineConfig): Boolean =
         owner match {
             case Resolved(rk) if rk != null && target != null && !CallerVisibility.limited(rk) && CallerVisibility.loadChecked(rk) =>
@@ -435,8 +434,8 @@ object TapOwnerScopeScan {
       * ([[TapLastEditor]]: the newest version, one document, plus at most
       * `MaxRead + 1` versions when that newest version changed since it was
       * last asked) of each tap whose last run used the callback. With API
-      * keys off no version history is read. The next-release groups
-      * ([[NextRelease]]) are added by [[nextReleaseFindings]]. */
+      * keys off no version history is read. The owner-label and editor groups
+      * are added by [[identityFindings]]. */
     def liveScan(): Result = scanWith(LiveStores)
 
     private[util] def scanWith(stores: Stores): Result = {
@@ -466,9 +465,9 @@ object TapOwnerScopeScan {
         def userExists(n: String): Boolean = users.contains(UserStore.normalize(n))
         def labels(name: String): List[String] = if (!keysOn) Nil else authorLookup.labels(tapOf(name), userExists)
         val recordedTaps: Map[String, TapConfig] = tapsByName.filter { case (_, t) => TapScriptAuthor.recorded(t) }
-        // How the next-release groups read an author: a recorded user or key
-        // is that one identity (never ambiguous); history and unrecorded taps
-        // as v1.65.0 reads a version author.
+        // How the editor groups read an author, as a run is held to it: a
+        // recorded user or key is that one identity (never ambiguous); history
+        // and unrecorded taps by the one editor rule (TapPrincipal.editorWith).
         def editorOf(tapName: String, a: String): List[Resolution] =
             recordedTaps.get(tapName) match {
                 case Some(t) if t.scriptAuthorKind == TapScriptAuthor.KindUser || t.scriptAuthorKind == TapScriptAuthor.KindKey =>
@@ -483,9 +482,9 @@ object TapOwnerScopeScan {
             () => narrowingPossible(),
             name => labels(name)
         )
-        val later0 = nextReleaseFindings(taps, enforced, stores.readPipeline, findUser, keys.byLabel, author, editorOf)
+        val later0 = identityFindings(taps, enforced, stores.readPipeline, findUser, keys.byLabel, author, editorOf)
         // Round 3: a callback tap whose script's last author is no longer in
-        // its kept history (warned; narrows nothing this release).
+        // its kept history (warned; nobody but the owner holds its reads).
         val skip = (enforced.unreadable ++ later0.unreadable).toSet
         val unknownTry =
             Option(taps).getOrElse(Nil).filter(t => keysOn && t != null && !placeholder(t) && t.lastRunUsedCallback && !skip.contains(t.name)).map { t =>
@@ -502,19 +501,20 @@ object TapOwnerScopeScan {
         )
     }
 
-    /** The groups reported one release before they are enforced
-      * ([[NextRelease]]), for the taps `enforced` listed as neither
-      * unreadable nor already held (owner no longer exists; reads narrowed):
-      *  - E7 (b): with API keys on, an owner `anonymous` that is also the
-      *    label of a non-revoked key, which narrows reads (the last run used
-      *    the callback) or may not load into the stored target;
-      *  - for a tap whose last run used the callback, its last editor
-      *    ([[TapPrincipal.editorWith]] over the newest author): E6 (d) no
-      *    longer exists; E6 (b) a bare name that is also a key which narrows
-      *    reads; E7 (b) `system` / `agent` that is also a key which narrows
-      *    reads.
+    /** The owner-label and editor groups, for every tap `enforced` did not
+      * list as unreadable (a tap already listed under another group is
+      * examined too, so the row lists every reason, D2):
+      *  - E7: with API keys on, an owner `anonymous` that is also the label
+      *    of a non-revoked key, which narrows reads (the last run used the
+      *    callback) or may not load into the stored target; `byLimits` when
+      *    the key is limited or the feed is refused;
+      *  - for a tap whose last run used the callback, each author the run is
+      *    held to (`editorOf`, by default [[TapPrincipal.editorWith]]): E6 (d)
+      *    no longer exists (`byLimits`: held to the own catalog); E6 (b) a
+      *    bare name that is also a key which narrows reads (`byLimits` when
+      *    the key is limited).
       * A failed read lists the tap as unreadable. Pure over the reads given. */
-    private[util] def nextReleaseFindings(
+    private[util] def identityFindings(
         taps: List[TapConfig],
         enforced: Result,
         readPipeline: String => PipelineConfig,
@@ -523,13 +523,12 @@ object TapOwnerScopeScan {
         authors: String => List[String],
         editorOf: (String, String) => List[Resolution] = null
     ): Result = {
-        val held = enforced.findings.filter(f => f.group == OwnerUnresolved || f.group == ReadsNarrowed).map(_.tap).toSet
-        val skip = enforced.unreadable.toSet ++ held
+        val skip = enforced.unreadable.toSet
         val findings = mutable.ListBuffer[Finding]()
         val unreadable = mutable.ListBuffer[String]()
         val keysOn = Option(DatrisEnvironment.values).exists(_.useApiKeys)
         Option(taps).getOrElse(Nil).filter(t => t != null && !placeholder(t) && !skip.contains(t.name)).foreach { t =>
-            def finding(group: String, reason: String) = Finding(group, t.name, t.targetPipeline, t.createdByKeyLabel, reason)
+            def finding(group: String, reason: String, byLimits: Boolean) = Finding(group, t.name, t.targetPipeline, t.createdByKeyLabel, reason, byLimits)
             val checked: Try[List[Finding]] = Try {
                 val owner: List[Finding] =
                     if (!keysOn || t.createdByKeyLabel != "anonymous") Nil
@@ -543,7 +542,14 @@ object TapOwnerScopeScan {
                                     }
                                 val what = reads.toList ++ (if (feed) List("may not load into the target") else Nil)
                                 if (what.isEmpty) Nil
-                                else List(finding(ReservedLabelKey, "its owner 'anonymous' is also an API key label; that key " + what.mkString(" and ")))
+                                else
+                                    List(
+                                        finding(
+                                            ReservedLabelKey,
+                                            "its owner 'anonymous' is also an API key label; that key " + what.mkString(" and "),
+                                            feed || (reads.isDefined && CallerVisibility.limited(rk))
+                                        )
+                                    )
                             case _ => Nil
                         }
                 val editor: List[Finding] =
@@ -553,25 +559,19 @@ object TapOwnerScopeScan {
                         val per = Option(authors(t.name)).getOrElse(Nil).flatMap { a =>
                             val rs = if (editorOf != null) editorOf(t.name, a) else TapPrincipal.editorWith(a, findUser, keyByLabel)
                             if (rs.contains(Unresolved))
-                                List(finding(EditorUnresolved, "its last script editor " + q(a) + " no longer exists"))
+                                List(finding(EditorUnresolved, "its last script editor " + q(a) + " no longer exists", byLimits = true))
                             else if (rs.size > 1)
                                 rs.collectFirst { case Resolved(rk) if rk.label == a && narrowsReads(rk) => rk }.toList.map { rk =>
                                     finding(
                                         EditorSharedName,
-                                        "its last script editor " + q(a) + " is both a user and an API key, and the key " + narrowingWords(rk).getOrElse("")
-                                    )
-                                }
-                            else if (a != null && TapPrincipal.NoIdentityAuthors.contains(a))
-                                rs.collectFirst { case Resolved(rk) if narrowsReads(rk) => rk }.toList.map { rk =>
-                                    finding(
-                                        ReservedLabelKey,
-                                        "its last editor " + q(a) + " is also an API key label; that key " + narrowingWords(rk).getOrElse("")
+                                        "its last script editor " + q(a) + " is both a user and an API key, and the key " + narrowingWords(rk).getOrElse(""),
+                                        CallerVisibility.limited(rk)
                                     )
                                 }
                             else Nil
                         }
                         per.groupBy(_.group).toList.sortBy { case (g, _) => per.indexWhere(_.group == g) }.map { case (_, fs) =>
-                            if (fs.size == 1) fs.head else fs.head.copy(reason = fs.map(_.reason).mkString("; "))
+                            if (fs.size == 1) fs.head else fs.head.copy(reason = fs.map(_.reason).mkString("; "), byLimits = fs.exists(_.byLimits))
                         }
                     }
                 owner ++ editor
