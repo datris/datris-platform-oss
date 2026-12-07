@@ -338,4 +338,74 @@ class TapOwnerScopeDoctorEnforcedSpec extends AnyFunSuite with BeforeAndAfterEac
         assert(text.contains("API key"), text)
         assert(!text.contains("was pruned"), text)
     }
+
+    // ================================================================ plans/stories/tap-script-author-field.md
+
+    // Story: A tap remembers who wrote its script. The scan answers a tap
+    // carrying a recorded author (`scriptAuthor` + `scriptAuthorKind`) from
+    // the tap (TapScriptAuthor / TapPrincipal.authorWith), never from the
+    // Stores' history reads (`latestAuthor`, `lastScriptAuthors`,
+    // `scriptAuthorOutcome`, kept as the fallback for unrecorded taps).
+    // Decision 4: `scriptAuthorUnknown` is narrowed to unrecorded taps.
+
+    /** Stores whose every history read is counted and answers `Unknown`. */
+    private class CountingStores(tapList: List[TapConfig], userList: List[User], keyList: List[ResolvedKey])
+        extends Stores(tapList, userList, keyList, Map.empty) {
+        var historyReads = 0
+        override def latestAuthor(tapName: String): Option[String] = { historyReads += 1; None }
+        override def lastScriptAuthors(tapName: String): List[String] = { historyReads += 1; Nil }
+        override def scriptAuthorOutcome(tapName: String): TapLastEditor.Outcome = { historyReads += 1; TapLastEditor.Unknown }
+    }
+
+    private def recorded(name: String, author: String, kind: String): TapConfig =
+        tap(name, "session:ada", "sales-orders", used = true).copy(scriptAuthor = author, scriptAuthorKind = kind)
+
+    test("a recorded tap is never listed as scriptAuthorUnknown") {
+        val taps = List(
+            recorded("rec-user", "session:ada", "user"),
+            recorded("rec-key", "mcp-agent", "key"),
+            recorded("rec-history", "ada", "history"),
+            recorded("rec-none", null, "none")
+        )
+        val stores = new CountingStores(taps, List(ada), List(ScopeDenialFixtures.key("mcp-agent", "*:*")))
+        val res = TapOwnerScopeScan.scanWith(stores)
+        assert(!res.findings.exists(_.group == ScriptAuthorUnknown), res.toString)
+        assert(stores.historyReads == 0, "version history read for recorded taps: " + stores.historyReads)
+        // pin (passes today and after): an unrecorded tap deriving Unknown is still listed
+        val unrecorded = new CountingStores(List(tap("unrec", "session:ada", "sales-orders", used = true)), List(ada), Nil)
+        assert(TapOwnerScopeScan.scanWith(unrecorded).findings.map(f => (f.tap, f.group)) == List(("unrec", ScriptAuthorUnknown)))
+    }
+
+    test("a recorded key author that narrows reads is reported under readsNarrowed, with no version read") {
+        val ragK = ScopeDenialFixtures.key("rag-k", "pipeline:read", "tap:read", "tap:update", "search:vector")
+        val stores = new CountingStores(List(recorded("rec-rag", "rag-k", "key")), List(ada), List(ragK))
+        val res = TapOwnerScopeScan.scanWith(stores)
+        val mine = res.findings.filter(f => f.tap == "rec-rag" && f.group == ReadsNarrowed)
+        assert(mine.size == 1 && String.valueOf(mine.head.reason).contains("rag-k"), res.toString)
+        assert(stores.historyReads == 0, stores.historyReads.toString)
+    }
+
+    test("a recorded key whose label is also a username is read as the key (a user of that name does not stand in)") {
+        val shared = User("shared", "h", User.RoleEditor, null, null, null)
+        val sharedKey = ScopeDenialFixtures.key("shared", "pipeline:read", "tap:read", "tap:update")
+        val stores = new CountingStores(List(recorded("rec-shared", "shared", "key")), List(ada, shared), List(sharedKey))
+        val res = TapOwnerScopeScan.scanWith(stores)
+        assert(res.findings.exists(f => f.tap == "rec-shared" && f.group == ReadsNarrowed), res.toString)
+        assert(!res.findings.exists(f => f.tap == "rec-shared" && f.group == EditorSharedName), "kind key is not ambiguous: " + res)
+    }
+
+    test("API keys off: no version rows are read") {
+        ScopeDenialFixtures.install(ScopeDenialFixtures.auditEnv().copy(useApiKeys = false))
+        val taps = List(recorded("off-rec", "mcp-agent", "key"), tap("off-unrec", "session:ada", "sales-orders", used = true))
+        val stores = new CountingStores(taps, List(ada), Nil)
+        val res = TapOwnerScopeScan.scanWith(stores)
+        assert(stores.historyReads == 0, stores.historyReads.toString)
+        assert(!res.findings.exists(_.group == ScriptAuthorUnknown), res.toString)
+    }
+
+    test("Decision 4: the scriptAuthorUnknown text covers taps changed before the upgrade and names the take-over; no kept-version cap as a cause") {
+        val text = TapOwnerScopeCheck.Groups.toMap.apply(ScriptAuthorUnknown)
+        assert(text.contains("take the script over to record one author"), text)
+        assert(!text.contains("kept-version cap"), text)
+    }
 }

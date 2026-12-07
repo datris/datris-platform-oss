@@ -496,4 +496,45 @@ describe('TapOwnerDialogComponent', () => {
     expect(tapSvc.changeTapOwner).toHaveBeenCalledTimes(1);
     expect(wire(tapSvc.changeTapOwner.calls.mostRecent()?.args[1])).toEqual({ user: 'ed' });
   });
+
+  // plans/stories/tap-script-author-field.md, Decision 8: one read-only line,
+  // "Script author: <ownerLabel(scriptAuthor)>", when the tap carries a
+  // user, key or history author. New inputs (names pinned here):
+  // `scriptAuthor` (raw) and `scriptAuthorKind` ('user' | 'key' | 'history' |
+  // 'none' | absent).
+  function openWithAuthor(author: string | null, kind: string | null): void {
+    fixture = TestBed.createComponent(TapOwnerDialogComponent);
+    comp = fixture.componentInstance as any;
+    comp.name = 'tap_one';
+    comp.currentOwner = 'session:ed';
+    comp.scriptAuthor = author;
+    comp.scriptAuthorKind = kind;
+    el = fixture.nativeElement as HTMLElement;
+    settle();
+  }
+
+  it('shows the recorded script author of kind user or key as a read-only line', () => {
+    openWithAuthor('session:ada', 'user');
+    expect(text()).toContain('Script author: ada (user)');
+    openWithAuthor('rag-k', 'key');
+    expect(text()).toContain('Script author: rag-k (API key)');
+  });
+
+  it('shows a backfilled (history) author', () => {
+    openWithAuthor('rag-k', 'history');
+    expect(text()).toContain('Script author: rag-k');
+  });
+
+  it('shows no script author line for kind none or a tap not recorded yet', () => {
+    openWithAuthor(null, 'none');
+    expect(text()).not.toContain('Script author');
+    openWithAuthor(null, null);
+    expect(text()).not.toContain('Script author');
+  });
+
+  it('the script author line is not editable', () => {
+    openWithAuthor('rag-k', 'key');
+    const inputs = Array.from(el.querySelectorAll('input[type=text]')) as HTMLInputElement[];
+    expect(inputs.some(i => (i.value || '').includes('rag-k'))).toBeFalse();
+  });
 });

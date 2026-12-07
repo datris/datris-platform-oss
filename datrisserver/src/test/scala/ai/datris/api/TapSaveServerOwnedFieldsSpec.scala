@@ -7,7 +7,7 @@ Copyright (C) 2026 Datris (https://datris.ai)
 
 import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.model._
-import ai.datris.util.{CodeStore, ScriptRef, SecretNames, StoredScript, TapCodeStore, TapFixResult}
+import ai.datris.util.{CodeStore, ScriptRef, SecretNames, StoredScript, TapCodeStore, TapConfigIO, TapFixResult}
 import jakarta.servlet.http.HttpServletRequest
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funsuite.AnyFunSuite
@@ -508,5 +508,88 @@ class TapSaveServerOwnedFieldsSpec extends AnyFunSuite with BeforeAndAfterEach {
         val restampWhole = catalog.contains("TapConfigIO.write(s)")
         assert(!enableWhole, "the ordered enable writes the tap read outside the lock")
         assert(!restampWhole, "the dependency re-stamp writes a loadAll() copy")
+    }
+
+    // ================================================================ plans/stories/tap-script-author-field.md
+
+    // Story: A tap remembers who wrote its script. `scriptAuthor` and
+    // `scriptAuthorKind` are server-owned: a save takes them from the stored
+    // tap before anything else (`TapConfigIO.serverOwnedOf`), whatever its
+    // body says; only a code change or take-over settles a new pair
+    // (`TapScriptAuthor.settle` inside `writeVersionedWith`, not reached by
+    // this spec's in-memory `writeVersioned`).
+
+    private def authored(t: TapConfig): TapConfig = t.copy(scriptAuthor = "rag-k", scriptAuthorKind = "key")
+    private def pairOf(t: TapConfig): (String, String) = (t.scriptAuthor, t.scriptAuthorKind)
+
+    test("a save body naming scriptAuthor does not change the stored author") {
+        val n = "sof-author-body"
+        val s = new SaveStore(authored(stored(n)))
+        val forged = uiEcho(authored(stored(n)), "edited").copy(scriptAuthor = "session:mallory", scriptAuthorKind = "user")
+        val after = savedOk(s, forged)
+        assert(after.description == "edited")
+        assert(pairOf(after) == ("rag-k", "key"), "the body's author was stored: " + pairOf(after))
+        // a body that omits them (an MCP update) clears nothing
+        val s2 = new SaveStore(authored(stored(n)))
+        assert(pairOf(savedOk(s2, mcpBody(stored(n), "edited by an agent"))) == ("rag-k", "key"))
+        // the server-owned copy carries the pair
+        val taken = TapConfigIO.serverOwnedOf(authored(stored(n)))(forged)
+        assert(pairOf(taken) == ("rag-k", "key"), pairOf(taken).toString)
+    }
+
+    test("a create whose body names a script author does not store the body's author") {
+        val n = "sof-author-create"
+        val s = new SaveStore(stored("other-tap"))
+        val r = save(s, mcpBody(stored(n), "new").copy(scriptAuthor = "foreign-key", scriptAuthorKind = "key"))
+        assert(r.isRight, r.toString)
+        assert(pairOf(s.taps(n)) != (("foreign-key", "key")), pairOf(s.taps(n)).toString)
+    }
+
+    test("an author-only difference is not a definition change (the pair is volatile for the script store)") {
+        val t = stored("sof-author-volatile")
+        assert(ai.datris.util.TapScriptStoreVersioning.sameDefinition(t, authored(t)))
+    }
+
+    test("an owner change keeps the author") {
+        val keysOn = ScopeDenialFixtures.auditEnv()
+        ScopeDenialFixtures.install(keysOn)
+        ai.datris.audit.AuditLog.sinkOverride = (_: ai.datris.audit.AuditEntry) => ()
+        try {
+            val n = "sof-author-owner"
+            val ada = User("ada", "h", User.RoleAdmin, null, null, null)
+            val taps = mutable.LinkedHashMap(n -> authored(stored(n)).copy(createdByKeyLabel = "session:ada"))
+            val salesOrders = PipelineConfig(name = "sales-orders", catalog = "Sales", createdByKeyLabel = "session:ada")
+            val io = TapAPIController.TapOwnerChangeIO(
+                readTap = x => taps.get(x).orNull,
+                write = t => taps(t.name) = t,
+                findUser = u => if (u == "ada") Some(ada) else None,
+                keyByLabel = l => if (l == "mcp-agent") Some(ScopeDenialFixtures.key("mcp-agent", "*:*")) else None,
+                readPipeline = x => if (x == salesOrders.name) salesOrders else null,
+                secretOwner = _ => None,
+                writeVersioned = (_, _, _) => fail("an owner change writes no version")
+            )
+            val body = new java.util.HashMap[String, String]()
+            body.put("name", n)
+            body.put("key", "mcp-agent")
+            val admin = ScopeDenialFixtures.request(ai.datris.util.APIKeyValidator.resolveFromSession(ada), "POST", "/api/v1/tap/owner")._1
+            val r = new TapAPIController().changeTapOwnerWith(body, admin, io)
+            assert(r.getStatusCode.value == 200, r.getBody)
+            assert(taps(n).createdByKeyLabel == "mcp-agent", taps(n).toString)
+            assert(pairOf(taps(n)) == ("rag-k", "key"), pairOf(taps(n)).toString)
+        } finally {
+            ai.datris.audit.AuditLog.sinkOverride = null
+            DatrisEnvironment.init(env)
+            TenantContext.set(env)
+        }
+    }
+
+    test("a run status write keeps the author") {
+        val n = "sof-author-run"
+        val taps = mutable.LinkedHashMap(n -> authored(stored(n)))
+        // the run's copy was taken before the author was recorded
+        val runCopy = stored(n).copy(lastRunStatus = "success", lastRunTime = "2026-12-07 09:00:00", retryCount = 0)
+        TapConfigIO.writeRunStateWith(runCopy, x => taps.get(x).orNull, t => taps(t.name) = t)
+        assert(taps(n).lastRunStatus == "success")
+        assert(pairOf(taps(n)) == ("rag-k", "key"), pairOf(taps(n)).toString)
     }
 }

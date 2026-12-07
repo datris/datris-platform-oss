@@ -420,6 +420,47 @@ class TapRunHeldToSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(CallerVisibility.mayReadStored(Some(cb), "tap", "Sales", "session:ada"))
         assert(!CallerVisibility.mayReadStored(Some(cb), "tap", "Finance", "session:ada"))
     }
+
+    // ================================================================ plans/stories/tap-script-author-field.md
+
+    // Story: A tap remembers who wrote its script. A tap carrying a recorded
+    // author (`scriptAuthor` + `scriptAuthorKind`) is held to that identity
+    // through `TapRunner.Effects.resolveScriptAuthor(tap)` (concrete: the
+    // recorded pair through `TapPrincipal.authorWith` over the live user and
+    // key stores; an unrecorded tap falls back to `resolveLastEditor(tap.name)`).
+    // Live key reads are answered here through `APIKeyValidator.resolveByLabelOverride`.
+
+    private def withKeys[T](body: => T): T = {
+        APIKeyValidator.resolveByLabelOverride = l => identities.get(l).collect { case Resolved(rk) => rk }
+        try body
+        finally APIKeyValidator.resolveByLabelOverride = null
+    }
+
+    test("a run of a tap with a recorded author reads no version rows") {
+        withKeys {
+            val t = tap("recorded-mongo-only", "session:ada").copy(scriptAuthor = "mongo-only", scriptAuthorKind = "key")
+            // the derivation would answer someone else: it must not be asked
+            val fx = new Fx(editors = Map(t.name -> List(Resolved(pgOnly))))
+            val cb = callback(t, "run", None, fx)
+            assert(fx.editorReads.get == 0, "the version-history derivation was read for a recorded tap")
+            assert(queries(cb, "mongodb") && !queries(cb, "postgres"), "held to the recorded key: " + cb.capabilities.map(_.raw))
+        }
+    }
+
+    test("a run of a tap recorded with no person or key author is not narrowed, and reads no version rows") {
+        val t = tap("recorded-none", "session:ada").copy(scriptAuthor = null, scriptAuthorKind = "none")
+        val fx = new Fx(editors = Map(t.name -> List(Resolved(rita))))
+        assert(callback(t, "run", None, fx) == todays(t))
+        assert(fx.editorReads.get == 0)
+    }
+
+    test("pin (passes today and after): an unrecorded tap is still held to the derived last editor") {
+        val t = tap("unrecorded", "session:ada")
+        val fx = new Fx(editors = Map(t.name -> List(Resolved(rita))))
+        val cb = callback(t, "run", None, fx)
+        assert(fx.editorReads.get == 1)
+        assert(readsPipelinesIn(cb, "Sales") && !readsPipelinesIn(cb, "Finance"))
+    }
 }
 
 /** The query kinds of the capability vocabulary. */
