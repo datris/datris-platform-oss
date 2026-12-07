@@ -463,6 +463,19 @@ class TapOwnerScopeDoctorEnforcedSpec extends AnyFunSuite with BeforeAndAfterEac
         }
     }
 
+    // Owner ruling 2026-12-07; was (detail words): "their callback reads stay in the tap's own catalog".
+    test("editorUnresolved: the detail and fix say the tap keeps running but its script reads no pipelines or taps until taken over, never 'own catalog'") {
+        val r = row(Result(List(goneEditor), Nil))
+        assert(isError(r), r.toString)
+        val text = TapOwnerScopeCheck.Groups.toMap.apply(EditorUnresolved)
+        for (s <- Seq(text, r.detail, r.namelessDetail)) {
+            assert(s.contains("keep running") && s.contains("read no pipelines or taps"), s)
+            assert(!s.contains("own catalog"), s)
+        }
+        assert(r.remediation.contains("reads no pipelines or taps") && r.remediation.contains("takeOverScript"), r.remediation)
+        assert(!r.remediation.contains("reads stay in the tap's own catalog"), r.remediation)
+    }
+
     test("warned rules enforced: the four groups are in TapOwnerScopeCheck.Refused and nothing is left as next-release") {
         for (g <- Seq(FeedOutsideLoadChecked, EditorUnresolved, EditorSharedName, ReservedLabelKey))
             assert(TapOwnerScopeCheck.Refused.contains(g), g)

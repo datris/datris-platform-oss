@@ -200,6 +200,56 @@ class TapRunTokenRestrictivenessSpec extends AnyFunSuite {
         }
     }
 
+    // Owner ruling 2026-12-07: a script author that no longer exists contributes TapRunTokens.NoReads
+    // (the no-catalog mechanism, whatever the tap's catalog), so no pipeline or tap is read.
+
+    test("property: a script author that no longer exists (NoReads) with each shape as owner, other editor and caller") {
+        val gone = TapRunTokens.NoReads
+        check(for (s <- shapes) yield s.label -> TapRunTokens.HeldTo(reads = Seq(s), limits = Seq(gone, s)))
+        check(for (a <- shapes; b <- shapes) yield (a.label + " + " + b.label + " + gone") -> TapRunTokens.HeldTo(reads = Seq(a, b), limits = Seq(gone)))
+        check(for (s <- shapes) yield (s.label + " + gone owner + gone editor") -> TapRunTokens.HeldTo(
+            reads = Seq(s),
+            limits = Seq(TapRunTokens.ownCatalog("Sales"), gone)
+        ))
+    }
+
+    test("a script author that no longer exists: for every owner shape, the token reads no pipeline or tap anywhere, passes no read gate, and is limited") {
+        val gone = TapRunTokens.NoReads
+        assert(gone.capabilities == Seq(TapRunTokens.LimitMarker), gone.capabilities.map(_.raw).toString)
+        assert(CallerVisibility.limitedFor(gone, "pipeline") && CallerVisibility.limitedFor(gone, "tap"))
+        for (owner <- shapes; extra <- Seq(Nil, Seq(TapRunTokens.ownCatalog("Sales")))) {
+            val tok = token(TapRunTokens.HeldTo(reads = Seq(owner), limits = extra :+ gone))
+            withClue(owner.label + " " + extra.map(_.label) + ": " + tok.capabilities.map(_.raw) + " ") {
+                assert(CallerVisibility.limitedFor(tok, "pipeline") && CallerVisibility.limitedFor(tok, "tap"))
+                for (ctx <- contexts(Seq(owner)); r <- Seq("pipeline", "tap")) assert(!tok.grants(r, "read", ctx), r + " " + ctx)
+                for (r <- Seq("pipeline", "tap")) assert(!tok.matchesResourceAction(r, "read"), "no " + r + ":read gate passes")
+                assert(CapabilityRoutes.scopeRefusal(tok, "POST", "/api/v1/query/postgres").contains(CapabilityRoutes.InstallWide))
+            }
+        }
+    }
+
+    test("a script author that no longer exists is never wider than v1.65.0 (held to the owner only), for every owner and caller shape") {
+        val gone = TapRunTokens.NoReads
+        val bad = for {
+            owner <- shapes
+            caller <- None +: shapes.map(Some(_))
+            v165 = token(TapRunTokens.HeldTo(reads = Seq(owner), limits = caller.toSeq))
+            now = token(TapRunTokens.HeldTo(reads = Seq(owner), limits = gone +: caller.toSeq))
+            why <- {
+                val out = Seq.newBuilder[String]
+                for (r <- Seq("pipeline", "tap")) if (CallerVisibility.limitedFor(v165, r) && !CallerVisibility.limitedFor(now, r)) out += "limitedFor " + r
+                if (v165.restrictedSession && !now.restrictedSession) out += "restrictedSession"
+                for ((m, p) <- routes)
+                    if (CapabilityRoutes.scopeRefusal(v165, m, p).isDefined && CapabilityRoutes.scopeRefusal(now, m, p).isEmpty) out += m + " " + p
+                for ((r, a) <- readsOfToken; ctx <- contexts(Seq(owner) ++ caller.toSeq) if now.grants(r, a, ctx) && !v165.grants(r, a, ctx))
+                    out += "grants " + r + ":" + a + " " + ctx
+                for ((r, a) <- gateKeys if now.matchesResourceAction(r, a) && !v165.matchesResourceAction(r, a)) out += "gate " + r + ":" + a
+                out.result()
+            }
+        } yield owner.label + " run by " + caller.map(_.label).getOrElse("(schedule)") + ": " + why
+        assert(bad.isEmpty, bad.size + " widening(s):\n" + bad.distinct.take(40).mkString("\n"))
+    }
+
     test("the limit marker satisfies no required capability and no grant, for any resource, action or context") {
         val tok = token(TapRunTokens.HeldTo(reads = Seq(keys(3)))) // tap:run:catalog=Sales: limited, holds no read
         val marks = tok.capabilities.filter(TapRunTokens.isLimitMarker)

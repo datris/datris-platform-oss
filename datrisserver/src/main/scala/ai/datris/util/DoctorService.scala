@@ -613,8 +613,8 @@ object DoctorService {
                 catch { case _: Exception => false }
             // Callback reads are held only while API keys are on (E3), and a
             // missing capability alone only in enforce mode (E2). A last script
-            // editor that no longer exists holds reads to the tap's own catalog
-            // (a limit, applied in every mode while keys are on).
+            // editor that no longer exists leaves the script no pipeline or tap
+            // read (a limit, applied in every mode while keys are on).
             def applied(f: TapOwnerScopeScan.Finding): Boolean = f.group match {
                 case TapOwnerScopeScan.EditorUnresolved => keysOn
                 case g if TapOwnerScopeCheck.ReadGroups.contains(g) => keysOn && (!logOnly || f.byLimits)
@@ -688,7 +688,7 @@ object DoctorService {
                     "and neither set nor lift it. Each tap records who last changed its code (the tap's scriptAuthor), so the hold lasts however many versions follow; versions written by the platform (the recovery agent, the platform's own key, system, agent) neither set nor lift it. A tap created by the platform whose code no person or key changed has no last script editor. A tap whose code was last changed before the upgrade that records the author is read from its version history: when more than 25 versions by people or keys follow its last code change, the tap is held to every person or key in view until someone takes the script over to record one author; when no version naming a person or key is in its kept or read history, nobody but the owner holds the reads: take the script over to record who vouches for it (with user sign-in off, with an API key). " +
                     "Owner is an API key whose loads are checked but which is not limited, and it may not load into the target: API keys cannot be edited, so " +
                     "point the tap at a pipeline the key created, or have an administrator change the tap's owner as above. " +
-                    "Last script editor no longer exists (reads stay in the tap's own catalog), or its name is both a user and an API key (reads held to both): " +
+                    "Last script editor no longer exists (a deleted user or a revoked key; the tap keeps running but its script reads no pipelines or taps through the platform), or its name is both a user and an API key (reads held to both): " +
                     "a current user or key that holds the reads changes the script or takes it over (Take over the script, or POST /api/v1/tap/script with " +
                     "takeOverScript: true); with user sign-in off and API keys on the UI cannot lift it, so call the API with an API key that holds the reads. " +
                     "For a shared name, take the script over (the take-over records you as one user or key, so the name is no longer read as both), " +
@@ -738,7 +738,7 @@ object DoctorService {
             TapOwnerScopeScan.FeedOutsideLoadChecked ->
                 "taps owned by an API key whose loads are checked but which is not limited to a catalog, and which may not load into the target pipeline; every scheduled, retried or manual run is refused before its script runs and feeds nothing",
             TapOwnerScopeScan.EditorUnresolved ->
-                "taps whose script reads through the callback and whose last script editor no longer exists (a deleted user or a revoked key); their callback reads stay in the tap's own catalog until a current user or key changes the script or takes it over",
+                "taps whose script reads through the callback and whose last script editor no longer exists (a deleted user or a revoked key); they keep running, but their scripts read no pipelines or taps through the platform until a current user or key changes the script or takes it over",
             TapOwnerScopeScan.EditorSharedName ->
                 "taps whose script reads through the callback and whose last script editor's name is both a user and an API key that reads less; their reads are held to both",
             TapOwnerScopeScan.ScriptAuthorUnknown ->

@@ -22,7 +22,7 @@ import org.scalatest.funsuite.AnyFunSuite
   *    read-narrowed and no key store is asked for `anonymous`);
   *  - log-only (API keys on): the run refuses its feed, or holds its reads by
   *    an identity that is limited (catalog or ownership limits, including the
-  *    tap's own catalog for an author that no longer exists); a hold only by a
+  *    no pipeline or tap read for an author that no longer exists); a hold only by a
   *    missing capability is logged, not applied, and the row is a warning.
   * Both sides read the same users and keys, as in the enforce-mode spec. */
 class TapWarnedRulesScanRunAgreeModesSpec extends AnyFunSuite with BeforeAndAfterEach {

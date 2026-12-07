@@ -45,7 +45,8 @@ object TapRunTokens {
       *    tap; the caller of a test).
       *  - `limits`: identities whose catalog and ownership limits apply but
       *    not their missing capabilities (the caller of a manual run; the
-      *    tap's own catalog when its owner no longer exists).
+      *    tap's own catalog when its owner no longer exists; [[NoReads]] when
+      *    its script author no longer exists).
       *  - `kinds`: label -> the plain word the run log uses for that identity
       *    ("owner", "last editor", "caller", ...); never shown to anyone as a
       *    name.
@@ -84,12 +85,24 @@ object TapRunTokens {
     /** Label prefix of [[ownCatalog]] identities. */
     val OwnCatalogLabelPrefix = "own-catalog:"
 
+    /** An identity that reads no pipeline and no tap, whatever the tap's
+      * catalog: it holds only the [[LimitMarker]] (grants nothing, keeps the
+      * token limited), the same mechanism as [[ownCatalog]] of a tap with no
+      * catalog. Used as a `limits` identity for a script author that no longer
+      * exists (owner ruling 2026-12-07): its script reads no pipeline or tap
+      * through the platform until someone takes the script over. Intersected
+      * with anything, pipeline and tap read are empty. */
+    lazy val NoReads: ResolvedKey = ResolvedKey(None, NoReadsLabel, Seq(LimitMarker), isLegacyFullAccess = false)
+
+    /** Label of [[NoReads]]; distinct from every [[ownCatalog]] label. */
+    val NoReadsLabel = "no-reads:script-author"
+
     /** The action of the [[LimitMarker]]: no route requires it, the capability
       * vocabulary has no such action, and it is not `*`, so the marker never
       * matches a required (resource, action) and never grants. */
     val LimitMarkerAction = "held-run-limit"
 
-    /** Marks a run token (or an [[ownCatalog]] identity) as limited for
+    /** Marks a run token (or an [[ownCatalog]] or [[NoReads]] identity) as limited for
       * pipelines and taps without granting anything (review round 2,
       * finding 1). `CallerVisibility.limitedFor` reads only a capability's
       * resource and scope KEY (`catalog=` / `owner=` on `pipeline` or `tap`)

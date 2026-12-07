@@ -7,9 +7,6 @@ Copyright (C) 2026 Datris (https://datris.ai)
 
 import ai.datris.auth.TapPrincipal
 import ai.datris.model.{DatrisEnvironment, ResolvedKey, TapConfig, User}
-// The backfill's only write is the read-modify-write of one stored tap under
-// its lock (no version, `updatedAt` kept); see `pass` below.
-import ai.datris.util.TapConfigIO.updateStored
 
 /** Who last changed the code a tap runs, recorded on the tap itself
   * (plans/stories/tap-script-author-field.md): `scriptAuthor` and
@@ -318,7 +315,7 @@ object TapScriptAuthor {
         pass(
             Option(taps()).getOrElse(Nil).filter(t => t != null && t.name != null && !recorded(t)).map(_.name),
             outcome,
-            (n, f) => updateStored(n, read, write)(f)
+            (n, f) => TapConfigIO.updateStored(n, read, write)(f)
         )
 
     /** [[pass]] over seams, from tap NAMES (what the live pass lists): each
@@ -329,7 +326,7 @@ object TapScriptAuthor {
         outcome: String => TapLastEditor.Outcome,
         read: String => TapConfig,
         write: TapConfig => Unit
-    ): Int = pass(names(), outcome, (n, f) => updateStored(n, read, write)(f))
+    ): Int = pass(names(), outcome, (n, f) => TapConfigIO.updateStored(n, read, write)(f))
 
     private lazy val executor = java.util.concurrent.Executors.newSingleThreadExecutor((r: Runnable) => {
         val t = new Thread(r, "tap-script-author-backfill")
@@ -347,7 +344,7 @@ object TapScriptAuthor {
                 def run(): Unit =
                     try {
                         val names = NoSQLDbUtil.getItemsKeysByKeyName(DatrisEnvironment.current.tapTableName, "name")
-                        val n = pass(names, n => TapLastEditor.live.outcome(n), (name, f) => updateStored(name)(f))
+                        val n = pass(names, n => TapLastEditor.live.outcome(n), (name, f) => TapConfigIO.updateStored(name)(f))
                         if (n > 0) logger.info("Recorded the script author of " + n + " tap(s) from their version history")
                     } catch {
                         case scala.util.control.NonFatal(e) =>

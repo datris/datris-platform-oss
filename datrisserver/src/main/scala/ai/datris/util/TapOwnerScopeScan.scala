@@ -56,7 +56,8 @@ object TapOwnerScopeScan {
 
     /** The tap's last run read through the callback and its last script
       * editor no longer exists (a deleted user, a revoked or unknown key; E6
-      * d): callback reads are held to the tap's own catalog. */
+      * d): the script reads no pipeline and no tap through the callback
+      * until the script is taken over (owner ruling 2026-12-07). */
     val EditorUnresolved = "editorUnresolved"
 
     /** The last script editor's bare name (kind `history`, or an unrecorded
@@ -510,7 +511,7 @@ object TapOwnerScopeScan {
       *    the key is limited or the feed is refused;
       *  - for a tap whose last run used the callback, each author the run is
       *    held to (`editorOf`, by default [[TapPrincipal.editorWith]]): E6 (d)
-      *    no longer exists (`byLimits`: held to the own catalog); E6 (b) a
+      *    no longer exists (`byLimits`: no pipeline or tap read); E6 (b) a
       *    bare name that is also a key which narrows reads (`byLimits` when
       *    the key is limited).
       * A failed read lists the tap as unreadable. Pure over the reads given. */

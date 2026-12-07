@@ -130,7 +130,7 @@ object TapOwnerChange {
       * owns it (lead ruling 2 on the whole-branch review, finding A1; one,
       * or every examined author when the script's author is not established,
       * finding 2): (author, the identity that narrows, or None for an author
-      * that no longer exists, which holds the reads to the tap's own catalog),
+      * that no longer exists, which leaves the script no pipeline or tap read),
       * in the lookup's order. Only while API keys are on, for a tap whose last
       * run read through the callback (as the doctor row), and not the new
       * owner. `lastEditor` is read only then; a throw propagates. */
@@ -179,8 +179,8 @@ object TapOwnerChange {
             else {
                 val names = gone.take(Named).map("'" + _ + "'").mkString(", ") + (if (gone.size > Named) " and " + (gone.size - Named) + " more" else "")
                 List(
-                    "The tap's last script editor " + names + " no longer exists (a deleted user or a revoked key), so its callback reads are " +
-                        "held to the tap's own catalog whoever owns it: changing the owner does not change that. " + Remedy
+                    "The tap's last script editor " + names + " no longer exists (a deleted user or a revoked key), so its script reads no pipelines or taps " +
+                        "through the platform whoever owns the tap: changing the owner does not change that. " + Remedy
                 )
             }
         goneWarning ++ {

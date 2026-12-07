@@ -84,7 +84,7 @@ class TapOwnerScopeDoctorLogOnlySpec extends AnyFunSuite {
     // anonymous-key finding that narrows only by a missing capability
     // (`byLimits` false) while `CAPABILITY_ENFORCEMENT=log-only` (the same rule
     // as `applied` for readsNarrowed). Applied in both modes: a gone last
-    // editor (held to the tap's own catalog, a limit) and the E9 feed refusal.
+    // editor (no pipeline or tap read, a limit) and the E9 feed refusal.
 
     import TapOwnerScopeScan.{EditorSharedName, EditorUnresolved, FeedOutsideLoadChecked, Finding, ReservedLabelKey, Result}
 

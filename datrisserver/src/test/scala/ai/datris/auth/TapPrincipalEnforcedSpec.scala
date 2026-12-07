@@ -30,7 +30,7 @@ import org.scalatest.funsuite.AnyFunSuite
   * non-revoked key has it, BOTH when both exist (E6 b: both must allow each
   * read); `system`, `agent`, null and blank name no identity (Nil); a name
   * that is neither a user nor a current key, and `session:<deleted user>`,
-  * is [[TapPrincipal.Unresolved]] (E6 d: reads held to the tap's own catalog).
+  * is [[TapPrincipal.Unresolved]] (E6 d: no pipeline or tap read until take-over).
   *
   * Reserved labels (E7 b, lookup half): with API keys on, an owner or editor
   * label `anonymous`, `system` or `agent` resolves through the key store

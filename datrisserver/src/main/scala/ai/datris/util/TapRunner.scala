@@ -172,7 +172,7 @@ object TapRunner {
     val EditorKind = "last editor"
     val CallerKind = "caller"
     val GoneOwnerKind = "owner (it no longer exists, so reads stay in the tap's own catalog)"
-    val GoneEditorKind = "last editor (it no longer exists, so reads stay in the tap's own catalog)"
+    val GoneEditorKind = "last editor (it no longer exists, so the script reads no pipelines or taps until the script is taken over)"
 
     /** Who a run of `tap` in `mode` is held to on the callback
       * (plans/stories/tap-runs-hold-owner-scope-enforced.md, E1 a, E1b, E2-E5,
@@ -185,8 +185,11 @@ object TapRunner {
       *    editor are not read.
       *  - any other run of a stored tap: the owner and the last editor
       *    ([[Effects.resolveScriptAuthor]]: the recorded script author, else
-      *    [[Effects.resolveLastEditor]]); an owner or a last editor that no
-      *    longer exists holds reads to the tap's own catalog (E10, E6 d); a
+      *    [[Effects.resolveLastEditor]]); an owner that no longer exists
+      *    holds reads to the tap's own catalog (E10); a last editor that no
+      *    longer exists holds the run to no pipeline and no tap read
+      *    ([[ai.datris.auth.TapRunTokens.NoReads]], E6 d, owner ruling
+      *    2026-12-07) until the script is taken over, whatever else holds it; a
       *    name that is both a user and a live key holds reads to both (E6 b);
       *    a manual run adds the caller's catalog and ownership limits, never
       *    its missing capabilities.
@@ -219,10 +222,12 @@ object TapRunner {
                     throw new DatrisException("Tap '" + tap.name + "' was not run: its last editor could not be checked (" + e.getMessage + ")")
             }
         val editors = identities.collect { case Resolved(rk) if rk != null => rk }
-        // A last editor that no longer exists holds reads to the tap's own
-        // catalog (E6 d), as an owner that no longer exists does (once).
-        val goneEditor =
-            if (gone.isEmpty && identities.contains(Unresolved)) Seq(ai.datris.auth.TapRunTokens.ownCatalog(tap.catalog)) else Nil
+        // A last editor that no longer exists reads no pipeline and no tap
+        // (E6 d, owner ruling 2026-12-07), whatever the tap's catalog: revoking
+        // a key or deleting a user never widens what its script reads. Beside
+        // an owner that no longer exists or an editor that still exists, the
+        // intersection is still nothing readable.
+        val goneEditor = if (identities.contains(Unresolved)) Seq(ai.datris.auth.TapRunTokens.NoReads) else Nil
         // A label held in two roles keeps the first kind named.
         val kinds = (caller.toSeq.map(_.label -> CallerKind) ++ gone.map(_.label -> GoneOwnerKind) ++ goneEditor.map(_.label -> GoneEditorKind) ++
             editors.map(_.label -> EditorKind) ++ ownerKey.map(_.label -> OwnerKind)).toMap
