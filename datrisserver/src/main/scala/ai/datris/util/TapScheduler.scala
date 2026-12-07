@@ -39,6 +39,11 @@ object TapScheduler {
       * "unscheduled" and skipped silently (taps stored with "" before blank
       * normalisation at save time must not log an error every tick). */
     private[util] def checkSchedules(taps: Seq[TapConfig], now: Date): Unit = {
+        // A tap this process marked running with no run of it live here (its
+        // final status write failed) is stored as failed; this tick still sees
+        // it running and skips it, the next one schedules it
+        // (plans/stories/tap-definition-writes-serialised.md, Decision 5).
+        TapRunningReset.onTick(taps)
         // Strict evidence mode: a scheduled run is an audited action, so no
         // tap fires while the audit log cannot take entries. Due taps fire on
         // the first tick after it recovers (the anchor is the last run).

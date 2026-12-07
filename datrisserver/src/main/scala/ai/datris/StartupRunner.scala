@@ -363,6 +363,10 @@ class StartupRunner extends ApplicationRunner {
         // their version history isn't empty. Idempotent — skips entities that
         // already have version records.
         ai.datris.util.VersionBackfill.run()
+        // A tap left marked running by an earlier server process (stopped
+        // mid-run) is stored as failed with a restart message, so the
+        // scheduler runs it again at its next slot (TapRunningReset).
+        ai.datris.util.TapRunningReset.atStartup()
         // Record each tap's script author from its version history, once, on a
         // background thread (plans/stories/tap-script-author-field.md); never
         // blocks or fails startup.

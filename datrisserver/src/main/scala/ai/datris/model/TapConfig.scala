@@ -106,7 +106,15 @@ case class TapConfig(
     // backfill; a save body naming either is ignored, like `createdByKeyLabel`;
     // cleared on catalog export. Flat strings for the Gson round-trip.
     scriptAuthor: String = null,
-    scriptAuthorKind: String = null
+    scriptAuthorKind: String = null,
+    // Server-stamped by a real run beside `lastRunStatus = "running"`: the id
+    // of the server process running it (TapRunInstance), cleared with the
+    // run's final status. Lets a restart, or this process's scheduler tick,
+    // clear a "running" mark no run is behind any more (TapRunningReset,
+    // plans/stories/tap-definition-writes-serialised.md). A run field: kept as
+    // stored on a save and a version restore, cleared on catalog export.
+    // Absent (null) on taps stored by v1.65.0 or not running.
+    lastRunInstance: String = null
 ) {
 
     /** True when this tap is a user-hosted HTTP endpoint rather than a

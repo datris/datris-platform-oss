@@ -95,6 +95,7 @@ object CatalogArchive {
             lastRunTrigger = null,
             lastRunRetrySafe = false,
             lastRunUsedCallback = false,
+            lastRunInstance = null,
             lastTestRunStatus = null,
             lastTestRunTime = null,
             lastTestRunRecordCount = 0,

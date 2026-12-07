@@ -2202,6 +2202,7 @@ class TapAPIController {
                 lastTestRunStatus = null,
                 // A new tap has not run.
                 lastRunUsedCallback = false,
+                lastRunInstance = null,
                 // A restored tap keeps its archived stamp (bytes-identical on
                 // built-in storage, null otherwise); the status stays null so
                 // the gate still wants a fresh test before a schedule runs.

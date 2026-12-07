@@ -413,6 +413,7 @@ object EntityVersionAPIController {
                 lastRunTrigger = live.lastRunTrigger,
                 lastRunRetrySafe = live.lastRunRetrySafe,
                 lastRunUsedCallback = live.lastRunUsedCallback,
+                lastRunInstance = live.lastRunInstance,
                 retryCount = live.retryCount,
                 lastTestRunStatus = live.lastTestRunStatus,
                 lastTestRunTime = live.lastTestRunTime,

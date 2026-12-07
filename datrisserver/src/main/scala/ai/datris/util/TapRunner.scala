@@ -312,10 +312,28 @@ object TapRunner {
         // Test runs keep it: the API layer previews the staged file, then releases.
         var scriptResult: TapScriptResult = null
 
-        // Only update status in DB for real runs, not tests
+        // Only update status in DB for real runs, not tests.
+        // The running mark carries this process's id, and the run is live in
+        // this process from just before the mark until after its last status
+        // write (the finally below), so a mark no run is behind any more is
+        // cleared by TapRunningReset (plans/stories/tap-definition-writes-serialised.md).
+        // Every final status write clears the id.
         if (push) {
-            val runningConfig = tapConfig.copy(lastRunStatus = "running", lastRunTime = now, lastRunError = null, lastRunTrigger = trigger)
-            fx.updateRunState(tapConfig, TapConfigIO.runFieldsOf(runningConfig))
+            registerLiveRun(tapConfig.name)
+            try {
+                val runningConfig = tapConfig.copy(
+                    lastRunStatus = "running",
+                    lastRunTime = now,
+                    lastRunError = null,
+                    lastRunTrigger = trigger,
+                    lastRunInstance = TapRunInstance.id
+                )
+                fx.updateRunState(tapConfig, TapConfigIO.runFieldsOf(runningConfig))
+            } catch {
+                case e: Throwable =>
+                    unregisterLiveRun(tapConfig.name)
+                    throw e
+            }
         }
 
         try {
@@ -342,6 +360,7 @@ object TapRunner {
                             lastRunRecordCount = 0,
                             lastRunError = msg,
                             lastRunTrigger = trigger,
+                            lastRunInstance = null,
                             // the script did not run: the last run's callback mark is kept
                             lastRunRetrySafe = false
                         )
@@ -390,6 +409,7 @@ object TapRunner {
                         lastRunRecordCount = 0,
                         lastRunError = result.error,
                         lastRunTrigger = trigger,
+                        lastRunInstance = null,
                         lastRunRetrySafe = true,
                         lastRunUsedCallback = result.usedCallback
                     )
@@ -433,6 +453,7 @@ object TapRunner {
                             lastRunRecordCount = 0,
                             lastRunError = missingMsg,
                             lastRunTrigger = trigger,
+                            lastRunInstance = null,
                             lastRunRetrySafe = false,
                             lastRunUsedCallback = result.usedCallback
                         )
@@ -468,6 +489,7 @@ object TapRunner {
                         lastRunRecordCount = 0,
                         lastRunError = null,
                         lastRunTrigger = trigger,
+                        lastRunInstance = null,
                         lastRunRetrySafe = false,
                         lastRunUsedCallback = result.usedCallback,
                         retryCount = 0
@@ -520,6 +542,7 @@ object TapRunner {
                     lastRunDataType = result.dataType,
                     lastRunColumns = result.columns,
                     lastRunTrigger = trigger,
+                    lastRunInstance = null,
                     lastRunRetrySafe = false,
                     lastRunUsedCallback = result.usedCallback,
                     retryCount = 0
@@ -565,6 +588,7 @@ object TapRunner {
                         lastRunRecordCount = 0,
                         lastRunError = failure,
                         lastRunTrigger = trigger,
+                        lastRunInstance = null,
                         lastRunRetrySafe = !feedStarted,
                         lastRunUsedCallback = scriptResult != null && scriptResult.usedCallback
                     )
@@ -585,12 +609,27 @@ object TapRunner {
                 )
                 TapScriptResult(null, 0, failure)
         } finally {
+            // After the last status write, whether it landed or threw.
+            if (push) unregisterLiveRun(tapConfig.name)
             // Real and scratch runs: every StreamNotifier hand-off has adopted
             // (moved) what it needs out of the tap's staging directory, so drop
             // the directory now.
             if (push || scratch) TapScriptRunner.release(scriptResult)
         }
     }
+
+    /** This process's runs in progress, a count per tap name (two runs of
+      * one tap may overlap). Read by the tick rule of [[TapRunningReset]]. */
+    private val liveRuns = new java.util.concurrent.ConcurrentHashMap[String, Integer]()
+
+    private[util] def registerLiveRun(tapName: String): Unit = { liveRuns.merge(tapName, 1, (a: Integer, b: Integer) => a + b); () }
+
+    private[util] def unregisterLiveRun(tapName: String): Unit = {
+        liveRuns.computeIfPresent(tapName, (_: String, n: Integer) => if (n <= 1) null else Integer.valueOf(n - 1))
+        ()
+    }
+
+    private[util] def isLive(tapName: String): Boolean = liveRuns.containsKey(tapName)
 
     /** The script's logs with the callback reads its held token refused
       * appended (lead ruling 5): method, route pattern, status, and which

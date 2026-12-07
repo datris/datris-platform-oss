@@ -186,7 +186,8 @@ object TapConfigIO {
     }
 
     /** The delta that sets a run's own fields from `src`: every `lastRun*`
-      * field and `retryCount`. Nothing else. */
+      * field (the running mark's `lastRunInstance` included) and
+      * `retryCount`. Nothing else. */
     def runFieldsOf(src: TapConfig): TapConfig => TapConfig =
         (t: TapConfig) =>
             t.copy(
@@ -199,7 +200,8 @@ object TapConfigIO {
                 lastRunTrigger = src.lastRunTrigger,
                 lastRunRetrySafe = src.lastRunRetrySafe,
                 lastRunUsedCallback = src.lastRunUsedCallback,
-                retryCount = src.retryCount
+                retryCount = src.retryCount,
+                lastRunInstance = src.lastRunInstance
             )
 
     /** The delta that sets the seven `lastTestRun*` fields from `src`. */
