@@ -174,16 +174,19 @@ object TapScheduler {
     /** False for a run held by the gone-script-author rule whose reads were
       * refused ([[TapScriptResult.readsHeldByGoneAuthor]]), and for a run
       * refused because its code repository script is outside the tap script
-      * area ([[TapScriptResult.scriptOutsideArea]]): neither is retried, and
+      * area ([[TapScriptResult.scriptOutsideArea]]), and for a run whose
+      * target pipeline no longer exists ([[TapScriptResult.targetGone]]):
+      * none is retried, and
       * no AI fix suggestion is asked and no incident opened for it, as for a
       * feed refusal (only taking the script over, or moving the script /
       * recording its prefix, lifts it). Decided from the typed flags. */
     private[util] def suggestsFix(result: Option[TapScriptResult]): Boolean =
-        !result.exists(r => r.readsHeldByGoneAuthor || r.scriptOutsideArea)
+        !result.exists(r => r.readsHeldByGoneAuthor || r.scriptOutsideArea || r.targetGone)
 
     /** Why [[suggestsFix]] said no, for the log line. */
     private def noFixReason(result: Option[TapScriptResult]): String =
-        if (result.exists(_.scriptOutsideArea))
+        if (result.exists(_.targetGone)) "its target pipeline no longer exists; point the tap at a pipeline"
+        else if (result.exists(_.scriptOutsideArea))
             "its script in the code repository is outside the tap script area; move the script to built-in storage and back, or record its prefix"
         else "its script author no longer exists; take the script over"
 

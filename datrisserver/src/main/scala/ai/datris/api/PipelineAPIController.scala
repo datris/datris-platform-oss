@@ -773,11 +773,22 @@ class PipelineAPIController {
             PipelineAPIController.auditRename(request, newName)
 
             CatalogOps.withCatalogLock {
-                // The name is marked in the ingest gate before the first config
-                // read and the job snapshot, and only while no upload or feed of
-                // it is between its config read and its listed job (so none
-                // can read the old config and keep a schema change the renamed
-                // pipeline would lose). Never waits; cleared in the finally.
+                // A caller who may not see or own every pipeline is answered
+                // as before (404 missing or hidden, 403 not owned) before the
+                // name is marked: the gate's 409 must not tell it that a
+                // pipeline it cannot see exists and is ingesting, and its
+                // rename must not make that pipeline's uploads wait. The
+                // config is read again after the mark (authoritative).
+                if (PipelineAPIController.renameNeedsPreCheck(request)) {
+                    val seen = PipelineAPIController.renamePreCheckRead(DatrisEnvironment.current.pipelineTableName, name)
+                    PipelineAPIController.renameAccessRefusal(request, name, seen).foreach(r => return r)
+                }
+                // The name is marked in the ingest gate before the
+                // authoritative config read and the job snapshot, and only
+                // while no upload or feed of it is between its config read and
+                // its listed job (so none can read the old config and keep a
+                // schema change the renamed pipeline would lose). Never waits;
+                // cleared in the finally.
                 if (!PipelineIngestGate.beginRename(name)) {
                     logger.warn("POST /pipelines/" + name + "/rename refused: an upload or tap feed is in progress")
                     return PipelineAPIController.renameError(
@@ -2890,6 +2901,31 @@ object PipelineAPIController {
       * from the caller lists in `previousNames` (`hiddenAliasClaim`, the same
       * 409). None = go ahead. The vector-container and authority rules are
       * never consulted: the destination does not change. */
+    /** The first checks of [[renameRefusal]]: no such pipeline (404), one
+      * the caller may not see (404) or may not own (403). */
+    private[api] def renameAccessRefusal(request: HttpServletRequest, name: String, old: PipelineConfig): Option[ResponseEntity[String]] = {
+        if (old == null) return Some(pipelineNotFound(name))
+        refusalFor(request, name, old, "delete").foreach(r => return Some(r))
+        try {
+            CapabilityCheck.assertVisibleToWrite(request, "pipeline", "delete", CatalogOps.scopeContext(old.catalog, old.createdByKeyLabel))
+            None
+        } catch {
+            case _: ResourceHiddenException => Some(pipelineNotFound(name))
+            case e: CapabilityDeniedException => Some(capabilityDenied(e))
+        }
+    }
+
+    /** True for a caller the access checks of a rename could refuse: a
+      * restricted session, a key limited by a catalog or owner scope, or a
+      * key without an unscoped `pipeline:delete`. Everyone else sees and owns
+      * every pipeline, so the rename marks the name without a pre-check. */
+    private[api] def renameNeedsPreCheck(request: HttpServletRequest): Boolean =
+        CapabilityCheck.isRestrictedSession(request) || CapabilityCheck.isLimited(request) ||
+            !CapabilityCheck.grants(request, "pipeline", "delete", Map.empty)
+
+    /** The rename's pre-check config read (spec seam). */
+    @volatile private[api] var renamePreCheckRead: (String, String) => PipelineConfig = (table, name) => PipelineConfigIO.read(table, name)
+
     def renameRefusal(
         request: HttpServletRequest,
         name: String,
@@ -2902,13 +2938,7 @@ object PipelineAPIController {
         hiddenAliasClaim: => Boolean = false,
         catalogCommitted: String => Boolean = _ => false
     ): Option[ResponseEntity[String]] = {
-        if (old == null) return Some(pipelineNotFound(name))
-        refusalFor(request, name, old, "delete").foreach(r => return Some(r))
-        try CapabilityCheck.assertVisibleToWrite(request, "pipeline", "delete", CatalogOps.scopeContext(old.catalog, old.createdByKeyLabel))
-        catch {
-            case _: ResourceHiddenException => return Some(pipelineNotFound(name))
-            case e: CapabilityDeniedException => return Some(capabilityDenied(e))
-        }
+        renameAccessRefusal(request, name, old).foreach(r => return Some(r))
         PipelineRename.nameProblem(name, newName).foreach(p => return Some(renameError(HttpStatus.BAD_REQUEST, p)))
         val target = newName.trim
         val ucEnabled = UnityCatalogSync.stateFields(old, UnityCatalogSync.defaultEnabledFromEnv)._1

@@ -176,7 +176,20 @@ class TapFeedFollowsRenameSpec extends AnyFunSuite with BeforeAndAfterEach {
         @volatile var readAllFailure: String = null
         @volatile var submitFailure: String = null
 
-        def rename(from: String, to: PipelineConfig): Unit = { pipelines.put(to.name, to); pipelines.remove(from); () }
+        // The stored taps (review round 1: a rename is followed only when the
+        // stored tap was re-pointed to the new name). A rename re-points the
+        // taps that target the old name, before the old row is removed, as
+        // the rename route does.
+        val taps = new ConcurrentHashMap[String, TapConfig]()
+        val docSubmits = new CopyOnWriteArrayList[String]()
+        val ledger = new ConcurrentHashMap[String, TapDocumentLedger]()
+
+        def rename(from: String, to: PipelineConfig): Unit = {
+            pipelines.put(to.name, to)
+            taps.asScala.foreach { case (n, t) => if (t.targetPipeline == from) taps.put(n, t.copy(targetPipeline = to.name)) }
+            pipelines.remove(from)
+            ()
+        }
 
         private def lockCheck(what: String): Unit = {
             if (Locks.tapLocks > 0) lockViolations.add(what + " under a tap lock")
@@ -225,6 +238,22 @@ class TapFeedFollowsRenameSpec extends AnyFunSuite with BeforeAndAfterEach {
                         }
                         submits.add((p, a(2).asInstanceOf[String], configOverride))
                         "pt-" + submits.size
+                    case "readTap" => taps.get(a(0).asInstanceOf[String])
+                    case "knownDocumentHashes" => Map.empty[String, String]
+                    case "readDocument" => ledger.get(a(0).asInstanceOf[String] + "|" + a(1).asInstanceOf[String])
+                    case "writeDocument" =>
+                        val e = a(0).asInstanceOf[TapDocumentLedger]; ledger.put(e.tapName + "|" + e.uri, e); null
+                    case "deleteDocument" => ledger.remove(a(0).asInstanceOf[String] + "|" + a(1).asInstanceOf[String]); null
+                    case "stageDocument" => null
+                    case "submitDocument" =>
+                        val p = a(2).asInstanceOf[String]
+                        lockCheck("submitDocument(" + p + ")")
+                        if (!pipelines.containsKey(p)) {
+                            submitsToMissing.add(p)
+                            throw new RuntimeException("Internal error, pipelineToken: " + java.util.UUID.randomUUID() + " was not found in the NoSQL table")
+                        }
+                        docSubmits.add(p)
+                        "dt-" + docSubmits.size
                     case "resolveOwner" => owner(a(0).asInstanceOf[String])
                     case "resolveLastEditor" | "resolveScriptAuthor" => Nil
                     case "enabledRepo" => None
@@ -284,6 +313,7 @@ class TapFeedFollowsRenameSpec extends AnyFunSuite with BeforeAndAfterEach {
         val out = new AtomicReference[Either[Throwable, TapScriptResult]]()
         val savedEffects = TapRunner.effects
         val savedExec = TapScriptRunner.executeOverride
+        w.taps.putIfAbsent(tap.name, tap)
         TapRunner.effects = w.effects
         TapScriptRunner.executeOverride = (_: TapConfig, _: String, _: String) => {
             inScript.countDown()
@@ -365,6 +395,8 @@ class TapFeedFollowsRenameSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     test("a run started from a tap read just before the repoint (target already renamed at start) follows the rename") {
         val w = new World(Seq(pipeline("rn_q", previous = Seq("rn_p"))))
+        // The run's copy was read before the repoint; the stored tap has it.
+        w.taps.put("rn_tap_start", tapNamed("rn_tap_start").copy(targetPipeline = "rn_q"))
         val r = runWith(w, tapNamed("rn_tap_start"), stagedResult(2))(())
         assert(r.error == null, String.valueOf(r.error))
         assert(w.submits.asScala.map(_._1).toList == List("rn_q"), w.submits.toString)
@@ -458,8 +490,12 @@ class TapFeedFollowsRenameSpec extends AnyFunSuite with BeforeAndAfterEach {
         assertNoMaskedText("document lane", texts: _*)
         assert(w.pipelineReads.asScala.contains("rn_docs_q"), "the document lane read the renamed pipeline (through effects.readPipeline): " + w.pipelineReads)
         assertNothingUnderAMissingName(w)
-        if (w.lastStatus.lastRunStatus == "failure")
-            assert(w.lastStatus.lastRunRetrySafe, "a failure before the first document submit fed nothing, so it is retry-safe: " + w.lastStatus.lastRunError)
+        assert(r.error == null, "the document run succeeded: " + r.error)
+        assert(w.docSubmits.asScala.toList == List("rn_docs_q"), "the document was submitted to the renamed pipeline: " + w.docSubmits)
+        assert(w.submits.isEmpty, "documents go through the document lane only: " + w.submits)
+        assert(w.lastStatus.lastRunStatus == "success" && w.lastStatus.lastRunRecordCount == 1, w.lastStatus.toString)
+        assert(Option(w.lastLog.logs).exists(_.contains(followLine("rn_docs_p", "rn_docs_q"))), w.lastLog.logs)
+        assert(w.ledger.values.asScala.map(_.status).toList == List("processed"), "the ledger records the document as processed: " + w.ledger)
     }
 
     test("no failure text contains 'Internal error' or 'NoSQL table'") {

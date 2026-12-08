@@ -31,6 +31,10 @@ object PipelineIngestGate {
     /** How long an admission waits on a marked name before it proceeds. */
     @volatile var waitDeadlineMs: Long = 60000L
 
+    /** Spec seam: called with the pipeline name as an admission is entered,
+      * on the admitting thread (the lock-order specs check what it holds). */
+    @volatile private[datris] var enterProbe: String => Unit = null
+
     private val monitor = new Object
     // Guarded by `monitor`.
     private val open = mutable.HashMap.empty[String, Int]
@@ -40,6 +44,8 @@ object PipelineIngestGate {
       * rename of the name is under way. The count is released in a finally,
       * whatever `body` does. A null name is not counted. */
     def admit[T](pipeline: String)(body: => T): T = {
+        val probe = enterProbe
+        if (probe != null) probe(pipeline)
         if (pipeline == null) return body
         enter(pipeline)
         try body

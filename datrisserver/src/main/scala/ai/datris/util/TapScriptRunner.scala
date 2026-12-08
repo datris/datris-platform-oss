@@ -69,7 +69,13 @@ case class TapScriptResult(
     // the scheduler asks no AI fix suggestion and opens no incident for it
     // (a retry or an agent fix cannot move the script; the storage move or a
     // recorded earlier prefix does). Never decided from the error text.
-    scriptOutsideArea: Boolean = false
+    scriptOutsideArea: Boolean = false,
+    // Set by TapRunner on a run whose target pipeline is not stored and was
+    // not renamed to a pipeline the tap now points at
+    // (plans/stories/pipeline-rename-during-tap-run.md, D3): nothing loaded,
+    // stored not retry-safe, and the scheduler asks no AI fix suggestion and
+    // opens no incident for it (only pointing the tap at a pipeline helps).
+    targetGone: Boolean = false
 )
 
 object TapScriptRunner {

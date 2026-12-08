@@ -33,7 +33,14 @@ class FileNotifier private[controller] (
 
     private val logger: Logger = LoggerFactory.getLogger(classOf[FileNotifier])
 
-    def process(bucket: String, key: String): JobContext = {
+    def process(bucket: String, key: String): JobContext = process(bucket, key, (_: String, body: () => JobContext) => body())
+
+    /** As above; `admitted(pipeline, body)` runs everything from the
+      * archived-metadata write and the config read to the JobContext, once the
+      * key has been attributed to `pipeline` (the file-drop lane counts the
+      * name in [[ai.datris.util.PipelineIngestGate]] there and lists the job
+      * inside it). */
+    def process(bucket: String, key: String, admitted: (String, () => JobContext) => JobContext): JobContext = {
         logger.info("Processing queue message, bucket: " + bucket + ", key: " + key)
         statusUtil.setFilename(bucket + "/" + key)
         // Generate a UUID to track the pipeline through the pipeline
@@ -50,24 +57,29 @@ class FileNotifier private[controller] (
             statusUtil.setFilename(metadata)
             statusUtil.setPublisherToken(metadata.publisherToken)
 
-            // Save the metadata in NoSQL
-            archiveMetadata(pipelineToken, metadata)
-            metadataArchived = true
+            admitted(
+                metadata.pipeline,
+                () => {
+                    // Save the metadata in NoSQL
+                    archiveMetadata(pipelineToken, metadata)
+                    metadataArchived = true
 
-            statusUtil.info("begin", "Data received, bucket: " + bucket + ", key: " + key)
+                    statusUtil.info("begin", "Data received, bucket: " + bucket + ", key: " + key)
 
-            val config = readConfig(metadata.pipeline)
-            if (config == null)
-                throw new DatrisException(FileNotifier.notStoredText(metadata.pipeline, readAllConfigs))
+                    val config = readConfig(metadata.pipeline)
+                    if (config == null)
+                        throw new DatrisException(FileNotifier.notStoredText(metadata.pipeline, readAllConfigs))
 
-            // Read the data (includes schema evolution). Staged under the run
-            // token so JobRunner.run()'s finally removes the files with the run.
-            val (data, resolvedConfig) = StagingArea.withToken(pipelineToken)(DataUtil.read(bucket, key, config, metadata, statusUtil))
-            statusUtil.info("processing", "Total file size: " + data.size.toString)
+                    // Read the data (includes schema evolution). Staged under the run
+                    // token so JobRunner.run()'s finally removes the files with the run.
+                    val (data, resolvedConfig) = StagingArea.withToken(pipelineToken)(DataUtil.read(bucket, key, config, metadata, statusUtil))
+                    statusUtil.info("processing", "Total file size: " + data.size.toString)
 
-            statusUtil.info("end", "Process completed successfully")
+                    statusUtil.info("end", "Process completed successfully")
 
-            JobContext(pipelineToken, metadata, data, resolvedConfig, null, INITIALIZED, null, statusUtil, DatrisEnvironment.current)
+                    JobContext(pipelineToken, metadata, data, resolvedConfig, null, INITIALIZED, null, statusUtil, DatrisEnvironment.current)
+                }
+            )
         } catch {
             case e: Exception =>
                 // No JobContext exists yet, so no JobRunner finally will reclaim
@@ -112,15 +124,20 @@ object FileNotifier {
 
     /** The error of a file dropped under a pipeline name that is not stored.
       * A file drop is not followed to a renamed pipeline (the object stays in
-      * the raw bucket, unloaded): when the name was renamed to a single live
-      * pipeline (`PipelineAliases.ownerOf`) the text names it; otherwise, or
-      * when the listing cannot be read, the plain not-configured text. */
+      * the raw bucket, unloaded). When no pipeline carries the name and
+      * exactly one pipeline lists it as an earlier name
+      * (`PipelineAliases.ownerOf`), the text says the name now belongs to
+      * that pipeline (not that a rename happened during the drop: there is
+      * no evidence of when, and no caller to check visibility for);
+      * otherwise, or when the listing cannot be read, the plain
+      * not-configured text. */
     private[controller] def notStoredText(pipeline: String, readAllConfigs: () => Seq[PipelineConfig]): String = {
         val renamedTo =
             try Option(PipelineAliases.ownerOf(pipeline, Option(readAllConfigs()).getOrElse(Nil))).map(_.name).filter(n => n != null && n != pipeline)
             catch { case _: Exception => None }
         renamedTo match {
-            case Some(q) => "Pipeline " + pipeline + " was renamed to " + q + "; nothing was loaded. Use " + q + "."
+            case Some(q) =>
+                "Pipeline " + pipeline + " is not configured: the name " + pipeline + " now belongs to pipeline " + q + "; nothing was loaded. Use " + q + "."
             case None => "Pipeline: " + pipeline + " is not configured in the NoSQL database"
         }
     }

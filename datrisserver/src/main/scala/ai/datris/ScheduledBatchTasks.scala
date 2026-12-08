@@ -136,14 +136,20 @@ class ScheduledBatchTasks {
 
     private def newFileReceived(bucket: String, key: String): Unit = {
         try {
-            // Counted in on the pipeline the key names, from the config read
-            // until the job is listed (PipelineIngestGate). A key that names no
-            // pipeline by itself (a .metadata.json companion, an archive) is
-            // not counted.
-            PipelineIngestGate.admit(ScheduledBatchTasks.pipelineOfKey(key)) {
-                val jobContext = new FileNotifier().process(bucket, key)
-                GlobalJobContext.addJobContext(jobContext)
-            }
+            // Counted in on the pipeline the drop is attributed to (its key, or
+            // its .metadata.json companion or archive once read), from the
+            // config read until the job is listed (PipelineIngestGate).
+            new FileNotifier().process(
+                bucket,
+                key,
+                (pipeline: String, body: () => JobContext) =>
+                    PipelineIngestGate.admit(pipeline) {
+                        val jobContext = body()
+                        GlobalJobContext.addJobContext(jobContext)
+                        jobContext
+                    }
+            )
+            ()
         } finally {
             TenantContext.clear()
         }
@@ -222,20 +228,6 @@ class ScheduledBatchTasks {
 
 object ScheduledBatchTasks {
     private val logger: Logger = LoggerFactory.getLogger(classOf[ScheduledBatchTasks])
-
-    /** The pipeline a dropped object's key names by itself
-      * (`[pipeline].[publisher-token].[whatever].pipeline.[ext]`, the
-      * convention [[ai.datris.util.PipelineMetadataUtil]] parses), for the
-      * ingest gate; null for a `.metadata.json` companion or an archive,
-      * whose pipeline is only known once the object is read. Pure. */
-    private[datris] def pipelineOfKey(key: String): String = {
-        if (key == null) return null
-        val lower = key.toLowerCase
-        if (lower.endsWith(".metadata.json") || Seq(".zip", ".gz", ".tar", ".jar").exists(lower.endsWith)) return null
-        val file = key.substring(key.lastIndexOf('/') + 1)
-        val dot = file.indexOf('.')
-        if (dot <= 0) null else file.substring(0, dot)
-    }
 
     /** Parse an object-store event message into (bucket, URL-decoded key) pairs, de-duplicated. Null-safe. */
     private[datris] def recordsOf(message: QueueMessage): Seq[(String, String)] = {

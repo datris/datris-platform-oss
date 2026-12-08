@@ -3741,8 +3741,10 @@ paths:
             `{"error": "capability denied", "errorKind": "capability_denied", "message": "..."}`.
         '409':
           description: >-
-            The pipeline was renamed while the upload was in progress. Nothing
-            was loaded and the upload is not sent to the new name. Body:
+            The pipeline was renamed while the upload was in progress, and the
+            caller may upload into the pipeline that now has the old name as an
+            earlier name (otherwise the not-registered 500). Nothing was
+            loaded and the upload is not sent to the new name. Body:
             `{"error": "Pipeline <old> was renamed to <new> while this upload was in progress; nothing was loaded. Send the file to <new>."}`
           content:
             application/json:
@@ -3754,7 +3756,9 @@ paths:
         '500':
           description: >-
             Error, including an unregistered pipeline (also one deleted while
-            the upload was in progress), or a CSV header with a
+            the upload was in progress; for an archive whose pipeline went
+            after some entries were handed on, the error says how many were
+            already submitted), or a CSV header with a
             new column whose name the destination cannot hold (a control
             character, a name equal to an existing or another new column once
             spaces and letter case are ignored, or longer than the destination

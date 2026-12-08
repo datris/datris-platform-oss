@@ -32,7 +32,15 @@ object FileUploadAPIController {
       * over `all`), 409 naming it; otherwise exactly the route's
       * not-registered answer. Pure. */
     private[api] def notStoredAnswer(pipeline: String, all: Seq[PipelineConfig]): ResponseEntity[String] =
-        Option(ai.datris.util.PipelineAliases.ownerOf(pipeline, Option(all).getOrElse(Nil))).map(_.name).filter(n => n != null && n != pipeline) match {
+        notStoredAnswer(pipeline, all, _ => true)
+
+    /** As above, naming the new pipeline only when `mayName` holds for it
+      * (the route: the caller may see it and upload into it,
+      * [[uploadRefusal]] None); otherwise the not-registered answer. */
+    private[api] def notStoredAnswer(pipeline: String, all: Seq[PipelineConfig], mayName: PipelineConfig => Boolean): ResponseEntity[String] =
+        Option(ai.datris.util.PipelineAliases.ownerOf(pipeline, Option(all).getOrElse(Nil)))
+            .filter(c => c.name != null && c.name != pipeline && mayName(c))
+            .map(_.name) match {
             case Some(q) =>
                 PipelineAPIController.renameError(
                     HttpStatus.CONFLICT,
@@ -41,6 +49,36 @@ object FileUploadAPIController {
             case None =>
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(notRegistered(pipeline)))
         }
+
+    /** The answer of an archive upload whose pipeline stopped being stored
+      * after `submitted` of its `total` entries were handed to it: the
+      * not-configured text and how many entries already went in, so the
+      * archive is not sent again whole. */
+    private[api] def notStoredMidArchive(pipeline: String, submitted: Int, total: Int): String =
+        "Pipeline: " + pipeline + " is not configured in the NoSQL database; " + submitted + " of " + total +
+            " file(s) were already submitted before it was renamed or deleted, and the rest were not."
+
+    /** Store reads, the notifier and the error status write of the upload
+      * route: production by default; a spec seam. */
+    private[api] case class UploadIO(
+        readConfig: String => PipelineConfig,
+        readAll: () => Seq[PipelineConfig],
+        notifier: () => StreamNotifier,
+        errorStatus: (String, String) => Unit
+    )
+
+    private[api] val ProductionIO: UploadIO = UploadIO(
+        n => PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, n),
+        () => PipelineConfigIO.readAll(DatrisEnvironment.current.pipelineTableName),
+        () => new StreamNotifier(),
+        (pipeline, message) => {
+            val statusUtil = new StatusUtil().init(DatrisEnvironment.current.pipelineStatusTableName, classOf[FileUploadAPIController].getSimpleName)
+            statusUtil.setFilename(pipeline)
+            statusUtil.error("end", message)
+        }
+    )
+
+    @volatile private[api] var io: UploadIO = ProductionIO
 
     /** The route's refusal of a pipeline that is not stored. */
     private[api] def notRegistered(pipeline: String): IllegalArgumentException =
@@ -132,7 +170,8 @@ class FileUploadAPIController {
             logger.info("API endpoint POST /pipeline/upload called for pipeline: " + pipeline + ", filename: " + multipartFile
                 .getOriginalFilename + ", publishertoken: " + publishertoken)
             APIKeyValidator.validate(apiKey)
-            val config = PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, pipeline)
+            val uio = FileUploadAPIController.io
+            val config = uio.readConfig(pipeline)
             // A restricted user uploads only into a pipeline it may run (a
             // hidden or missing one answers the pipeline 404, and no error
             // status row is written for it); a scoped key only into a
@@ -167,13 +206,15 @@ class FileUploadAPIController {
                     def submit(file: StagedUpload): JobContext = PipelineIngestGate.admit(pipeline) {
                         val in = new BufferedInputStream(Files.newInputStream(file.path))
                         val jobContext =
-                            try new StreamNotifier().process(in, file.bytes, file.name, pipeline, publishertoken, null)
+                            try uio.notifier().process(in, file.bytes, file.name, pipeline, publishertoken, null)
                             catch {
                                 // The pipeline was renamed or deleted after the
                                 // check above (D4): answered below, by name, when
-                                // nothing of this upload was handed on yet.
+                                // nothing of this upload was handed on yet;
+                                // otherwise saying how much already went in.
                                 case e: PipelineNotStoredException if submitted == 0 => throw e
-                                case e: PipelineNotStoredException => throw new DatrisException(e.getMessage)
+                                case _: PipelineNotStoredException =>
+                                    throw new DatrisException(FileUploadAPIController.notStoredMidArchive(pipeline, submitted, staged.size))
                             }
                         GlobalJobContext.addJobContext(jobContext)
                         submitted += 1
@@ -200,17 +241,14 @@ class FileUploadAPIController {
         } catch {
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
-                try {
-                    val statusUtil = new StatusUtil().init(DatrisEnvironment.current.pipelineStatusTableName, this.getClass.getSimpleName)
-                    statusUtil.setFilename(pipeline)
-                    statusUtil.error("end", e.getMessage)
-                } catch {
+                try FileUploadAPIController.io.errorStatus(pipeline, e.getMessage)
+                catch {
                     case e2: Exception =>
                         // ignore status write failures
                         logger.debug("Failed to write error status for pipeline '" + pipeline + "'", e2)
                 }
                 e match {
-                    case _: PipelineNotStoredException => notStoredAnswer(pipeline)
+                    case _: PipelineNotStoredException => notStoredAnswer(pipeline, request)
                     case _ => ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))
                 }
         }
@@ -218,15 +256,16 @@ class FileUploadAPIController {
 
     /** [[FileUploadAPIController.notStoredAnswer]] over the stored pipelines;
       * when they cannot be listed, the not-registered answer. */
-    private def notStoredAnswer(pipeline: String): ResponseEntity[String] = {
+    private def notStoredAnswer(pipeline: String, request: HttpServletRequest): ResponseEntity[String] = {
         val all =
-            try PipelineConfigIO.readAll(DatrisEnvironment.current.pipelineTableName)
+            try FileUploadAPIController.io.readAll()
             catch {
                 case e: Exception =>
                     logger.warn("Upload: could not list pipelines to name a rename of '" + pipeline + "': " + e.getMessage)
                     Nil
             }
-        FileUploadAPIController.notStoredAnswer(pipeline, all)
+        // The new name is told only to a caller who may see it and upload into it.
+        FileUploadAPIController.notStoredAnswer(pipeline, all, q => FileUploadAPIController.uploadRefusal(request, q.name, q).isEmpty)
     }
 
     @PostMapping(path = Array("/pipeline/generate"), produces = Array(MediaType.APPLICATION_JSON_VALUE))
