@@ -409,4 +409,15 @@ class TapGoneAuthorRunSpec extends AnyFunSuite with BeforeAndAfterEach {
             )
         }
     }
+
+    test("a limit-refused read after 20 kept non-limit refusals still flags the run") {
+        withEnforcement(true) {
+            val token = TapRunTokens.issue("cap-spec", None, 60, goneHeld)
+            for (i <- 1 to TapRunTokens.MaxRefusals) TapRunTokens.noteAnswer(token, "POST", "/api/v1/write-" + i, 403, Some("pipeline" -> "create"))
+            TapRunTokens.noteAnswer(token, "GET", "/api/v1/pipeline/{name}", 403, Some("pipeline" -> "read"))
+            val (_, refused, limitRead) = TapRunTokens.revokeWithLimitRead(token)
+            assert(refused.size == TapRunTokens.MaxRefusals && refused.forall(!_.byLimit), refused.toString)
+            assert(limitRead, "the limit-refused read past the cap is still seen")
+        }
+    }
 }

@@ -170,7 +170,10 @@ object TapReferenceRules {
       * earlier prefix's `pipelines` folder (earlier "" and current
       * `pipelines/taps/`, or current "" and earlier `taps/` with
       * `taps/pipelines/x.py`), as rules 3 and 5 judge it; v1.65.0 accepted
-      * it. An earlier prefix of "" or "/" means the repository root was the
+      * it. A pipeline CodeGen script of an earlier prefix
+      * (`<earlier>pipelines/<pipeline>/data-quality.py` or
+      * `transformation.py`, [[ai.datris.util.ScriptPaths.isPipelineScript]])
+      * is never inside. An earlier prefix of "" or "/" means the repository root was the
       * script area (scripts stored before a prefix was set). The area rule
       * 6, the doctor scan's outside-area group and the code repository
       * store's read warning judge a script already stored by this. Rules 3
@@ -179,7 +182,9 @@ object TapReferenceRules {
     def repoInAnyArea(p: String, prefix: String, earlier: Seq[String]): Boolean = {
         val before = Option(earlier).getOrElse(Nil).filter(_ != null)
         val all = prefix +: before
-        p != null && (repoInArea(p, prefix) || (!all.exists(inPipelinesOf(p, _)) && before.exists(repoInArea(p, _))))
+        val pipelineScript =
+            before.exists(e => prefixForms(e).exists(f => p != null && p.startsWith(f) && ai.datris.util.ScriptPaths.isPipelineScript(p.substring(f.length))))
+        p != null && !pipelineScript && (repoInArea(p, prefix) || (!all.exists(inPipelinesOf(p, _)) && before.exists(repoInArea(p, _))))
     }
 
     /** True when the repository paths `a` and `b` are one script: the same

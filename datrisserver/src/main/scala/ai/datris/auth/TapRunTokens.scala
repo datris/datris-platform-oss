@@ -160,6 +160,11 @@ object TapRunTokens {
           * changes nothing about the identity the token resolves to. */
         @volatile private[auth] var used: Boolean = false
 
+        /** Set when the held token refused a read by a limit
+          * ([[Refusal.byLimit]]), whether or not that refusal still fit in
+          * the kept list ([[MaxRefusals]]). Read by [[revokeWithLimitRead]]. */
+        @volatile private[auth] var limitRefusedRead: Boolean = false
+
         /** The identity the callback gets: today's bundle, or the bundle held
           * to [[heldTo]] ([[bundle]]). Computed once, at issue. */
         lazy val identity: ResolvedKey = bundle(tapName, tenantEnvironment, heldTo)
@@ -192,12 +197,19 @@ object TapRunTokens {
 
     /** [[revoke]], also answering the callback answers the held token
       * refused during the run (in order, at most [[MaxRefusals]]). */
-    def revokeWithRefusals(token: String): (Boolean, List[Refusal]) =
-        if (token == null) (false, Nil)
+    def revokeWithRefusals(token: String): (Boolean, List[Refusal]) = {
+        val (used, refused, _) = revokeWithLimitRead(token)
+        (used, refused)
+    }
+
+    /** [[revokeWithRefusals]], also answering whether the held token refused
+      * any read by a limit during the run (even past [[MaxRefusals]]). */
+    def revokeWithLimitRead(token: String): (Boolean, List[Refusal], Boolean) =
+        if (token == null) (false, Nil, false)
         else
             Option(tokens.remove(token)) match {
-                case Some(t) => (t.used, t.refusals.asScala.toList)
-                case None => (false, Nil)
+                case Some(t) => (t.used, t.refusals.asScala.toList, t.limitRefusedRead)
+                case None => (false, Nil, false)
             }
 
     /** The run behind a token, if it is live. Every callback request reaches
@@ -320,16 +332,20 @@ object TapRunTokens {
         try {
             if (token == null || !token.startsWith("trt_")) return
             val t = tokens.get(token)
-            if (t == null || !t.heldTo.narrows || t.refusals.size >= MaxRefusals) return
+            if (t == null || !t.heldTo.narrows) return
             val hidden = status == 404 && t.identity.restrictedSession
             if (status != 403 && !hidden) return
             // Only a refused callback READ is described by who the run is held
             // to; anything else (a write, a chat endpoint, an unmapped route) is
             // something no run token allows (review round 1, finding 7).
-            val routeText = String.valueOf(method) + " " + Option(route).filter(_.nonEmpty).getOrElse("(route)")
             val isRead = required.exists(reads.contains)
-            val why = if (isRead) refusalWhy(t.heldTo, required, hidden) else "the run token does not allow " + routeText
             val byLimit = isRead && lackingOf(t.heldTo, required).isEmpty
+            // Before the cap: the retry decision must see a limit-refused read
+            // even when earlier refusals filled the kept list.
+            if (byLimit) t.limitRefusedRead = true
+            if (t.refusals.size >= MaxRefusals) return
+            val routeText = String.valueOf(method) + " " + Option(route).filter(_.nonEmpty).getOrElse("(route)")
+            val why = if (isRead) refusalWhy(t.heldTo, required, hidden) else "the run token does not allow " + routeText
             val r = Refusal(String.valueOf(method), Option(route).filter(_.nonEmpty).getOrElse("(route)"), status, why, byLimit)
             if (!t.refusals.contains(r)) t.refusals.add(r)
         } catch { case e: Throwable if scala.util.control.NonFatal(e) => () }

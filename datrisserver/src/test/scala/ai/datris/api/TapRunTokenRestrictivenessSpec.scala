@@ -257,7 +257,8 @@ class TapRunTokenRestrictivenessSpec extends AnyFunSuite {
         assert(tok.capabilities.forall(c => TapRunTokens.isLimitMarker(c) || c.action != "*"), "everything else is a concrete read")
         val actions = (gateKeys.map(_._2) ++ CapabilityScopes.Vocabulary.flatMap(_._2) ++ Seq("read", "*")).distinct
         val resources = (gateKeys.map(_._1) ++ CapabilityScopes.Vocabulary.map(_._1) ++ Seq("*")).distinct
-        for (m <- marks; r <- resources; a <- actions) {
+        // follow-up review: the gone-author marker is checked the same way
+        for (m <- (marks :+ TapRunTokens.GoneAuthorLimitMarker).distinct; r <- resources; a <- actions) {
             assert(!m.matchesResourceAction(r, a), m.raw + " matches " + r + ":" + a)
             for (ctx <- contexts(Seq(tok))) assert(!m.grants(r, a, ctx, tok.label), m.raw + " grants " + r + ":" + a + " " + ctx)
         }

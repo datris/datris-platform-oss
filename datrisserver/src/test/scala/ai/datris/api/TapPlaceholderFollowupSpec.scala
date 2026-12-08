@@ -98,6 +98,26 @@ class TapPlaceholderFollowupSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(!ai.datris.util.TapScriptOwnership.ownRepo("t", "taps/prod/pipelines/t.py", Seq("taps/prod/", "taps/prod/pipelines/")))
     }
 
+    // Follow-up review of 5d48eb7c, finding 1: a pipeline CodeGen script of an
+    // earlier prefix never becomes a tap's own file, nor inside the tap area.
+    test("ownRepo and repoInAnyArea: an earlier prefix's pipeline CodeGen script is never a tap's own nor in the tap script area") {
+        import ai.datris.util.{ScriptPaths, TapScriptOwnership}
+        assert(ScriptPaths.PipelineScriptFiles.toSet == Set("data-quality.py", "transformation.py"), ScriptPaths.PipelineScriptFiles.toString)
+        for (file <- ScriptPaths.PipelineScriptFiles; root <- Seq("", "/")) {
+            val name = file.stripSuffix(".py")
+            assert(!TapScriptOwnership.ownRepo(name, "pipelines/taps/" + file, Seq("pipelines/taps/", root)), file + " " + root)
+            assert(!TapReferenceRules.repoInAnyArea("pipelines/taps/" + file, "pipelines/taps/", Seq(root)), file + " " + root)
+            // with no earlier prefix, a tap of that name at the current prefix is its own, as before
+            assert(TapScriptOwnership.ownRepo(name, "taps/" + file, Seq("taps/")), file)
+        }
+        // other files under the current prefix stay the tap's own and inside
+        assert(TapScriptOwnership.ownRepo("t", "pipelines/taps/t.py", Seq("pipelines/taps/", "")))
+        assert(TapReferenceRules.repoInAnyArea("pipelines/taps/t.py", "pipelines/taps/", Seq("")))
+        val t = repoTap("data-quality", "pipelines/taps/data-quality.py")
+        val lk = TapReferenceRules.Lookups(() => Nil, _ => None, () => "pipelines/taps/", () => Seq(""))
+        assert(TapReferenceRules.judge(None, TapReferenceRules.Run, t, t, lk).exists(_.rule == 6))
+    }
+
     test("pin: with no earlier prefix repoInAnyArea is repoInArea") {
         for (p <- Seq("datris/t.py", "datris/pipelines/x.py", "elsewhere/t.py", "datris//t.py"))
             assert(TapReferenceRules.repoInAnyArea(p, "datris/", Nil) == TapReferenceRules.repoInArea(p, "datris/"), p)

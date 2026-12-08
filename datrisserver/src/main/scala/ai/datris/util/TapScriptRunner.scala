@@ -1034,6 +1034,7 @@ object TapScriptRunner {
         // presented it on the callback during the run, and what it refused.
         var usedCallback = false
         var refusals: List[ai.datris.auth.TapRunTokens.Refusal] = Nil
+        var limitRead = false
         val result =
             StagingArea.withToken(tapToken)(runScriptStaged(
                 tapConfig,
@@ -1042,12 +1043,13 @@ object TapScriptRunner {
                 params,
                 previousState,
                 mode,
-                (used, refused) => { usedCallback = used; refusals = refused },
+                (used, refused, byLimit) => { usedCallback = used; refusals = refused; limitRead = byLimit },
                 heldTo
             ))
         if (result.error != null) StagingArea.delete(tapToken)
         val marked = if (usedCallback) result.copy(usedCallback = true) else result
-        if (refusals.nonEmpty) marked.copy(callbackRefusals = refusals.map(_.line), limitRefusedReads = refusals.exists(_.byLimit)) else marked
+        val withRefusals = if (refusals.nonEmpty) marked.copy(callbackRefusals = refusals.map(_.line)) else marked
+        if (limitRead || refusals.exists(_.byLimit)) withRefusals.copy(limitRefusedReads = true) else withRefusals
     }
 
     private def runScriptStaged(
@@ -1057,7 +1059,7 @@ object TapScriptRunner {
         params: Map[String, String],
         previousState: String,
         mode: String,
-        usedCallback: (Boolean, List[ai.datris.auth.TapRunTokens.Refusal]) => Unit,
+        usedCallback: (Boolean, List[ai.datris.auth.TapRunTokens.Refusal], Boolean) => Unit,
         heldTo: ai.datris.auth.TapRunTokens.HeldTo
     ): TapScriptResult = {
         // Which ceiling this execution runs under, and the knob that raises it.
@@ -1328,8 +1330,8 @@ object TapScriptRunner {
                 val masked = failureText(e, secretValuesForMasking)
                 TapScriptResult(null, 0, masked, queuedMs = queuedMs)
         } finally {
-            val (used, refused) = ai.datris.auth.TapRunTokens.revokeWithRefusals(platformToken)
-            usedCallback(used, refused)
+            val (used, refused, limitRead) = ai.datris.auth.TapRunTokens.revokeWithLimitRead(platformToken)
+            usedCallback(used, refused, limitRead)
             Files.deleteIfExists(scriptFile)
             Files.deleteIfExists(wrapperFile)
             venvDir.foreach(deleteRecursively)

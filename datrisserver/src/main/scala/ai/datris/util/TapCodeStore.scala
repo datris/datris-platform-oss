@@ -248,6 +248,19 @@ object ScriptPaths {
     /** The repository folder of pipeline CodeGen scripts, under the path prefix. */
     val PipelinesFolder = "pipelines/"
 
+    /** The file names of pipeline CodeGen scripts in the repository, one per
+      * CodeGen kind ([[GithubCodeStore.pipelineFileName]]). */
+    lazy val PipelineScriptFiles: Seq[String] = PipelineScripts.Kinds.map(GithubCodeStore.pipelineFileName)
+
+    /** True when `rest` (a repository path with its prefix removed) is a
+      * pipeline CodeGen script: `pipelines/<pipeline>/<file>` with one
+      * non-empty pipeline segment and a [[PipelineScriptFiles]] name. */
+    def isPipelineScript(rest: String): Boolean =
+        rest != null && (rest.split("/", -1).toList match {
+            case List("pipelines", pipeline, file) => pipeline.nonEmpty && PipelineScriptFiles.contains(file)
+            case _ => false
+        })
+
     /** True when every `/`-separated segment of `p` (trailing empties kept)
       * is non-empty and neither `.` nor `..`. */
     def plainSegments(p: String): Boolean =
