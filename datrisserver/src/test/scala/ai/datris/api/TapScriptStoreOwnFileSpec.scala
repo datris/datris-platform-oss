@@ -801,4 +801,43 @@ class TapScriptStoreOwnFileSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(TapAPIController.deleteTapScript(w.taps(name), adapter(w.repo), lookups(w, repoCfg(Seq("old-taps/")))).isEmpty)
         assert(w.repo.deletes.toList == List("old-taps/" + name + ".py"))
     }
+
+    // ================================================================ story: tap-repository-script-guard-enforced
+    //
+    // The remedy the run error and doctor name keeps working (D1 a: the
+    // storage move is not touched): a repository tap outside the tap script
+    // area moves to built-in storage, and the move back stores
+    // `<prefix><tap>.py`; after either move the run guard
+    // (`TapRunner.scriptAreaRefusal`, reached by name until it exists) no
+    // longer refuses the tap.
+
+    test("storage move: a repository tap outside the area moves to built-in and back to <prefix><tap>.py, and the run guard then lets it run") {
+        import ai.datris.util.TapRepositoryGuardReflect.scriptAreaRefusal
+        val name = uniq("stranded")
+        val cfg = repoCfg()
+        val w = new World(Seq(repoTap(name, "elsewhere/" + name + ".py")), cfg)
+        assert(scriptAreaRefusal(w.taps(name), () => Some(cfg)).isDefined, "outside the area before the move: refused")
+
+        val out = move(admin, w, name, "minio")
+        assert(status(out) == 200, out.toString)
+        val builtIn = w.taps(name)
+        assert(builtIn.scriptStorage == "minio" && builtIn.scriptPath.startsWith("tap-scripts/" + name + "_"), builtIn.toString)
+        assert(scriptAreaRefusal(builtIn, () => Some(cfg)).isEmpty, "after the move to built-in storage")
+
+        val back = move(admin, w, name, "github")
+        assert(status(back) == 200, back.toString)
+        val moved = w.taps(name)
+        assert(moved.scriptStorage == "github" && moved.scriptRepoPath == Prefix + name + ".py", moved.toString)
+        assert(w.repo.files.get(Prefix + name + ".py").isDefined, "the script is written at the tap's own path")
+        assert(scriptAreaRefusal(moved, () => Some(cfg)).isEmpty, "after the move back")
+    }
+
+    test("pin (passes today and after): the storage move reads a repository tap script outside the area and stores it on built-in storage") {
+        val name = uniq("stranded-pin")
+        val w = new World(Seq(repoTap(name, "elsewhere/" + name + ".py")))
+        assert(status(move(admin, w, name, "minio")) == 200)
+        assert(w.taps(name).scriptStorage == "minio" && w.builtIn.writes.map(_._1).toList == List(name), w.builtIn.writes.toString)
+        assert(status(move(admin, w, name, "github")) == 200)
+        assert(w.taps(name).scriptRepoPath == Prefix + name + ".py")
+    }
 }
