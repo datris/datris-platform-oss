@@ -256,4 +256,168 @@ class KeyStoreUnreadableSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(w.fake.get(w.ApiKeys).get == before(w.ApiKeys) + ("ui" -> fresh))
         assert(w.fake.get(w.Metadata) == before.get(w.Metadata))
     }
+
+    // ================================================================ review follow-up: second write of a two-secret change fails
+    // (rotate of `ui` writes api-keys then ui-api-key; PUT /secrets/ui-api-key
+    // writes ui-api-key then api-keys). A refused second write puts the first
+    // secret back; a second write that landed with its answer lost is a
+    // success; when the re-read cannot tell, nothing is undone and the answer
+    // says the two copies may disagree.
+
+    private val FreshUi = "fresh-ui-value-0000000000000000000000000000000000000000000000000"
+    private def putUi(): ResponseEntity[String] = w.put("ui-api-key", "{\"apiKey\":\"" + FreshUi + "\",\"note\":\"kept-field-value\"}")
+
+    /** Runs `f` on the `n`th read of `path` (afterReadHook), once. */
+    private def onRead(path: String, n: Int)(f: => Unit): Unit = {
+        val count = new java.util.concurrent.atomic.AtomicInteger
+        ai.datris.util.KeyStoreReflect.setAfterReadHook(p => if (p == path && count.incrementAndGet() == n) f)
+    }
+
+    private def assertNoLeak(r: ResponseEntity[String]): Unit = {
+        assert(!r.getBody.contains("\"value\""), r.getBody)
+        LeakMarkers.foreach(m => assert(!r.getBody.contains(m), r.getBody))
+    }
+
+    test("rotate of ui with the ui-api-key write refused: non-200, the old key is put back, ui-api-key unchanged") {
+        w.seedKeys()
+        w.install()
+        val before = w.fake.snapshot
+        w.fake.refuseWrites(w.UiKey, 403)
+        val r = w.rotate("ui")
+        assert(w.status(r) != 200, r.getBody)
+        assertNoLeak(r)
+        assert(w.fake.get(w.ApiKeys) == before.get(w.ApiKeys), "api-keys ui was not put back")
+        assert(w.fake.get(w.UiKey) == before.get(w.UiKey))
+    }
+
+    test("rotate of ui: ui-api-key refused and api-keys changed from outside before the put-back: 'rotated but its copy for the UI was not updated'") {
+        w.seedKeys()
+        w.install()
+        w.fake.refuseWrites(w.UiKey, 403)
+        val outside = w.fake.get(w.ApiKeys).get + ("cli-key" -> "written-by-the-vault-cli-0000000000000")
+        onRead(w.UiKey, 2)(w.fake.outsideWrite(w.ApiKeys, outside)) // the re-read after the refused write
+        val r = w.rotate("ui")
+        assert(w.status(r) == 500, r.getBody)
+        assert(w.error(r) == KeysAPIController.RotateCopyNotUpdated, r.getBody)
+        assert(w.error(r).contains("rotated but its copy for the UI was not updated"))
+        assert(w.fake.get(w.ApiKeys).contains(outside), "the outside value must be kept")
+        assertNoLeak(r)
+    }
+
+    test("rotate of ui: the ui-api-key write lands but its answer is lost: 200, both copies hold the new value") {
+        w.seedKeys()
+        w.install()
+        val before = w.fake.snapshot
+        w.fake.loseWriteResponses(w.UiKey)
+        val r = w.rotate("ui")
+        assert(w.status(r) == 200, r.getBody)
+        val v = w.field(r, "value")
+        assert(w.fake.get(w.ApiKeys).get == before(w.ApiKeys) + ("ui" -> v))
+        assert(w.fake.get(w.UiKey).get == Map("apiKey" -> v, "note" -> "kept-field-value"))
+    }
+
+    test("rotate of ui: ui-api-key refused and it cannot be read back: nothing undone, the answer says the copies may not match") {
+        w.seedKeys()
+        w.install()
+        val before = w.fake.snapshot
+        w.fake.refuseWrites(w.UiKey, 403)
+        onRead(w.UiKey, 1)(w.fake.failRead(w.UiKey, Error))
+        val r = w.rotate("ui")
+        assert(w.status(r) == 500, r.getBody)
+        assert(w.error(r) == KeysAPIController.RotateCopyUnknown, r.getBody)
+        assert(w.fake.get(w.ApiKeys).get("ui") != before(w.ApiKeys)("ui"), "api-keys must not be rolled back when the copy could not be read")
+        assert(w.fake.get(w.UiKey) == before.get(w.UiKey))
+        assertNoLeak(r)
+    }
+
+    test("PUT /secrets/ui-api-key with the api-keys write refused: non-200, ui-api-key and api-keys as before") {
+        w.seedKeys()
+        w.install()
+        val before = w.fake.snapshot
+        w.fake.refuseWrites(w.ApiKeys, 403)
+        val r = putUi()
+        assert(w.status(r) != 200, r.getBody)
+        assert(w.fake.get(w.UiKey) == before.get(w.UiKey), "ui-api-key was not put back")
+        assert(w.fake.get(w.ApiKeys) == before.get(w.ApiKeys))
+        assertNoLeak(r)
+    }
+
+    test("PUT /secrets/ui-api-key creating it, with the api-keys write refused: non-200 and ui-api-key absent again") {
+        w.fake.seed(w.ApiKeys, Map("ui" -> w.uiValue, "scoped" -> w.scopedValue))
+        w.install()
+        w.fake.refuseWrites(w.ApiKeys, 403)
+        val r = putUi()
+        assert(w.status(r) != 200, r.getBody)
+        assert(w.fake.get(w.UiKey).isEmpty, "the ui-api-key created by this save was not removed")
+    }
+
+    test("PUT /secrets/ui-api-key: api-keys refused and the put-back of ui-api-key refused too: an answer saying the key store was not updated") {
+        w.seedKeys()
+        w.install()
+        w.fake.refuseWrites(w.ApiKeys, 403)
+        onRead(w.ApiKeys, 2)(w.fake.refuseWrites(w.UiKey, 403)) // the re-read after the refused write
+        val r = putUi()
+        assert(w.status(r) == 500, r.getBody)
+        assert(w.error(r) == SecretsAPIController.UiMirrorNotUpdated, r.getBody)
+        assertNoLeak(r)
+    }
+
+    test("PUT /secrets/ui-api-key: the api-keys write lands but its answer is lost: 200, both hold the new value") {
+        w.seedKeys()
+        w.install()
+        val before = w.fake.snapshot
+        w.fake.loseWriteResponses(w.ApiKeys)
+        val r = putUi()
+        assert(w.status(r) == 200, r.getBody)
+        assert(w.fake.get(w.ApiKeys).get == before(w.ApiKeys) + ("ui" -> FreshUi))
+        assert(w.fake.get(w.UiKey).get("apiKey") == FreshUi)
+    }
+
+    test("PUT /secrets/ui-api-key: api-keys refused and it cannot be read back: nothing undone, the answer says they may not match") {
+        w.seedKeys()
+        w.install()
+        val before = w.fake.snapshot
+        w.fake.refuseWrites(w.ApiKeys, 403)
+        onRead(w.ApiKeys, 1)(w.fake.failRead(w.ApiKeys, Error))
+        val r = putUi()
+        assert(w.status(r) == 500, r.getBody)
+        assert(w.error(r) == SecretsAPIController.UiMirrorUnknown, r.getBody)
+        assert(w.fake.get(w.UiKey).get("apiKey") == FreshUi, "ui-api-key must not be rolled back when api-keys could not be read")
+        assert(w.fake.get(w.ApiKeys) == before.get(w.ApiKeys))
+        assertNoLeak(r)
+    }
+
+    test("PUT /secrets/ui-api-key: api-keys changed from outside between read and write: 409 with the key store's text, ui-api-key put back") {
+        w.seedKeys()
+        w.install()
+        val before = w.fake.snapshot
+        val outside = w.fake.get(w.ApiKeys).get + ("cli-key" -> "written-by-the-vault-cli-0000000000000")
+        onRead(w.ApiKeys, 1)(w.fake.outsideWrite(w.ApiKeys, outside))
+        val r = putUi()
+        assert(w.status(r) == 409, r.getBody)
+        assert(w.error(r) == KeyStoreChanged, r.getBody)
+        assert(w.fake.get(w.ApiKeys).contains(outside))
+        assert(w.fake.get(w.UiKey) == before.get(w.UiKey))
+    }
+
+    for (f <- Failures) {
+        test(s"PUT /secrets/ui-api-key with api-keys unreadable ($f) answers the key store's text exactly") {
+            w.seedKeys()
+            w.install()
+            w.fake.failRead(w.ApiKeys, f)
+            val r = putUi()
+            assert(w.status(r) == 503, r.getBody)
+            assert(w.error(r) == KeyStoreUnreadable, r.getBody)
+            assert(w.fake.attempts.isEmpty, w.fake.attempts)
+        }
+    }
+
+    test("PUT /secrets/ui-api-key with ui-api-key unreadable answers the secret store's text") {
+        w.seedKeys()
+        w.install()
+        w.fake.failRead(w.UiKey, Error)
+        val r = putUi()
+        assert(w.status(r) == 503, r.getBody)
+        assert(w.error(r) == SecretStoreUnreadable, r.getBody)
+    }
 }

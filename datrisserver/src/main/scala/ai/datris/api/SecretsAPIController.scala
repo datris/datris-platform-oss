@@ -11,7 +11,7 @@ import ai.datris.audit.AuditLog
 import ai.datris.auth.{CapabilityCheck, CapabilityDeniedException, ResolvedKeyAccess}
 import ai.datris.config.RequiresRole
 import ai.datris.model.DatrisEnvironment
-import ai.datris.util.{APIKeyValidator, FieldProtectionKey, SecretMapStore, SecretNames, SecretsRetrieverUtil, SecretsUtil}
+import ai.datris.util.{APIKeyValidator, FieldProtectionKey, SecretMapStore, SecretNames, SecretsRetrieverUtil, SecretsUtil, StoreWriteException}
 import jakarta.servlet.http.HttpServletRequest
 import org.slf4j.{Logger, LoggerFactory}
 import org.springframework.http.{HttpStatus, MediaType, ResponseEntity}
@@ -23,7 +23,7 @@ import scala.collection.JavaConverters._
 @RequestMapping(Array("/api/v1"))
 @RequiresRole(Array("admin"))
 class SecretsAPIController {
-    import SecretsAPIController.{isSensitive, mergeIncoming, FieldProtectionSecret, SecretStore}
+    import SecretsAPIController.{isSensitive, mergeIncoming, FieldProtectionSecret, KeyStore, SecretStore}
 
     private val logger: Logger = LoggerFactory.getLogger(classOf[SecretsAPIController])
 
@@ -169,7 +169,7 @@ class SecretsAPIController {
                 // taken together in SecretMapStore's one lock order). Audit,
                 // cache invalidation and the AI config reload run after it.
                 var wroteUiKey = false
-                val outcome: Either[ResponseEntity[String], Option[(String, Set[String])]] =
+                val outcome: Either[() => ResponseEntity[String], Option[(String, Set[String])]] =
                     try SecretMapStore.withLocks((if (isUiKey) Seq(secretPath, apiKeysPath) else Seq(secretPath)): _*) {
 
                             // Existing secret at the same path — used to preserve sensitive fields
@@ -213,7 +213,7 @@ class SecretsAPIController {
                             // or removed here (409); enc.v<n> / encCurrent edits need
                             // protect:admin (403), must be well formed (400) and are audited.
                             // A round-trip of masks/blanks passes with plain secret:write.
-                            val guard: Either[ResponseEntity[String], Option[(String, Set[String])]] =
+                            val guard: Either[() => ResponseEntity[String], Option[(String, Set[String])]] =
                                 if (name == FieldProtectionSecret) fieldProtectionGuard(request, existing.toMap, incoming, json.keySet.asScala.toSet)
                                 else Right(None)
 
@@ -283,7 +283,7 @@ class SecretsAPIController {
                                     // The UI key mirror reads api-keys before either secret is written.
                                     val uiValue =
                                         if (isUiKey) Option(incoming.get("apiKey")).map(_.asInstanceOf[String]).filter(_.nonEmpty) else None
-                                    val apiKeysRead = uiValue.map(_ => SecretMapStore.read(apiKeysPath, SecretStore))
+                                    val apiKeysRead = uiValue.map(_ => SecretMapStore.read(apiKeysPath, KeyStore))
 
                                     SecretMapStore.writePlain(secretPath, incoming, SecretStore)
                                     if (isUiKey) wroteUiKey = true
@@ -299,8 +299,22 @@ class SecretsAPIController {
                                         try mirrorUiKeyIntoApiKeys(read, v)
                                         catch {
                                             case e: Exception =>
-                                                restoreSecret(secretPath, if (existing.isEmpty) None else Some(existing.toMap))
-                                                throw e
+                                                // Did the mirror land all the same (its answer
+                                                // lost)? Then the save succeeded. If that cannot
+                                                // be told, undo nothing and say the two may
+                                                // disagree. Otherwise put ui-api-key back.
+                                                SecretMapStore.holds(read.path, "ui", v) match {
+                                                    case Some(true) =>
+                                                        logger.warn(
+                                                            "PUT /secrets/ui-api-key: the write of " + read.path + " reported a failure but was applied"
+                                                        )
+                                                    case None =>
+                                                        throw new StoreWriteException(KeyStore, SecretsAPIController.UiMirrorUnknown, e)
+                                                    case Some(false) =>
+                                                        if (!restoreSecret(secretPath, if (existing.isEmpty) None else Some(existing.toMap)))
+                                                            throw new StoreWriteException(KeyStore, SecretsAPIController.UiMirrorNotUpdated, e)
+                                                        throw e
+                                                }
                                         }
                                     }
                                     Right(keyAudit)
@@ -309,7 +323,7 @@ class SecretsAPIController {
                     finally if (wroteUiKey) APIKeyValidator.invalidateCache()
 
                 outcome match {
-                    case Left(refused) => refused
+                    case Left(refused) => refused()
                     case Right(keyAudit) =>
                         // Field protection 7: an admin edit of the key material is audited
                         // with the field names only, never the values.
@@ -403,7 +417,8 @@ class SecretsAPIController {
 
     /** Field protection 7 (plans/stories/field-protection-7-secret-write-guard.md):
       * map FieldProtectionSecretGuard's Decision for a PUT of the
-      * field-protection secret to a refusal (Left) or to the key audit to
+      * field-protection secret to a refusal (Left: built after the path lock
+      * is released, since the 403 is audited) or to the key audit to
       * record after the write (Right). `incoming` is the merged map and is
       * replaced in place by FieldProtectionSecretGuard.restoreUnchanged's
       * result, so "unchanged" really is unchanged on disk. */
@@ -412,7 +427,7 @@ class SecretsAPIController {
         existing: Map[String, String],
         incoming: java.util.LinkedHashMap[String, Object],
         rawFieldNames: Set[String]
-    ): Either[ResponseEntity[String], Option[(String, Set[String])]] = {
+    ): Either[() => ResponseEntity[String], Option[(String, Set[String])]] = {
         import FieldProtectionSecretGuard._
         val raw = incoming.asScala.toMap.map { case (k, v) => k -> String.valueOf(v) }
         val (restored, decision) = evaluate(existing, raw, FieldProtectionAPIController.holdsCapability(request, "admin"), rawFieldNames)
@@ -423,20 +438,28 @@ class SecretsAPIController {
         decision match {
             case Reject409(message) =>
                 logger.warn("PUT /secrets/" + FieldProtectionSecret + " refused: " + message)
-                Left(ResponseEntity.status(HttpStatus.CONFLICT).contentType(MediaType.APPLICATION_JSON)
-                    .body[String]("{\"error\": " + new Gson().toJson(message) + "}"))
+                Left(() =>
+                    ResponseEntity.status(HttpStatus.CONFLICT).contentType(MediaType.APPLICATION_JSON)
+                        .body[String]("{\"error\": " + new Gson().toJson(message) + "}")
+                )
             case Deny403 =>
-                // The reveal controller's 403 shape and single security/denied entry.
-                val e =
-                    try {
-                        FieldProtectionAPIController.requireCapability(request, "admin")
-                        new CapabilityDeniedException("capability denied: protect:admin is required to change field-protection key material")
-                    } catch { case denied: CapabilityDeniedException => denied }
-                Left(FieldProtectionAPIController.denied(request, e, "admin", null, null))
+                // The reveal controller's 403 shape and single security/denied
+                // entry. Built (and audited) by the caller after the path lock
+                // is released: no audit I/O under a secret lock.
+                Left { () =>
+                    val e =
+                        try {
+                            FieldProtectionAPIController.requireCapability(request, "admin")
+                            new CapabilityDeniedException("capability denied: protect:admin is required to change field-protection key material")
+                        } catch { case denied: CapabilityDeniedException => denied }
+                    FieldProtectionAPIController.denied(request, e, "admin", null, null)
+                }
             case Invalid400(message) =>
                 logger.warn("PUT /secrets/" + FieldProtectionSecret + " refused: " + message)
-                Left(ResponseEntity.status(HttpStatus.BAD_REQUEST).contentType(MediaType.APPLICATION_JSON)
-                    .body[String]("{\"error\": " + new Gson().toJson(message) + "}"))
+                Left(() =>
+                    ResponseEntity.status(HttpStatus.BAD_REQUEST).contentType(MediaType.APPLICATION_JSON)
+                        .body[String]("{\"error\": " + new Gson().toJson(message) + "}")
+                )
             case Allow(Some(action), fields) => Right(Some(action -> fields))
             case Allow(None, _) => Right(None)
         }
@@ -450,13 +473,13 @@ class SecretsAPIController {
       * value would be unknown to APIKeyValidator and the next UI request
       * would 401. */
     private def mirrorUiKeyIntoApiKeys(read: SecretMapStore.Read, newValue: String): Unit = {
-        SecretMapStore.write(read, read.data + ("ui" -> newValue), SecretStore)
+        SecretMapStore.write(read, read.data + ("ui" -> newValue), KeyStore)
         logger.info("PUT /secrets/ui-api-key: mirrored value into " + read.path + " under label 'ui'")
     }
 
     /** Put a secret back as it was read (deleted when it was absent) after a
-      * later write of the same save failed. Best effort: logged, never thrown. */
-    private def restoreSecret(path: String, before: Option[Map[String, String]]): Unit =
+      * later write of the same save failed. Never throws: true when restored. */
+    private def restoreSecret(path: String, before: Option[Map[String, String]]): Boolean =
         try {
             before match {
                 case Some(m) =>
@@ -466,8 +489,11 @@ class SecretsAPIController {
                 case None => SecretMapStore.backend.deleteSecret(path)
             }
             logger.warn("Restored " + path + " after the UI key mirror failed")
+            true
         } catch {
-            case e: Exception => logger.error("Could not restore " + path + " after the UI key mirror failed: " + e.getClass.getSimpleName)
+            case e: Exception =>
+                logger.error("Could not restore " + path + " after the UI key mirror failed: " + e.getClass.getSimpleName)
+                false
         }
 }
 
@@ -486,13 +512,35 @@ object SecretsAPIController {
     /** The store name in secret-route answers ("Could not read the secret store; ..."). */
     private[api] val SecretStore = "secret"
 
+    /** The store name for the stored API keys, which saving `ui-api-key` also
+      * reads and writes ("Could not read the key store; ...", and the key
+      * store's 409 text). */
+    private[api] val KeyStore = "key"
+
+    /** Saving `ui-api-key`: the key store was not updated and ui-api-key could
+      * not be put back. */
+    val UiMirrorNotUpdated =
+        "Could not write the key store; the UI key was saved but the key store was not updated: save it again"
+
+    /** Saving `ui-api-key`: the key store's write failed and it could not be
+      * read back to tell whether it landed; nothing was undone. */
+    val UiMirrorUnknown =
+        "Could not write the key store; the UI key was saved but the key store may not match it: save it again"
+
     /** Catch-all response: key rejections keep ApiErrors' 401/503 shape;
       * anything else is a fixed message, never the exception text (a secret
-      * store error can carry the internal store URL). The caller has already
-      * logged the detail. */
+      * store error can carry the internal store URL), except a
+      * StoreWriteException, whose message is built here and names the store
+      * only. The caller has already logged the detail. */
     private[api] def failed(e: Throwable): ResponseEntity[String] = {
         val (status, body) = ApiErrors.classify(e)
-        val safeBody = if (status == HttpStatus.INTERNAL_SERVER_ERROR.value) FailedBody else body
+        val safeBody =
+            if (status != HttpStatus.INTERNAL_SERVER_ERROR.value) body
+            else
+                e match {
+                    case w: ai.datris.util.StoreWriteException => ApiErrors.errorBody(w.getMessage)
+                    case _ => FailedBody
+                }
         ResponseEntity.status(status).contentType(MediaType.APPLICATION_JSON).body[String](safeBody)
     }
 

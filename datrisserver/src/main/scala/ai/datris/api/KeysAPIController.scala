@@ -232,15 +232,20 @@ class KeysAPIController {
                                     logger.info("Rotate '" + label + "': mirrored new value into " + m.path)
                                 } catch {
                                     case e: Exception =>
-                                        // Put the old value back so the key and its
+                                        // Did the copy's write land all the same (its answer
+                                        // lost)? Then the rotate succeeded. If that cannot be
+                                        // told, undo nothing: say the copies may disagree.
+                                        // Otherwise put the old key back so the key and its
                                         // well-known copy never disagree.
-                                        if (!restore(keys))
-                                            throw new StoreWriteException(
-                                                KeyStore,
-                                                "Could not write the key store; the key was rotated but its copy for the UI was not updated: rotate it again",
-                                                e
-                                            )
-                                        throw e
+                                        SecretMapStore.holds(m.path, "apiKey", newValue) match {
+                                            case Some(true) =>
+                                                logger.warn("Rotate '" + label + "': the write of " + m.path + " reported a failure but was applied")
+                                            case None =>
+                                                throw new StoreWriteException(KeyStore, KeysAPIController.RotateCopyUnknown, e)
+                                            case Some(false) =>
+                                                if (!restore(keys)) throw new StoreWriteException(KeyStore, KeysAPIController.RotateCopyNotUpdated, e)
+                                                throw e
+                                        }
                                 }
                             }
                             true
@@ -460,6 +465,16 @@ class KeysAPIController {
 }
 
 object KeysAPIController {
+
+    /** Rotate of a label with a well-known copy: the key was rotated, the copy
+      * was not written and the old key could not be put back. */
+    val RotateCopyNotUpdated =
+        "Could not write the key store; the key was rotated but its copy for the UI was not updated: rotate it again"
+
+    /** The copy's write failed and it could not be read back to tell whether
+      * it landed; nothing was undone. */
+    val RotateCopyUnknown =
+        "Could not write the key store; the key was rotated but its copy for the UI may not match it: rotate it again"
 
     /** Label rules: lowercase alphanumerics, dash, underscore, 1-64 chars.
       * Matches the convention of `ui`, `claude-desktop`, `support-rag-builder`. */

@@ -5044,11 +5044,11 @@ paths:
         '403':
           description: 'The key''s `secret:write` scope does not cover this secret (for example a `secret:write:_type=tap` key writing a non-tap secret), the field-protection key material needs `protect:admin`, or AI secrets are locked on a trial. Body: `{"error": "capability denied", "errorKind": "capability_denied", "message": ...}` for scope denials'
         '409':
-          description: 'The change would alter the field-protection key material and orphan existing ciphertexts, or (saving `ui-api-key`) the stored API keys changed while the save was in progress and nothing was changed. Body: `{"error": ...}`'
+          description: 'The change would alter the field-protection key material and orphan existing ciphertexts, or (saving `ui-api-key`) the stored API keys changed while the save was in progress: `{"error": "The key store changed while this request was in progress; nothing was changed"}`, `ui-api-key` put back. Body: `{"error": ...}`'
         '500':
-          description: 'Error, including a write the secret store refused (never reported as success). Body: `{"error": "Secret operation failed"}`'
+          description: 'Error, including a write the secret store refused (never reported as success): `{"error": "Could not write the secret store"}` or, saving `ui-api-key`, `Could not write the key store` with `ui-api-key` put back as it was; `...the UI key was saved but the key store was not updated: save it again` when it could not be put back; `...the UI key was saved but the key store may not match it: save it again` when the key store could not be read back. Otherwise `{"error": "Secret operation failed"}`'
         '503':
-          description: 'The stored secret could not be read at that moment, so nothing was changed; retry later. Body: `{"error": "Could not read the secret store; nothing was changed"}` (saving `ui-api-key`, which also reads the stored API keys, may answer `Could not read the key store; nothing was changed`)'
+          description: 'A read the save needs could not be completed, so nothing was changed; retry later. `{"error": "Could not read the secret store; nothing was changed"}` when the stored secret (or, saving `codegen` without an `apiKey`, `ai-primary`) could not be read; `{"error": "Could not read the key store; nothing was changed"}` when saving `ui-api-key` and the stored API keys could not be read'
     delete:
       tags: [Secrets]
       summary: Delete a secret
@@ -5074,7 +5074,7 @@ paths:
         '409':
           description: 'The field-protection key secret cannot be deleted through the API (it would orphan every ciphertext). Body: `{"error": ...}`'
         '500':
-          description: Error
+          description: 'Error, including a delete the secret store refused (never reported as success; deleting a secret that does not exist answers 200). Body: `{"error": "Secret operation failed"}`'
         '503':
           description: 'The secret could not be read at that moment, so nothing was deleted; retry later. Body: `{"error": "Could not read the secret store; nothing was changed"}`'
 
@@ -8108,7 +8108,7 @@ paths:
         '409':
           description: 'The key store changed while this request was in progress (another writer, such as the vault CLI). Nothing was changed; retry. Body: `{"error": "The key store changed while this request was in progress; nothing was changed"}`'
         '500':
-          description: 'Error, including a write the secret store refused (never reported as success)'
+          description: 'Error, including a write the secret store refused (never reported as success): `{"error": "Could not write the key store"}`. Rotating `ui`: when its copy in `ui-api-key` cannot be written the old key is put back and the failure answered; `...the key was rotated but its copy for the UI was not updated: rotate it again` when it could not be put back; `...the key was rotated but its copy for the UI may not match it: rotate it again` when the copy could not be read back'
         '503':
           description: 'The key store could not be read at that moment. Nothing was changed; retry later, do not re-issue. Body: `{"error": "Could not read the key store; nothing was changed"}`'
 

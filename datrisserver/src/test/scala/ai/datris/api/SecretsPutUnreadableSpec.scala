@@ -141,4 +141,22 @@ class SecretsPutUnreadableSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(w.status(w.delete("a?b")) == 400)
         assert(w.fake.reads.isEmpty && w.fake.attempts.isEmpty)
     }
+
+    // ================================================================ review follow-up (finding 5)
+
+    test("DELETE /secrets/{name} whose delete the store refuses answers a failure, never 200, and the secret stays") {
+        seedSecrets()
+        w.install()
+        w.fake.refuseWrites(TapSecret, 403)
+        val r = w.delete("tap-s3")
+        assert(w.status(r) != 200, r.getBody)
+        assert(w.fake.get(TapSecret).isDefined)
+        LeakMarkers.foreach(m => assert(!r.getBody.contains(m), r.getBody))
+    }
+
+    test("pin: DELETE /secrets/{name} of a secret that does not exist still answers 200") {
+        w.install()
+        val r = w.delete("never-stored")
+        assert(w.status(r) == 200, r.getBody)
+    }
 }

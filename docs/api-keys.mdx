@@ -109,17 +109,25 @@ Revoked keys cannot be un-revoked. Issue a new key instead.
 
 ## When the key store cannot be read
 
-Every key change reads the stored keys first and writes them back whole, so a change only goes ahead when that read succeeds. Issuing, rotating, revoking and listing keys answer:
+Every key change reads the stored keys first and writes them back whole, so a change only goes ahead when that read succeeds. Listing keys answers `503` below; issuing, rotating and revoking answer any of:
 
 | Answer | When | What to do |
 |---|---|---|
 | `503 {"error":"Could not read the key store; nothing was changed"}` | The secret store could not be read at that moment (unreachable, timed out, sealed, or the server's token may not read it). Nothing was written and no key was issued, rotated or revoked | Retry once the secret store is reachable. Do not issue a replacement key: the existing keys are untouched |
 | `409 {"error":"The key store changed while this request was in progress; nothing was changed"}` | The stored keys were changed from outside the server (for example with the `vault` CLI) between the read and the write. Nothing is retried automatically | Retry the change |
-| `500` | The secret store refused the write. A refused write is reported as a failure, never as a key that was issued | Check the server log and the secret store, then retry |
+| `500 {"error":"Could not write the key store"}` | The secret store refused the write. A refused write is reported as a failure, never as a key that was issued | Check the server log and the secret store, then retry |
+| `500 {"error":"Could not write the key store; the key was rotated but its copy for the UI was not updated: rotate it again"}` | Rotating `ui` only: the new key was stored, its copy in `ui-api-key` (which the browser reads) could not be written, and the old key could not be put back | Rotate `ui` again |
+| `500 {"error":"Could not write the key store; the key was rotated but its copy for the UI may not match it: rotate it again"}` | Rotating `ui` only: writing the copy failed and it could not be read back to tell whether it landed; nothing was undone | Rotate `ui` again |
 
-Two key changes made at the same time no longer interfere: both are kept. Saving a secret (`PUT /api/v1/secrets/{name}`) or deleting one answers `503 {"error":"Could not read the secret store; nothing was changed"}` in the same situation, before anything is written; saving `ui-api-key` reads the stored keys too and can answer either text.
+Rotating `ui` writes the key and then its copy in `ui-api-key`. When the copy cannot be written, the old key is put back and the rotate answers the failure, so the key and the copy the browser uses never disagree; when the copy's write did land and only its answer was lost, the rotate succeeds.
 
-When the [recovery agent](/incidents) is on and the key store cannot be read at startup, the server does not issue the `recovery-agent` key, logs `could not read the key store; the recovery-agent key was not issued and nothing was changed` at `ERROR`, and starts normally. The agent does not act without its key; the next restart issues it.
+Two key changes made at the same time no longer interfere: both are kept. Key changes wait for one another, so a key-store read that hangs delays other key changes until it returns (validation of existing keys is not affected).
+
+Saving a secret (`PUT /api/v1/secrets/{name}`) or deleting one (`DELETE /api/v1/secrets/{name}`) answers `503 {"error":"Could not read the secret store; nothing was changed"}` when that secret cannot be read, before anything is written or deleted. Saving `codegen` without an `apiKey` also reads `ai-primary` and answers that `503` when it cannot be read. Saving `ui-api-key` also reads the stored keys: when they cannot be read it answers `503 {"error":"Could not read the key store; nothing was changed"}`, and when they changed from outside meanwhile `409 {"error":"The key store changed while this request was in progress; nothing was changed"}`. If the key store write fails, `ui-api-key` is put back as it was and the save answers the failure (see [Secrets API](/api-reference/secrets-api#errors)). A delete the secret store refuses now answers an error instead of `200`.
+
+When the [recovery agent](/incidents) is on and the key store cannot be read at startup, the server does not issue the `recovery-agent` key, logs `could not read the key store; the recovery-agent key was not issued and nothing was changed` at `ERROR`, and starts normally. The agent does not act without its key; the next restart issues it. When it does issue the key, it writes the key's capabilities first and the key second, as issuing a key from the API does.
+
+The [field-protection](/transformation/field-protection) key secret is written under the same rules: a protected run that cannot store a newly issued key fails instead of running without it, and an admin save of that secret and a key the server issues at that moment never overwrite each other.
 
 ## Restoring the key store
 

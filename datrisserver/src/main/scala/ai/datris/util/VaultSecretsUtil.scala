@@ -127,9 +127,13 @@ class VaultSecretsUtil(val vault: Vault) extends SecretsManagerUtility {
         }
     }
 
+    /** Decided on the status like [[writeSecret]]: a 403 or 5xx is a failure,
+      * never a false success. A 404 (nothing there to delete) is success: the
+      * secret is absent, as a delete of a missing secret always answered. */
     override def deleteSecret(secretName: String): Unit = {
         SecretNames.requireSafePath(secretName)
-        vault.logical().delete(s"secret/$secretName")
+        val response = vault.logical().delete(s"secret/$secretName")
+        VaultSecretsUtil.deleteResult(VaultSecretsUtil.statusOf(response)).get
     }
 }
 
@@ -151,6 +155,11 @@ object VaultSecretsUtil {
             case 200 | 204 => scala.util.Success(())
             case other => scala.util.Failure(new ai.datris.model.DatrisException(s"Vault write returned HTTP $other"))
         }
+
+    /** Pure classification of a Vault KV delete: 200, 204 and 404 (already
+      * absent) succeed; anything else is a failure. */
+    def deleteResult(status: Int): scala.util.Try[Unit] =
+        if (status == 404) scala.util.Success(()) else writeResult(status)
 
     /** A KV v2 check-and-set refusal: a 400 whose body names check-and-set. */
     private[util] def isCasMismatch(status: Int, body: String): Boolean =

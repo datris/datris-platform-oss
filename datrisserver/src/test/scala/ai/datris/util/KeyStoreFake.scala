@@ -36,6 +36,7 @@ final class KeyStoreFake {
     private val data = mutable.LinkedHashMap[String, (Map[String, String], Long)]()
     private val failing = mutable.Map[String, ReadFailure]()
     private val refused = mutable.Map[String, Int]()
+    private val lost = mutable.Set[String]()
 
     /** Every write or delete call the backend received, refused ones included. */
     val attempts = new CopyOnWriteArrayList[Write]()
@@ -60,6 +61,9 @@ final class KeyStoreFake {
     /** Writes to `path` are answered with HTTP `status` (thrown, as `writeSecret` does after Decision 3). */
     def refuseWrites(path: String, status: Int): Unit = lock.synchronized { refused(path) = status }
 
+    /** Writes to `path` are applied, but the answer is lost (connection reset after Vault stored it). */
+    def loseWriteResponses(path: String): Unit = lock.synchronized { lost += path }
+
     def get(path: String): Option[Map[String, String]] = lock.synchronized(data.get(path).map(_._1))
     def version(path: String): Long = lock.synchronized(data.get(path).map(_._2).getOrElse(0L))
     def snapshot: Map[String, Map[String, String]] = lock.synchronized(data.map { case (k, (m, _)) => k -> m }.toMap)
@@ -83,6 +87,7 @@ final class KeyStoreFake {
         if (op == "delete") data -= path
         else data(path) = (m, data.get(path).map(_._2).getOrElse(0L) + 1)
         writes.add(w)
+        if (lost.contains(path)) throw new java.io.IOException("Connection reset by peer: http://vault.internal:8200/v1/secret/data/" + path)
     }
 
     private def javaMap(m: Map[String, String]): java.util.Map[String, String] = {

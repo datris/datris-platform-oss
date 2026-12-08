@@ -88,6 +88,15 @@ object SecretMapStore {
         r
     }
 
+    /** After a write of `path` failed, whether the store holds `value` at
+      * `field` all the same (a write Vault applied but whose answer was lost):
+      * Some(true) / Some(false), or None when this re-read could not be
+      * completed either (the caller then cannot tell, and must not undo the
+      * other half of its change). Under the caller's lock. */
+    def holds(path: String, field: String, value: String): Option[Boolean] =
+        try Some(readPlain(path, "key").flatMap(_.get(field)).contains(value))
+        catch { case _: StoreUnreadableException => None }
+
     /** Plain read for a path with replace semantics (no version needed). */
     def readPlain(path: String, kind: String): Option[Map[String, String]] = {
         val r = backend.tryGetSecretMap(path) match {
