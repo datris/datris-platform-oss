@@ -405,7 +405,6 @@ class GithubScriptStore(
     override def readScript(ref: ScriptRef): Option[String] = {
         if (ref == null || ref.scriptRepoPath == null || ref.scriptRepoPath.isEmpty) return None
         val cfg = config
-        warnIfOutsideArea(ref, cfg)
         val sha = ref.scriptCommitSha
 
         if (sha != null && sha.nonEmpty) {
@@ -464,27 +463,6 @@ class GithubScriptStore(
             }
         }
     }
-
-    /** A tap script read from outside the tap script area (under neither the
-      * current nor a recorded earlier path prefix, or in its `pipelines/`
-      * folder; [[ai.datris.api.TapReferenceRules.repoInAnyArea]]) is still
-      * read in this release (plans/stories/tap-placeholder-name-and-small-gaps.md,
-      * C1 (b)): one WARN line, at most once per tap and UTC day, says the
-      * next release stops such scheduled runs. A pipeline's scripts are not
-      * judged. Never throws. */
-    private def warnIfOutsideArea(ref: ScriptRef, cfg: CodeRepoConfig): Unit =
-        try {
-            familyOf(ref.name) match {
-                case ScriptFamily.Tap(name) =>
-                    val prefix = ai.datris.api.TapReferenceRules.normalizePrefix(cfg.pathPrefix)
-                    val inside =
-                        ai.datris.api.TapReferenceRules.repoInAnyArea(ref.scriptRepoPath, prefix, TapScriptOwnership.earlierOf(cfg))
-                    val env = Option(ai.datris.model.DatrisEnvironment.current).map(e => String.valueOf(e.environment)).getOrElse("null")
-                    if (!inside && TapOwnerScopeReport.firstToday(GithubScriptStore.OutsideAreaWarnKey + "|" + env + "|" + name))
-                        logger.warn(GithubScriptStore.outsideAreaWarning(name, ref.scriptRepoPath, prefix))
-                case _ => ()
-            }
-        } catch { case scala.util.control.NonFatal(_) => () }
 
     override def scriptExists(ref: ScriptRef): Boolean = {
         if (ref == null || ref.scriptRepoPath == null || ref.scriptRepoPath.isEmpty) false
@@ -547,17 +525,6 @@ object GithubScriptStore
     val TapDisabledMessage: String =
         "This tap stores its script in a code repository, but no enabled repository is configured. " +
             "Re-enable it under Configuration > Code Repository, or move the tap back to built-in storage."
-
-    /** De-duplication key of the outside-area read warning. */
-    private[util] val OutsideAreaWarnKey = "repo-script-outside-area"
-
-    /** The WARN line for a tap script read from outside the tap script area. */
-    def outsideAreaWarning(tapName: String, path: String, prefix: String): String =
-        "Tap '" + LogSafe.text(tapName) + "': its script '" + LogSafe.text(path) +
-            "' in the code repository is outside the tap script area (path prefix '" + LogSafe.text(prefix) +
-            "' or a recorded earlier prefix, not in a pipelines/ folder). It still runs in this release; from the next release a " +
-            "scheduled run of this tap stops. Move the tap's script to built-in storage and back, which stores it at the tap's own path " +
-            "under the current path prefix, or record the prefix it sits under in the code repository's earlierPathPrefixes."
 
     val PipelineDisabledMessage: String =
         "This pipeline's CodeGen script is stored in a code repository, but no enabled repository is configured. " +

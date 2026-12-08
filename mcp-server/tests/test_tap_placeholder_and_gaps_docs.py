@@ -1,19 +1,19 @@
 """plans/stories/tap-placeholder-name-and-small-gaps.md: the docs half.
 
-Owner rulings 2026-12-07: A and B as recommended; C1 (b) REWORD NOW, ENFORCE
-NEXT RELEASE (no repository read guard in this release; the doctor row and the
-docs stop promising that a code-repository schedule "keeps running until the
-script is moved" and announce that the next release stops those runs).
+Owner rulings 2026-12-07: A and B as recommended; C1 (b) reword then, enforce
+next. plans/stories/tap-repository-script-guard-enforced.md (owner ruling
+2026-12-08) enforced it: a scheduled run of a code-repository tap whose script
+sits outside the tap script area now fails, and the docs say so in the present
+tense (pinned in test_tap_repository_guard_docs.py).
 
 - Part A: the docs say a tap name may not start with `__catalog__` (reserved
   for catalog placeholders), and openapi's 400 of `POST /tap`, `POST
   /tap/script` and `POST /tap/generate` names the prefix.
 - Part B: the secret rule of `POST /tap/generate` no longer applies only "with
   a `tapName`" (api-keys.mdx row 206, taps-api.mdx, openapi's 403).
-- Part C (C1 (b)): docs/doctor.mdx (`tap.references`), docs/api-keys.mdx (row
-  204) and docs/taps.mdx no longer say a code-repository schedule keeps
-  running until its script is moved; the doctor row announces the next
-  release stops it.
+- Part C (C1 (b)): docs/doctor.mdx (`tap.references`), docs/api-keys.mdx and
+  docs/taps.mdx no longer say a code-repository schedule keeps running until
+  its script is moved; the doctor row says such a scheduled run fails.
 The MCP server itself has no change (it never references the prefix).
 """
 import os
@@ -50,13 +50,14 @@ def test_doctor_row_no_longer_says_a_repository_schedule_keeps_running():
     assert not KEEPS_RUNNING.search(_doctor_row("tap.references"))
 
 
-def test_doctor_row_announces_the_next_release_stops_repository_schedules():
+def test_doctor_row_says_a_repository_scheduled_run_fails_with_no_next_release():
     row = _doctor_row("tap.references").lower()
-    # one clause names the code repository, the next release, and stopping
+    # one clause names the code repository and says the scheduled run fails; none announces the next release
     clauses = re.split(r"[;.()]", row)
     assert any(
-        "code repository" in c and "next release" in c and re.search(r"\bstop", c) for c in clauses
-    ), "no clause announcing that the next release stops a code-repository schedule"
+        "code repository" in c and re.search(r"scheduled run[^;.()]*\bfail", c) for c in clauses
+    ), "no clause saying a scheduled run of a code-repository tap fails"
+    assert "next release" not in row
 
 
 def test_api_keys_and_taps_pages_no_longer_say_a_repository_schedule_keeps_running():

@@ -83,20 +83,18 @@ class TapScriptStoreReadGuardSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     // ================================================================ story: tap-placeholder-name-and-small-gaps, Part C
     //
-    // Owner ruling 2026-12-07, C1 (b): REWORD NOW, ENFORCE NEXT RELEASE. In
-    // this release the code repository store does NOT refuse a tap path
-    // outside the tap script area: a scheduled (or retried, or ordered
-    // enable) run reads it exactly as on v1.65.0. What changes is a WARN
-    // line, once per tap and UTC day, when such a script is read for a tap
-    // (step 9's site, `GithubScriptStore.readScript` for `ScriptFamily.Tap`),
-    // naming the tap and the path prefix and saying the next release stops
-    // such runs. "Inside" (C2 (a)): under the current prefix or a recorded
-    // earlier one (TapScriptOwnership.prefixesOf), plain segments after it,
-    // not in its `pipelines/` folder; with no prefix configured, everything
-    // outside `pipelines/`. A pipeline's repository store is untouched. The
-    // Acceptance bullets that need the guard (None with no repository
-    // request, the display read, the storage move, the run message naming the
-    // prefix) are moot under C1 (b).
+    // Owner ruling 2026-12-07, C1 (b), then
+    // plans/stories/tap-repository-script-guard-enforced.md (owner ruling
+    // 2026-12-08, D1 a and D4): the code repository store does NOT refuse a
+    // tap path outside the tap script area. The guard sits on the RUN
+    // (`TapRunner.scriptAreaRefusal`, pinned in
+    // TapRepositoryScriptGuardRunSpec), so the store still reads such a
+    // script for the editor display, the storage move, drift pull, export and
+    // version history, and the daily WARN of v1.66.0 is removed (pinned in
+    // TapRepositoryGuardStoreReadSpec). "Inside" (C2 (a)): under the current
+    // prefix or a recorded earlier one, plain segments after it, not in its
+    // `pipelines/` folder; with no prefix configured, everything outside
+    // `pipelines/`. A pipeline's repository store is untouched.
 
     private val RepoCfg = ai.datris.model.CodeRepoConfig(
         repo = "acme/scripts",
@@ -147,7 +145,7 @@ class TapScriptStoreReadGuardSpec extends AnyFunSuite with BeforeAndAfterEach {
     private val outsideRepo = Seq("elsewhere/x.py", "datris-taps/pipelines/orders/transformation.py", "old-taps/pipelines/orders/x.py", "datris-taps/pipelines")
 
     test(
-        "C1 (b), pin (passes today and after): the repository store still reads a tap script outside the area, with a repository request (a scheduled run still runs)"
+        "C1 (b), pin (passes today and after): the repository store still reads a tap script outside the area, with a repository request (the guard sits on the run, not the store)"
     ) {
         withCache {
             for (p <- outsideRepo) {
@@ -157,30 +155,6 @@ class TapScriptStoreReadGuardSpec extends AnyFunSuite with BeforeAndAfterEach {
                 assert(repo.store.scriptExists(repoRef(tap, p)), p)
                 assert(repo.reads.get >= 1, p + ": read from the repository")
             }
-        }
-    }
-
-    test("C1 (b): reading a tap script outside the area writes one WARN naming the tap and the path prefix and announcing the next release") {
-        withCache {
-            for (p <- outsideRepo) {
-                val tap = "warned-" + System.nanoTime()
-                val (_, warns) = warnsOf(new Repo().store.readScript(repoRef(tap, p)))
-                val mine = warns.filter(_.contains(tap))
-                assert(mine.size == 1, p + ": " + warns.mkString("\n"))
-                assert(mine.head.contains("datris-taps/"), "names the prefix: " + mine.head)
-                assert(mine.head.toLowerCase.contains("next release"), "announces the next release: " + mine.head)
-            }
-        }
-    }
-
-    test("C1 (b): the WARN is written at most once per tap and UTC day") {
-        withCache {
-            val tap = "warned-once-" + System.nanoTime()
-            val repo = new Repo()
-            val (_, first) = warnsOf(repo.store.readScript(repoRef(tap, "elsewhere/x.py")))
-            val (_, again) = warnsOf(repo.store.readScript(repoRef(tap, "elsewhere/x.py")))
-            assert(first.count(_.contains(tap)) == 1, first.mkString("\n"))
-            assert(again.count(_.contains(tap)) == 0, again.mkString("\n"))
         }
     }
 

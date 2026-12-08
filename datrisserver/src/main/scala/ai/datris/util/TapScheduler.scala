@@ -172,10 +172,20 @@ object TapScheduler {
     @volatile private[util] var fixSuggester: String => Unit = name => maybeSuggestFix(name)
 
     /** False for a run held by the gone-script-author rule whose reads were
-      * refused ([[TapScriptResult.readsHeldByGoneAuthor]]): it is not
-      * retried, and no AI fix suggestion is asked and no incident opened for
-      * it, as for a feed refusal (only taking the script over lifts it). */
-    private[util] def suggestsFix(result: Option[TapScriptResult]): Boolean = !result.exists(_.readsHeldByGoneAuthor)
+      * refused ([[TapScriptResult.readsHeldByGoneAuthor]]), and for a run
+      * refused because its code repository script is outside the tap script
+      * area ([[TapScriptResult.scriptOutsideArea]]): neither is retried, and
+      * no AI fix suggestion is asked and no incident opened for it, as for a
+      * feed refusal (only taking the script over, or moving the script /
+      * recording its prefix, lifts it). Decided from the typed flags. */
+    private[util] def suggestsFix(result: Option[TapScriptResult]): Boolean =
+        !result.exists(r => r.readsHeldByGoneAuthor || r.scriptOutsideArea)
+
+    /** Why [[suggestsFix]] said no, for the log line. */
+    private def noFixReason(result: Option[TapScriptResult]): String =
+        if (result.exists(_.scriptOutsideArea))
+            "its script in the code repository is outside the tap script area; move the script to built-in storage and back, or record its prefix"
+        else "its script author no longer exists; take the script over"
 
     /** Run a tap on a background thread with trigger = "cron"; after the run
       * settles, generate a fix suggestion if the failure is final (no retries
@@ -205,7 +215,7 @@ object TapScheduler {
                 logger.warn("TapScheduler: schema-drift check failed for tap: " + tap.name + " (best-effort, continuing)", e)
         }
         if (!suggestsFix(result)) {
-            logger.info("TapScheduler: no fix suggestion for tap: " + tap.name + " (its script author no longer exists; take the script over)")
+            logger.info("TapScheduler: no fix suggestion for tap: " + tap.name + " (" + noFixReason(result) + ")")
             return
         }
         try {

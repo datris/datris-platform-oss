@@ -6,6 +6,7 @@ Copyright (C) 2026 Datris (https://datris.ai)
  */
 
 import ai.datris.model.{
+    CodeRepoConfig,
     CsvAttributes,
     DatrisEnvironment,
     DatrisException,
@@ -105,6 +106,43 @@ object TapRunner {
           * derivation, [[resolveLastEditor]]. May throw. */
         def resolveScriptAuthor(tap: TapConfig): List[ai.datris.auth.TapPrincipal.Resolution] =
             TapScriptAuthor.Lookup.forRun(n => resolveLastEditor(n)).identitiesWith(tap, n => UserStore.find(n), l => APIKeyValidator.resolveByLabel(l))
+
+        /** The enabled code repository configuration, for the script area
+          * guard ([[scriptAreaRefusal]]): read on the run thread, outside any
+          * tap lock, at most once per run and only for a tap stored in a code
+          * repository with a path ([[ai.datris.api.TapReferenceRules.effectiveRepo]]).
+          * None when no repository is enabled. May throw: the run then fails,
+          * retry-safe, as any store failure. */
+        def enabledRepo(): Option[CodeRepoConfig] = CodeRepoConfigIO.readEnabled()
+    }
+
+    /** The run error of a run refused by the script area guard: what was
+      * refused (tap, path, prefix) first, then both remedies. */
+    private[util] def scriptOutsideAreaError(tap: TapConfig, path: String, prefix: String): String =
+        "Tap '" + tap.name + "' was not run: its script '" + path + "' in the code repository is outside the tap script area (path prefix '" +
+            prefix + "' or a recorded earlier prefix, not in a pipelines/ folder). Move the tap's script to built-in storage and back, which " +
+            "stores it at the tap's own path under the current path prefix, or record the prefix it sits under in the code repository's " +
+            "earlierPathPrefixes."
+
+    /** The script area guard of a run (plans/stories/tap-repository-script-guard-enforced.md,
+      * D1 a, D2, D5): Some(run error) when the run would read the stored
+      * script (`scriptOverride` null) of a tap stored in the enabled code
+      * repository outside the tap script area
+      * ([[ai.datris.api.TapReferenceRules.repoOutsideArea]], the predicate the
+      * doctor scan's `outsideArea` group and rule 6 use). None, without
+      * calling `enabledRepo`, for a run of a candidate script, an HTTP tap, a
+      * built-in tap, a genuine catalog placeholder and a repository tap with
+      * no path; None for a disabled repository (`enabledRepo` None: the
+      * repository store answers [[GithubScriptStore.TapDisabledMessage]]). A
+      * configuration read that throws is thrown. */
+    private[util] def scriptAreaRefusal(tap: TapConfig, enabledRepo: () => Option[CodeRepoConfig], scriptOverride: String = null): Option[String] = {
+        if (scriptOverride != null || tap == null || ai.datris.api.TapReferenceRules.genuinePlaceholder(tap)) return None
+        ai.datris.api.TapReferenceRules.effectiveRepo(tap).flatMap { path =>
+            Option(enabledRepo()).flatten.collect {
+                case cfg if ai.datris.api.TapReferenceRules.repoOutsideArea(path, cfg) =>
+                    scriptOutsideAreaError(tap, path, ai.datris.api.TapReferenceRules.normalizePrefix(cfg.pathPrefix))
+            }
+        }
     }
 
     private def ownerUncheckable(tap: TapConfig, why: String): DatrisException =
@@ -374,6 +412,38 @@ object TapRunner {
                 writeRunLog(tapConfig.name, now, "failure", 0, null, null, msg, mode, durationMs, scriptCommitSha = tapConfig.scriptCommitSha)
                 TapOwnerScopeReport.feedRefused(tapConfig, action, trigger, msg, actingAs, reason)
                 return TapScriptResult(null, 0, msg)
+            }
+
+            // The script area guard (plans/stories/tap-repository-script-guard-enforced.md):
+            // a run that would read a code repository script outside the tap
+            // script area is refused before the script is read, in every mode
+            // and trigger. The enabled configuration is read here, on the run
+            // thread and outside any tap lock, at most once, and only for a
+            // repository tap; a read that throws goes to the catch below
+            // (failure, retry-safe). Structural: not retry-safe, and the typed
+            // flag tells the scheduler to ask no AI fix and open no incident.
+            val outsideArea = scriptAreaRefusal(tapConfig, () => fx.enabledRepo(), scriptOverride)
+            if (outsideArea.isDefined) {
+                val msg = outsideArea.get
+                val durationMs = System.currentTimeMillis() - startMs
+                if (push)
+                    fx.updateRunState(
+                        tapConfig,
+                        TapConfigIO.runFieldsOf(
+                            tapConfig.copy(
+                                lastRunStatus = "failure",
+                                lastRunTime = now,
+                                lastRunRecordCount = 0,
+                                lastRunError = msg,
+                                lastRunTrigger = trigger,
+                                lastRunInstance = null,
+                                // the script did not run: the last run's callback mark is kept
+                                lastRunRetrySafe = false
+                            )
+                        )
+                    )
+                writeRunLog(tapConfig.name, now, "failure", 0, null, null, msg, mode, durationMs, scriptCommitSha = tapConfig.scriptCommitSha)
+                return TapScriptResult(null, 0, msg, scriptOutsideArea = true)
             }
 
             // Who the callback reads are held to (E1 a, E1b): decided before the

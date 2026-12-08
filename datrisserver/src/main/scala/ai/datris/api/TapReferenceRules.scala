@@ -6,8 +6,8 @@ Copyright (C) 2026 Datris (https://datris.ai)
  */
 
 import ai.datris.auth.CallerVisibility
-import ai.datris.model.{ResolvedKey, TapConfig}
-import ai.datris.util.{CatalogOps, MinioCodeStore}
+import ai.datris.model.{CodeRepoConfig, ResolvedKey, TapConfig}
+import ai.datris.util.{CatalogOps, MinioCodeStore, TapScriptOwnership}
 
 /** The script reference and secret rules of a tap save, test, version
   * restore, run and script generation
@@ -175,8 +175,9 @@ object TapReferenceRules {
       * `transformation.py`, [[ai.datris.util.ScriptPaths.isPipelineScript]])
       * is never inside. An earlier prefix of "" or "/" means the repository root was the
       * script area (scripts stored before a prefix was set). The area rule
-      * 6, the doctor scan's outside-area group and the code repository
-      * store's read warning judge a script already stored by this. Rules 3
+      * 6, the doctor scan's outside-area group and the run guard
+      * ([[ai.datris.util.TapRunner.scriptAreaRefusal]], through
+      * [[repoOutsideArea]]) judge a script already stored by this. Rules 3
       * and 5 (a new or changed reference) use the current prefix only
       * ([[repoInArea]]). */
     def repoInAnyArea(p: String, prefix: String, earlier: Seq[String]): Boolean = {
@@ -186,6 +187,14 @@ object TapReferenceRules {
             before.exists(e => prefixForms(e).exists(f => p != null && p.startsWith(f) && ai.datris.util.ScriptPaths.isPipelineScript(p.substring(f.length))))
         p != null && !pipelineScript && (repoInArea(p, prefix) || (!all.exists(inPipelinesOf(p, _)) && before.exists(repoInArea(p, _))))
     }
+
+    /** True when the repository path `p` is outside the tap script area of
+      * the enabled code repository configuration `cfg`: exactly when
+      * [[repoInAnyArea]] over its normalised current prefix and its recorded
+      * earlier prefixes ([[TapScriptOwnership.earlierOf]]) is false, as the
+      * doctor scan and rule 6 judge it. */
+    def repoOutsideArea(p: String, cfg: CodeRepoConfig): Boolean =
+        !repoInAnyArea(p, normalizePrefix(cfg.pathPrefix), TapScriptOwnership.earlierOf(cfg))
 
     /** True when the repository paths `a` and `b` are one script: the same
       * file once normalised. */

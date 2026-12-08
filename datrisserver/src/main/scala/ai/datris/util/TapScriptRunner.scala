@@ -62,7 +62,14 @@ case class TapScriptResult(
     readsHeldByGoneAuthor: Boolean = false,
     // The script's own error of such a run (its `error` carries the reason
     // first); null otherwise. The scheduler's audit row leads with it.
-    scriptError: String = null
+    scriptError: String = null,
+    // Set by TapRunner on a run refused before its script was read because
+    // the script is stored in the enabled code repository outside the tap
+    // script area (TapRunner.scriptAreaRefusal): stored not retry-safe, and
+    // the scheduler asks no AI fix suggestion and opens no incident for it
+    // (a retry or an agent fix cannot move the script; the storage move or a
+    // recorded earlier prefix does). Never decided from the error text.
+    scriptOutsideArea: Boolean = false
 )
 
 object TapScriptRunner {
