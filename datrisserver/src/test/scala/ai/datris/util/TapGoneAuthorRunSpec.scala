@@ -336,4 +336,77 @@ class TapGoneAuthorRunSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(ai.datris.api.PipelineAPIController.visiblePipelines(req, stored).isEmpty, "log-only: the list answers nothing")
         assert(ai.datris.api.PipelineAPIController.refusalFor(req, "ledger", stored.head, "read").isDefined, "an item read is refused")
     }
+
+    // ---------------------------------------------------------------- E2E follow-up: truthful gone-author refusal text
+
+    private val OldSuffix = "limited to catalogs or to what it created"
+
+    test("gone-author refusal lines for a pipeline read, a tap read and raw SQL say the author no longer exists, not a catalog limit") {
+        for (enforce <- Seq(true, false)) withEnforcement(enforce) {
+            val rs = refusalsFor(
+                goneHeld,
+                ("GET", "/api/v1/pipeline/{name}", Some("pipeline" -> "read")),
+                ("GET", "/api/v1/taps", Some("tap" -> "read")),
+                ("POST", "/api/v1/query/postgres", Some("query" -> "postgres"))
+            )
+            assert(rs.size == 3, rs.toString)
+            for (r <- rs) {
+                assert(r.why == TapRunTokens.GoneAuthorWhy, "enforce=" + enforce + ": " + r.line)
+                assert(!r.line.contains(OldSuffix), r.line)
+                assert(r.line.endsWith("the script reads no pipelines or taps until it is taken over"), r.line)
+                assert(r.byLimit, r.line)
+            }
+        }
+    }
+
+    test("the gone-author token is marked by its identity, and the marker grants nothing and passes no gate") {
+        val token = TapRunTokens.issue("gone-mark", None, 60, goneHeld)
+        val cb = TapRunTokens.resolve(token).getOrElse(fail("no token"))
+        TapRunTokens.revoke(token)
+        assert(TapRunTokens.heldByGoneAuthor(cb), cb.capabilities.map(_.raw).toString)
+        assert(cb.capabilities.filter(TapRunTokens.isLimitMarker) == Seq(TapRunTokens.GoneAuthorLimitMarker))
+        for (r <- Seq("pipeline", "tap")) assert(!cb.matchesResourceAction(r, "read"), r)
+        val other = TapRunTokens.issue("limited-mark", None, 60, TapRunTokens.HeldTo(reads = Seq(admin), limits = Seq(TapRunTokens.ownCatalog("Sales"))))
+        val ob = TapRunTokens.resolve(other).getOrElse(fail("no token"))
+        TapRunTokens.revoke(other)
+        assert(!TapRunTokens.heldByGoneAuthor(ob), ob.capabilities.map(_.raw).toString)
+    }
+
+    test("the raw SQL refusal answered to a gone-author run says why, in enforce and log-only mode") {
+        val token = TapRunTokens.issue("gone-sql", None, 60, goneHeld)
+        val cb = TapRunTokens.resolve(token).getOrElse(fail("no token"))
+        TapRunTokens.revoke(token)
+        for (enforce <- Seq(true, false)) withEnforcement(enforce) {
+            val (r, attrs) = ai.datris.config.ChatAuthorityFixtures.request("POST", "/api/v1/query/postgres")
+            attrs.put(ai.datris.config.TenantInterceptor.ResolvedKeyAttr, cb)
+            val resp = new ai.datris.config.ReplayScopeFixtures.Resp
+            val passed = new ai.datris.config.CapabilityInterceptor().preHandle(r, resp.response, ai.datris.config.ReplayScopeFixtures.handler)
+            assert(!passed && resp.status == 403, "enforce=" + enforce + ": " + resp.body)
+            assert(resp.body.contains(TapRunTokens.GoneAuthorWhy), resp.body)
+            assert(!resp.body.contains("limited to a catalog or to what it created"), resp.body)
+        }
+        assert(
+            ai.datris.auth.CallerVisibility.installWideMessageFor(Some(cb), "this request") ==
+                "capability denied: this request covers the whole installation and is not available to this tap run: " + TapRunTokens.GoneAuthorWhy
+        )
+    }
+
+    test("pin: other holds keep their wording (catalog limit line, install-wide text)") {
+        withEnforcement(true) {
+            val sales = ResolvedKey(
+                None,
+                "sales-reader-pin",
+                Capability.parseList(Seq("pipeline:read:catalog=Sales", "tap:read:catalog=Sales")),
+                isLegacyFullAccess = false
+            )
+            val rs = refusalsFor(TapRunTokens.HeldTo(reads = Seq(sales)), ("GET", "/api/v1/pipeline/{name}", Some("pipeline" -> "read")))
+            assert(rs.size == 1 && rs.head.why.endsWith("(" + OldSuffix + ")"), rs.toString)
+            val token = TapRunTokens.issue("sales-pin", None, 60, TapRunTokens.HeldTo(reads = Seq(sales)))
+            val tb = TapRunTokens.resolve(token).getOrElse(fail("no token"))
+            TapRunTokens.revoke(token)
+            assert(
+                ai.datris.auth.CallerVisibility.installWideMessageFor(Some(tb), "this request") == ai.datris.auth.CallerVisibility.InstallWideRequestMessage
+            )
+        }
+    }
 }

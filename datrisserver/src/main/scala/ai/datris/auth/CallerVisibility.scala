@@ -137,6 +137,14 @@ object CallerVisibility {
       * One text for all, naming nothing from the request. */
     val InstallWideRequestMessage: String = installWideMessage("this request")
 
+    /** The install-wide refusal text for `rk`: for a tap run token held by
+      * the gone-script-author rule, why it is refused
+      * ([[TapRunTokens.GoneAuthorWhy]]); otherwise [[installWideMessage]]. */
+    def installWideMessageFor(rk: Option[ResolvedKey], what: String): String =
+        if (rk.exists(TapRunTokens.heldByGoneAuthor))
+            "capability denied: " + what + " covers the whole installation and is not available to this tap run: " + TapRunTokens.GoneAuthorWhy
+        else installWideMessage(what)
+
     /** Tap writes accept `tap:create` or `tap:update` on the stored tap. */
     val TapWriteActions: Seq[String] = Seq("create", "update")
 

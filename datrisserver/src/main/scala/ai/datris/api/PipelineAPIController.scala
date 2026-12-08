@@ -1628,7 +1628,7 @@ object PipelineAPIController {
       * `what` says what the route does; the message names nothing else. A
       * key's refusal is noted for the audit log under `required`. */
     def installWideRefusal(request: HttpServletRequest, what: String, required: String): ResponseEntity[String] = {
-        val message = ai.datris.auth.CallerVisibility.installWideMessage(what)
+        val message = ai.datris.auth.CallerVisibility.installWideMessageFor(CapabilityCheck.resolvedKey(request), what)
         if (!CapabilityCheck.isRestrictedSession(request))
             ai.datris.audit.AuditLog.noteScopeDenial(request, required, message + " (key '" + CapabilityCheck.resolvedKey(request).map(_.label).orNull + "')")
         capabilityDenied(new DatrisException(message))

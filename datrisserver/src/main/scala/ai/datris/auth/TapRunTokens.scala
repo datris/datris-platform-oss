@@ -118,6 +118,27 @@ object TapRunTokens {
 
     def isLimitMarker(c: Capability): Boolean = c != null && c.action == LimitMarkerAction
 
+    /** The [[LimitMarker]] a run token held by the gone-script-author rule
+      * ([[NoReads]] among its limits) carries instead: the same resource,
+      * action and scope, so it grants nothing and passes no gate exactly as
+      * [[LimitMarker]] does ([[isLimitMarker]] is true for it); only its raw
+      * text differs, so the refusal texts can say why ([[heldByGoneAuthor]]
+      * on the identity). */
+    val GoneAuthorLimitMarker: Capability = LimitMarker.copy(raw = LimitMarker.raw + ";script-author-gone")
+
+    /** True when `h` holds the run to the gone-script-author rule. */
+    def heldByGoneAuthor(h: HeldTo): Boolean =
+        h != null && Option(h.limits).getOrElse(Nil).exists(rk => rk != null && rk.label == NoReadsLabel)
+
+    /** True when `rk` is the identity of a run token held by the
+      * gone-script-author rule: it carries [[GoneAuthorLimitMarker]]. */
+    def heldByGoneAuthor(rk: ResolvedKey): Boolean =
+        rk != null && isTapLabel(rk.label) && Option(rk.capabilities).exists(_.contains(GoneAuthorLimitMarker))
+
+    /** Why a read is refused to a run held by the gone-script-author rule. */
+    val GoneAuthorWhy: String =
+        "the user or key that last changed the tap's script no longer exists; the script reads no pipelines or taps until it is taken over"
+
     /** One refused callback answer, kept on the live token for the run log
       * (lead ruling 5). `route` is the route pattern (no item names), `why`
       * names the identity kind and what it lacks. `byLimit` is true only for
@@ -282,7 +303,8 @@ object TapRunTokens {
         // pipeline:read, is limited for pipelines, and its vector search is
         // filtered to nothing. Never looser than a source.
         val needsMark = Seq("pipeline", "tap").exists(r => sources.exists(CallerVisibility.limitedFor(_, r)) && !CallerVisibility.limitedFor(plain, r))
-        val all = if (needsMark) caps :+ LimitMarker else caps
+        val gone = heldByGoneAuthor(h)
+        val all = if (gone) caps :+ GoneAuthorLimitMarker else if (needsMark) caps :+ LimitMarker else caps
         ResolvedKey(tenant, label, all, isLegacyFullAccess = false, restrictedSession = sources.exists(_.restrictedSession))
     }
 
@@ -319,6 +341,7 @@ object TapRunTokens {
         val lacking = lackingOf(h, required)
         if (lacking.nonEmpty)
             lacking.map { case (rk, cap) => "the tap's " + h.kindOf(rk) + " does not hold " + cap }.distinct.mkString("; ")
+        else if (heldByGoneAuthor(h)) (if (hidden) "not found: " else "") + GoneAuthorWhy
         else {
             val limited = (h.narrowingReads.filter(CallerVisibility.limited) ++ h.narrowingLimits).map(h.kindOf).distinct
             val who =
