@@ -9,7 +9,7 @@ import com.google.common.base.Throwables
 import ai.datris.auth.{CapabilityCheck, CapabilityDeniedException, CapabilityScopes}
 import ai.datris.model.{DatrisEnvironment, DatrisException, GlobalJobContext, JobContext, PipelineConfig}
 import jakarta.servlet.http.HttpServletRequest
-import ai.datris.util.{AIProfileUtil, AISchemaUtil, AiSampleValues, PipelineConfigIO, StagingArea, StatusUtil}
+import ai.datris.util.{AIProfileUtil, AISchemaUtil, AiSampleValues, PipelineConfigIO, PipelineIngestGate, StagingArea, StatusUtil}
 import com.google.gson.{GsonBuilder, JsonParser}
 import ai.datris.controller.{PipelineNotStoredException, StreamNotifier}
 import ai.datris.util.APIKeyValidator
@@ -160,7 +160,11 @@ class FileUploadAPIController {
                 StagingArea.withToken(uploadToken) {
                     val staged = UploadStager.stage(multipartFile.getInputStream, filename, isCsv, csvHeader)
 
-                    def submit(file: StagedUpload): JobContext = {
+                    // Counted in on the pipeline from the notifier's config read
+                    // until the job is listed, so a rename cannot land in
+                    // between (PipelineIngestGate); a rename under way is
+                    // waited for (bounded), then the config is read again.
+                    def submit(file: StagedUpload): JobContext = PipelineIngestGate.admit(pipeline) {
                         val in = new BufferedInputStream(Files.newInputStream(file.path))
                         val jobContext =
                             try new StreamNotifier().process(in, file.bytes, file.name, pipeline, publishertoken, null)

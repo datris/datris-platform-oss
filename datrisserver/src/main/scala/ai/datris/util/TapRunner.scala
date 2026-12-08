@@ -345,19 +345,22 @@ object TapRunner {
             publisherToken: String,
             tapFeed: TapFeedInfo,
             configOverride: PipelineConfig
-        ): String = {
-            val jobContext = staged.format match {
-                // A CSV projection goes through the InputStream overload so schema
-                // evolution and the CSV parser run exactly as for an upload.
-                case StagedFormat.Delimited(_) =>
-                    val source = new BufferedInputStream(Files.newInputStream(Paths.get(staged.path)))
-                    new StreamNotifier().process(source, sizeHint, filename, pipeline, publisherToken, tapFeed, configOverride)
-                case _ =>
-                    new StreamNotifier().process(staged, sizeHint, filename, pipeline, publisherToken, tapFeed, configOverride)
+        ): String =
+            // Counted in on the pipeline from the notifier's config read until
+            // the job is listed (PipelineIngestGate); no lock is held here.
+            PipelineIngestGate.admit(pipeline) {
+                val jobContext = staged.format match {
+                    // A CSV projection goes through the InputStream overload so schema
+                    // evolution and the CSV parser run exactly as for an upload.
+                    case StagedFormat.Delimited(_) =>
+                        val source = new BufferedInputStream(Files.newInputStream(Paths.get(staged.path)))
+                        new StreamNotifier().process(source, sizeHint, filename, pipeline, publisherToken, tapFeed, configOverride)
+                    case _ =>
+                        new StreamNotifier().process(staged, sizeHint, filename, pipeline, publisherToken, tapFeed, configOverride)
+                }
+                GlobalJobContext.addJobContext(jobContext)
+                jobContext.pipelineToken
             }
-            GlobalJobContext.addJobContext(jobContext)
-            jobContext.pipelineToken
-        }
     }
 
     @volatile private[util] var effects: Effects = ProductionEffects
@@ -1184,8 +1187,11 @@ object TapRunner {
 
                             try {
                                 markFed()
-                                val jobContext = new StreamNotifier().process(rawBytes, filename, tapConfig.targetPipeline, publisherToken, tapFeed)
-                                GlobalJobContext.addJobContext(jobContext)
+                                val jobContext = PipelineIngestGate.admit(tapConfig.targetPipeline) {
+                                    val jc = new StreamNotifier().process(rawBytes, filename, tapConfig.targetPipeline, publisherToken, tapFeed)
+                                    GlobalJobContext.addJobContext(jc)
+                                    jc
+                                }
                                 tokens.add(jobContext.pipelineToken)
                                 TapDocumentLedgerIO.write(
                                     ledgerTable,

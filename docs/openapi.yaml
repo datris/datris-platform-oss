@@ -2696,7 +2696,10 @@ paths:
         '409':
           description: >-
             The new name is taken, a job for the pipeline is queued or running,
-            or a stored CodeGen script could not be copied to the new name.
+            an upload or tap feed into the pipeline is being handed to it
+            (`Pipeline <name> has an upload or tap feed in progress; rename it
+            once it has finished`), or a stored CodeGen script could not be
+            copied to the new name.
             For a restricted user, an object-store pipeline also gets this 409
             when Unity Catalog sync state kept for the new name records a
             catalog commit (500 when that state cannot be read within 5

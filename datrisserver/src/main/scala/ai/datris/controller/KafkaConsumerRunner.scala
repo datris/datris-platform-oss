@@ -6,7 +6,7 @@ Copyright (C) 2026 Datris (https://datris.ai)
  */
 
 import ai.datris.model.{PipelineConfig, DatrisEnvironment}
-import ai.datris.util.{PipelineConfigIO, ObjectStoreUtil}
+import ai.datris.util.{ObjectStoreUtil, PipelineConfigIO, PipelineIngestGate}
 import ai.datris.model.GlobalJobContext
 import org.apache.kafka.clients.consumer.{Consumer, ConsumerConfig, ConsumerRecord, ConsumerRecords, KafkaConsumer}
 import org.apache.kafka.common.TopicPartition
@@ -114,17 +114,21 @@ class KafkaConsumerRunner(
                 case None => topic
             }
         }
-        val config = PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, pipeline)
+        // Counted in on the pipeline from the config read until the job is
+        // listed (PipelineIngestGate): a rename cannot land in between.
+        PipelineIngestGate.admit(pipeline) {
+            val config = PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, pipeline)
 
-        if (config == null)
-            logger.error("Pipeline: " + pipeline + " is not configured in the NoSQL database")
-        else {
-            val md = new com.google.gson.JsonObject()
-            md.addProperty("trigger", "kafka")
-            md.addProperty("topic", topic)
-            // Collapsed by the audit writer: one record per pipeline per minute with a count.
-            ai.datris.audit.AuditLog.system("pipeline", "ingest", "pipeline", config.name, md)
-            processData(config, value)
+            if (config == null)
+                logger.error("Pipeline: " + pipeline + " is not configured in the NoSQL database")
+            else {
+                val md = new com.google.gson.JsonObject()
+                md.addProperty("trigger", "kafka")
+                md.addProperty("topic", topic)
+                // Collapsed by the audit writer: one record per pipeline per minute with a count.
+                ai.datris.audit.AuditLog.system("pipeline", "ingest", "pipeline", config.name, md)
+                processData(config, value)
+            }
         }
     }
 
