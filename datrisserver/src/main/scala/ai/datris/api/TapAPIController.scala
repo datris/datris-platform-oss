@@ -19,6 +19,7 @@ import java.time.Instant
 import scala.collection.JavaConverters._
 
 object TapAPIController {
+    private val companionLogger: Logger = LoggerFactory.getLogger(classOf[TapAPIController])
 
     /** 404 for a tap name with no config (GET and DELETE /tap), with the
       * "Tap: <name> not found" error body. */
@@ -464,7 +465,7 @@ object TapAPIController {
       * [[ProductionSaveIO]] is what `POST /tap`, the catalog restore and the
       * version restore use; the recovery agent's tap revert uses it too.
       * `scriptExists` and `readScript` may throw; the core handles that as
-      * before. `secretOwner` and `repoPathPrefix` serve the script
+      * before. `secretOwner`, `repoPathPrefix` and `repoEarlierPrefixes` serve the script
       * reference and secret rules ([[referenceRefusal]]) only. */
     private[datris] case class TapSaveIO(
         readTap: String => TapConfig,
@@ -475,13 +476,24 @@ object TapAPIController {
         loadAll: () => (Seq[TapConfig], Seq[PipelineConfig]),
         writeVersioned: (TapConfig, String, String) => TapConfig,
         secretOwner: String => Option[Option[String]] = n => TapAPIController.liveSecretOwner(n),
-        repoPathPrefix: () => String = () => TapAPIController.liveRepoPathPrefix()
+        repoPathPrefix: () => String = () => TapAPIController.liveRepoPathPrefix(),
+        // The enabled repository's recorded earlier path prefixes, which rule
+        // 6 counts as inside the tap script area. ProductionSaveIO passes the
+        // live ones; a hand-built io (specs) that supplies its own prefix
+        // counts none unless it says so, as on v1.65.0.
+        repoEarlierPrefixes: () => Seq[String] = () => Nil
     )
 
     /** The enabled code repository's path prefix as the repository store
       * writes it ("" or ending in `/`); "" when none is enabled. */
     private[datris] def liveRepoPathPrefix(): String =
         CodeRepoConfigIO.readEnabled().map(c => TapReferenceRules.normalizePrefix(c.pathPrefix)).getOrElse("")
+
+    /** The enabled code repository's recorded earlier path prefixes
+      * ([[TapScriptOwnership.earlierOf]]); none when no repository is
+      * enabled. Rule 6 counts them as inside the tap script area. */
+    private[datris] def liveRepoEarlierPrefixes(): Seq[String] =
+        CodeRepoConfigIO.readEnabled().map(TapScriptOwnership.earlierOf).getOrElse(Nil)
 
     /** `f` answering from at most one call; a throw is not kept. */
     private[api] def once[T](f: () => T): () => T = {
@@ -550,6 +562,52 @@ object TapAPIController {
             else referenceRefused(request, candidate)
         }
     }
+
+    /** Rule 7 for a `POST /tap/generate` naming no tap: `candidate` carries
+      * the made-up name, the secret and the catalog
+      * [[secretCatalog]] gives (no stored tap). The refusal names no tap:
+      * one WARN line and one audit row with no resource name
+      * ([[TapOwnerScopeReport.unnamedReferenceRefused]]); an API key gets the
+      * shared 403 on `tap:read`, a restricted session the 404 of the secret
+      * it may not use. A lookup that fails is the 503, naming no tap. */
+    private[api] def unnamedGenerateRefusal(
+        request: HttpServletRequest,
+        candidate: TapConfig,
+        lookups: TapReferenceRules.Lookups,
+        ownerOnly: Boolean
+    ): Option[ResponseEntity[String]] = {
+        val caller = CapabilityCheck.resolvedKey(request)
+        val findings =
+            try TapReferenceRules.judge(caller, TapReferenceRules.Generate, candidate, null, lookups, ownerOnly)
+            catch {
+                case e: Exception =>
+                    LoggerFactory
+                        .getLogger(classOf[TapAPIController])
+                        .warn(
+                            "Tap script generation naming no tap: secret check failed (" + e.getClass.getName + "): " +
+                                LogSafe.text(e.getMessage) + "; refused with 503"
+                        )
+                    return Some(
+                        ResponseEntity
+                            .status(HttpStatus.SERVICE_UNAVAILABLE)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .body[String](ApiErrors.errorBody(UnnamedGenerateUnavailableMessage))
+                    )
+            }
+        findings.headOption.map { f =>
+            TapOwnerScopeReport.unnamedReferenceRefused(request, f.rule, TapReferenceRules.Generate, f.reason)
+            if (CapabilityCheck.isRestrictedSession(request))
+                ResponseEntity
+                    .status(HttpStatus.NOT_FOUND)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body[String](ApiErrors.errorBody("Secret: " + Option(candidate.secretName).map(_.trim).getOrElse("") + " not found"))
+            else referenceRefused(request, candidate)
+        }
+    }
+
+    /** The 503 text of [[unnamedGenerateRefusal]]. */
+    val UnnamedGenerateUnavailableMessage: String =
+        "The secret check for this script generation could not be completed (a store read failed), so nothing was generated. Try again later."
 
     /** The catalog the secret rule (rule 7) judges a test or a script
       * generation of the tap `name` in, as a save of that tap would place it:
@@ -634,7 +692,8 @@ object TapAPIController {
                     TapReferenceRules.TapArea + ", then save the tap with the scriptPath it returns."
             case Some(prefix) =>
                 "The script of tap '" + tapName + "' is outside the tap script area: in the code repository a tap script must sit under the path prefix '" +
-                    prefix + "' (not in its pipelines/ folder), as " + TapReferenceRules.TapArea + " does on built-in storage. " +
+                    prefix + "' or a recorded earlier path prefix (not in its pipelines/ folder), as " + TapReferenceRules.TapArea +
+                    " does on built-in storage. " +
                     "Store the script again through POST /api/v1/tap/script, which writes it at the tap's own path, then save the tap."
         }
 
@@ -805,7 +864,8 @@ object TapAPIController {
         loadAll = () => loadAllForDependencies(),
         writeVersioned = (t, note, actor) => TapConfigIO.writeVersioned(t, note, actor),
         secretOwner = n => liveSecretOwner(n),
-        repoPathPrefix = () => liveRepoPathPrefix()
+        repoPathPrefix = () => liveRepoPathPrefix(),
+        repoEarlierPrefixes = () => liveRepoEarlierPrefixes()
     )
 
     /** The store reads and writes of the script upload (`POST /tap/script`)
@@ -1114,7 +1174,8 @@ object TapAPIController {
         writeVersioned: (TapConfig, String, String) => TapConfig,
         // The author of the tap's last script change ([[TapLastEditor]]);
         // None: none. May throw. Read only for a tap whose last run used the
-        // callback, while API keys are on.
+        // callback, while API keys are on, and only for a tap with no recorded
+        // script author (a recorded one is read from the tap, TapScriptAuthor).
         lastEditor: String => List[String] = _ => Nil,
         // What the last-script-editor lookup found; null: derived from `lastEditor`.
         authorOutcome: String => TapLastEditor.Outcome = null
@@ -1162,6 +1223,47 @@ object TapAPIController {
             .body[String](
                 ApiErrors.errorBody(
                     "Tap '" + name + "' was deleted or replaced while the save was in progress; nothing was saved. Reload the tap and save again."
+                )
+            )
+
+    /** The rows `DELETE /tap` removes under the tap's lock (plans/stories/tap-definition-writes-serialised.md,
+      * N6), in one locked block: the definition versions, the incremental
+      * state row and the document. A save or a run status write of the same
+      * tap waits for all three, then finds the tap gone; no version row
+      * survives a delete. Takes the tap's lock itself (reentrant, so the
+      * route's own lock around it is the same lock). A failing version or
+      * state delete is logged and the rest goes ahead; a failing document
+      * delete throws. Some(the script paths the deleted versions pinned, for
+      * the cleanup the caller runs after the lock), None when the versions
+      * could not be deleted. */
+    def deleteTapRows(
+        name: String,
+        deleteVersions: String => Seq[String],
+        deleteState: String => Unit,
+        deleteDoc: String => Unit
+    ): Option[Seq[String]] =
+        TapConfigIO.withTapLock(name) {
+            val paths =
+                try Some(deleteVersions(name))
+                catch { case ex: Exception => companionLogger.warn("Tap version cleanup failed for " + name + ": " + ex.getMessage); None }
+            try deleteState(name)
+            catch { case ex: Exception => companionLogger.warn("Tap state cleanup failed for " + name + ": " + ex.getMessage) }
+            deleteDoc(name)
+            paths
+        }
+
+    /** The 409 of a create that finds, under the tap's lock just before it
+      * writes, a tap of that name stored meanwhile (another create won):
+      * nothing is written (plans/stories/tap-definition-writes-serialised.md,
+      * Decision 4). */
+    def tapCreatedDuringSave(name: String): ResponseEntity[String] =
+        ResponseEntity
+            .status(HttpStatus.CONFLICT)
+            .contentType(MediaType.APPLICATION_JSON)
+            .body[String](
+                ApiErrors.errorBody(
+                    "Tap '" + name + "' could not be created: a tap named " + name +
+                        " was created while this save was in progress; nothing was saved. Reload the tap and save again."
                 )
             )
 
@@ -1882,7 +1984,7 @@ class TapAPIController {
       * `inferredDependsOn`; nothing is written and the checked config is
       * returned. */
     private def saveTapCore(
-        tapConfig: TapConfig,
+        body: TapConfig,
         changeNote: String,
         request: HttpServletRequest,
         restored: Boolean,
@@ -1891,8 +1993,14 @@ class TapAPIController {
         io: TapAPIController.TapSaveIO,
         revertCheck: Boolean = false
     ): Either[ResponseEntity[String], TapConfig] = {
-        if (tapConfig.name == null || tapConfig.name.isEmpty)
+        if (body.name == null || body.name.isEmpty)
             throw new DatrisException("Tap name is required")
+        // The script author is server-owned (plans/stories/tap-script-author-field.md):
+        // whatever the body (or an imported archive) names is dropped before
+        // anything else; the write takes the stored pair, names the caller
+        // (TapScriptAuthor.by), and TapScriptAuthor.settle decides on the tap
+        // the writer re-reads.
+        val tapConfig = body.copy(scriptAuthor = null, scriptAuthorKind = null)
 
         // The stored tap as the guard reads it, shared with the script
         // reference rule below (one read for both); and the tap and pipeline
@@ -1900,7 +2008,7 @@ class TapAPIController {
         val storedOnce = TapAPIController.once(() => io.readTap(tapConfig.name))
         val loadOnce = TapAPIController.once(io.loadAll)
         val coreIO = io.copy(loadAll = loadOnce)
-        val lookups = TapReferenceRules.Lookups(() => loadOnce()._1, io.secretOwner, io.repoPathPrefix)
+        val lookups = TapReferenceRules.Lookups(() => loadOnce()._1, io.secretOwner, io.repoPathPrefix, io.repoEarlierPrefixes)
         // Script reference and secret rules (TapReferenceRules): refused
         // before anything is validated or read. The stored tap is read for a
         // limited caller sending a reference (the guard already read it for
@@ -1943,6 +2051,22 @@ class TapAPIController {
                     case Left(refused) => return Left(refused)
                     case Right(c) => c
                 }
+        // The placeholder name rule, after the scope guard (so a caller
+        // refused a hidden tap gets that answer, not one that tells whether a
+        // real tap of the name exists) and before anything is validated or
+        // read: a tap name with the `__catalog__` prefix is reserved for
+        // catalog placeholders. A new tap with it must be placeholder-shaped;
+        // a stored genuine placeholder may not be made real; a stored real tap
+        // with it keeps saving. Only the stored tap is read (a version restore
+        // decides on the live tap it holds).
+        if (CatalogOps.Placeholder.is(scoped.name)) {
+            val stored = versionRestore.map(_.live).getOrElse(storedOnce())
+            CatalogOps.Placeholder.nameRefusal(scoped, stored).foreach { msg =>
+                return Left(
+                    ResponseEntity.status(HttpStatus.BAD_REQUEST).contentType(MediaType.APPLICATION_JSON).body[String](ApiErrors.errorBody(msg))
+                )
+            }
+        }
         // The tap feeds its target pipeline: that pipeline must be one the
         // caller may load into (restricted session: hidden/missing -> pipeline
         // 404; pipeline-limited key: 403).
@@ -2137,7 +2261,7 @@ class TapAPIController {
                     TapReferenceRules.Save,
                     tapConfigWithScript.copy(secretName = null),
                     existing,
-                    TapReferenceRules.Lookups(() => Nil, io.secretOwner, io.repoPathPrefix)
+                    TapReferenceRules.Lookups(() => Nil, io.secretOwner, io.repoPathPrefix, io.repoEarlierPrefixes)
                 )
                 .foreach(r => return Left(r))
 
@@ -2172,19 +2296,43 @@ class TapAPIController {
                 // Run-stamped by TapRunner; a body never sets or clears it.
                 lastRunUsedCallback = existing.lastRunUsedCallback
             )
-        else
-            tapConfigWithScript.copy(
+        else {
+            // A new tap is never stored marked running with no run behind it
+            // (plans/stories/tap-definition-writes-serialised.md, review 5).
+            // A create (POST /tap, a catalog restore) has not run: every run
+            // field and the retry count are cleared, whatever the body
+            // carried. A version restore of a deleted tap keeps the version's
+            // recorded run details, except a "running" mark (a snapshot
+            // taken mid-run), which is cleared.
+            val runCleared =
+                if (versionRestore.isEmpty)
+                    tapConfigWithScript.copy(
+                        lastRunStatus = null,
+                        lastRunTime = null,
+                        lastRunRecordCount = 0,
+                        lastRunError = null,
+                        lastRunDataType = null,
+                        lastRunColumns = null,
+                        lastRunTrigger = null,
+                        lastRunRetrySafe = false,
+                        retryCount = 0
+                    )
+                else if (tapConfigWithScript.lastRunStatus == "running") tapConfigWithScript.copy(lastRunStatus = null)
+                else tapConfigWithScript
+            runCleared.copy(
                 createdAt = now,
                 updatedAt = now,
                 createdByKeyLabel = ResolvedKeyAccess.keyLabel(request).orNull,
                 lastTestRunStatus = null,
                 // A new tap has not run.
                 lastRunUsedCallback = false,
+                lastRunInstance = null,
                 // A restored tap keeps its archived stamp (bytes-identical on
                 // built-in storage, null otherwise); the status stays null so
                 // the gate still wants a fresh test before a schedule runs.
                 lastTestRunScriptId = if (restored) tapConfigWithScript.lastTestRunScriptId else null
-            ))
+            )
+        })
 
         // Tap dependencies: a changed explicit dependsOn must name taps of the
         // same catalog and must not close a cycle (400 / 409). A catalog
@@ -2194,7 +2342,7 @@ class TapAPIController {
         val (allTaps, allPipelines) = io.loadAll()
         val dependsOnChanged = existing == null || existing.dependsOn != configToSave.dependsOn
         if (!restored && dependsOnChanged) {
-            val catalogTaps = allTaps.filter(t => t.catalog == configToSave.catalog && !CatalogOps.Placeholder.is(t.name))
+            val catalogTaps = allTaps.filter(t => t.catalog == configToSave.catalog && !CatalogOps.Placeholder.genuine(t))
             TapAPIController.dependencySaveProblem(configToSave, catalogTaps).foreach(r => return Left(r))
         }
         // A failed read (e.g. the code repository briefly unreachable) keeps
@@ -2274,8 +2422,24 @@ class TapAPIController {
         // live run, retry and test state written are the tap's under the
         // lock. Only the re-read, re-check and write are held.
         val saved =
-            if (versionRestore.isEmpty && existing == null) io.writeVersioned(stamped, note, VersionActor.resolve(request))
-            else if (versionRestore.isEmpty) {
+            if (versionRestore.isEmpty && existing == null) {
+                // A create is create-if-absent (plans/stories/tap-definition-writes-serialised.md,
+                // Decision 4): `existing == null` was decided before the
+                // checks above; under the tap's lock the name is read again
+                // and a tap stored meanwhile (another create won) is not
+                // replaced: 409, nothing written.
+                val author = VersionActor.author(request)
+                val actor = VersionActor.resolve(request)
+                TapConfigIO.withTapLock(tapConfig.name) {
+                    if (io.readTap(tapConfig.name) != null) None
+                    else Some(TapScriptAuthor.by(author) { io.writeVersioned(stamped, note, actor) })
+                } match {
+                    case None =>
+                        logger.info("Create of tap " + LogSafe.text(tapConfig.name) + " not written: a tap of that name was created meanwhile")
+                        return Left(TapAPIController.tapCreatedDuringSave(tapConfig.name))
+                    case Some(t) => t
+                }
+            } else if (versionRestore.isEmpty) {
                 // An update (plans/stories/tap-writes-serialised.md, Decision 3):
                 // under the tap's lock, just before the write, the tap is read
                 // again and every server-owned field (run and test status, the
@@ -2308,6 +2472,8 @@ class TapAPIController {
                             source = if (sourceCarried) fresh.source else stamped.source,
                             dependsOn = if (dependsOnCarried) fresh.dependsOn else stamped.dependsOn
                         )
+                        // The stored script author too (server-owned): a code
+                        // change names the caller through TapScriptAuthor.by below.
                         val toWrite = TapConfigIO.serverOwnedOf(fresh)(carried)
                         val freshGate = if (gated) TapCronGate.checkWith(fresh, configToSave, gateIds.known) else None
                         freshGate match {
@@ -2315,7 +2481,7 @@ class TapAPIController {
                                 Left(ResponseEntity.status(HttpStatus.CONFLICT).body[String]("{\"error\": \"" + msg.replace("\"", "'") + "\"}"))
                             case None =>
                                 if (TapScriptStoreVersioning.sameDefinition(fresh, toWrite)) Right(fresh)
-                                else Right(io.writeVersioned(toWrite, note, actor))
+                                else Right(TapScriptAuthor.by(VersionActor.author(request)) { io.writeVersioned(toWrite, note, actor) })
                         }
                     }
                 } match {
@@ -2325,8 +2491,8 @@ class TapAPIController {
                         return Left(refused)
                     case Some(Right(t)) => t
                 }
-            } else
-                CatalogOps.withCatalogLock {
+            } else {
+                val written = CatalogOps.withCatalogLock {
                     val fresh = io.readTap(tapConfig.name)
                     EntityVersionAPIController
                         .tapRestoreRecheck(request, tapConfig, existing, fresh, io.readPipeline, hidden())
@@ -2334,8 +2500,32 @@ class TapAPIController {
                             logger.warn("Restore of tap " + LogSafe.text(tapConfig.name) + " rejected at write: HTTP " + refused.getStatusCode.value)
                             return Left(refused)
                         }
-                    io.writeVersioned(EntityVersionAPIController.tapRestoreWriteConfig(stamped, fresh), note, VersionActor.resolve(request))
+                    val author = VersionActor.author(request)
+                    val actor = VersionActor.resolve(request)
+                    // plans/stories/tap-definition-writes-serialised.md, Decision 1:
+                    // the re-check above (pipeline, grants) ran on `fresh`;
+                    // under the tap's lock the tap is read again and written
+                    // only when it is still the tap that was checked (same
+                    // tap, catalog, owner, enabled state and target pipeline),
+                    // so a run status, save or create landing in between is
+                    // neither lost nor overwritten. Otherwise 409, nothing written.
+                    TapConfigIO.withTapLock(tapConfig.name) {
+                        val locked = io.readTap(tapConfig.name)
+                        if (!EntityVersionAPIController.sameRestoreTarget(fresh, locked)) None
+                        // The live author (tapRestoreCandidate); the restorer when the
+                        // restored code differs from the live code (settle decides).
+                        else Some(TapScriptAuthor.by(author) {
+                            io.writeVersioned(EntityVersionAPIController.tapRestoreWriteConfig(stamped, locked), note, actor)
+                        })
+                    }
                 }
+                written match {
+                    case None =>
+                        logger.warn("Restore of tap " + LogSafe.text(tapConfig.name) + " not written: the tap changed between its check and its write")
+                        return Left(TapAPIController.restoreConflict(tapConfig.name))
+                    case Some(t) => t
+                }
+            }
         Right(saved)
     }
 
@@ -2446,33 +2636,37 @@ class TapAPIController {
             case ex: Exception => logger.warn("Tap run-log cleanup failed for " + name + ": " + ex.getMessage)
         }
 
-        // Definition versions: hard-delete every snapshot for this tap AND
-        // GC the script objects they pinned (now that we have the index to
-        // do it cleanly). Only script objects no stored tap references that
-        // are the tap's own, or were written under a name no stored tap has,
-        // are deleted (the same listing as above); any other reference is
-        // left in place.
-        try {
-            TapScriptGenerator.deleteTapScripts(
+        // Definition versions, incremental-sync state and the document go
+        // under the tap's lock together (plans/stories/tap-definition-writes-serialised.md,
+        // N6): a save or a run finishing now either lands before the delete
+        // (and its version row is deleted with the rest) or finds the tap
+        // gone. A recreated tap with the same name starts from scratch: no
+        // inherited history, no inherited cursor.
+        val versionPaths: Option[Seq[String]] = TapConfigIO.withTapLock(name) {
+            TapAPIController.deleteTapRows(
                 name,
-                EntityVersionIO.deleteAllForEntity(DatrisEnvironment.current.tapVersionTableName, name),
-                // the script step above already answered for the current reference
-                alreadyReported = Option(existing).filter(e => TapCodeStore.forTap(e) == MinioCodeStore).flatMap(e => Option(e.scriptPath)).toSet,
-                allTaps = listing
+                n => EntityVersionIO.deleteAllForEntity(DatrisEnvironment.current.tapVersionTableName, n),
+                n => TapStateIO.delete(n),
+                n => TapConfigIO.delete(DatrisEnvironment.current.tapTableName, n)
             )
-        } catch {
-            case ex: Exception => logger.warn("Tap version cleanup failed for " + name + ": " + ex.getMessage)
         }
-
-        // Incremental-sync state: a recreated tap with the same name must start
-        // from scratch, not inherit the old tap's cursor.
-        // State row and document go under the tap's lock, so a run or test
-        // finishing now either lands before the delete or finds the tap gone.
-        TapConfigIO.withTapLock(name) {
-            try TapStateIO.delete(name)
-            catch { case ex: Exception => logger.warn("Tap state cleanup failed for " + name + ": " + ex.getMessage) }
-
-            TapConfigIO.delete(DatrisEnvironment.current.tapTableName, name)
+        // Then, with no tap lock held (object-store reads, the tap listing):
+        // GC the script objects the deleted versions pinned. Only script
+        // objects no stored tap references that are the tap's own, or were
+        // written under a name no stored tap has, are deleted (the same
+        // listing as above); any other reference is left in place.
+        versionPaths.foreach { paths =>
+            try {
+                TapScriptGenerator.deleteTapScripts(
+                    name,
+                    paths,
+                    // the script step above already answered for the current reference
+                    alreadyReported = Option(existing).filter(e => TapCodeStore.forTap(e) == MinioCodeStore).flatMap(e => Option(e.scriptPath)).toSet,
+                    allTaps = listing
+                )
+            } catch {
+                case ex: Exception => logger.warn("Tap version cleanup failed for " + name + ": " + ex.getMessage)
+            }
         }
         TapTestPreviewCache.drop(name)
         if (existing == null) None else Some(warnings.result())
@@ -2522,6 +2716,7 @@ class TapAPIController {
                 // kept, and the gate is asked again of that tap.
                 plan(existing, identities(_))
                 val actor = VersionActor.resolve(request)
+                val author = VersionActor.author(request)
                 TapScriptIdentities.underTapLock(existing.name) {
                     val fresh = io.readTap(existing.name)
                     if (fresh == null || !TapConfigIO.sameTap(existing, fresh))
@@ -2537,7 +2732,7 @@ class TapAPIController {
                             case Some(msg) => Some(msg)
                             case None =>
                                 plan(fresh, identities.known) match {
-                                    case (repointed, Some(n)) => io.writeVersioned(repointed, n, actor); None
+                                    case (repointed, Some(n)) => TapScriptAuthor.by(author) { io.writeVersioned(repointed, n, actor) }; None
                                     // A plain write may not move the tap to another
                                     // reference (review of 87381b69, finding 3): the same
                                     // bytes at a new path leave the tap where it is.
@@ -2610,8 +2805,11 @@ class TapAPIController {
             // Every caller, before anything is read or written: a name whose
             // script path would have an empty, `.` or `..` segment is a 400.
             ScriptPaths.tapNameRefusal(tapName).foreach(m => throw new ValidationException(m))
-
             TapAPIController.restrictedRefusal(request, tapName, "update", io.readTap).foreach(return _)
+            // The placeholder name rule, after a restricted session's 404 for a
+            // hidden tap (so the answer says nothing of a tap it may not see):
+            // a `__catalog__` name is refused unless a real tap of that name is stored.
+            CatalogOps.Placeholder.scriptNameRefusal(tapName, io.readTap(tapName)).foreach(m => throw new ValidationException(m))
             val existing = io.readTap(tapName)
             // A take-over needs a stored tap: 404 as for any missing tap (a
             // tap hidden from a restricted session was answered above).
@@ -2707,11 +2905,17 @@ class TapAPIController {
                     if (fresh == null || !TapConfigIO.sameTap(existing, fresh)) Left(TapAPIController.tapReplacedDuringSave(tapName))
                     else if (TapAPIController.accessChanged(existing, fresh) || !TapLastEditor.sameCode(existing, fresh))
                         Left(TapAPIController.tapChangedDuringWrite(tapName))
-                    else Right(io.writeVersioned(fresh, TapLastEditor.TakeOverNote, actor))
+                    else Right(TapScriptAuthor.by(VersionActor.author(request)) { io.writeVersioned(fresh, TapLastEditor.TakeOverNote, actor) })
                 }
                 outcome match {
                     case Left(refused) => return refused
-                    case Right(_) => return existingReference("scriptEditor" -> actor)
+                    // The recorded script author too, so the dialog can show it.
+                    case Right(written) =>
+                        val recordedAs =
+                            if (written != null && written.scriptAuthorKind != null)
+                                Seq("scriptAuthor" -> written.scriptAuthor, "scriptAuthorKind" -> written.scriptAuthorKind)
+                            else Nil
+                        return existingReference(Seq("scriptEditor" -> actor) ++ recordedAs: _*)
                 }
             }
 
@@ -2815,7 +3019,8 @@ class TapAPIController {
                             } else
                                 repoint(fresh, identities.known, gateIds.known, _.copy(inferredDependsOn = inferredDependsOn)) match {
                                     case Left(msg) => Some(msg)
-                                    case Right((toWrite, Some(note))) => io.writeVersioned(toWrite, note, actor); written.set(true); None
+                                    case Right((toWrite, Some(note))) =>
+                                        TapScriptAuthor.by(VersionActor.author(request)) { io.writeVersioned(toWrite, note, actor) }; written.set(true); None
                                     // A plain write only when the code is the same (a
                                     // stamp); never another reference without a version.
                                     case Right((toWrite, None)) if TapLastEditor.sameCode(fresh, toWrite) => io.write(toWrite); None
@@ -2967,7 +3172,24 @@ class TapAPIController {
                 ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).body[String](out.toString)
             }
 
-            if (tap.createdByKeyLabel == newLabel) return done(tap.createdByKeyLabel, changed = false, Nil)
+            // The last script editor holds the tap's callback reads whoever
+            // owns it: the answer says so (whole-branch review A1), also when
+            // the owner asked for is the one the tap already has, so the dialog
+            // still offers the take-over.
+            // A tap carrying a recorded script author is answered from the tap
+            // (TapScriptAuthor.Lookup): no version history is read for it; an
+            // unrecorded tap through the IO's history reads.
+            val authorLookup = new TapScriptAuthor.Lookup(n => if (io.authorOutcome != null) io.authorOutcome(n) else null, n => io.lastEditor(n))
+            var editorsRead: Option[List[(String, List[ai.datris.auth.TapPrincipal.Resolution])]] = None
+            val lastEditor = () => {
+                if (editorsRead.isEmpty) editorsRead = Some(authorLookup.editorsWith(tap, io.findUser, io.keyByLabel))
+                editorsRead.get
+            }
+            heldByNow = TapOwnerChange.heldBy(tap, newLabel, lastEditor).map(_._1)
+            val authorOutcome = () => authorLookup.outcome(tap)
+
+            if (tap.createdByKeyLabel == newLabel)
+                return done(tap.createdByKeyLabel, changed = false, TapOwnerChange.heldWarnings(tap, newLabel, lastEditor, authorOutcome))
 
             val decidesOnTarget = resolution match {
                 case ai.datris.auth.TapPrincipal.Resolved(rk) => rk != null && !rk.isFullAccess
@@ -2975,18 +3197,6 @@ class TapAPIController {
             }
             val storedTarget =
                 if (decidesOnTarget && tap.targetPipeline != null && tap.targetPipeline.trim.nonEmpty) io.readPipeline(tap.targetPipeline)
-                else null
-            // The last script editor holds the tap's callback reads whoever
-            // owns it: the answer says so (whole-branch review A1).
-            var editorsRead: Option[List[(String, List[ai.datris.auth.TapPrincipal.Resolution])]] = None
-            val lastEditor = () => {
-                if (editorsRead.isEmpty)
-                    editorsRead = Some(io.lastEditor(name).map(a => (a, ai.datris.auth.TapPrincipal.editorEnforcedWith(a, io.findUser, io.keyByLabel))))
-                editorsRead.get
-            }
-            heldByNow = TapOwnerChange.heldBy(tap, newLabel, lastEditor).map(_._1)
-            val authorOutcome = () =>
-                if (io.authorOutcome != null) io.authorOutcome(name)
                 else null
             val warnings = TapOwnerChange.decide(tap, newLabel, resolution, storedTarget, io.secretOwner, lastEditor, authorOutcome) match {
                 case TapOwnerChange.Refused(reason) => return answer(HttpStatus.CONFLICT, reason)
@@ -3152,6 +3362,11 @@ class TapAPIController {
             if (named) TapAPIController.restrictedRefusalIfExists(request, tapName, "update", io.readTap).foreach(return _)
             // The tap-name rule of `POST /tap/script`, before any model or store call.
             if (named) ScriptPaths.tapNameRefusal(tapName).foreach(m => throw new ValidationException(m))
+            // The placeholder name rule, before any model, store or secret
+            // read: a `__catalog__` name is refused unless a real tap of that
+            // name is stored (a generate would repoint a placeholder, making
+            // it a real tap).
+            if (named) CatalogOps.Placeholder.scriptNameRefusal(tapName, io.readTap(tapName)).foreach(m => throw new ValidationException(m))
 
             if (description == null || description.isEmpty)
                 throw new DatrisException("Description is required")
@@ -3170,10 +3385,12 @@ class TapAPIController {
             }
 
             // Rule 7: a secret the caller's tap read does not cover is refused
-            // with the answer a test gives, before the model. Not for a
-            // request naming no tap (its name is made up).
-            if (named && secretName != null && secretName.trim.nonEmpty && TapReferenceRules.scopedTapRead(CapabilityCheck.resolvedKey(request).orNull)) {
-                val stored = io.readTap(tapName)
+            // with the answer a test gives, before the model. A request naming
+            // no tap is judged as a tap not saved yet (no stored tap is read;
+            // B1 of plans/stories/tap-placeholder-name-and-small-gaps.md), and
+            // its refusal names no tap (its name is made up).
+            if (secretName != null && secretName.trim.nonEmpty && TapReferenceRules.scopedTapRead(CapabilityCheck.resolvedKey(request).orNull)) {
+                val stored = if (named) io.readTap(tapName) else null
                 val candidate = TapConfig(
                     name = tapName,
                     description = "",
@@ -3183,16 +3400,12 @@ class TapAPIController {
                 )
                 // A tap not saved yet with no usable catalog: the secret's owner alone is judged.
                 val ownerOnly = stored == null && candidate.catalog == null
-                TapAPIController
-                    .referenceRefusal(
-                        request,
-                        TapReferenceRules.Generate,
-                        candidate,
-                        stored,
-                        TapReferenceRules.Lookups(() => Nil, io.secretOwner, () => ""),
-                        ownerOnly
-                    )
-                    .foreach(return _)
+                val lookups = TapReferenceRules.Lookups(() => Nil, io.secretOwner, () => "", () => Nil)
+                if (named)
+                    TapAPIController
+                        .referenceRefusal(request, TapReferenceRules.Generate, candidate, stored, lookups, ownerOnly)
+                        .foreach(return _)
+                else TapAPIController.unnamedGenerateRefusal(request, candidate, lookups, ownerOnly).foreach(return _)
             }
 
             val result = io.generate(description, tapName, oldScriptPath, secretName, tapType)
@@ -3303,6 +3516,9 @@ class TapAPIController {
             if (named) TapAPIController.restrictedRefusalIfExists(request, tapName, "update", io.readTap).foreach(return _)
             // The tap-name rule of `POST /tap/script`, before any model or store call.
             if (named) ScriptPaths.tapNameRefusal(tapName).foreach(m => throw new ValidationException(m))
+            // The placeholder name rule: fixing a script repoints the tap, so a
+            // `__catalog__` name is refused unless a real tap of that name is stored.
+            if (named) CatalogOps.Placeholder.scriptNameRefusal(tapName, io.readTap(tapName)).foreach(m => throw new ValidationException(m))
 
             if (script == null || script.isEmpty)
                 throw new DatrisException("Script is required")
@@ -3393,6 +3609,9 @@ class TapAPIController {
             TapAPIController.restrictedRefusalIfExists(request, tapName, "update", io.readTap).foreach(return _)
             // The tap-name rule of `POST /tap/script`, before any model or store call.
             ScriptPaths.tapNameRefusal(tapName).foreach(m => throw new ValidationException(m))
+            // The placeholder name rule: a review repoints the tap, so a
+            // `__catalog__` name is refused unless a real tap of that name is stored.
+            CatalogOps.Placeholder.scriptNameRefusal(tapName, io.readTap(tapName)).foreach(m => throw new ValidationException(m))
             // Rule 4: review needs tap update on the named tap (not tap create).
             if (!TapAPIController.passedGateOnlyInLogOnly(request))
                 TapAPIController.reviewRefusal(request, tapName, io.readTap).foreach(return _)
@@ -3484,6 +3703,9 @@ class TapAPIController {
             if (named) TapAPIController.restrictedRefusalIfExists(request, tapName, "update", io.readTap).foreach(return _)
             // The tap-name rule of `POST /tap/script`, before any model or store call.
             if (named) ScriptPaths.tapNameRefusal(tapName).foreach(m => throw new ValidationException(m))
+            // The placeholder name rule: an optimize repoints the tap, so a
+            // `__catalog__` name is refused unless a real tap of that name is stored.
+            if (named) CatalogOps.Placeholder.scriptNameRefusal(tapName, io.readTap(tapName)).foreach(m => throw new ValidationException(m))
 
             if (script.isEmpty)
                 throw new DatrisException("Script is required")
@@ -3558,7 +3780,8 @@ class TapAPIController {
                 val lookups = TapReferenceRules.Lookups(
                     TapAPIController.once(() => TapConfigIO.readAll(DatrisEnvironment.current.tapTableName)),
                     TapAPIController.liveSecretOwner,
-                    TapAPIController.once(() => TapAPIController.liveRepoPathPrefix())
+                    TapAPIController.once(() => TapAPIController.liveRepoPathPrefix()),
+                    TapAPIController.once(() => TapAPIController.liveRepoEarlierPrefixes())
                 )
                 // The secret is judged in the catalog the save would give the tap.
                 val judged =
@@ -3698,7 +3921,12 @@ class TapAPIController {
                     TapReferenceRules.Run,
                     tapConfig,
                     tapConfig,
-                    TapReferenceRules.Lookups(() => Nil, TapAPIController.liveSecretOwner, () => TapAPIController.liveRepoPathPrefix())
+                    TapReferenceRules.Lookups(
+                        () => Nil,
+                        TapAPIController.liveSecretOwner,
+                        () => TapAPIController.liveRepoPathPrefix(),
+                        () => TapAPIController.liveRepoEarlierPrefixes()
+                    )
                 )
                 .foreach(return _)
 

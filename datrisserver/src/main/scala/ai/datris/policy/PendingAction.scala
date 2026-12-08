@@ -328,21 +328,6 @@ object PendingActionIO {
             .asScala.map(PendingAction.fromDocument).toList
     }
 
-    /** Approvals in `state` decided by one of `deciders` (matched exactly as
-      * stored), newest first, at most `limit` (capped at [[MaxListLimit]]).
-      * The request and result bodies are not loaded (projection). Read-only
-      * apart from the first touch of the collection, which creates it and
-      * its indexes ([[collection]]). For the doctor's
-      * `approvals.restricted_approver` row. */
-    def listDecidedBy(state: String, deciders: Set[String], limit: Int): List[PendingAction] =
-        if (deciders.isEmpty) Nil
-        else
-            collection().find(Filters.and(Filters.eq("state", state), Filters.in("decidedBy", deciders.toSeq.asJava)))
-                .projection(com.mongodb.client.model.Projections.exclude("body", "resultBody"))
-                .sort(Sorts.descending("createdAtDate"))
-                .limit(math.max(1, math.min(limit, MaxListLimit)))
-                .asScala.map(PendingAction.fromDocument).toList
-
     /** Conditional state transition: only applies when the document is still
       * in `from`. Returns true when this call made the change. */
     def transition(id: String, from: String, to: String, sets: (String, Any)*): Boolean = {

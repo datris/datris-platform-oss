@@ -78,7 +78,7 @@ object CatalogArchive {
 
     // ------------------------------------------------------------ strip
 
-    /** Tap definition as exported: run status, ownership, timestamps, version
+    /** Tap definition as exported: run status, ownership, the script author, timestamps, version
       * and script references cleared (the script travels as its own entry).
       * `lastTestRunScriptId` survives only for built-in storage, where it is a
       * hash of the script bytes and so still names the same bytes on restore.
@@ -95,6 +95,7 @@ object CatalogArchive {
             lastRunTrigger = null,
             lastRunRetrySafe = false,
             lastRunUsedCallback = false,
+            lastRunInstance = null,
             lastTestRunStatus = null,
             lastTestRunTime = null,
             lastTestRunRecordCount = 0,
@@ -103,6 +104,11 @@ object CatalogArchive {
             lastTestRunColumns = null,
             retryCount = 0,
             createdByKeyLabel = null,
+            // The script author names a user or key of this install
+            // (plans/stories/tap-script-author-field.md, Decision 5): cleared
+            // as the owner is; the importer becomes the author.
+            scriptAuthor = null,
+            scriptAuthorKind = null,
             createdAt = null,
             updatedAt = null,
             version = 1,
@@ -486,7 +492,7 @@ object CatalogArchive {
     /** Archived names that already exist ANYWHERE on the install: tap-vs-tap,
       * pipeline-vs-pipeline and cross-type. `mode` "overwrite" lets through a
       * name whose existing item is already a member of `target`; "new" never
-      * does (a restore never merges). Placeholder taps are ignored. */
+      * does (a restore never merges). Genuine placeholder taps are ignored. */
     def clashes(
         manifest: Manifest,
         allTaps: Seq[TapConfig],
@@ -496,7 +502,7 @@ object CatalogArchive {
     ): Seq[Clash] = {
         val overwrite = mode == "overwrite"
         val existing: Seq[(String, String, String)] =
-            allTaps.filter(t => t != null && !CatalogOps.Placeholder.is(t.name)).map(t => (t.name, "tap", t.catalog)) ++
+            allTaps.filter(t => t != null && !CatalogOps.Placeholder.genuine(t)).map(t => (t.name, "tap", t.catalog)) ++
                 allPipelines.filter(_ != null).map(p => (p.name, "pipeline", p.catalog))
         def check(name: String, archivedAs: String): Seq[Clash] =
             existing.collect {

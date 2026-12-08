@@ -398,6 +398,11 @@ object EntityVersionAPIController {
                 catalog = live.catalog,
                 createdAt = live.createdAt,
                 createdByKeyLabel = live.createdByKeyLabel,
+                // The snapshot's script author is never restored (Decision 6):
+                // the live pair, and TapScriptAuthor.settle records the
+                // restorer when the restored code differs.
+                scriptAuthor = live.scriptAuthor,
+                scriptAuthorKind = live.scriptAuthorKind,
                 enabled = live.enabled,
                 lastRunStatus = live.lastRunStatus,
                 lastRunTime = live.lastRunTime,
@@ -408,6 +413,7 @@ object EntityVersionAPIController {
                 lastRunTrigger = live.lastRunTrigger,
                 lastRunRetrySafe = live.lastRunRetrySafe,
                 lastRunUsedCallback = live.lastRunUsedCallback,
+                lastRunInstance = live.lastRunInstance,
                 retryCount = live.retryCount,
                 lastTestRunStatus = live.lastTestRunStatus,
                 lastTestRunTime = live.lastTestRunTime,
@@ -462,8 +468,11 @@ object EntityVersionAPIController {
         if (a == null || b == null) a == null && b == null
         else a.catalog == b.catalog && a.createdByKeyLabel == b.createdByKeyLabel && a.enabled == b.enabled
 
-    /** Tap version restore, under `CatalogOps.withCatalogLock` just before
-      * the write: `fresh` is the tap of that name read under the lock. A
+    /** Tap version restore, under `CatalogOps.withCatalogLock` before the
+      * write: `fresh` is the tap of that name read under the catalog lock
+      * (not the tap's lock: this reads a pipeline and checks grants, which
+      * may not run under a tap lock). The write then re-reads under the
+      * tap's lock and goes ahead only when [[sameRestoreTarget]] holds. A
       * restore [[tapRestoreGuardDecision]] refuses on `fresh` gets that
       * refusal; one allowed on `fresh` whose stored tap changed since the
       * decision (`decided`: appeared, disappeared, or moved catalog, changed
@@ -483,12 +492,23 @@ object EntityVersionAPIController {
             case Right(_) => None
         }
 
-    /** The config a tap version restore writes, under the lock, once
-      * [[tapRestoreRecheck]] has passed: the checked config with the live
-      * fields of [[tapRestoreCandidate]] taken from `fresh` (the tap read
-      * under the lock), so a run, retry or test stamp written since the
-      * decision is never rolled back. `fresh` null (a deleted tap re-created):
-      * the checked config itself. */
+    /** True when `locked` (the tap read under its lock just before a
+      * restore or revert writes) is still the tap `checked` (read when the
+      * restore was re-checked): both absent, or the same tap ([[TapConfigIO.sameTap]]),
+      * [[sameTapGuardState]] and the same `targetPipeline`. Run, retry, test
+      * and definition fields may differ. Pure
+      * (plans/stories/tap-definition-writes-serialised.md, Decision 1). */
+    def sameRestoreTarget(checked: TapConfig, locked: TapConfig): Boolean =
+        if (checked == null || locked == null) checked == null && locked == null
+        else TapConfigIO.sameTap(checked, locked) && sameTapGuardState(checked, locked) && checked.targetPipeline == locked.targetPipeline
+
+    /** The config a tap version restore writes, under the tap's lock, once
+      * [[tapRestoreRecheck]] has passed and [[sameRestoreTarget]] holds: the
+      * checked config with the live fields of [[tapRestoreCandidate]] taken
+      * from `fresh` (the tap read under the tap's lock), so a run, retry or
+      * test stamp written since the decision is never rolled back. `fresh`
+      * null (a deleted tap created again by the restore): the checked config
+      * itself. */
     def tapRestoreWriteConfig(checked: TapConfig, fresh: TapConfig): TapConfig =
         if (fresh == null) checked else tapRestoreCandidate(checked.name, checked, fresh)
 }

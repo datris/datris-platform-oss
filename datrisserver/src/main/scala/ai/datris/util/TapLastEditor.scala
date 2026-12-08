@@ -11,7 +11,14 @@ import com.google.gson.{Gson, JsonParser}
 
 import java.util.concurrent.ConcurrentHashMap
 
-/** Who last changed a tap's SCRIPT: the "last editor" a tap's unattended
+/** Since plans/stories/tap-script-author-field.md this derivation is the
+  * FALLBACK: a tap carrying a recorded author (`scriptAuthor` +
+  * `scriptAuthorKind`, [[TapScriptAuthor]]) is answered from the tap with no
+  * version read; only a tap not recorded yet (written before the upgrade and
+  * not settled by the startup backfill) is derived here, exactly as on
+  * v1.65.0.
+  *
+  * Who last changed a tap's SCRIPT: the "last editor" a tap's unattended
   * callback reads are held to ([[TapRunner.heldTo]]) and the `tap.owner_scope`
   * doctor row reports ([[TapOwnerScopeScan]]). Owner ruling (2026-12-01) and
   * lead ruling 1 on the whole-branch review of
@@ -123,21 +130,8 @@ object TapLastEditor {
     def scriptChanged(v: Snapshot, before: Snapshot): Boolean =
         if (v.changeNote == TakeOverNote) true
         else if (before == null || v.config == null || before.config == null) true
-        else {
-            val a = v.config
-            val b = before.config
-            if (a.isHttp != b.isHttp) true
-            else if (a.isHttp) a.endpointUrl != b.endpointUrl
-            else {
-                // A package runs code at install and import: a change of the
-                // package list (null and empty are the same) is a code change.
-                if (packages(a) != packages(b)) return true
-                val moved = storage(a) != storage(b)
-                val refChanged = moved || a.scriptPath != b.scriptPath || a.scriptRepoPath != b.scriptRepoPath || a.scriptCommitSha != b.scriptCommitSha
-                if (!refChanged) false
-                else !(moved && v.changeNote != null && v.changeNote.startsWith(StorageMoveNotePrefix))
-            }
-        }
+        // The rule itself lives with the recorded author (TapScriptAuthor).
+        else TapScriptAuthor.codeChanged(before.config, v.config, v.changeNote)
 
     /** The fields that decide what code a run executes: the kind, the HTTP
       * endpoint, the storage, the stored object, the repository path and
@@ -255,14 +249,15 @@ object TapLastEditor {
         def lastScriptAuthors(tapName: String): List[String] = outcome(tapName).authors
 
         /** The identities the last script editors stand for, as a run is held
-          * to them ([[TapPrincipal.editorEnforcedWith]] of each). Throws on a
-          * store failure. */
+          * to them ([[TapPrincipal.editorWith]] of each: a name that is both a
+          * user and a live key is both; one that is neither is `Unresolved`).
+          * Throws on a store failure. */
         def identitiesWith(
             tapName: String,
             findUser: String => Option[User],
             keyByLabel: String => Option[ResolvedKey]
         ): List[TapPrincipal.Resolution] =
-            lastScriptAuthors(tapName).flatMap(a => TapPrincipal.editorEnforcedWith(a, findUser, keyByLabel))
+            lastScriptAuthors(tapName).flatMap(a => TapPrincipal.editorWith(a, findUser, keyByLabel))
 
         /** Live [[identitiesWith]]. */
         def identities(tapName: String): List[TapPrincipal.Resolution] =

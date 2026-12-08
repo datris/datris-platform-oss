@@ -7,6 +7,7 @@ import { canEditCatalog, canOwnCatalog, editableCatalogsOf, isRestrictedUser } f
 import { CodeRepoService } from '../configuration/code-repo/code-repo.service';
 import { isColumnDragActive } from '../shared/resizable-columns.directive';
 import { httpErrorText } from '../shared/http-error';
+import { isCatalogPlaceholder } from '../shared/sanitize';
 
 @Component({
     selector: 'app-taps',
@@ -340,7 +341,7 @@ export class TapsComponent implements OnInit, OnDestroy {
   loadTaps(): void {
     this.tapService.getTaps().subscribe({
       next: (data) => {
-        this.taps = (data || []).filter(t => !(t.name || '').startsWith('__catalog__')).sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+        this.taps = (data || []).filter(t => !isCatalogPlaceholder(t)).sort((a, b) => (a.name || '').localeCompare(b.name || ''));
         this.filterTaps();
       },
       error: (err) => console.error('Failed to load taps', err)
@@ -567,6 +568,9 @@ export class TapsComponent implements OnInit, OnDestroy {
   ownerTap = '';
   /** That tap's stored owner (`createdByKeyLabel`) when the dialog opened. */
   ownerTapCurrent: string | null = null;
+  /** That tap's recorded script author and its kind when the dialog opened. */
+  ownerTapScriptAuthor: string | null = null;
+  ownerTapScriptAuthorKind: string | null = null;
   /** True once the open dialog reported a change: the list reloads on close. */
   ownerChanged = false;
 
@@ -580,6 +584,8 @@ export class TapsComponent implements OnInit, OnDestroy {
     event.stopPropagation();
     this.ownerTap = tap.name;
     this.ownerTapCurrent = tap.createdByKeyLabel ?? null;
+    this.ownerTapScriptAuthor = tap.scriptAuthor ?? null;
+    this.ownerTapScriptAuthorKind = tap.scriptAuthorKind ?? null;
     this.ownerChanged = false;
   }
 
@@ -591,6 +597,8 @@ export class TapsComponent implements OnInit, OnDestroy {
     const reload = this.ownerChanged;
     this.ownerTap = '';
     this.ownerTapCurrent = null;
+    this.ownerTapScriptAuthor = null;
+    this.ownerTapScriptAuthorKind = null;
     this.ownerChanged = false;
     if (reload) this.loadTaps();
   }

@@ -25,8 +25,9 @@ import java.nio.charset.StandardCharsets
   * `X-Datris-On-Behalf-Of: <approver>` and `X-Datris-Approval: <id>.<token>`.
   * Once TenantInterceptor has verified the token ([[ReplayAuthority]]) the
   * action runs with the REQUESTER's current access (the agent's key, or the
-  * user its chat acted for), narrowed further by a restricted approver's
-  * own grants; an approval never widens what the requester may do. The
+  * user its chat acted for; a chat approved by a restricted approver is
+  * held to both users' access, and a key's request approved by one is
+  * refused); an approval never widens what the requester may do. The
   * audit log records the approver as the actor, with the requester as
   * `originalActor`. PolicyInterceptor then uses the single-use token
   * instead of gating the request again. */

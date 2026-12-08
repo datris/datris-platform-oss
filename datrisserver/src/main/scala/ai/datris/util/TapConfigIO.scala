@@ -33,6 +33,10 @@ object TapConfigIO {
       *  - never two tap locks at once;
       *  - never a tap lock and a pipeline lock together, in either order (a
       *    tap save only reads its pipeline).
+      * An operation over many taps (catalog rename and detach, the
+      * pipeline-rename repoint) takes the catalog lock once, then one tap
+      * lock at a time ([[updateIfSame]]), releasing each before the next; a
+      * member that changed since it was checked is reported, not written.
       * Inside it: config-DB reads and writes of that tap's document, its
       * version rows and its state row only. No object-store read, no
       * repository, model or vault call, no audit write: compute those first
@@ -182,7 +186,8 @@ object TapConfigIO {
     }
 
     /** The delta that sets a run's own fields from `src`: every `lastRun*`
-      * field and `retryCount`. Nothing else. */
+      * field (the running mark's `lastRunInstance` included) and
+      * `retryCount`. Nothing else. */
     def runFieldsOf(src: TapConfig): TapConfig => TapConfig =
         (t: TapConfig) =>
             t.copy(
@@ -195,7 +200,8 @@ object TapConfigIO {
                 lastRunTrigger = src.lastRunTrigger,
                 lastRunRetrySafe = src.lastRunRetrySafe,
                 lastRunUsedCallback = src.lastRunUsedCallback,
-                retryCount = src.retryCount
+                retryCount = src.retryCount,
+                lastRunInstance = src.lastRunInstance
             )
 
     /** The delta that sets the seven `lastTestRun*` fields from `src`. */
@@ -212,10 +218,19 @@ object TapConfigIO {
             )
 
     /** Every server-owned field of `src` (run and test status, `retryCount`,
-      * owner and creation time): what a save takes from the fresh stored tap
-      * rather than from its body. */
+      * owner and creation time, the recorded script author and its kind):
+      * what a save takes from the fresh stored tap rather than from its body.
+      * A code change records a new author only through
+      * [[TapScriptAuthor.settle]] in [[writeVersionedWith]]. */
     def serverOwnedOf(src: TapConfig): TapConfig => TapConfig =
-        (t: TapConfig) => (runFieldsOf(src) andThen testFieldsOf(src))(t).copy(createdByKeyLabel = src.createdByKeyLabel, createdAt = src.createdAt)
+        (t: TapConfig) =>
+            (runFieldsOf(src) andThen testFieldsOf(src))(t).copy(
+                createdByKeyLabel = src.createdByKeyLabel,
+                createdAt = src.createdAt,
+                scriptAuthor = src.scriptAuthor,
+                scriptAuthorKind = src.scriptAuthorKind
+            )
+
     def readAll(tableName: String): List[TapConfig] = {
         val tapNames = NoSQLDbUtil.getItemsKeysByKeyName(tableName, "name")
         tapNames.map(name => read(tableName, name))
@@ -306,6 +321,24 @@ object TapConfigIO {
         versioned
     }
 
+    /** [[writeVersioned]] made create-if-absent (plans/stories/tap-definition-writes-serialised.md,
+      * Decision 4) over the live store: None, with nothing written, when a
+      * tap of that name is stored by the time the tap's lock is held. */
+    def createVersioned(tapConfig: TapConfig, changeNote: String, actor: String): Option[TapConfig] = {
+        val env = DatrisEnvironment.current
+        val versionTable = env.tapVersionTableName
+        createVersionedWith(
+            tapConfig,
+            changeNote,
+            actor,
+            readTap = n => read(env.tapTableName, n),
+            write = t => TapConfigIO.write(t),
+            latestVersion = n => EntityVersionIO.latestVersion(versionTable, n),
+            append = v => EntityVersionIO.append(versionTable, v),
+            afterWrite = n => TapScriptGenerator.deleteTapScripts(n, EntityVersionIO.prune(versionTable, n, env.versionCap), allTaps = () => listing())
+        )
+    }
+
     /** [[writeVersioned]] over seams. The read of the stored tap, the latest
       * version number, the lazy seed, the write and the snapshot append run
       * under [[withTapLock]], so two versioned writes of one tap never share
@@ -349,7 +382,10 @@ object TapConfigIO {
             }
 
             val nextVersion = baseVersion + 1
-            val v = tapConfig.copy(version = nextVersion)
+            // Who last changed the code (plans/stories/tap-script-author-field.md):
+            // decided here, on the tap re-read under the lock, for every
+            // versioned write; the pair travels in the version snapshot.
+            val v = TapScriptAuthor.settle(existing, TapScriptAuthor.requestStamped(tapConfig), changeNote, actor).copy(version = nextVersion)
             write(v)
             // A definition save (secret, packages, type, script, ...) may change what
             // the tap produces: rows held from an earlier test no longer vouch for it.
@@ -376,6 +412,48 @@ object TapConfigIO {
         afterTapLocks(() => afterWrite(tapConfig.name))
         versioned
     }
+
+    /** [[writeVersionedWith]] made create-if-absent (Decision 4 of
+      * plans/stories/tap-definition-writes-serialised.md): under the tap's
+      * lock the tap is read; when one of that name is stored the answer is
+      * None and nothing is written, appended, settled or cleaned up.
+      * Otherwise exactly what [[writeVersionedWith]] does (the script author
+      * settled, `afterWrite` once the lock is released): Some(the written tap). */
+    def createVersionedWith(
+        tapConfig: TapConfig,
+        changeNote: String,
+        actor: String,
+        readTap: String => TapConfig,
+        write: TapConfig => Unit,
+        latestVersion: String => Int,
+        append: EntityVersion => Unit,
+        afterWrite: String => Unit
+    ): Option[TapConfig] =
+        withTapLock(tapConfig.name) {
+            if (readTap(tapConfig.name) != null) None
+            else Some(writeVersionedWith(tapConfig, changeNote, actor, readTap, write, latestVersion, append, afterWrite))
+        }
+
+    /** One member of a multi-tap operation (catalog rename and detach, the
+      * pipeline-rename repoint), Decision 3 of
+      * plans/stories/tap-definition-writes-serialised.md. Under the tap's
+      * lock the tap is read again: nothing stored is Left("missing"); a
+      * different tap of that name ([[sameTap]] false) is Left("replaced");
+      * another owner than `expected`'s, or `still` false on the stored tap,
+      * is Left("changed"); otherwise `write` runs on the tap read under the
+      * lock, inside the lock, and its result is Right. Callers hold the
+      * catalog lock (or none) and take one tap at a time: never two tap
+      * locks. `read` defaults to the live store. */
+    def updateIfSame[T](tapName: String, expected: TapConfig, read: String => TapConfig = realRead)(still: TapConfig => Boolean)(
+        write: TapConfig => T
+    ): Either[String, T] =
+        withTapLock(tapName) {
+            val stored = read(tapName)
+            if (stored == null) Left("missing")
+            else if (!sameTap(expected, stored)) Left("replaced")
+            else if (stored.createdByKeyLabel != expected.createdByKeyLabel || !still(stored)) Left("changed")
+            else Right(write(stored))
+        }
 
     /** Delete the stored document, under the tap's lock. */
     def delete(tableName: String, tapName: String): Unit =

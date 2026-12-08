@@ -423,7 +423,7 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
         val admin = ResolvedKey(None, "root", Seq(Capability.FullAccess), isLegacyFullAccess = true)
         val n = "daily-" + System.nanoTime()
         val candidate = TapConfig(name = n, description = "d", targetPipeline = "p", catalog = "Sales", scriptPath = "uploads/x.py")
-        val lookups = TapReferenceRules.Lookups(() => Nil, _ => None, () => "")
+        val lookups = TapReferenceRules.Lookups(() => Nil, _ => None, () => "", () => Nil)
         def once(): List[String] =
             withWarns(TapAPIController.referenceRefusal(
                 ScopeDenialFixtures.request(admin, "POST", "/api/v1/tap")._1,
@@ -591,5 +591,60 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
             val r = DoctorService.runOne(referencesCheck(probes(in)))
             assert(r.status == "warn" && r.severity != "error", r.toString)
         }
+    }
+
+    // ================================================================ story: tap-placeholder-name-and-small-gaps
+    //
+    // plans/stories/tap-placeholder-name-and-small-gaps.md:
+    //  - Part A step 4 (A2 (a)): a new group "placeholderName" lists stored
+    //    taps whose name starts with `__catalog__` that are not genuine
+    //    placeholders; it is a warning (never an error) whose remedy is to
+    //    recreate the tap under another name; the counts-only form is kept;
+    //    a genuine placeholder is never listed.
+    //  - Part C, C2 (a): the outsideArea group counts a recorded earlier path
+    //    prefix as inside the area (the scan's existing
+    //    `repoEarlierPrefixes`), so a tap under one is no longer listed.
+
+    private val PlaceholderName = "placeholderName"
+
+    test("scan: a real tap named __catalog__... is listed under placeholderName; a genuine placeholder never is") {
+        val r = scan(
+            List(
+                tap("__catalog__x", "Sales", "session:ada", "tap-scripts/__catalog__x_1a2b3c4d.py"),
+                tap("__catalog__sec", "Sales", "session:ada", null, "ada-weather"),
+                tap(CatalogOps.Placeholder.name("Sales"), "Sales", "session:ada", null),
+                tap("ordinary", "Sales", "session:ada", "tap-scripts/ordinary_1a2b3c4d.py")
+            )
+        )
+        assert(names(r, PlaceholderName) == List("__catalog__x", "__catalog__sec"), r.toString)
+    }
+
+    test("tap.references: the placeholderName group is a warning (never an error), names the tap, and its remedy is another name") {
+        assert(DoctorService.TapReferencesCheck.Groups.map(_._1).contains(PlaceholderName), DoctorService.TapReferencesCheck.Groups.map(_._1).toString)
+        assert(!DoctorService.TapReferencesCheck.Refused.contains(PlaceholderName))
+        val in = TapReferenceScan.Result(List(TapReferenceScan.Finding(PlaceholderName, "__catalog__x")), Nil)
+        val r = DoctorService.runOne(referencesCheck(probes(in)))
+        assert(r.status == "warn" && r.severity == "warn", r.toString)
+        assert(r.detail.contains("__catalog__x"), r.detail)
+        assert(!r.namelessDetail.contains("__catalog__x") && r.namelessDetail.contains("(1)"), "counts only: " + r.namelessDetail)
+        assert(r.remediation.toLowerCase.contains("another name"), r.remediation)
+    }
+
+    test("scan: a repository tap under a recorded earlier prefix is not listed under outsideArea (was: listed)") {
+        val taps = List(repoTap("repo-old-prefix", "old-taps/repo-old-prefix.py"), repoTap("repo-in", "datris-taps/repo-in.py"))
+        for (earlier <- Seq("old-taps/", "old-taps")) {
+            val r = scanRepo(taps, Seq(earlier))
+            assert(names(r, TapReferenceScan.OutsideArea).isEmpty, "'" + earlier + "': " + r)
+        }
+    }
+
+    test("scan, pin (passes today and after): under a recorded earlier prefix the pipelines folder, an empty segment and an unrecorded prefix stay outside") {
+        val taps = List(
+            repoTap("old-pipelines", "old-taps/pipelines/p/transformation.py"),
+            repoTap("old-doubled", "old-taps//old-doubled.py"),
+            repoTap("unrecorded", "elsewhere/unrecorded.py")
+        )
+        val r = scanRepo(taps, Seq("old-taps/"))
+        assert(names(r, TapReferenceScan.OutsideArea) == List("old-pipelines", "old-doubled", "unrecorded"), r.toString)
     }
 }

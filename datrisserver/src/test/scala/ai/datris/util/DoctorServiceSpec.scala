@@ -5,10 +5,8 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
-import ai.datris.audit.AuditActorInfo
 import ai.datris.config.{ChatAuthorityFixtures, ReplayScopeFixtures}
 import ai.datris.model.{AIConfig, User}
-import ai.datris.policy.{PendingAction, PendingActionIO}
 import ai.datris.util.DoctorService._
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -1229,7 +1227,18 @@ class DoctorServiceSpec extends AnyFunSuite {
         val errors = Seq(
             TapOwnerScopeScan.Result(ownerFindings, Nil),
             TapOwnerScopeScan.Result(ownerFindings, List("t-flaky")),
-            TapOwnerScopeScan.Result((1 to 300).toList.map(i => ownerFinding(TapOwnerScopeScan.FeedOutsideOwner, "t" + i, "p" + i, "session:u" + i)), Nil)
+            TapOwnerScopeScan.Result((1 to 300).toList.map(i => ownerFinding(TapOwnerScopeScan.FeedOutsideOwner, "t" + i, "p" + i, "session:u" + i)), Nil),
+            // Re-pinned by plans/stories/tap-run-warned-rules-enforced.md: the four groups v1.65.0 listed for
+            // the next release (was in `notRefused`) are refused or held now.
+            TapOwnerScopeScan.Result(
+                List(
+                    TapOwnerScopeScan.FeedOutsideLoadChecked,
+                    TapOwnerScopeScan.EditorUnresolved,
+                    TapOwnerScopeScan.EditorSharedName,
+                    TapOwnerScopeScan.ReservedLabelKey
+                ).map(g => ownerFinding(g, "t-" + g, "p", "rag-builder")),
+                Nil
+            )
         )
         for (in <- errors) {
             val r = DoctorService.runOne(ownerScopeCheck(ownerScopeProbes(in)))
@@ -1238,8 +1247,7 @@ class DoctorServiceSpec extends AnyFunSuite {
         val notRefused = Seq(
             TapOwnerScopeScan.Result(Nil, Nil),
             TapOwnerScopeScan.Result(Nil, List("t-flaky")),
-            TapOwnerScopeScan.Result(List(ownerFinding(TapOwnerScopeScan.TargetMissing, "rita-early", "not-created-yet", "session:rita")), Nil),
-            TapOwnerScopeScan.Result(TapOwnerScopeScan.NextRelease.toList.map(g => ownerFinding(g, "t-" + g, "p", "rag-builder")), Nil)
+            TapOwnerScopeScan.Result(List(ownerFinding(TapOwnerScopeScan.TargetMissing, "rita-early", "not-created-yet", "session:rita")), Nil)
         )
         for (in <- notRefused) {
             val r = DoctorService.runOne(ownerScopeCheck(ownerScopeProbes(in)))
@@ -1476,15 +1484,15 @@ class DoctorServiceSpec extends AnyFunSuite {
         all.find(_.id == "tap.references").getOrElse(fail("no tap.references check in " + all.map(_.id))).run()
     }
 
-    test("tap.references: the not-own group says a delete leaves the file, a limited upload is refused now, and what the next release changes") {
+    test("tap.references: the not-own group says a delete leaves the file, a limited upload is refused now, and what a later release changes") {
         val text = TapReferencesCheck.Groups.toMap.apply(TapReferenceScan.NotOwnScript)
         assert(text.contains("deleting such a tap now leaves the file in place"), text)
         assert(text.contains("a script upload for it by a user or key limited to a catalog or to what it created is now refused"), text)
-        assert(text.contains("in the next release the tap's next script upload is stored at its own path"), text)
+        assert(text.contains("in a later release the tap's next script upload is stored at its own path"), text)
         val r = referencesRow(List(TapReferenceScan.Finding(TapReferenceScan.NotOwnScript, "hand-placed-tap")))
         assert(r.id == "tap.references" && r.status == "warn" && r.severity == "warn", r.toString)
         assert(
-            r.detail == "1 finding(s) that the next release refuses or changes (in this release only a script upload by a user or key limited to a " +
+            r.detail == "1 finding(s) that a later release refuses or changes (in this release only a script upload by a user or key limited to a " +
                 "catalog or to what it created, for a tap whose script file is not its own, is refused): " + text + " (1): hand-placed-tap",
             r.detail
         )
@@ -1598,28 +1606,12 @@ class DoctorServiceSpec extends AnyFunSuite {
     }
 
     // ================================================================ approvals.restricted_approver
-    // plans/stories/approval-by-restricted-approver-holds-requester-scope.md,
-    // PART R (owner ruling 2026-12-01: D1 (b), the warning only in this
-    // release), Step 3 and Acceptance bullet 3 (`DoctorServiceSpec`).
-    // `warn` when stored approvals in state executed or failed were decided by
-    // a user who is restricted now, for an API key requester other than the
-    // platform's own `ui` key (count and approver names), or when
-    // CAPABILITY_ENFORCEMENT is log-only with the agent policy, API keys and
-    // user sign-in on and a restricted editor exists; `ok` otherwise; `error`
-    // never. The fix says to have a user not limited to specific catalogs
-    // approve agent requests. Counts-only detail for a caller that does not see
-    // the whole installation; startup-safe.
-    //
-    // Pinned seams (do not exist at dad6405e), on `DoctorService.Probes`, both
-    // with an empty default so every Probes implementation keeps compiling and
-    // the row is `ok` until LiveProbes overrides them (as apiKeyCapabilities):
-    //   /** Every stored user. Throws when the user store cannot be read. */
-    //   def users(): List[User] = Nil
-    //   /** Stored approvals in state executed or failed. Throws when the
-    //     * approval store cannot be read. */
-    //   def decidedApprovals(): List[PendingAction] = Nil
-    // plus the existing capabilityLogOnly() and governanceControls(). The check
-    // is found by id; its class name is not pinned.
+    // plans/stories/approval-by-restricted-approver-holds-requester-scope.md
+    // Part R, re-pinned for plans/stories/approval-restricted-approver-enforced.md
+    // (D3: informational). `ok`, naming the restricted editors log-only lets
+    // open approvals (counts only in the counts-only detail); `warn` only when
+    // the users cannot be read under log-only; `error` never. Stored approvals
+    // are no longer read (RestrictedApproverDoctorEnforcedSpec).
 
     private object Approvers {
         val olga: User = ReplayScopeFixtures.olga // restricted editor, owns Sales
@@ -1631,48 +1623,21 @@ class DoctorServiceSpec extends AnyFunSuite {
         val root: User = ChatAuthorityFixtures.root // admin
         val rootFlagged: User = ChatAuthorityFixtures.rootFlagged // admin carrying the restricted flag: never restricted
         val unrestricted: List[User] = List(root, ed, vic, rootFlagged)
-        val opsKey: AuditActorInfo = ReplayScopeFixtures.keyActor(ReplayScopeFixtures.opsAgent)
-        val salesKey: AuditActorInfo = ReplayScopeFixtures.keyActor(ReplayScopeFixtures.salesDeleter)
-        val uiKey: AuditActorInfo = ReplayScopeFixtures.keyActor(ChatAuthorityFixtures.uiLegacy)
     }
     import Approvers._
 
     private val RestrictedApproverId = "approvals.restricted_approver"
 
-    private def decidedAction(id: String, actor: AuditActorInfo, by: String, state: String = PendingAction.Executed): PendingAction = {
-        val now = java.time.Instant.now()
-        PendingAction(
-            id = id,
-            action = "pipeline:delete",
-            resourceType = Some("pipeline"),
-            resourceName = Some("sales_orders"),
-            resourceVersion = None,
-            actor = actor,
-            reason = Some("cleanup"),
-            agentSession = None,
-            method = "DELETE",
-            path = "/api/v1/pipeline",
-            query = Some("pipeline=sales_orders"),
-            contentType = None,
-            body = None,
-            bodyHash = "h-" + id,
-            createdAt = now.minusSeconds(600),
-            expiresAt = now.plusSeconds(3000),
-            state = state,
-            decidedBy = Some(by),
-            decidedAt = Some(now.minusSeconds(300))
-        )
-    }
-
+    // Enforced (plans/stories/approval-restricted-approver-enforced.md, D3):
+    // the row no longer reads stored approvals, so the probes carry the users
+    // and the log-only switch only.
     private def approverProbes(
         people: => List[User],
-        approvals: => List[PendingAction],
         logOnly: Boolean = false,
         controls: Map[String, Boolean] = Map("USE_USER_AUTH" -> true, "USE_API_KEYS" -> true, "USE_AUDIT_LOG" -> true, "USE_AGENT_POLICY" -> true)
     ): FakeProbes =
         new FakeProbes(governance = controls) {
             override def users(): List[User] = people
-            override def decidedApprovals(): List[PendingAction] = approvals
             override def capabilityLogOnly(): Boolean = logOnly
         }
 
@@ -1683,125 +1648,83 @@ class DoctorServiceSpec extends AnyFunSuite {
 
     private def restrictedApproverRow(p: FakeProbes): CheckResult = DoctorService.runOne(restrictedApproverCheck(p))
 
-    /** 7 approvals by olga and 2 by pia for agent keys (executed or failed), plus decisions the row does not count. */
-    private val storedByRestricted: List[PendingAction] =
-        (1 to 7).toList.map(i =>
-            decidedAction("pa_o" + i, if (i % 2 == 0) opsKey else salesKey, "olga", if (i == 7) PendingAction.Failed else PendingAction.Executed)
-        ) ++
-            List(decidedAction("pa_p1", opsKey, "pia"), decidedAction("pa_p2", opsKey, "pia", PendingAction.Failed)) ++
-            List(
-                decidedAction("pa_rej", opsKey, "olga", PendingAction.Rejected),
-                decidedAction("pa_ui", uiKey, "olga"),
-                decidedAction("pa_own_chat", ReplayScopeFixtures.chatActor(olga), "olga"),
-                decidedAction("pa_ed", opsKey, "ed"),
-                decidedAction("pa_rootf", opsKey, "rootf"),
-                decidedAction("pa_gone", opsKey, "someone-deleted")
-            )
-
     private val everyone: List[User] = unrestricted ++ List(olga, pia, rita)
 
     test("approvals.restricted_approver is ok when no restricted user can decide approvals") {
         val byDefault = restrictedApproverRow(new FakeProbes())
         assert(byDefault.status == "ok" && byDefault.severity == "ok", "the Probes defaults have nothing to report: " + byDefault)
         assert(byDefault.remediation.isEmpty, byDefault.toString)
-        // unrestricted users only, approvals by them, even under log-only
-        val unrestrictedOnly = restrictedApproverRow(
-            approverProbes(
-                unrestricted,
-                List(decidedAction("pa_e", opsKey, "ed"), decidedAction("pa_r", opsKey, "root"), decidedAction("pa_f", opsKey, "rootf")),
-                logOnly = true
-            )
-        )
+        // unrestricted users only, even under log-only
+        val unrestrictedOnly = restrictedApproverRow(approverProbes(unrestricted, logOnly = true))
         assert(unrestrictedOnly.status == "ok", unrestrictedOnly.toString)
         // a restricted viewer cannot pass the approve route's role gate
-        assert(restrictedApproverRow(approverProbes(unrestricted :+ rita, Nil, logOnly = true)).status == "ok")
-        // a restricted editor in the default (enforce) mode with no stored approval decided by one
-        assert(restrictedApproverRow(approverProbes(everyone :+ bob, Nil)).status == "ok")
+        assert(restrictedApproverRow(approverProbes(unrestricted :+ rita, logOnly = true)).status == "ok")
+        // a restricted editor in the default (enforce) mode
+        assert(restrictedApproverRow(approverProbes(everyone :+ bob)).status == "ok")
     }
 
-    test("approvals.restricted_approver: a stored approval decided by a restricted user for an agent key warns, naming the approver and the count") {
-        val r = restrictedApproverRow(approverProbes(everyone, storedByRestricted))
-        assert(r.status == "warn" && r.severity == "warn", r.toString)
-        assert(r.detail.contains("olga") && r.detail.contains("pia"), "names each approver: " + r.detail)
-        assert(r.detail.contains("9"), "counts the 9 approvals decided by restricted users for agent keys: " + r.detail)
-        assert(!r.detail.contains("rootf") && !r.detail.contains("someone-deleted"), "an admin and a deleted user are not restricted now: " + r.detail)
-        val text = (r.detail + " " + r.remediation).toLowerCase
-        assert(text.contains("next release"), "says what the next release does: " + text)
-        val fix = r.remediation.toLowerCase
-        assert(fix.contains("approve"), r.remediation)
-        assert(
-            fix.contains("not limited to specific catalogs") || fix.contains("unrestricted"),
-            "have a user not limited to specific catalogs approve agent requests: " + r.remediation
-        )
-    }
-
-    test("approvals.restricted_approver: one stored approval is enough; only executed or failed approvals for keys other than the platform's own count") {
-        val one = restrictedApproverRow(approverProbes(everyone, List(decidedAction("pa_one", opsKey, "olga"))))
-        assert(one.status == "warn" && one.detail.contains("olga"), one.toString)
-        val failed = restrictedApproverRow(approverProbes(everyone, List(decidedAction("pa_failed", salesKey, "olga", PendingAction.Failed))))
-        assert(failed.status == "warn", failed.toString)
-        // not counted: rejected, pending, approved (in flight) and expired; the ui key; the approver's own chat
-        val notCounted = List(
-            decidedAction("pa_n1", opsKey, "olga", PendingAction.Rejected),
-            decidedAction("pa_n2", opsKey, "olga", PendingAction.Pending),
-            decidedAction("pa_n3", opsKey, "olga", PendingAction.Approved),
-            decidedAction("pa_n4", opsKey, "olga", PendingAction.Expired),
-            decidedAction("pa_n5", uiKey, "olga"),
-            decidedAction("pa_n6", ReplayScopeFixtures.chatActor(olga), "olga")
-        )
-        val r = restrictedApproverRow(approverProbes(everyone, notCounted))
-        assert(r.status == "ok", r.toString)
-    }
-
-    test("approvals.restricted_approver: an approver who is not restricted now (unrestricted since, an admin, deleted) is not counted") {
+    test("approvals.restricted_approver: a user who is not restricted now (unrestricted since, an admin carrying the flag) is not named") {
         val oldOlga = olga.copy(restricted = false, catalogGrants = null)
-        val r = restrictedApproverRow(
-            approverProbes(
-                unrestricted :+ oldOlga,
-                List(decidedAction("pa_was", opsKey, "olga"), decidedAction("pa_adm", opsKey, "rootf"), decidedAction("pa_del", opsKey, "pia"))
+        val r = restrictedApproverRow(approverProbes(unrestricted :+ oldOlga, logOnly = true))
+        assert(r.status == "ok", r.toString)
+        assert(!r.detail.contains("olga") && !r.detail.contains("rootf"), r.detail)
+    }
+
+    test("approvals.restricted_approver names up to 10 log-only editors, then 'and N more', and states the total") {
+        val many = (1 to 12).toList.map(i =>
+            User(
+                "editor-" + "%02d".format(i),
+                "h",
+                User.RoleEditor,
+                null,
+                null,
+                null,
+                restricted = true,
+                catalogGrants = InMemoryUserDb.grants("Sales" -> "own")
             )
         )
+        val r = restrictedApproverRow(approverProbes(unrestricted ++ many, logOnly = true))
         assert(r.status == "ok", r.toString)
+        assert(r.detail.contains("lets 12 editor(s)"), "states the total: " + r.detail)
+        assert(r.detail.contains("editor-10 and 2 more"), "names 10, then the rest as a count: " + r.detail)
+        assert(!r.detail.contains("editor-11") && !r.detail.contains("editor-12"), r.detail)
+        assert(r.namelessDetail.contains("12") && !r.namelessDetail.contains("editor-"), r.namelessDetail)
     }
 
-    test("approvals.restricted_approver: log-only with the agent policy, API keys and user sign-in on and a restricted editor warns") {
-        val r = restrictedApproverRow(approverProbes(unrestricted :+ bob, Nil, logOnly = true))
-        assert(r.status == "warn" && r.severity == "warn", r.toString)
+    test("approvals.restricted_approver: log-only with the agent policy, API keys and user sign-in on and a restricted editor is ok and says why") {
+        val r = restrictedApproverRow(approverProbes(unrestricted :+ bob, logOnly = true))
+        assert(r.status == "ok" && r.severity == "ok", r.toString)
         assert(r.detail.toLowerCase.contains("log-only"), "says why: CAPABILITY_ENFORCEMENT=log-only: " + r.detail)
-        val fix = r.remediation.toLowerCase
-        assert(fix.contains("not limited to specific catalogs") || fix.contains("unrestricted"), r.remediation)
+        assert(r.detail.contains("bob") && r.detail.contains("refused and stays pending"), r.detail)
         // each of the three controls off, or enforce mode: nothing to report
         val on = Map("USE_USER_AUTH" -> true, "USE_API_KEYS" -> true, "USE_AUDIT_LOG" -> true, "USE_AGENT_POLICY" -> true)
         for (off <- Seq("USE_AGENT_POLICY", "USE_API_KEYS", "USE_USER_AUTH")) {
-            val row = restrictedApproverRow(approverProbes(unrestricted :+ bob, Nil, logOnly = true, controls = on + (off -> false)))
-            assert(row.status == "ok", off + " off: " + row)
+            val row = restrictedApproverRow(approverProbes(unrestricted :+ bob, logOnly = true, controls = on + (off -> false)))
+            assert(row.status == "ok" && !row.detail.contains("bob"), off + " off: " + row)
         }
-        assert(restrictedApproverRow(approverProbes(unrestricted :+ bob, Nil, logOnly = false)).status == "ok", "enforce mode")
+        assert(restrictedApproverRow(approverProbes(unrestricted :+ bob, logOnly = false)).status == "ok", "enforce mode")
         // the audit log is not one of the conditions
-        assert(restrictedApproverRow(approverProbes(unrestricted :+ bob, Nil, logOnly = true, controls = on + ("USE_AUDIT_LOG" -> false))).status == "warn")
+        assert(restrictedApproverRow(approverProbes(unrestricted :+ bob, logOnly = true, controls = on + ("USE_AUDIT_LOG" -> false))).detail.contains("bob"))
     }
 
-    test("approvals.restricted_approver warns with the reason, never throws, when the user or approval store cannot be read") {
-        val usersDown = restrictedApproverRow(approverProbes(throw new RuntimeException("user store down"), storedByRestricted))
+    test("approvals.restricted_approver warns with the reason, never throws, when the users cannot be read under log-only") {
+        val usersDown = restrictedApproverRow(approverProbes(throw new RuntimeException("user store down"), logOnly = true))
         assert(usersDown.status == "warn" && usersDown.severity == "warn", usersDown.toString)
         assert(usersDown.detail.contains("could not") && usersDown.detail.contains("user store down"), usersDown.detail)
         assert(usersDown.remediation.nonEmpty, usersDown.toString)
-        val approvalsDown = restrictedApproverRow(approverProbes(everyone, throw new RuntimeException("approval store down")))
-        assert(approvalsDown.status == "warn" && approvalsDown.severity == "warn", approvalsDown.toString)
-        assert(approvalsDown.detail.contains("could not") && approvalsDown.detail.contains("approval store down"), approvalsDown.detail)
         // run directly too: the check itself catches, it does not rely on runOne's error row
-        val direct = restrictedApproverCheck(approverProbes(throw new RuntimeException("user store down"), Nil)).run()
+        val direct = restrictedApproverCheck(approverProbes(throw new RuntimeException("user store down"), logOnly = true)).run()
         assert(direct.status == "warn", direct.toString)
     }
 
     test("approvals.restricted_approver is never an error") {
         val cases: Seq[FakeProbes] = Seq(
             new FakeProbes(),
-            approverProbes(everyone, storedByRestricted),
-            approverProbes(everyone :+ bob, storedByRestricted, logOnly = true),
-            approverProbes(unrestricted :+ bob, Nil, logOnly = true),
-            approverProbes(throw new RuntimeException("down"), throw new RuntimeException("down")),
-            approverProbes(everyone, throw new RuntimeException("down"), logOnly = true)
+            approverProbes(everyone),
+            approverProbes(everyone :+ bob, logOnly = true),
+            approverProbes(unrestricted :+ bob, logOnly = true),
+            approverProbes(throw new RuntimeException("down")),
+            approverProbes(throw new RuntimeException("down"), logOnly = true)
         )
         for (p <- cases) {
             val r = restrictedApproverRow(p)
@@ -1810,21 +1733,21 @@ class DoctorServiceSpec extends AnyFunSuite {
     }
 
     test("approvals.restricted_approver carries a counts-only detail naming no user") {
-        val r = restrictedApproverRow(approverProbes(everyone :+ bob, storedByRestricted, logOnly = true))
-        assert(r.status == "warn", r.toString)
+        val r = restrictedApproverRow(approverProbes(everyone :+ bob, logOnly = true))
+        assert(r.status == "ok", r.toString)
         assert(r.namelessDetail != null, "a caller that does not see the whole installation gets counts only: " + r)
         for (name <- Seq("olga", "pia", "bob")) assert(!r.namelessDetail.contains(name), name + " in " + r.namelessDetail)
-        assert(r.namelessDetail.contains("9"), "still states how many approvals: " + r.namelessDetail)
+        assert(r.namelessDetail.contains("3"), "still states how many editors: " + r.namelessDetail)
         val nameless = Report("full", Map.empty, Seq(r)).withoutNames
         assert(nameless.checks.head.detail == r.namelessDetail && nameless.checks.head.status == r.status && nameless.checks.head.remediation == r.remediation)
         for (name <- Seq("olga", "pia", "bob")) assert(!r.remediation.contains(name), "the fix names no user: " + r.remediation)
-        // the log-only arm alone names no editor in the counts-only detail
-        val logOnly = restrictedApproverRow(approverProbes(unrestricted :+ bob, Nil, logOnly = true))
+        // one editor alone is not named in the counts-only detail
+        val logOnly = restrictedApproverRow(approverProbes(unrestricted :+ bob, logOnly = true))
         assert(logOnly.namelessDetail != null && !logOnly.namelessDetail.contains("bob"), logOnly.toString)
     }
 
     test("approvals.restricted_approver is startup-safe, in the quick and full reports, and a failing store does not hold boot") {
-        val p = approverProbes(everyone, storedByRestricted)
+        val p = approverProbes(everyone)
         assert(restrictedApproverCheck(p).startupSafe)
         assert(restrictedApproverCheck(p).optInGroup.isEmpty)
         val fullIds = DoctorService.run("full", Set.empty, Map.empty, p, slots, "1.65.0").checks.map(_.id)
@@ -1833,71 +1756,11 @@ class DoctorServiceSpec extends AnyFunSuite {
         val quickIds = DoctorService.run("quick", Set.empty, Map.empty, p, slots, "1.65.0").checks.map(_.id)
         assert(quickIds.contains(RestrictedApproverId), quickIds.toString)
         val startup = DoctorService.runStartup(p, slots, "1.65.0")
-        assert(startup.find(_.id == RestrictedApproverId).exists(_.status == "warn"), "one DOCTOR line at start: " + startup)
-        val down = DoctorService.runStartup(approverProbes(throw new RuntimeException("mongo down"), throw new RuntimeException("mongo down")), slots, "1.65.0")
-        assert(down.find(_.id == RestrictedApproverId).exists(_.status == "warn"), down.toString)
+        assert(startup.find(_.id == RestrictedApproverId).exists(_.status == "ok"), "no DOCTOR warning at start: " + startup)
+        val down = DoctorService.runStartup(approverProbes(throw new RuntimeException("mongo down")), slots, "1.65.0")
+        assert(down.find(_.id == RestrictedApproverId).exists(_.status == "ok"), "enforce mode: " + down)
         // the other checks keep their order around it
         val before = DoctorService.run("full", Set.empty, Map.empty, new FakeProbes(), slots, "1.65.0").checks.map(_.id).filterNot(_ == RestrictedApproverId)
         assert(fullIds.filterNot(_ == RestrictedApproverId) == before)
-    }
-
-    // PROPOSED, for the lead to confirm: the story does not bound the detail.
-    // As tap.owner_scope: readable with many approvers, still states the totals.
-    test("approvals.restricted_approver (proposed bound): many restricted approvers give a bounded detail that still states how many") {
-        val many = (1 to 300).toList.map(i =>
-            User("restricted-approver-" + i, "h", User.RoleEditor, null, null, null, restricted = true, catalogGrants = InMemoryUserDb.grants("Sales" -> "own"))
-        )
-        val stored = many.map(u => decidedAction("pa_" + u.username, opsKey, u.username))
-        val r = restrictedApproverRow(approverProbes(unrestricted ++ many, stored))
-        assert(r.status == "warn", r.toString)
-        assert(r.detail.length < 4000, "detail is " + r.detail.length + " chars")
-        assert(r.detail.contains("300"), "states the total: " + r.detail.take(300))
-        assert(r.detail.contains("restricted-approver-1"), "names the first ones: " + r.detail.take(300))
-    }
-
-    // Review follow-ups (13caef33): approvers matched under UserStore.normalize,
-    // the query filter receives both forms, the window is stated, a full read is
-    // stated as a lower bound, and the stored-approvals wording claims only what is true.
-
-    test("approvals.restricted_approver matches approvers by username regardless of case and surrounding whitespace") {
-        val olgaUpper = olga.copy(username = "Olga")
-        var asked: Set[String] = Set.empty
-        val p = new FakeProbes() {
-            override def users(): List[User] = unrestricted :+ olgaUpper
-            override def decidedApprovalsBy(deciders: Set[String]): List[PendingAction] = {
-                asked = deciders
-                List(decidedAction("pa_case1", opsKey, " olga "), decidedAction("pa_case2", opsKey, "OLGA"), decidedAction("pa_case3", opsKey, "Olga"))
-            }
-        }
-        val r = restrictedApproverRow(p)
-        assert(r.status == "warn", r.toString)
-        assert(r.detail.startsWith("3 stored approval(s)"), r.detail)
-        assert(r.detail.contains("Olga (3)"), "one approver, named as stored: " + r.detail)
-        assert(asked.contains("Olga") && asked.contains("olga"), "the query gets the stored and the normalized name: " + asked)
-    }
-
-    test("approvals.restricted_approver states the retention window, and the ok text does not claim more than it read") {
-        val p = new FakeProbes() {
-            override def users(): List[User] = everyone
-            override def approvalRetentionHours(): Option[Int] = Some(72)
-        }
-        val okRow = restrictedApproverRow(p)
-        assert(okRow.status == "ok", okRow.toString)
-        assert(okRow.detail.contains("no stored approval") && okRow.detail.contains("72 hours"), okRow.detail)
-        val dflt = restrictedApproverRow(approverProbes(everyone, Nil))
-        assert(dflt.detail.contains("24 hours by default"), dflt.detail)
-        val warnRow = restrictedApproverRow(approverProbes(everyone, storedByRestricted))
-        assert(warnRow.detail.contains("24 hours by default") && warnRow.detail.contains("WARN"), warnRow.detail)
-        assert(warnRow.detail.contains("limited to specific catalogs now"), warnRow.detail)
-        assert(!warnRow.detail.contains("ran with"), "a failed row never ran; the approver may have been restricted since: " + warnRow.detail)
-    }
-
-    test("approvals.restricted_approver states a lower bound when a state returned the whole read limit") {
-        val full = (1 to PendingActionIO.MaxListLimit).toList.map(i => decidedAction("pa_cap" + i, opsKey, "olga"))
-        val r = restrictedApproverRow(approverProbes(everyone, full))
-        assert(r.status == "warn", r.toString)
-        assert(r.detail.startsWith(PendingActionIO.MaxListLimit + " or more stored approval(s)"), r.detail.take(200))
-        val under = restrictedApproverRow(approverProbes(everyone, full.tail))
-        assert(!under.detail.contains("or more"), under.detail.take(200))
     }
 }

@@ -177,7 +177,9 @@ class TapDependenciesSpec extends AnyFunSuite {
         assert(!TapDependencies.needsBackfill(scripted.copy(inferredDependsOn = jl("p"))))
         assert(!TapDependencies.needsBackfill(tap("n")), "no script: stays unstamped")
         assert(!TapDependencies.needsBackfill(tap("h").copy(scriptKind = "http", endpointUrl = "https://x.example/tap")))
-        assert(!TapDependencies.needsBackfill(tap("__catalog__Canslim").copy(scriptPath = "s3://b/k.py")))
+        // Re-pinned by plans/stories/tap-placeholder-name-and-small-gaps.md
+        // (Gap A): a __catalog__-named tap with a script is a real tap.
+        assert(TapDependencies.needsBackfill(tap("__catalog__Canslim").copy(scriptPath = "s3://b/k.py")))
         assert(!TapDependencies.needsBackfill(null))
     }
 
@@ -258,5 +260,44 @@ class TapDependenciesSpec extends AnyFunSuite {
         assert(!readiness(TapDependencies.order(Seq(minio), _ => None), "m").hasPassingTest, "unreadable script: no match")
         // Unstamped legacy taps keep the old meaning (green last test).
         assert(readiness(TapDependencies.order(Seq(minio.copy(lastTestRunScriptId = null)), _ => None), "m").hasPassingTest)
+    }
+
+    // ================================================================ story: tap-placeholder-name-and-small-gaps (Gap A)
+    //
+    // A real tap whose name starts with `__catalog__` (it has a script, a
+    // secret or an endpoint) is a tap like any other for dependencies:
+    // `validate` accepts it as a dependency, `infer` can name it as a
+    // producer, `needsBackfill` analyses it. A genuine placeholder (no script,
+    // no secret, not HTTP) still never is. The pin at "needsBackfill: only an
+    // unstamped script tap needs analysing" (`!needsBackfill(__catalog__Canslim
+    // with a scriptPath)`) flips with this story, deliberately.
+
+    private val realProducer = tap("__catalog__ohlcv", target = "ohlcv_daily").copy(scriptPath = "tap-scripts/__catalog__ohlcv_1a2b3c4d.py")
+    private val genuine = tap("__catalog__Canslim")
+
+    test("Gap A: validate accepts a real __catalog__ tap of the same catalog as a dependency") {
+        val consumer = tap("consumer", dependsOn = jl("__catalog__ohlcv"))
+        assert(TapDependencies.validate(consumer, Seq(realProducer, consumer)) == Right(()))
+    }
+
+    test("Gap A, pin (passes today and after): validate still refuses a genuine placeholder as a dependency") {
+        val consumer = tap("consumer", dependsOn = jl("__catalog__Canslim"))
+        assert(TapDependencies.validate(consumer, Seq(genuine, consumer)).isLeft)
+    }
+
+    test("Gap A: infer names a real __catalog__ producer tap whose pipeline's table the script reads") {
+        val withReal = Seq(realProducer, tap("universe_tap", target = "current_universe"), self)
+        assert(TapDependencies.infer(script, pipelines, withReal, self) == List("__catalog__ohlcv", "universe_tap"))
+    }
+
+    test("Gap A, pin (passes today and after): infer never names a genuine placeholder, even one carrying a target") {
+        val withGenuine = Seq(genuine.copy(targetPipeline = "ohlcv_daily"), tap("universe_tap", target = "current_universe"), self)
+        assert(TapDependencies.infer(script, pipelines, withGenuine, self) == List("universe_tap"))
+    }
+
+    test("Gap A: needsBackfill analyses an unstamped real __catalog__ tap with a script") {
+        assert(TapDependencies.needsBackfill(realProducer))
+        assert(TapDependencies.needsBackfill(tap("__catalog__repo").copy(scriptStorage = "github", scriptRepoPath = "taps/__catalog__repo.py")))
+        assert(!TapDependencies.needsBackfill(genuine), "a genuine placeholder has no script")
     }
 }

@@ -23,8 +23,9 @@ import java.util.concurrent.atomic.AtomicInteger
   * capability and by limits; E1b the alternative; E2 (a) tokens follow the
   * capability mode; E3 (a) nothing narrowed with API keys off; E4 (a)
   * unrestricted identities keep today's bundle; E6 (d) a last editor that no
-  * longer exists holds reads to the tap's own catalog; E10 the same for an
-  * owner that no longer exists; E5 placeholder taps exempt.
+  * longer exists leaves the script no pipeline or tap read (owner ruling
+  * 2026-12-07); E10 an owner that no longer exists holds reads to the tap's
+  * own catalog; E5 placeholder taps exempt.
   *
   * Who a run is held to (E1b):
   *  - test (`mode = "test"`): the caller, capabilities and limits (D2); the
@@ -33,8 +34,9 @@ import java.util.concurrent.atomic.AtomicInteger
   *    last editor, both must allow each read;
   *  - a manual run (`actingAs = Some(caller)`) additionally the caller's
   *    catalog and ownership limits, never its missing capabilities;
-  *  - an owner or last editor that no longer exists: reads held to the tap's
-  *    own catalog; a version author that names no identity (`system`,
+  *  - an owner that no longer exists: reads held to the tap's own catalog;
+  *    a last editor that no longer exists: no pipeline or tap read; a
+  *    version author that names no identity (`system`,
   *    `agent`, null): no narrowing.
   *
   * Observed through the callback identity a run gets: the token minted for
@@ -307,13 +309,18 @@ class TapRunHeldToSpec extends AnyFunSuite with BeforeAndAfterEach {
         }
     }
 
-    // Lead ruling 1 (2026-12-01): E6 (d) is report-only this release. A last editor that no longer
-    // exists narrows nothing (the doctor lists the tap under its own warning group); was: reads held
-    // to the tap's own catalog.
-    test("a last editor that no longer exists (deleted user or revoked key) narrows nothing in this release (E6 d is report-only)") {
+    // Re-pinned by plans/stories/tap-run-warned-rules-enforced.md (E6 d enforced); was: "a last
+    // editor that no longer exists (deleted user or revoked key) narrows nothing in this release
+    // (E6 d is report-only)". Re-pinned again by the owner ruling of 2026-12-07; was: "... holds
+    // the run to the tap's own catalog" (Marketing yes, Finance no).
+    test("a last editor that no longer exists (deleted user or revoked key) leaves the run no pipeline or tap read") {
         val t = tap("deleted-editor", "session:ada", catalog = "Marketing")
         val cb = callback(t, "run", None, new Fx(editors = Map(t.name -> List(Unresolved))))
-        assert(cb == todays(t), cb.capabilities.map(_.raw).toString)
+        assert(cb != todays(t), cb.capabilities.map(_.raw).toString)
+        assert(CallerVisibility.limited(cb), cb.capabilities.map(_.raw).toString)
+        for (c <- Seq("Marketing", "Finance")) {
+            assert(!readsPipelinesIn(cb, c) && !readsTapsIn(cb, c), c + ": " + cb.capabilities.map(_.raw).toString)
+        }
     }
 
     test("pin: a version author that names no identity (system, agent, none) narrows nothing") {
@@ -419,6 +426,258 @@ class TapRunHeldToSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(answer(cb, sales).isEmpty && answer(rita, sales).isEmpty, "inside the grants it is readable")
         assert(CallerVisibility.mayReadStored(Some(cb), "tap", "Sales", "session:ada"))
         assert(!CallerVisibility.mayReadStored(Some(cb), "tap", "Finance", "session:ada"))
+    }
+
+    // ================================================================ plans/stories/tap-script-author-field.md
+
+    // Story: A tap remembers who wrote its script. A tap carrying a recorded
+    // author (`scriptAuthor` + `scriptAuthorKind`) is held to that identity
+    // through `TapRunner.Effects.resolveScriptAuthor(tap)` (concrete: the
+    // recorded pair through `TapPrincipal.authorWith` over the live user and
+    // key stores; an unrecorded tap falls back to `resolveLastEditor(tap.name)`).
+    // Live key reads are answered here through `APIKeyValidator.resolveByLabelOverride`.
+
+    private def withKeys[T](body: => T): T = {
+        APIKeyValidator.resolveByLabelOverride = l => identities.get(l).collect { case Resolved(rk) => rk }
+        try body
+        finally APIKeyValidator.resolveByLabelOverride = null
+    }
+
+    test("a run of a tap with a recorded author reads no version rows") {
+        withKeys {
+            val t = tap("recorded-mongo-only", "session:ada").copy(scriptAuthor = "mongo-only", scriptAuthorKind = "key")
+            // the derivation would answer someone else: it must not be asked
+            val fx = new Fx(editors = Map(t.name -> List(Resolved(pgOnly))))
+            val cb = callback(t, "run", None, fx)
+            assert(fx.editorReads.get == 0, "the version-history derivation was read for a recorded tap")
+            assert(queries(cb, "mongodb") && !queries(cb, "postgres"), "held to the recorded key: " + cb.capabilities.map(_.raw))
+        }
+    }
+
+    test("a run of a tap recorded with no person or key author is not narrowed, and reads no version rows") {
+        val t = tap("recorded-none", "session:ada").copy(scriptAuthor = null, scriptAuthorKind = "none")
+        val fx = new Fx(editors = Map(t.name -> List(Resolved(rita))))
+        assert(callback(t, "run", None, fx) == todays(t))
+        assert(fx.editorReads.get == 0)
+    }
+
+    test("pin (passes today and after): an unrecorded tap is still held to the derived last editor") {
+        val t = tap("unrecorded", "session:ada")
+        val fx = new Fx(editors = Map(t.name -> List(Resolved(rita))))
+        val cb = callback(t, "run", None, fx)
+        assert(fx.editorReads.get == 1)
+        assert(readsPipelinesIn(cb, "Sales") && !readsPipelinesIn(cb, "Finance"))
+    }
+
+    // ================================================================ plans/stories/tap-run-warned-rules-enforced.md
+
+    // Story: the four tap-run rules `datris doctor` warned about in v1.65.0 are
+    // enforced. With API keys on, every run but a test:
+    //  - E6 (d): a last script editor that no longer exists leaves the
+    //    callback no pipeline and no tap read (`TapRunTokens.NoReads`, owner
+    //    ruling 2026-12-07; was the tap's own catalog), on top of the owner
+    //    and other editors, and the run names the kind ("last editor (it no
+    //    longer exists, so the script reads no pipelines or taps until the
+    //    script is taken over)").
+    //    Lead ruling (after tap-script-author-field): for every recorded kind
+    //    (a recorded `user` that was deleted, a recorded `key` that was revoked,
+    //    a `history` author that is neither) and for an unrecorded tap.
+    //  - E6 (b): a script author's name that is both a user and a live key
+    //    holds the run to BOTH; only for kind `history` and unrecorded taps (a
+    //    recorded `user` or `key` is one identity, never ambiguous).
+    // The test "a last editor that no longer exists ... narrows nothing in this
+    // release (E6 d is report-only)" above is the v1.65.0 behaviour the
+    // implementer re-pins (it flips).
+
+    private val goneKind: String => Boolean = k => k != null && k.contains("last editor") && k.contains("no longer exist")
+
+    // Re-pinned by the owner ruling of 2026-12-07; was: "... holds a scheduled and a manual run to
+    // the tap's own catalog ..." (Marketing yes, Finance no).
+    test("E6 (d): a last editor that no longer exists leaves a scheduled and a manual run no pipeline or tap read, and the run names the kind") {
+        val t = tap("warned-gone-editor", "session:ada", catalog = "Marketing")
+        for (acting <- Seq(None, Some(admin))) {
+            withClue(String.valueOf(acting.map(_.label)) + ": ") {
+                val cb = callback(t, "run", acting, new Fx(editors = Map(t.name -> List(Unresolved))))
+                assert(CallerVisibility.limited(cb), cb.capabilities.map(_.raw).toString)
+                assert(!readsPipelinesIn(cb, "Marketing") && !readsTapsIn(cb, "Marketing"))
+                assert(!readsPipelinesIn(cb, "Finance") && !readsTapsIn(cb, "Finance"))
+                val held = TapRunner.heldTo(t, "run", acting, new Fx(editors = Map(t.name -> List(Unresolved))))
+                assert(held.kinds.values.exists(goneKind), "the run does not name the gone last editor's kind: " + held.kinds)
+            }
+        }
+    }
+
+    // Re-pinned by the owner ruling of 2026-12-07; was: "... a gone one adds the own-catalog hold
+    // (both apply)" (Marketing yes, Finance no).
+    test("E6 (d): beside an editor that still exists, a gone one contributes nothing readable (the intersection reads no pipeline or tap)") {
+        val t = tap("warned-gone-and-pg", "session:ada", catalog = "Marketing")
+        val cb = callback(t, "run", None, new Fx(editors = Map(t.name -> List(Resolved(pgOnly), Unresolved))))
+        assert(!queries(cb, "mongodb"), "the editor that exists still holds: " + cb.capabilities.map(_.raw))
+        assert(CallerVisibility.limited(cb), cb.capabilities.map(_.raw).toString)
+        for (c <- Seq("Marketing", "Finance")) {
+            assert(!readsPipelinesIn(cb, c) && !readsTapsIn(cb, c), "the gone editor contributes nothing readable: " + c)
+        }
+    }
+
+    test("owner ruling 2026-12-07: an owner and a last editor that both no longer exist read no pipeline or tap, even in the tap's own catalog") {
+        val t = tap("warned-gone-both", "gone-agent", catalog = "Sales")
+        val held = TapRunner.heldTo(t, "run", None, new Fx(editors = Map(t.name -> List(Unresolved))))
+        assert(held.kinds.values.exists(goneKind), held.kinds.toString)
+        val cb = callback(t, "run", None, new Fx(editors = Map(t.name -> List(Unresolved))))
+        assert(CallerVisibility.limited(cb))
+        for (c <- Seq("Sales", "Finance")) assert(!readsPipelinesIn(cb, c) && !readsTapsIn(cb, c), c)
+    }
+
+    test("owner ruling 2026-12-07: revoking a narrow key that wrote the script never widens what the script reads") {
+        // A key that reads only what it created, as the script author: once revoked, the run reads
+        // no pipeline or tap (not the whole catalog).
+        val narrow = key("own-only", "pipeline:read:owner=self", "tap:read:owner=self", "metadata:read", "search:vector")
+        val t = tap("warned-narrow-revoked", "session:ada", catalog = "Sales")
+        val live = callback(t, "run", None, new Fx(editors = Map(t.name -> List(Resolved(narrow)))))
+        val revoked = callback(t, "run", None, new Fx(editors = Map(t.name -> List(Unresolved))))
+        val ctxOwn = CatalogOps.scopeContext("Sales", "own-only")
+        assert(live.grants("pipeline", "read", ctxOwn), "the live key reads what it created: " + live.capabilities.map(_.raw))
+        assert(!revoked.grants("pipeline", "read", ctxOwn) && !revoked.grants("tap", "read", ctxOwn))
+        assert(!readsPipelinesIn(revoked, "Sales") && !readsTapsIn(revoked, "Sales"))
+        // Query kinds the owner holds stay on the token, but a limited token reading no pipeline is
+        // refused an install-wide query (as a tap with no catalog is).
+        val (passed, resp, _) = gate(revoked, "/api/v1/query/postgres", enforce = true)
+        assert(!passed && resp.status == 403, resp.body)
+    }
+
+    /** Users through UserStore (dbOverride) and keys through
+      * APIKeyValidator.resolveByLabelOverride, as the run's default
+      * `resolveScriptAuthor` reads them. */
+    private def withStores[T](users: Seq[User], keys: Map[String, ResolvedKey])(body: => T): T = {
+        val db = new InMemoryUserDb
+        users.foreach(db.put)
+        val savedDb = UserStore.dbOverride
+        val savedKeys = APIKeyValidator.resolveByLabelOverride
+        UserStore.dbOverride = db
+        APIKeyValidator.resolveByLabelOverride = l => keys.get(l)
+        try body
+        finally {
+            UserStore.dbOverride = savedDb
+            APIKeyValidator.resolveByLabelOverride = savedKeys
+        }
+    }
+
+    private val adaUser = User("ada", "h", User.RoleAdmin, null, null, null)
+
+    test(
+        // Re-pinned by the owner ruling of 2026-12-07; was: "... hold the run to the tap's own catalog".
+        "E6 (d), every recorded kind: a deleted recorded user, a revoked recorded key and a history author that is neither leave the run no pipeline or tap read"
+    ) {
+        withStores(Seq(adaUser), Map.empty) {
+            for ((author, kind) <- Seq("session:departed" -> "user", "revoked-agent" -> "key", "departed" -> "history")) {
+                withClue(kind + ": ") {
+                    val t = tap("warned-gone-" + kind, "session:ada", catalog = "Marketing").copy(scriptAuthor = author, scriptAuthorKind = kind)
+                    val fx = new Fx()
+                    val cb = callback(t, "run", None, fx)
+                    assert(fx.editorReads.get == 0, "a recorded tap reads no version history")
+                    assert(CallerVisibility.limited(cb), cb.capabilities.map(_.raw).toString)
+                    assert(!readsPipelinesIn(cb, "Marketing") && !readsPipelinesIn(cb, "Finance"))
+                    assert(!readsTapsIn(cb, "Marketing") && !readsTapsIn(cb, "Finance"))
+                    assert(TapRunner.heldTo(t, "run", None, new Fx()).kinds.values.exists(goneKind))
+                }
+            }
+        }
+    }
+
+    test("pin (passes today and after), E6 (d): a test by a full caller gets the unchanged bundle, and the last editor is not read") {
+        val t = tap("warned-gone-tested", "session:ada", catalog = "Marketing")
+        val fx = new Fx(editors = Map(t.name -> List(Unresolved)))
+        assert(callback(t, "test", Some(admin), fx) == todays(t))
+        assert(fx.editorReads.get == 0 && fx.ownerReads.get == 0)
+    }
+
+    test("pin (passes today and after), E6 (d): with API keys off a gone last editor changes nothing and no history is read") {
+        ScopeDenialFixtures.install(keysOn.copy(useApiKeys = false))
+        val t = tap("warned-gone-keys-off", "session:ada", catalog = "Marketing")
+        for (acting <- Seq(None, Some(admin))) {
+            val fx = new Fx(editors = Map(t.name -> List(Unresolved)))
+            assert(callback(t, "run", acting, fx) == todays(t), String.valueOf(acting))
+            assert(fx.editorReads.get == 0, "history read with API keys off")
+        }
+    }
+
+    test("E6 (d): a tap with no catalog whose last editor no longer exists reads no pipeline and no tap") {
+        val t = tap("warned-gone-no-catalog", "session:ada", catalog = null)
+        val cb = callback(t, "run", None, new Fx(editors = Map(t.name -> List(Unresolved))))
+        assert(CallerVisibility.limited(cb), cb.capabilities.map(_.raw).toString)
+        for (c <- Seq("Sales", "Finance", "Marketing")) {
+            assert(!readsPipelinesIn(cb, c), "reads pipelines in " + c)
+            assert(!readsTapsIn(cb, c), "reads taps in " + c)
+        }
+    }
+
+    // ---------------------------------------------------------------- E6 (b): a name that is both a user and a key
+
+    /** An unrestricted user and a key of the same name that holds no query. */
+    private val sharedUser = User("shared", "h", User.RoleEditor, null, null, null)
+    private val sharedKey = key("shared", "pipeline:read", "tap:read", "tap:update", "metadata:read", "search:vector")
+    private val sharedFullKey = key("shared", "*:*")
+
+    /** The labels a run is held to other than its owner's (session:ada in these cases). */
+    private def editorLabels(h: TapRunTokens.HeldTo): Set[String] = h.reads.map(_.label).toSet - admin.label
+
+    test("E6 (b), kind history: a name that is both a user and a live key holds the run to both") {
+        withStores(Seq(adaUser, sharedUser), Map("shared" -> sharedKey)) {
+            val t = tap("warned-shared-history", "session:ada").copy(scriptAuthor = "shared", scriptAuthorKind = "history")
+            val held = TapRunner.heldTo(t, "run", None, new Fx())
+            assert(editorLabels(held) == Set("session:shared", "shared"), "held to user AND key: " + held.reads.map(_.label))
+            val cb = callback(t, "run", None, new Fx())
+            assert(!queries(cb, "postgres"), "the key's missing query applies: " + cb.capabilities.map(_.raw))
+        }
+    }
+
+    test(
+        "E6 (b), unrecorded tap: a version author that is both a user and a live key holds the run to both (v1.65.0's derivation, read by the one editor rule)"
+    ) {
+        val versions = new TapLastEditor.Lookup(new TapLastEditor.Store {
+            def head(tapName: String): Option[TapLastEditor.Head] = Some(TapLastEditor.Head(1, "2026-12-01 10:00:00", "shared"))
+            def newest(tapName: String, limit: Int): List[TapLastEditor.Snapshot] =
+                List(TapLastEditor.Snapshot(1, "2026-12-01 10:00:00", "shared", "created", tap(tapName, "session:ada")))
+        })
+        val users = Map("ada" -> adaUser, "shared" -> sharedUser)
+        val keys = Map("shared" -> sharedKey)
+        // the production composition: Effects.resolveLastEditor = TapLastEditor.live.identities(tapName)
+        val fx = new Fx() {
+            override def resolveLastEditor(tapName: String): List[Resolution] = versions.identitiesWith(tapName, n => users.get(n), l => keys.get(l))
+        }
+        val t = tap("warned-shared-unrecorded", "session:ada")
+        val cb = callback(t, "run", None, fx)
+        assert(!queries(cb, "postgres"), "held to the key of that name as well as the user: " + cb.capabilities.map(_.raw))
+    }
+
+    test("pin (passes today and after), E6 (b): when the key of that name does not narrow reads, the bundle is the user-only bundle") {
+        withStores(Seq(adaUser, sharedUser), Map("shared" -> sharedFullKey)) {
+            val t = tap("warned-shared-full-key", "session:ada").copy(scriptAuthor = "shared", scriptAuthorKind = "history")
+            val userOnly = tap("warned-shared-user-only", "session:ada").copy(scriptAuthor = "session:shared", scriptAuthorKind = "user")
+            val both = callback(t, "run", None, new Fx())
+            val alone = callback(userOnly, "run", None, new Fx())
+            assert(both.capabilities.map(_.raw).toSet == alone.capabilities.map(_.raw).toSet)
+            assert(both == todays(t))
+        }
+    }
+
+    test("pin (passes today and after), E6 (b): when the key of that name is revoked, the run is held to the user only") {
+        withStores(Seq(adaUser, sharedUser), Map.empty) {
+            val t = tap("warned-shared-revoked", "session:ada").copy(scriptAuthor = "shared", scriptAuthorKind = "history")
+            val held = TapRunner.heldTo(t, "run", None, new Fx())
+            assert(editorLabels(held) == Set("session:shared"), held.reads.map(_.label).toString)
+            assert(callback(t, "run", None, new Fx()) == todays(t))
+        }
+    }
+
+    test("pin (passes today and after), lead ruling: a recorded user or key is one identity, never held as both") {
+        withStores(Seq(adaUser, sharedUser), Map("shared" -> sharedKey)) {
+            val asKey = tap("warned-shared-rec-key", "session:ada").copy(scriptAuthor = "shared", scriptAuthorKind = "key")
+            val asUser = tap("warned-shared-rec-user", "session:ada").copy(scriptAuthor = "session:shared", scriptAuthorKind = "user")
+            assert(editorLabels(TapRunner.heldTo(asKey, "run", None, new Fx())) == Set("shared"))
+            assert(editorLabels(TapRunner.heldTo(asUser, "run", None, new Fx())) == Set("session:shared"))
+            assert(callback(asUser, "run", None, new Fx()) == todays(asUser), "a recorded user is not held to a key of the same name")
+        }
     }
 }
 

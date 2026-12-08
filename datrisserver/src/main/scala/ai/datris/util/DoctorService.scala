@@ -187,23 +187,6 @@ object DoctorService {
           * default has none ([[RestrictedApproverCheck]] is then `ok`). */
         def users(): List[ai.datris.model.User] = Nil
 
-        /** Stored approvals in state executed or failed. Throws when the
-          * approval store cannot be read. The default has none. */
-        def decidedApprovals(): List[ai.datris.policy.PendingAction] = Nil
-
-        /** Stored approvals in state executed or failed whose `decidedBy` is
-          * one of `deciders` (as stored): for each state the most recent
-          * [[ai.datris.policy.PendingActionIO.MaxListLimit]] such rows, so the
-          * cap applies to matching rows only. Throws when the approval store
-          * cannot be read. The default filters [[decidedApprovals]]. */
-        def decidedApprovalsBy(deciders: Set[String]): List[ai.datris.policy.PendingAction] =
-            decidedApprovals().filter(pa => pa != null && pa.decidedBy.exists(deciders.contains))
-
-        /** How long a stored approval is kept: the agent policy's
-          * `pendingTtlHours` (approvals are deleted that many hours after they
-          * were requested). None when it cannot be read; the default. */
-        def approvalRetentionHours(): Option[Int] = None
-
         /** The tap script reference and secret scan
           * ([[TapReferenceScan.liveScan]]): stored taps those rules refuse,
           * and taps to look at. Throws when it cannot run. The default has
@@ -590,9 +573,12 @@ object DoctorService {
       * load into the target, an owner that no longer exists, callback reads
       * held to the owner's or last editor's access while API keys are on and,
       * for a missing capability alone, `CAPABILITY_ENFORCEMENT` is not
-      * log-only); otherwise `warn` for what is listed but not refused (a
-      * missing target, reads not applied in the current mode, the groups the
-      * next release enforces) and for taps it could not check; a scan that
+      * log-only; a load-checked owner that may not load into the target; a
+      * last script editor that no longer exists or whose name is both a user
+      * and a key; an owner `anonymous` that is a live key); otherwise `warn`
+      * for what is listed but not refused (a missing target, reads not
+      * applied in the current mode, a script author no longer in history)
+      * and for taps it could not check; a scan that
       * throws is a warn saying the check could not run. The detail names up
       * to [[TapOwnerScopeCheck.PerGroup]] taps per group and states each
       * group's total; the counts-only detail names none. */
@@ -626,12 +612,18 @@ object DoctorService {
                 try probes.capabilityLogOnly()
                 catch { case _: Exception => false }
             // Callback reads are held only while API keys are on (E3), and a
-            // missing capability alone only in enforce mode (E2).
-            def applied(f: TapOwnerScopeScan.Finding): Boolean =
-                f.group != TapOwnerScopeScan.ReadsNarrowed || (keysOn && (!logOnly || f.byLimits))
+            // missing capability alone only in enforce mode (E2). A last script
+            // editor that no longer exists leaves the script no pipeline or tap
+            // read (a limit, applied in every mode while keys are on).
+            def applied(f: TapOwnerScopeScan.Finding): Boolean = f.group match {
+                case TapOwnerScopeScan.EditorUnresolved => keysOn
+                case g if TapOwnerScopeCheck.ReadGroups.contains(g) => keysOn && (!logOnly || f.byLimits)
+                case _ => true
+            }
             val (refused, other) = findings.partition(f => TapOwnerScopeCheck.Refused.contains(f.group) && applied(f))
             val notApplied = other.filter(_.group == TapOwnerScopeScan.ReadsNarrowed)
-            val (later, look) = other.filterNot(_.group == TapOwnerScopeScan.ReadsNarrowed).partition(f => TapOwnerScopeScan.NextRelease.contains(f.group))
+            val (notAppliedOther, look) =
+                other.filterNot(_.group == TapOwnerScopeScan.ReadsNarrowed).partition(f => TapOwnerScopeCheck.Refused.contains(f.group))
             def listed(in: List[TapOwnerScopeScan.Finding], names: Boolean): String =
                 if (!names) "(" + in.size + ")"
                 else
@@ -665,16 +657,18 @@ object DoctorService {
                 val lookPart =
                     if (look.isEmpty) Nil
                     else Seq(taps(look) + " tap(s) to look at: " + groupsOf(look, names).mkString("; "))
-                val laterPart =
-                    if (later.isEmpty) Nil
-                    else
-                        Seq(
-                            taps(later) + " tap(s) the next release refuses or holds (they run as before in this release): " + groupsOf(later, names).mkString(
-                                "; "
-                            )
-                        )
+                val notAppliedOtherPart =
+                    if (notAppliedOther.isEmpty) Nil
+                    else {
+                        val why =
+                            if (!keysOn) "not applied while API keys are off; applies when they are switched on"
+                            else "capability narrowing is logged, not applied, while CAPABILITY_ENFORCEMENT=log-only; catalog and ownership limits still apply"
+                        Seq(taps(notAppliedOther) + " tap(s) whose callback reads would be held (" + why + "): " + groupsOf(notAppliedOther, names).mkString(
+                            "; "
+                        ))
+                    }
                 val also = unreadableText(names)
-                (refusedPart ++ notAppliedPart ++ lookPart ++ laterPart).mkString("; ") + (if (also.isEmpty) "" else "; also " + also) +
+                (refusedPart ++ notAppliedPart ++ notAppliedOtherPart ++ lookPart).mkString("; ") + (if (also.isEmpty) "" else "; also " + also) +
                     (if (names) "" else TapOwnerScopeCheck.NamesHidden)
             }
             val fix =
@@ -691,9 +685,15 @@ object DoctorService {
                     "an administrator uses Take over the script in the tap's Change owner dialog; otherwise POST /api/v1/tap/script with the tap's name and " +
                     "takeOverScript: true (no script needed), with an API key that holds the reads. Saving the tap unchanged does not, nor does storing the same script without " +
                     "takeOverScript, an enable or a schedule change; with API keys on and user sign-in off, changes made in the UI are not attributed to a person " +
-                    "and neither set nor lift it. Versions written by the platform (the recovery agent, the platform's own key, system, agent) neither set nor lift the hold while a script change by a person or key is still in the tap's kept history (the kept-version cap, 50 versions by default). A tap created or backfilled by the platform whose code no person or key changed has no last script editor; when more than 25 versions by people or keys follow the last code change, or it was pruned, the tap is held to every person or key in view; when no version naming a person or key is in the kept or read history, nobody but the owner holds the reads: take the script over to record who vouches for it (with user sign-in off, with an API key). " +
-                    "Last script editor no longer exists, or named both like a user and an API key: a current user or key that holds those reads changes the script or takes it over. " +
-                    "Owner 'anonymous' that is also an API key label: have an administrator change the tap's owner." +
+                    "and neither set nor lift it. Each tap records who last changed its code (the tap's scriptAuthor), so the hold lasts however many versions follow; versions written by the platform (the recovery agent, the platform's own key, system, agent) neither set nor lift it. A tap created by the platform whose code no person or key changed has no last script editor. A tap whose code was last changed before the upgrade that records the author is read from its version history: when more than 25 versions by people or keys follow its last code change, the tap is held to every person or key in view until someone takes the script over to record one author; when no version naming a person or key is in its kept or read history, nobody but the owner holds the reads: take the script over to record who vouches for it (with user sign-in off, with an API key). " +
+                    "Owner is an API key whose loads are checked but which is not limited, and it may not load into the target: API keys cannot be edited, so " +
+                    "point the tap at a pipeline the key created, or have an administrator change the tap's owner as above. " +
+                    "Last script editor no longer exists (a deleted user or a revoked key; the tap is still scheduled, but its script reads no pipelines or taps: every read of a pipeline or tap is refused, so a script that depends on them fails until the script is taken over), or its name is both a user and an API key (reads held to both): " +
+                    "a current user or key that holds the reads changes the script or takes it over (Take over the script, or POST /api/v1/tap/script with " +
+                    "takeOverScript: true); with user sign-in off and API keys on the UI cannot lift it, so call the API with an API key that holds the reads. " +
+                    "For a shared name, take the script over (the take-over records you as one user or key, so the name is no longer read as both), " +
+                    "or revoke the key of that name. " +
+                    "Owner 'anonymous' that is also an API key label (its runs are that key's): have an administrator change the tap's owner as above." +
                     (if (unreadable.isEmpty) "" else " " + unreadableFix)
             val row = if (refused.nonEmpty) error(detail(names = true), fix) else warn(detail(names = true), fix)
             row.copy(namelessDetail = detail(names = false))
@@ -710,7 +710,20 @@ object DoctorService {
 
         /** The groups refused or held now (the row is an error when one has a
           * finding; callback reads only while they are applied). */
-        val Refused: Set[String] = Set(TapOwnerScopeScan.FeedOutsideOwner, TapOwnerScopeScan.OwnerUnresolved, TapOwnerScopeScan.ReadsNarrowed)
+        val Refused: Set[String] = Set(
+            TapOwnerScopeScan.FeedOutsideOwner,
+            TapOwnerScopeScan.OwnerUnresolved,
+            TapOwnerScopeScan.ReadsNarrowed,
+            TapOwnerScopeScan.FeedOutsideLoadChecked,
+            TapOwnerScopeScan.EditorUnresolved,
+            TapOwnerScopeScan.EditorSharedName,
+            TapOwnerScopeScan.ReservedLabelKey
+        )
+
+        /** Refused groups whose findings are held callback reads, applied only
+          * while API keys are on and, for a missing capability alone
+          * (`byLimits` false), when `CAPABILITY_ENFORCEMENT` is not log-only. */
+        val ReadGroups: Set[String] = Set(TapOwnerScopeScan.ReadsNarrowed, TapOwnerScopeScan.EditorSharedName, TapOwnerScopeScan.ReservedLabelKey)
 
         /** Report order, with what each group means. */
         val Groups: Seq[(String, String)] = Seq(
@@ -723,15 +736,15 @@ object DoctorService {
             TapOwnerScopeScan.TargetMissing ->
                 "taps of a limited owner whose target pipeline does not exist; their runs fail when they feed, a save by an API key whose loads are checked is refused until the pipeline exists, and once it exists runs feed it only if the owner may load into it",
             TapOwnerScopeScan.FeedOutsideLoadChecked ->
-                "taps owned by an API key whose loads are checked but which is not limited to a catalog, and which may not load into the target pipeline; they still feed it in this release, and the next release refuses their runs",
+                "taps owned by an API key whose loads are checked but which is not limited to a catalog, and which may not load into the target pipeline; every scheduled, retried or manual run is refused before its script runs and feeds nothing",
             TapOwnerScopeScan.EditorUnresolved ->
-                "taps whose script reads through the callback and whose last script editor no longer exists (a deleted user or a revoked key); the next release holds their callback reads to the tap's own catalog until a current user or key changes the script",
+                "taps whose script reads through the callback and whose last script editor no longer exists (a deleted user or a revoked key); they are still scheduled, but their scripts read no pipelines or taps through the platform: every read of a pipeline or tap is refused, so a script that depends on them fails (and is not retried) until a current user or key changes the script or takes it over",
             TapOwnerScopeScan.EditorSharedName ->
-                "taps whose script reads through the callback and whose last script editor's name is both a user and an API key that reads less; the next release holds their reads to both",
+                "taps whose script reads through the callback and whose last script editor's name is both a user and an API key that reads less; their reads are held to both",
             TapOwnerScopeScan.ScriptAuthorUnknown ->
-                "taps whose script reads through the callback where no version naming a person or key is in the tap's kept history (older versions were pruned past the kept-version cap or not read, or every change was made as the platform's own identity, such as the UI with user sign-in off); their reads are held to the owner only; to record who vouches for the script, take it over as a user or key that holds the reads (with user sign-in off, with an API key: POST /api/v1/tap/script with takeOverScript: true)",
+                "taps whose code was last changed before the upgrade that records a tap's script author, whose script reads through the callback, and where no version naming a person or key is in the tap's kept history (older versions were removed or not read, or every change was made as the platform's own identity, such as the UI with user sign-in off); their reads are held to the owner only; take the script over to record one author who vouches for it, as a user or key that holds the reads (with user sign-in off, with an API key: POST /api/v1/tap/script with takeOverScript: true)",
             TapOwnerScopeScan.ReservedLabelKey ->
-                "taps whose owner 'anonymous' or last editor 'system' or 'agent' is also the label of an API key that reads or loads less; the next release resolves such a label to that key"
+                "taps whose owner 'anonymous' is also the label of an API key that reads or loads less; their runs are that key's: reads are held to it, and a run is refused before its script runs when that key may not load into the target pipeline"
         )
 
         private[util] def named(items: List[String]): String =
@@ -791,7 +804,7 @@ object DoctorService {
                     if (notOwn.isEmpty) Nil
                     else
                         Seq(
-                            notOwn.size + " finding(s) that the next release refuses or changes (in this release only a script upload by a user or key limited to a catalog or to what it created, for a tap whose script file is not its own, is refused): " +
+                            notOwn.size + " finding(s) that a later release refuses or changes (in this release only a script upload by a user or key limited to a catalog or to what it created, for a tap whose script file is not its own, is refused): " +
                                 groupsOf(notOwn, names).mkString("; ")
                         )
                 val sharedPart =
@@ -810,6 +823,9 @@ object DoctorService {
                     "on built-in storage by storing the script again under that tap's name, in a code repository by moving the tap's script to built-in " +
                     "storage and back (whoever stores the copy becomes that tap's last script editor). Secret outside the owner's access: use a tap secret the owner may read, or have an administrator change the " +
                     "tap's owner (Catalog, the tap's Change owner action, or POST /api/v1/tap/owner) to a user or key whose tap access covers the secret." +
+                    (if (findings.exists(_.group == TapReferenceScan.PlaceholderName))
+                         " Tap named like a catalog placeholder: recreate the tap under another name (one that does not start with __catalog__), then delete the old tap."
+                     else "") +
                     (if (unreadable.isEmpty) "" else " " + unreadableFix)
             val row = if (refused.nonEmpty) error(detail(names = true), fix) else warn(detail(names = true), fix)
             row.copy(namelessDetail = detail(names = false))
@@ -830,13 +846,15 @@ object DoctorService {
         /** Report order, with what each group means. */
         val Groups: Seq[(String, String)] = Seq(
             TapReferenceScan.OutsideArea ->
-                "taps whose script sits outside the tap script area; their next save, test, version restore and manual run are refused; on built-in storage the script store no longer reads such a script, so a scheduled run fails too until the script is stored again; in a code repository a schedule keeps running until the script is moved",
+                "taps whose script sits outside the tap script area (in a code repository: under neither the current nor a recorded earlier path prefix, or in its pipelines/ folder); their next save, test, version restore and manual run are refused; on built-in storage the script store no longer reads such a script, so a scheduled run fails too until the script is stored again; from the next release a scheduled run of such a tap in a code repository stops as well (this release still runs it and logs a warning each day)",
             TapReferenceScan.NotOwnScript ->
-                "taps stored in a code repository whose script file is not their own (<path prefix><tap name>.py under the current or a recorded earlier path prefix); deleting such a tap now leaves the file in place, a script upload for it by a user or key limited to a catalog or to what it created is now refused, and in the next release the tap's next script upload is stored at its own path and the earlier file is left",
+                "taps stored in a code repository whose script file is not their own (<path prefix><tap name>.py under the current or a recorded earlier path prefix); deleting such a tap now leaves the file in place, a script upload for it by a user or key limited to a catalog or to what it created is now refused, and in a later release the tap's next script upload is stored at its own path and the earlier file is left",
             TapReferenceScan.SharedScript ->
                 "taps sharing one script across catalogs or owners; a user or key limited to a catalog or to what it created may point a tap only at its own script or the script of a tap it may read",
             TapReferenceScan.SecretOutsideOwner ->
-                "taps whose owner is limited and whose secret the owner's tap access does not cover; a save, generate, test or run of such a tap by a limited user or key whose tap access does not cover that secret is refused"
+                "taps whose owner is limited and whose secret the owner's tap access does not cover; a save, generate, test or run of such a tap by a limited user or key whose tap access does not cover that secret is refused",
+            TapReferenceScan.PlaceholderName ->
+                "real taps whose name starts with __catalog__, the prefix reserved for catalog placeholders; they keep saving, testing and running and count as taps everywhere, but a new tap may no longer take such a name"
         )
     }
 
@@ -899,35 +917,28 @@ object DoctorService {
         }
     }
 
-    /** Approvals decided by a user limited to specific catalogs
-      * (plans/stories/approval-by-restricted-approver-holds-requester-scope.md,
-      * Part R: report only, nothing is refused in this release). `warn` when
-      * stored approvals in state executed or failed were approved by a user
-      * who is restricted now for a request made with an API key other than
-      * the platform's own `ui` key (count and approver names), or when
-      * `CAPABILITY_ENFORCEMENT` is log-only and a restricted editor exists
-      * (that mode lets them decide approvals); `ok` otherwise, and when the
-      * agent policy, API keys or user sign-in is off (the replay then never
-      * uses the requester's access, so the next release changes nothing);
-      * never `error`. A store that cannot be read is a warn with the reason.
+    /** Approvals by a user limited to specific catalogs
+      * (plans/stories/approval-restricted-approver-enforced.md, D3:
+      * informational). Such a user's approval of a request made with an
+      * agent's API key is refused (403 `approver_restricted`, it stays
+      * pending), and their approval of another user's chat runs within what
+      * both users may do, so the row has nothing to warn about: `ok`, naming
+      * the editors limited to specific catalogs that
+      * `CAPABILITY_ENFORCEMENT=log-only` lets open approvals (counts only in
+      * the counts-only detail). `warn` only when, under log-only, the users
+      * cannot be read; never `error`. Reads no stored approval.
       *
-      * Stored approvals are kept only until they expire (the agent policy's
-      * `pendingTtlHours` after they were requested, 24 by default), so the
-      * stored-approvals arm covers that window only, and says so; the WARN
-      * line each affected replay writes is the durable record. Approvers are
-      * matched by username under [[UserStore.normalize]] (case, whitespace).
-      * The read touches the approval collection only when the agent policy,
-      * API keys and user sign-in are on and a restricted user exists; that
-      * first touch creates the collection and its indexes if missing
-      * (`PendingActionIO.collection`).
-      *
-      * The detail names up to [[RestrictedApproverCheck.Named]] approvers and
-      * states the totals; the counts-only detail names none. */
+      * The detail names up to [[RestrictedApproverCheck.Named]] editors and
+      * states the total; the counts-only detail names none. */
     class RestrictedApproverCheck(probes: Probes) extends Check {
         val id = "approvals.restricted_approver"
         val startupSafe = true
 
-        private val unreadableFix = "Check that MongoDB is reachable and the server can read the users and the stored approvals, then rerun doctor."
+        private val unreadableFix = "Check that MongoDB is reachable and the server can read the users, then rerun doctor."
+
+        private val enforced =
+            "a user limited to specific catalogs cannot approve a request made with an agent's API key (it stays pending for a user who is not), " +
+                "and their approval of another user's chat runs within what both users may do"
 
         def run(): CheckResult = {
             val controls =
@@ -936,82 +947,33 @@ object DoctorService {
             def on(v: String) = controls.getOrElse(v, true)
             if (!on("USE_AGENT_POLICY") || !on("USE_API_KEYS") || !on("USE_USER_AUTH"))
                 return ok("no approval runs with a requesting agent's access while the agent policy, API keys or user sign-in is off")
+            val logOnly =
+                try probes.capabilityLogOnly()
+                catch { case _: Exception => false }
+            if (!logOnly) return ok(enforced)
             val people =
                 try probes.users()
                 catch {
                     case e: Exception =>
-                        return warn("could not read the users to check who decides approvals: " + e.getMessage, unreadableFix)
+                        return warn(
+                            "could not read the users to check who may open approvals under CAPABILITY_ENFORCEMENT=log-only: " + e.getMessage,
+                            unreadableFix
+                        )
                 }
-            val restricted = people.filter(u => u != null && u.isRestricted)
-            if (restricted.isEmpty) return ok("no user is limited to specific catalogs")
-            // normalized username -> the name as stored
-            val byNorm: Map[String, String] = restricted.map(u => UserStore.normalize(u.username) -> u.username).toMap
-            val deciders: Set[String] = restricted.map(_.username).filter(_ != null).toSet ++ byNorm.keySet
-            val logOnly =
-                try probes.capabilityLogOnly()
-                catch { case _: Exception => false }
-            val editors = if (logOnly) restricted.filter(_.role == ai.datris.model.User.RoleEditor).map(_.username).sorted else Nil
-            val window = {
-                val hours =
-                    try probes.approvalRetentionHours()
-                    catch { case _: Exception => None }
-                "approvals are kept until they expire, " + hours.map(h => h + " hours after they were requested").getOrElse("24 hours by default")
-            }
-            val decidedStates = Set(ai.datris.policy.PendingAction.Executed, ai.datris.policy.PendingAction.Failed)
-            val stored: Either[String, (List[(String, Int)], Boolean)] =
-                try {
-                    val rows = probes.decidedApprovalsBy(deciders).filter { pa =>
-                        pa != null && decidedStates.contains(pa.state) && pa.decidedBy.exists(d => byNorm.contains(UserStore.normalize(d)))
-                    }
-                    // a state that returned the whole read limit may hold more
-                    val capped = decidedStates.exists(st => rows.count(_.state == st) >= ai.datris.policy.PendingActionIO.MaxListLimit)
-                    val counted = rows.filter(ai.datris.config.TenantInterceptor.agentKeyRequester)
-                    val grouped = counted.groupBy(pa => byNorm(UserStore.normalize(pa.decidedBy.get))).map { case (u, l) => u -> l.size }.toList
-                    Right((grouped.sortBy { case (u, n) => (-n, u) }, capped))
-                } catch { case e: Exception => Left(String.valueOf(e.getMessage)) }
-            val (byApprover, capped) = stored.getOrElse((Nil, false))
-            if (byApprover.isEmpty && editors.isEmpty && stored.isRight)
-                return ok(
-                    "no stored approval of an agent's request was approved by a user who is limited to specific catalogs now (" + window +
-                        "; the server log keeps a WARN line for each such approval)"
-                )
-            val total = byApprover.map(_._2).sum
-            def detail(names: Boolean): String = {
-                val storedPart =
-                    if (byApprover.isEmpty) Nil
-                    else
-                        Seq(
-                            total + (if (capped) " or more" else "") + " stored approval(s) of requests made with an agent's API key were approved by " +
-                                byApprover.size + " user(s) who are limited to specific catalogs now" +
-                                (if (names) ": " + RestrictedApproverCheck.named(byApprover.map { case (u, n) => u + " (" + n + ")" }) else "") +
-                                " (" + window + "; the server log keeps a WARN line for each such approval)" +
-                                "; the next release refuses such approvals and leaves them pending for a user not limited to specific catalogs"
-                        )
-                val logOnlyPart =
-                    if (editors.isEmpty) Nil
-                    else
-                        Seq(
-                            "CAPABILITY_ENFORCEMENT=log-only lets " + editors.size + " editor(s) limited to specific catalogs decide approvals" +
-                                (if (names) ": " + RestrictedApproverCheck.named(editors) else "")
-                        )
-                val unreadablePart = stored.left.toOption.map(why => "could not read the stored approvals: " + why).toSeq
-                (storedPart ++ logOnlyPart ++ unreadablePart).mkString("; ") + (if (names) "" else RestrictedApproverCheck.NamesHidden)
-            }
-            val fix =
-                "Have a user not limited to specific catalogs (an administrator) approve requests made with an agent's API key. " +
-                    "In this release such approvals still run with the approver's access; the next release refuses them and leaves them pending " +
-                    "for a user not limited to specific catalogs, and holds another user's chat request to what both users may do." +
-                    (if (editors.isEmpty) ""
-                     else
-                         " CAPABILITY_ENFORCEMENT=log-only is what lets an editor limited to specific catalogs decide approvals: set it back to enforce when the trial is over.") +
-                    (if (stored.isLeft) " " + unreadableFix else "")
-            warn(detail(names = true), fix).copy(namelessDetail = detail(names = false))
+            val editors = people.filter(u => u != null && u.isRestricted && u.role == ai.datris.model.User.RoleEditor).map(_.username).sorted
+            if (editors.isEmpty) return ok("no editor is limited to specific catalogs; " + enforced)
+            def detail(names: Boolean): String =
+                "CAPABILITY_ENFORCEMENT=log-only lets " + editors.size + " editor(s) limited to specific catalogs open approvals" +
+                    (if (names) ": " + RestrictedApproverCheck.named(editors) else "") +
+                    "; their approval of a request made with an agent's API key is refused and stays pending" +
+                    (if (names) "" else RestrictedApproverCheck.NamesHidden)
+            ok(detail(names = true)).copy(namelessDetail = detail(names = false))
         }
     }
 
     object RestrictedApproverCheck {
 
-        /** Approvers (and log-only editors) named before "and N more". */
+        /** Log-only editors named before "and N more". */
         val Named = 10
 
         /** Ends the counts-only detail shown to a caller that does not see the whole installation. */
@@ -1713,7 +1675,6 @@ object DoctorService {
         override def capabilityLogOnly(): Boolean = !ai.datris.config.CapabilityInterceptor.enforcing
 
         private val usersRun = new SharedRun[List[ai.datris.model.User]]("doctor-users-read", TapOwnerScanTimeoutMs)
-        private val decidedApprovalsRun = new SharedRun[List[ai.datris.policy.PendingAction]]("doctor-approvals-read", TapOwnerScanTimeoutMs)
 
         /** [[UserStore.list]] through [[SharedRun]], bounded like
           * [[tapOwnerScopeScan]], so a slow user store never holds startup. */
@@ -1728,29 +1689,6 @@ object DoctorService {
                 }
             )
         }
-
-        /** The most recent executed and failed approvals decided by one of
-          * `deciders` ([[ai.datris.policy.PendingActionIO.listDecidedBy]]:
-          * filtered in the query, bodies not loaded, up to its limit for each
-          * state) through [[SharedRun]], bounded like [[users]]. */
-        override def decidedApprovalsBy(deciders: Set[String]): List[ai.datris.policy.PendingAction] = {
-            val env = DatrisEnvironment.current
-            decidedApprovalsRun.get(
-                String.valueOf(env.environment) + "|" + deciders.toSeq.sorted.hashCode,
-                () => {
-                    ai.datris.model.TenantContext.set(env)
-                    try {
-                        val io = ai.datris.policy.PendingActionIO
-                        Seq(ai.datris.policy.PendingAction.Executed, ai.datris.policy.PendingAction.Failed).toList
-                            .flatMap(state => io.listDecidedBy(state, deciders, io.MaxListLimit))
-                    } finally ai.datris.model.TenantContext.clear()
-                }
-            )
-        }
-
-        override def approvalRetentionHours(): Option[Int] =
-            try Some(ai.datris.policy.PolicyIO.current.limits.pendingTtlHours)
-            catch { case _: Exception => None }
 
         private val tapReferenceScanRun = new SharedRun[TapReferenceScan.Result]("doctor-tap-reference-scan", TapOwnerScanTimeoutMs)
 

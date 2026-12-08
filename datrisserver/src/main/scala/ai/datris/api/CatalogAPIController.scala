@@ -30,6 +30,7 @@ import ai.datris.util.{
     TapCodeStore,
     TapConfigIO,
     TapDependencies,
+    TapMemberSteps,
     TapOwnerScopeReport,
     TapRunner,
     TapScriptOwnership,
@@ -149,9 +150,27 @@ class CatalogAPIController {
                 val denied = mutable.ArrayBuffer.empty[String]
                 val tapResult = CatalogOps.execute(members.taps.map(_.name)) { n =>
                     trackDenied(denied, n) {
-                        val live = readTap(n, name)
-                        CatalogAPIController.assertMemberMove(request, "tap", "update", live.catalog, newName, live.createdByKeyLabel)
-                        TapConfigIO.writeVersioned(live.copy(catalog = newName), note, actor)
+                        // Checked on this read, then re-read and moved under the
+                        // tap's own lock, one tap at a time
+                        // (plans/stories/tap-definition-writes-serialised.md,
+                        // Decision 3): only the catalog changes; a member moved,
+                        // handed over, deleted or created again since the check is
+                        // listed under `failed` and left as it is. Sending the
+                        // rename again cannot finish it (the new name exists now).
+                        TapMemberSteps
+                            .moveMember(
+                                n,
+                                n => readTap(n, name),
+                                live => CatalogAPIController.assertMemberMove(request, "tap", "update", live.catalog, newName, live.createdByKeyLabel),
+                                live =>
+                                    TapConfigIO.updateIfSame(n, live)(_.catalog == name)(live =>
+                                        TapConfigIO.writeVersioned(live.copy(catalog = newName), note, actor)
+                                    ),
+                                n =>
+                                    "Tap " + n + " changed while the catalog was being renamed and was left as it is; move it to " + newName +
+                                        " with a tap save if it belongs there"
+                            )
+                            .foreach(text => throw new DatrisException(text))
                     }
                 }
                 val pipelineResult = CatalogOps.execute(members.pipelines.map(_.name)) { n =>
@@ -192,19 +211,26 @@ class CatalogAPIController {
                     if (!touchPlaceholders) "skipped"
                     else
                         try {
-                            TapConfigIO.writeVersioned(
-                                TapConfig(
-                                    name = newPlaceholderName,
-                                    description = "Catalog placeholder",
-                                    targetPipeline = null,
-                                    catalog = newName,
-                                    enabled = false,
-                                    createdByKeyLabel = ResolvedKeyAccess.keyLabel(request).orNull
-                                ),
-                                "catalog placeholder created by rename " + name + " → " + newName + " by " + actor,
-                                actor
-                            )
-                            "created"
+                            // The creator is the placeholder's script author (user or key, never history).
+                            // Create-if-absent: a tap created under the name meanwhile is not replaced.
+                            val created = ai.datris.util.TapScriptAuthor.by(VersionActor.author(request)) {
+                                TapConfigIO.createVersioned(
+                                    TapConfig(
+                                        name = newPlaceholderName,
+                                        description = "Catalog placeholder",
+                                        targetPipeline = null,
+                                        catalog = newName,
+                                        enabled = false,
+                                        createdByKeyLabel = ResolvedKeyAccess.keyLabel(request).orNull
+                                    ),
+                                    "catalog placeholder created by rename " + name + " → " + newName + " by " + actor,
+                                    actor
+                                )
+                            }
+                            CatalogAPIController.placeholderFailure(newPlaceholderName, created) match {
+                                case Some(f) => failed += f; "failed"
+                                case None => "created"
+                            }
                         } catch {
                             case e: Exception =>
                                 failed += (newPlaceholderName -> Option(e.getMessage).getOrElse(e.getClass.getSimpleName))
@@ -216,16 +242,16 @@ class CatalogAPIController {
                 // operation. A partial rename (some members left behind) keeps
                 // the old grant too, so nobody loses access to the leftovers.
                 val updatedUsers =
-                    if (okNames.isEmpty && placeholder != "created") Nil
-                    else
-                        try {
-                            if (failures.isEmpty) UserStore.renameCatalogInGrants(name, newName)
-                            else UserStore.copyCatalogInGrants(name, newName)
-                        } catch {
-                            case e: Exception =>
-                                logger.warn("Could not move user catalog grants " + name + " -> " + newName + ": " + e.getMessage)
-                                Nil
-                        }
+                    try
+                        CatalogAPIController.grantsAfterRename(okNames, placeholder, failures)(
+                            UserStore.renameCatalogInGrants(name, newName),
+                            UserStore.copyCatalogInGrants(name, newName)
+                        )
+                    catch {
+                        case e: Exception =>
+                            logger.warn("Could not move user catalog grants " + name + " -> " + newName + ": " + e.getMessage)
+                            Nil
+                    }
                 val out = new JsonObject
                 out.add("renamed", toArray(okNames))
                 out.add("failed", failedArray(failures))
@@ -292,9 +318,21 @@ class CatalogAPIController {
                         val note = "catalog detached from " + name + " by " + actor
                         val t = CatalogOps.execute(members.taps.map(_.name)) { n =>
                             trackDenied(denied, n) {
-                                val live = readTap(n, name)
-                                CatalogAPIController.assertMemberMove(request, "tap", "delete", live.catalog, null, live.createdByKeyLabel)
-                                TapConfigIO.writeVersioned(live.copy(catalog = null), note, actor)
+                                // Under the tap's own lock, as rename (Decision 3).
+                                TapMemberSteps
+                                    .moveMember(
+                                        n,
+                                        n => readTap(n, name),
+                                        live => CatalogAPIController.assertMemberMove(request, "tap", "delete", live.catalog, null, live.createdByKeyLabel),
+                                        live =>
+                                            TapConfigIO.updateIfSame(n, live)(_.catalog == name)(live =>
+                                                TapConfigIO.writeVersioned(live.copy(catalog = null), note, actor)
+                                            ),
+                                        n =>
+                                            "Tap " + n + " changed while the catalog was being removed and was left as it is; " +
+                                                "if it is still in " + name + ", send the request again to detach it"
+                                    )
+                                    .foreach(text => throw new DatrisException(text))
                             }
                         }
                         val p = CatalogOps.execute(members.pipelines.map(_.name)) { n =>
@@ -534,7 +572,8 @@ class CatalogAPIController {
                     TapReferenceRules.Lookups(
                         () => Nil,
                         TapAPIController.liveSecretOwner,
-                        TapAPIController.once(() => TapAPIController.liveRepoPathPrefix())
+                        TapAPIController.once(() => TapAPIController.liveRepoPathPrefix()),
+                        TapAPIController.once(() => TapAPIController.liveRepoEarlierPrefixes())
                     )
                 )
                 .foreach(r => return r)
@@ -788,31 +827,19 @@ class CatalogAPIController {
                 val tapResult = CatalogOps.execute(allowedTaps.map(_.name)) { n =>
                     val archived = contents.taps.find(_.name == n).get
                     val base = CatalogArchive.stripTapForExport(archived).copy(enabled = false, catalog = name)
-                    val toSave =
-                        if (archived.isHttp) base.copy(lastTestRunScriptId = null)
-                        else
-                            scripts.get(n) match {
-                                case None =>
-                                    warnings += (n + ": the archive has no script for this tap; it was restored without one")
-                                    base.copy(lastTestRunScriptId = null)
-                                case Some(script) =>
-                                    val live = TapConfigIO.read(DatrisEnvironment.current.tapTableName, n)
-                                    val stored =
-                                        CatalogAPIController.storeRestoredScript(store, repoCfg, repoPlan, n, script, live, actor, heldStrict, request, taps)
-                                    base.copy(
-                                        scriptStorage = stored.storage,
-                                        scriptPath = stored.scriptPath,
-                                        scriptRepoPath = stored.scriptRepoPath,
-                                        scriptCommitSha = stored.scriptCommitSha,
-                                        // Same bytes on built-in storage give the same id;
-                                        // a repository pin is a new commit.
-                                        lastTestRunScriptId = if (stored.storage == MinioCodeStore.storage) base.lastTestRunScriptId else null
-                                    )
+                    CatalogAPIController.restoreTap(
+                        base,
+                        archived.isHttp,
+                        scripts.get(n),
+                        () => TapConfigIO.read(DatrisEnvironment.current.tapTableName, n),
+                        (script, live) => CatalogAPIController.storeRestoredScript(store, repoCfg, repoPlan, n, script, live, actor, heldStrict, request, taps),
+                        w => warnings += w,
+                        toSave =>
+                            tapController.saveTapInternal(toSave, note, request, restored = true) match {
+                                case Left(refused) => throw new DatrisException(errorText(refused.getBody))
+                                case Right(_) =>
                             }
-                    tapController.saveTapInternal(toSave, note, request, restored = true) match {
-                        case Left(refused) => throw new DatrisException(errorText(refused.getBody))
-                        case Right(_) =>
-                    }
+                    )
                 }
 
                 // 3b. Dependencies: each tap was saved before all of its
@@ -879,20 +906,25 @@ class CatalogAPIController {
                 failed ++= stateFailures
                 if (manifest.taps.isEmpty && manifest.pipelines.isEmpty && CatalogOps.Placeholder.of(taps, name).isEmpty) {
                     val phName = CatalogOps.Placeholder.freshName(name, taps.map(_.name).toSet)
-                    try
-                        TapConfigIO.writeVersioned(
-                            TapConfig(
-                                name = phName,
-                                description = "Catalog placeholder",
-                                targetPipeline = null,
-                                catalog = name,
-                                enabled = false,
-                                createdByKeyLabel = ResolvedKeyAccess.keyLabel(request).orNull
-                            ),
-                            "catalog placeholder created by restore of " + name + " by " + actor,
-                            actor
-                        )
-                    catch {
+                    try {
+                        // The restorer is the placeholder's script author (user or key, never history).
+                        // Create-if-absent: a tap created under the name meanwhile is not replaced.
+                        val created = ai.datris.util.TapScriptAuthor.by(VersionActor.author(request)) {
+                            TapConfigIO.createVersioned(
+                                TapConfig(
+                                    name = phName,
+                                    description = "Catalog placeholder",
+                                    targetPipeline = null,
+                                    catalog = name,
+                                    enabled = false,
+                                    createdByKeyLabel = ResolvedKeyAccess.keyLabel(request).orNull
+                                ),
+                                "catalog placeholder created by restore of " + name + " by " + actor,
+                                actor
+                            )
+                        }
+                        CatalogAPIController.placeholderFailure(phName, created).foreach(failed += _)
+                    } catch {
                         case e: Exception => failed += (phName -> Option(e.getMessage).getOrElse(e.getClass.getSimpleName))
                     }
                 }
@@ -1188,9 +1220,11 @@ class CatalogAPIController {
         (taps, pipelines)
     }
 
-    /** Re-read right before writing so a concurrent status update is not
-      * lost, and refuse a member that a concurrent rename or `set_catalog`
-      * has already moved out of `catalog`. */
+    /** The member read a rename or detach checks scope on: refuses a member
+      * that a concurrent rename or `set_catalog` has already moved out of
+      * `catalog`. Not the read the write is made on: that one is made again
+      * under the tap's lock ([[TapConfigIO.updateIfSame]]), so a status update
+      * or save landing after this read is neither lost nor undone. */
     private def readTap(n: String, catalog: String): TapConfig = {
         val t = TapConfigIO.read(DatrisEnvironment.current.tapTableName, n)
         if (t == null) throw new DatrisException("Tap " + n + " no longer exists")
@@ -1240,7 +1274,11 @@ class CatalogAPIController {
         }
 
     /** Delete placeholder tap `placeholder` of `catalog`, unless a concurrent
-      * request already removed it or re-pointed it at another catalog. */
+      * request already removed it or re-pointed it at another catalog. The
+      * live tap must still be a genuine placeholder
+      * ([[CatalogOps.Placeholder.belongsTo]]): a real tap named with the
+      * prefix is a member, moved or deleted under the scope check by the
+      * member phase, never deleted here unchecked (nothing is reported). */
     private def removePlaceholder(placeholder: String, catalog: String, request: HttpServletRequest): Option[(String, String)] = {
         try {
             val live = TapConfigIO.read(DatrisEnvironment.current.tapTableName, placeholder)
@@ -1286,7 +1324,7 @@ class CatalogAPIController {
 
     private def respond(out: JsonObject, failures: Seq[(String, String)]): ResponseEntity[String] =
         ResponseEntity
-            .status(if (failures.isEmpty) HttpStatus.OK else HttpStatus.MULTI_STATUS)
+            .status(CatalogAPIController.statusFor(failures))
             .body[String](new Gson().toJson(out))
 
     private def badRequest(message: String): ResponseEntity[String] = {
@@ -1303,6 +1341,32 @@ class CatalogAPIController {
 }
 
 object CatalogAPIController {
+
+    /** The `failed` text of a catalog placeholder whose name a tap took
+      * between the catalog's listing and the create: the tap is left as it is. */
+    def placeholderTaken(name: String): String =
+        "a tap named " + name + " was created meanwhile; the catalog placeholder was not written and that tap was left as it is"
+
+    /** The `failed` entry of a placeholder create ([[TapConfigIO.createVersioned]]):
+      * None when it was written, else the name with [[placeholderTaken]]. */
+    def placeholderFailure(name: String, created: Option[TapConfig]): Option[(String, String)] =
+        if (created.isDefined) None else Some(name -> placeholderTaken(name))
+
+    /** A catalog operation answers 200 when nothing failed, else 207 with the
+      * `failed` list. */
+    def statusFor(failures: Seq[(String, String)]): HttpStatus = if (failures.isEmpty) HttpStatus.OK else HttpStatus.MULTI_STATUS
+
+    /** Users' catalog grants after a rename: untouched when nothing moved and
+      * no placeholder was created; moved (`rename`) when nothing failed;
+      * copied (`copy`) after a partial rename, so the members left behind
+      * stay reachable. Returns the users updated. */
+    def grantsAfterRename(okNames: Seq[String], placeholder: String, failures: Seq[(String, String)])(
+        rename: => Seq[String],
+        copy: => Seq[String]
+    ): Seq[String] =
+        if (okNames.isEmpty && placeholder != "created") Nil
+        else if (failures.isEmpty) rename
+        else copy
 
     /** The tap listing a cascade delete hands to every tap delete: `read`
       * is called at most once for the whole cascade (a failed read is kept,
@@ -1522,6 +1586,49 @@ object CatalogAPIController {
       * repository ([[restoreWriteNotOwn]], [[restoreWriteSharedFile]]) is
       * not written: a [[DatrisException]] fails that tap only. `live`: the
       * tap as read just before the write. `liveTaps`: every stored tap. */
+    /** One tap of a catalog restore: the placeholder name rule first (a
+      * `__catalog__` name that the restore would make a real tap, with no
+      * real tap of that name stored, is refused before its script is stored,
+      * so no orphan script or repository commit is left), then the script
+      * (`storeScript`, with the live tap read once), then `save`. A refusal
+      * is thrown with its text (the restore lists the tap under `failed`). */
+    private[api] def restoreTap(
+        base: TapConfig,
+        isHttp: Boolean,
+        script: Option[String],
+        readLive: () => TapConfig,
+        storeScript: (String, TapConfig) => StoredScript,
+        warn: String => Unit,
+        save: TapConfig => Unit
+    ): Unit = {
+        val live = TapAPIController.once(readLive)
+        if (CatalogOps.Placeholder.is(base.name)) {
+            // What the save will be judged on: with a script it is a real tap.
+            val probe = if (!isHttp && script.isDefined) base.copy(scriptPath = TapReferenceRules.TapArea + base.name) else base
+            CatalogOps.Placeholder.nameRefusal(probe, live()).foreach(m => throw new DatrisException(m))
+        }
+        val toSave =
+            if (isHttp) base.copy(lastTestRunScriptId = null)
+            else
+                script match {
+                    case None =>
+                        warn(base.name + ": the archive has no script for this tap; it was restored without one")
+                        base.copy(lastTestRunScriptId = null)
+                    case Some(text) =>
+                        val stored = storeScript(text, live())
+                        base.copy(
+                            scriptStorage = stored.storage,
+                            scriptPath = stored.scriptPath,
+                            scriptRepoPath = stored.scriptRepoPath,
+                            scriptCommitSha = stored.scriptCommitSha,
+                            // Same bytes on built-in storage give the same id;
+                            // a repository pin is a new commit.
+                            lastTestRunScriptId = if (stored.storage == MinioCodeStore.storage) base.lastTestRunScriptId else null
+                        )
+                }
+        save(toSave)
+    }
+
     private[api] def storeRestoredScript(
         store: TapCodeStore,
         repoCfg: Option[CodeRepoConfig],

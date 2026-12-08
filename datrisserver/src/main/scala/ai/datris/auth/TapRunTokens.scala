@@ -45,7 +45,8 @@ object TapRunTokens {
       *    tap; the caller of a test).
       *  - `limits`: identities whose catalog and ownership limits apply but
       *    not their missing capabilities (the caller of a manual run; the
-      *    tap's own catalog when its owner no longer exists).
+      *    tap's own catalog when its owner no longer exists; [[NoReads]] when
+      *    its script author no longer exists).
       *  - `kinds`: label -> the plain word the run log uses for that identity
       *    ("owner", "last editor", "caller", ...); never shown to anyone as a
       *    name.
@@ -84,12 +85,24 @@ object TapRunTokens {
     /** Label prefix of [[ownCatalog]] identities. */
     val OwnCatalogLabelPrefix = "own-catalog:"
 
+    /** An identity that reads no pipeline and no tap, whatever the tap's
+      * catalog: it holds only the [[LimitMarker]] (grants nothing, keeps the
+      * token limited), the same mechanism as [[ownCatalog]] of a tap with no
+      * catalog. Used as a `limits` identity for a script author that no longer
+      * exists (owner ruling 2026-12-07): its script reads no pipeline or tap
+      * through the platform until someone takes the script over. Intersected
+      * with anything, pipeline and tap read are empty. */
+    lazy val NoReads: ResolvedKey = ResolvedKey(None, NoReadsLabel, Seq(LimitMarker), isLegacyFullAccess = false)
+
+    /** Label of [[NoReads]]; distinct from every [[ownCatalog]] label. */
+    val NoReadsLabel = "no-reads:script-author"
+
     /** The action of the [[LimitMarker]]: no route requires it, the capability
       * vocabulary has no such action, and it is not `*`, so the marker never
       * matches a required (resource, action) and never grants. */
     val LimitMarkerAction = "held-run-limit"
 
-    /** Marks a run token (or an [[ownCatalog]] identity) as limited for
+    /** Marks a run token (or an [[ownCatalog]] or [[NoReads]] identity) as limited for
       * pipelines and taps without granting anything (review round 2,
       * finding 1). `CallerVisibility.limitedFor` reads only a capability's
       * resource and scope KEY (`catalog=` / `owner=` on `pipeline` or `tap`)
@@ -105,10 +118,35 @@ object TapRunTokens {
 
     def isLimitMarker(c: Capability): Boolean = c != null && c.action == LimitMarkerAction
 
+    /** The [[LimitMarker]] a run token held by the gone-script-author rule
+      * ([[NoReads]] among its limits) carries instead: the same resource,
+      * action and scope, so it grants nothing and passes no gate exactly as
+      * [[LimitMarker]] does ([[isLimitMarker]] is true for it); only its raw
+      * text differs, so the refusal texts can say why ([[heldByGoneAuthor]]
+      * on the identity). */
+    val GoneAuthorLimitMarker: Capability = LimitMarker.copy(raw = LimitMarker.raw + ";script-author-gone")
+
+    /** True when `h` holds the run to the gone-script-author rule. */
+    def heldByGoneAuthor(h: HeldTo): Boolean =
+        h != null && Option(h.limits).getOrElse(Nil).exists(rk => rk != null && rk.label == NoReadsLabel)
+
+    /** True when `rk` is the identity of a run token held by the
+      * gone-script-author rule: it carries [[GoneAuthorLimitMarker]]. */
+    def heldByGoneAuthor(rk: ResolvedKey): Boolean =
+        rk != null && isTapLabel(rk.label) && Option(rk.capabilities).exists(_.contains(GoneAuthorLimitMarker))
+
+    /** Why a read is refused to a run held by the gone-script-author rule. */
+    val GoneAuthorWhy: String =
+        "the user or key that last changed the tap's script no longer exists; the script reads no pipelines or taps until it is taken over"
+
     /** One refused callback answer, kept on the live token for the run log
       * (lead ruling 5). `route` is the route pattern (no item names), `why`
-      * names the identity kind and what it lacks. */
-    final case class Refusal(method: String, route: String, status: Int, why: String) {
+      * names the identity kind and what it lacks. `byLimit` is true only for
+      * a refused READ that no identity the run is held to lacks the
+      * capability for, so a catalog or ownership limit (or the
+      * [[NoReads]] hold) refused it; false for a write, a chat or unmapped
+      * route, and a read some identity lacks the capability for. */
+    final case class Refusal(method: String, route: String, status: Int, why: String, byLimit: Boolean = false) {
         def line: String = method + " " + route + " answered " + status + ": " + why
     }
 
@@ -121,6 +159,11 @@ object TapRunTokens {
           * ([[lookup]]). Read once, by [[revoke]], when the run ends. It
           * changes nothing about the identity the token resolves to. */
         @volatile private[auth] var used: Boolean = false
+
+        /** Set when the held token refused a read by a limit
+          * ([[Refusal.byLimit]]), whether or not that refusal still fit in
+          * the kept list ([[MaxRefusals]]). Read by [[revokeWithLimitRead]]. */
+        @volatile private[auth] var limitRefusedRead: Boolean = false
 
         /** The identity the callback gets: today's bundle, or the bundle held
           * to [[heldTo]] ([[bundle]]). Computed once, at issue. */
@@ -154,12 +197,19 @@ object TapRunTokens {
 
     /** [[revoke]], also answering the callback answers the held token
       * refused during the run (in order, at most [[MaxRefusals]]). */
-    def revokeWithRefusals(token: String): (Boolean, List[Refusal]) =
-        if (token == null) (false, Nil)
+    def revokeWithRefusals(token: String): (Boolean, List[Refusal]) = {
+        val (used, refused, _) = revokeWithLimitRead(token)
+        (used, refused)
+    }
+
+    /** [[revokeWithRefusals]], also answering whether the held token refused
+      * any read by a limit during the run (even past [[MaxRefusals]]). */
+    def revokeWithLimitRead(token: String): (Boolean, List[Refusal], Boolean) =
+        if (token == null) (false, Nil, false)
         else
             Option(tokens.remove(token)) match {
-                case Some(t) => (t.used, t.refusals.asScala.toList)
-                case None => (false, Nil)
+                case Some(t) => (t.used, t.refusals.asScala.toList, t.limitRefusedRead)
+                case None => (false, Nil, false)
             }
 
     /** The run behind a token, if it is live. Every callback request reaches
@@ -265,7 +315,8 @@ object TapRunTokens {
         // pipeline:read, is limited for pipelines, and its vector search is
         // filtered to nothing. Never looser than a source.
         val needsMark = Seq("pipeline", "tap").exists(r => sources.exists(CallerVisibility.limitedFor(_, r)) && !CallerVisibility.limitedFor(plain, r))
-        val all = if (needsMark) caps :+ LimitMarker else caps
+        val gone = heldByGoneAuthor(h)
+        val all = if (gone) caps :+ GoneAuthorLimitMarker else if (needsMark) caps :+ LimitMarker else caps
         ResolvedKey(tenant, label, all, isLegacyFullAccess = false, restrictedSession = sources.exists(_.restrictedSession))
     }
 
@@ -281,16 +332,21 @@ object TapRunTokens {
         try {
             if (token == null || !token.startsWith("trt_")) return
             val t = tokens.get(token)
-            if (t == null || !t.heldTo.narrows || t.refusals.size >= MaxRefusals) return
+            if (t == null || !t.heldTo.narrows) return
             val hidden = status == 404 && t.identity.restrictedSession
             if (status != 403 && !hidden) return
             // Only a refused callback READ is described by who the run is held
             // to; anything else (a write, a chat endpoint, an unmapped route) is
             // something no run token allows (review round 1, finding 7).
-            val routeText = String.valueOf(method) + " " + Option(route).filter(_.nonEmpty).getOrElse("(route)")
             val isRead = required.exists(reads.contains)
+            val byLimit = isRead && lackingOf(t.heldTo, required).isEmpty
+            // Before the cap: the retry decision must see a limit-refused read
+            // even when earlier refusals filled the kept list.
+            if (byLimit) t.limitRefusedRead = true
+            if (t.refusals.size >= MaxRefusals) return
+            val routeText = String.valueOf(method) + " " + Option(route).filter(_.nonEmpty).getOrElse("(route)")
             val why = if (isRead) refusalWhy(t.heldTo, required, hidden) else "the run token does not allow " + routeText
-            val r = Refusal(String.valueOf(method), Option(route).filter(_.nonEmpty).getOrElse("(route)"), status, why)
+            val r = Refusal(String.valueOf(method), Option(route).filter(_.nonEmpty).getOrElse("(route)"), status, why, byLimit)
             if (!t.refusals.contains(r)) t.refusals.add(r)
         } catch { case e: Throwable if scala.util.control.NonFatal(e) => () }
 
@@ -298,16 +354,10 @@ object TapRunTokens {
       * capability; otherwise those limited to catalogs or to what they
       * created. Plain words, no names. */
     private[auth] def refusalWhy(h: HeldTo, required: Option[(String, String)], hidden: Boolean): String = {
-        // Under CAPABILITY_ENFORCEMENT=log-only a missing capability is logged
-        // and answered, so a refused read was refused by a limit (round 3, B).
-        val lacking =
-            if (!ai.datris.config.CapabilityInterceptor.enforcing) Nil
-            else
-                required.toSeq.flatMap { case (r, a) =>
-                    h.narrowingReads.filterNot(rk => CallerVisibility.holdsAny(rk, r, a)).map(rk => (rk, r + ":" + a))
-                }
+        val lacking = lackingOf(h, required)
         if (lacking.nonEmpty)
             lacking.map { case (rk, cap) => "the tap's " + h.kindOf(rk) + " does not hold " + cap }.distinct.mkString("; ")
+        else if (heldByGoneAuthor(h)) (if (hidden) "not found: " else "") + GoneAuthorWhy
         else {
             val limited = (h.narrowingReads.filter(CallerVisibility.limited) ++ h.narrowingLimits).map(h.kindOf).distinct
             val who =
@@ -316,6 +366,17 @@ object TapRunTokens {
             (if (hidden) "not found, or outside what " else "outside what ") + who + " may read (limited to catalogs or to what it created)"
         }
     }
+
+    /** The narrowing identities that lack the route's capability, with it.
+      * Under CAPABILITY_ENFORCEMENT=log-only a missing capability is logged
+      * and answered, so a refused read was refused by a limit (round 3, B):
+      * none. */
+    private def lackingOf(h: HeldTo, required: Option[(String, String)]): Seq[(ResolvedKey, String)] =
+        if (!ai.datris.config.CapabilityInterceptor.enforcing) Nil
+        else
+            required.toSeq.flatMap { case (r, a) =>
+                h.narrowingReads.filterNot(rk => CallerVisibility.holdsAny(rk, r, a)).map(rk => (rk, r + ":" + a))
+            }
 
     def isTapLabel(label: String): Boolean = label != null && label.startsWith(LabelPrefix)
 

@@ -79,6 +79,12 @@ class TapCodeChangeVersionedSpec extends AnyFunSuite {
         // IO seams (3), dependency stamp (inferredDependsOn, same reference only), AI repoint and upload when the
         // code is the same (guarded by TapLastEditor.sameCode), owner change (createdByKeyLabel), test stamp (testFieldsOf)
         "src/main/scala/ai/datris/api/TapAPIController.scala" -> 8,
+        // stuck-at-running reset: the live-store write seam (1) and one updateStored that changes only
+        // lastRunStatus, lastRunError, lastRunRetrySafe, lastRunInstance on the tap re-read under its lock
+        "src/main/scala/ai/datris/util/TapRunningReset.scala" -> 2,
+        // script-author backfill: one updateStored in three forms (the live startup pass and its two seam
+        // forms); it changes only scriptAuthor and scriptAuthorKind on the tap re-read under its lock
+        "src/main/scala/ai/datris/util/TapScriptAuthor.scala" -> 3,
         "src/main/scala/ai/datris/api/CodeRepoAPIController.scala" -> 0,
         "src/main/scala/ai/datris/api/PipelineAPIController.scala" -> 0,
         "src/main/scala/ai/datris/api/EntityVersionAPIController.scala" -> 0

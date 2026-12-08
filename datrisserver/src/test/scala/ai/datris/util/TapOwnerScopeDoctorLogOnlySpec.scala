@@ -76,4 +76,64 @@ class TapOwnerScopeDoctorLogOnlySpec extends AnyFunSuite {
         assert(row(scanned(tap("rag-reads", "rag-builder")), logOnly = false).status == "error")
         assert(row(scanned(tap("sales-reads", "sales-reader")), logOnly = false).status == "error")
     }
+
+    // ================================================================ plans/stories/tap-run-warned-rules-enforced.md
+
+    // Story: the four tap-run rules `datris doctor` warned about in v1.65.0 are
+    // enforced. Not applied, so still a warning: a shared-name or
+    // anonymous-key finding that narrows only by a missing capability
+    // (`byLimits` false) while `CAPABILITY_ENFORCEMENT=log-only` (the same rule
+    // as `applied` for readsNarrowed). Applied in both modes: a gone last
+    // editor (no pipeline or tap read, a limit) and the E9 feed refusal.
+
+    import TapOwnerScopeScan.{EditorSharedName, EditorUnresolved, FeedOutsideLoadChecked, Finding, ReservedLabelKey, Result}
+
+    private def one(f: Finding, logOnly: Boolean): CheckResult = row(Result(List(f), Nil), logOnly)
+
+    private val sharedByCapability = Finding(
+        EditorSharedName,
+        "shared-reads",
+        "sales-orders",
+        "session:ada",
+        "its last script editor 'shared' is both a user and an API key, and the key cannot query data"
+    )
+    private val sharedByLimits = sharedByCapability.copy(
+        tap = "shared-sales",
+        reason = "its last script editor 'shared' is both a user and an API key, and the key is limited to catalog Sales",
+        byLimits = true
+    )
+    private val anonByCapability =
+        Finding(ReservedLabelKey, "anon-reads", "sales-orders", "anonymous", "its owner 'anonymous' is also an API key label; that key cannot query data")
+    private val anonByLimits = anonByCapability.copy(tap = "anon-sales", byLimits = true)
+    private val goneEditor = Finding(EditorUnresolved, "gone-reads", "sales-orders", "session:ada", "its last script editor 'gone-agent' no longer exists")
+    private val e9 = Finding(FeedOutsideLoadChecked, "rag-into-finance", "finance-ledger", "rag-builder")
+
+    test("pin (passes today and after): log-only, a shared-name or anonymous-key finding by a missing capability alone is a warning") {
+        for (f <- Seq(sharedByCapability, anonByCapability)) {
+            val r = one(f, logOnly = true)
+            assert(r.status == "warn", f.group + ": " + r)
+        }
+    }
+
+    test("enforce mode: a shared-name or anonymous-key finding by a missing capability is an error") {
+        for (f <- Seq(sharedByCapability, anonByCapability)) {
+            val r = one(f, logOnly = false)
+            assert(r.status == "error", f.group + ": " + r)
+        }
+    }
+
+    test("log-only: a shared-name or anonymous-key finding by catalog limits is still an error") {
+        for (f <- Seq(sharedByLimits, anonByLimits)) {
+            val r = one(f, logOnly = true)
+            assert(r.status == "error", f.group + ": " + r)
+        }
+    }
+
+    test("a last script editor that no longer exists is an error in both modes") {
+        for (lo <- Seq(true, false)) assert(one(goneEditor, logOnly = lo).status == "error", "log-only " + lo)
+    }
+
+    test("the E9 feed refusal is an error in both modes") {
+        for (lo <- Seq(true, false)) assert(one(e9, logOnly = lo).status == "error", "log-only " + lo)
+    }
 }

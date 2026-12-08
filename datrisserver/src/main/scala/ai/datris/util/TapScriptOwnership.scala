@@ -89,14 +89,26 @@ object TapScriptOwnership {
         if (n.isEmpty) "" else n + "/"
     }
 
-    /** True when `path`, normalised, is `<p><tapName>.py` for one of
-      * `prefixes`, and is not in the pipelines folder of any of them. */
+    /** True when `path`, normalised, is `<p><tapName>.py` for the current
+      * prefix (the head of `prefixes`) outside its own pipelines folder, or
+      * for one of the earlier prefixes (the rest) while not in the pipelines
+      * folder of any of them. The current prefix's own path is the tap's own
+      * even when that prefix sits under an earlier prefix's pipelines folder
+      * (earlier "" and current `pipelines/taps/`), unless it is a pipeline
+      * CodeGen script of an earlier prefix (`<earlier>pipelines/<pipeline>/
+      * data-quality.py` or `transformation.py`,
+      * [[ScriptPaths.isPipelineScript]]): v1.65.0 never judged a file in any
+      * prefix's pipelines folder a tap's own, and a pipeline's script never
+      * becomes one. */
     def ownRepo(tapName: String, path: String, prefixes: Seq[String]): Boolean =
         storableName(tapName) && path != null && path.nonEmpty && {
             val p = TapReferenceRules.normalizedRef(path)
-            val folders = Option(prefixes).getOrElse(Nil).map(folderOf).distinct
+            val all = Option(prefixes).getOrElse(Nil).map(folderOf)
+            val folders = all.distinct
             val inPipelines = folders.exists(f => p.startsWith(f + ScriptPaths.PipelinesFolder))
-            !inPipelines && folders.exists(f => p == f + tapName + ".py")
+            val pipelineScript = all.drop(1).exists(f => p.startsWith(f) && ScriptPaths.isPipelineScript(p.substring(f.length)))
+            all.headOption.exists(cur => p == cur + tapName + ".py" && !p.startsWith(cur + ScriptPaths.PipelinesFolder) && !pipelineScript) ||
+            (!inPipelines && all.drop(1).exists(f => p == f + tapName + ".py"))
         }
 
     /** The configured `pathPrefix`, then every recorded earlier prefix (a null list is none). */

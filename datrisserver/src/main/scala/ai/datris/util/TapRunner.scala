@@ -89,12 +89,22 @@ object TapRunner {
         def resolveOwner(label: String): ai.datris.auth.TapPrincipal.Resolution = ai.datris.auth.TapPrincipal.resolve(label)
 
         /** The identities the tap's last script editor stands for, as a run
-          * is held to it in this release ([[ai.datris.auth.TapPrincipal.editorEnforcedWith]]
-          * over the author of the newest version that changed the script,
-          * platform authors skipped: [[TapLastEditor]]; Nil when there is
-          * none). May throw. */
+          * is held to it ([[ai.datris.auth.TapPrincipal.editorWith]] over the
+          * author of the newest version that changed the script, platform
+          * authors skipped: [[TapLastEditor]]; a name that is both a user and a
+          * live key is both; an author that no longer exists is `Unresolved`;
+          * Nil when there is none). May throw. */
         def resolveLastEditor(tapName: String): List[ai.datris.auth.TapPrincipal.Resolution] =
             TapLastEditor.live.identities(tapName)
+
+        /** Who last changed the tap's code, as the run is held to it
+          * (plans/stories/tap-script-author-field.md): a tap carrying a
+          * recorded author is that identity, with no version read
+          * ([[ai.datris.auth.TapPrincipal.authorWith]] over the live user and
+          * key stores; `none` is nobody); a tap not recorded yet is v1.65.0's
+          * derivation, [[resolveLastEditor]]. May throw. */
+        def resolveScriptAuthor(tap: TapConfig): List[ai.datris.auth.TapPrincipal.Resolution] =
+            TapScriptAuthor.Lookup.forRun(n => resolveLastEditor(n)).identitiesWith(tap, n => UserStore.find(n), l => APIKeyValidator.resolveByLabel(l))
     }
 
     private def ownerUncheckable(tap: TapConfig, why: String): DatrisException =
@@ -114,26 +124,45 @@ object TapRunner {
       * script runs: Some((audit action, run error)) when the run is refused,
       * None when it may go on. Only a tap with a target is checked; a catalog
       * placeholder tap never is. The owner is resolved once
-      * ([[Effects.resolveOwner]]); the target is read once, and only for a
-      * limited owner whose loads are checked. Refused: an owner that no longer
-      * exists ([[TapOwnerScopeScan.ownerUnresolved]], E10), and a limited
-      * owner that may not load into the stored target
-      * ([[TapOwnerScopeScan.feedOutsideOwner]], the predicate the doctor row
-      * uses). A target not stored is left to the feed. A store failure, or a
-      * lookup that answers nothing, throws. */
-    private[util] def feedRefusal(tap: TapConfig, fx: Effects): Option[(String, String)] = feedRefusalWith(tap, () => ownerOf(tap, fx), fx)
+      * ([[Effects.resolveOwner]]: with API keys on, an owner `anonymous` that
+      * is also a live key's label is that key, E7); the target is read once,
+      * and only for an owner whose loads are checked. Refused: an owner that
+      * no longer exists ([[TapOwnerScopeScan.ownerUnresolved]], E10), and an
+      * owner whose loads are checked that may not load into the stored target
+      * ([[TapOwnerScopeScan.feedOutsideOwner]] for a limited owner,
+      * [[TapOwnerScopeScan.feedOutsideLoadChecked]] for one that is not, E9:
+      * the predicates the doctor row uses). A target not stored is left to the
+      * feed. A store failure, or a lookup that answers nothing, throws. */
+    private[util] def feedRefusal(tap: TapConfig, fx: Effects): Option[(String, String)] =
+        feedRefusalWith(tap, () => ownerOf(tap, fx), fx).map(r => (r.action, r.message))
 
-    private def feedRefusalWith(tap: TapConfig, owner: () => ai.datris.auth.TapPrincipal.Resolution, fx: Effects): Option[(String, String)] = {
+    /** A feed refusal: the audit action, the run error, and the audit
+      * `reason` metadata (null when the action says it all). */
+    private final case class FeedRefusal(action: String, message: String, reason: String)
+
+    /** Audit `reason` of an E9 refusal: the owner's loads are checked but it is not limited. */
+    val OwnerLoadCheckedReason = "owner-load-checked"
+
+    /** Audit `reason` of an E7 refusal: the owner label `anonymous` is a live key's label. */
+    val OwnerLabelIsKeyReason = "owner-label-is-key"
+
+    private def feedRefusalWith(tap: TapConfig, owner: () => ai.datris.auth.TapPrincipal.Resolution, fx: Effects): Option[FeedRefusal] = {
         if (tap == null || tap.targetPipeline == null || tap.targetPipeline.trim.isEmpty || TapOwnerScopeScan.placeholder(tap)) return None
         owner() match {
             case o if TapOwnerScopeScan.ownerUnresolved(o) =>
-                Some(TapOwnerScopeReport.OwnerUnresolvedAction -> TapOwnerScopeReport.ownerUnresolvedError(tap))
-            case o @ ai.datris.auth.TapPrincipal.Resolved(rk)
-                if rk != null && ai.datris.auth.CallerVisibility.limited(rk) && ai.datris.auth.CallerVisibility.loadChecked(rk) =>
+                Some(FeedRefusal(TapOwnerScopeReport.OwnerUnresolvedAction, TapOwnerScopeReport.ownerUnresolvedError(tap), null))
+            case o @ ai.datris.auth.TapPrincipal.Resolved(rk) if rk != null && ai.datris.auth.CallerVisibility.loadChecked(rk) =>
                 val target = fx.readPipeline(tap.targetPipeline)
-                if (TapOwnerScopeScan.feedOutsideOwner(o, target))
-                    Some(TapOwnerScopeReport.FeedOutsideOwnerAction -> TapOwnerScopeReport.feedOutsideOwnerError(tap))
-                else None
+                val limitedOwner = TapOwnerScopeScan.feedOutsideOwner(o, target)
+                if (limitedOwner || TapOwnerScopeScan.feedOutsideLoadChecked(o, target)) {
+                    // An owner `anonymous` is full access unless the key store
+                    // answered for that label (E7): it resolved to that key.
+                    val reason =
+                        if (tap.createdByKeyLabel == "anonymous") OwnerLabelIsKeyReason
+                        else if (!limitedOwner) OwnerLoadCheckedReason
+                        else null
+                    Some(FeedRefusal(TapOwnerScopeReport.FeedOutsideOwnerAction, TapOwnerScopeReport.feedOutsideOwnerError(tap), reason))
+                } else None
             case _ => None
         }
     }
@@ -143,6 +172,7 @@ object TapRunner {
     val EditorKind = "last editor"
     val CallerKind = "caller"
     val GoneOwnerKind = "owner (it no longer exists, so reads stay in the tap's own catalog)"
+    val GoneEditorKind = "last editor (it no longer exists, so the script reads no pipelines or taps until the script is taken over)"
 
     /** Who a run of `tap` in `mode` is held to on the callback
       * (plans/stories/tap-runs-hold-owner-scope-enforced.md, E1 a, E1b, E2-E5,
@@ -154,15 +184,20 @@ object TapRunner {
       *  - test: the caller only (capabilities and limits); owner and last
       *    editor are not read.
       *  - any other run of a stored tap: the owner and the last editor
-      *    ([[Effects.resolveLastEditor]]); an owner that no longer exists holds
-      *    reads to the tap's own catalog; a last editor that no longer exists
-      *    narrows nothing in this release; a manual run adds the caller's
-      *    catalog and ownership limits, never its missing capabilities.
+      *    ([[Effects.resolveScriptAuthor]]: the recorded script author, else
+      *    [[Effects.resolveLastEditor]]); an owner that no longer exists
+      *    holds reads to the tap's own catalog (E10); a last editor that no
+      *    longer exists holds the run to no pipeline and no tap read
+      *    ([[ai.datris.auth.TapRunTokens.NoReads]], E6 d, owner ruling
+      *    2026-12-07) until the script is taken over, whatever else holds it; a
+      *    name that is both a user and a live key holds reads to both (E6 b);
+      *    a manual run adds the caller's catalog and ownership limits, never
+      *    its missing capabilities.
       * Capability narrowing under `CAPABILITY_ENFORCEMENT=log-only` (E2) is
       * decided by the route gate, which lets it through as would-deny.
       * A store failure throws. */
     def heldTo(tap: TapConfig, mode: String, actingAs: Option[ai.datris.model.ResolvedKey], fx: Effects): ai.datris.auth.TapRunTokens.HeldTo =
-        heldToWith(tap, mode, actingAs, () => ownerOf(tap, fx), () => fx.resolveLastEditor(tap.name))
+        heldToWith(tap, mode, actingAs, () => ownerOf(tap, fx), () => fx.resolveScriptAuthor(tap))
 
     private def heldToWith(
         tap: TapConfig,
@@ -180,16 +215,23 @@ object TapRunner {
         val o = owner()
         val ownerKey = o match { case Resolved(rk) if rk != null => Seq(rk); case _ => Nil }
         val gone = if (o == Unresolved) Seq(ai.datris.auth.TapRunTokens.ownCatalog(tap.catalog)) else Nil
-        val editors =
-            try Option(editor()).getOrElse(Nil).collect { case Resolved(rk) if rk != null => rk }
+        val identities =
+            try Option(editor()).getOrElse(Nil)
             catch {
                 case e: Exception =>
                     throw new DatrisException("Tap '" + tap.name + "' was not run: its last editor could not be checked (" + e.getMessage + ")")
             }
+        val editors = identities.collect { case Resolved(rk) if rk != null => rk }
+        // A last editor that no longer exists reads no pipeline and no tap
+        // (E6 d, owner ruling 2026-12-07), whatever the tap's catalog: revoking
+        // a key or deleting a user never widens what its script reads. Beside
+        // an owner that no longer exists or an editor that still exists, the
+        // intersection is still nothing readable.
+        val goneEditor = if (identities.contains(Unresolved)) Seq(ai.datris.auth.TapRunTokens.NoReads) else Nil
         // A label held in two roles keeps the first kind named.
-        val kinds = (caller.toSeq.map(_.label -> CallerKind) ++ gone.map(_.label -> GoneOwnerKind) ++ editors.map(_.label -> EditorKind) ++
-            ownerKey.map(_.label -> OwnerKind)).toMap
-        HeldTo(reads = ownerKey ++ editors, limits = gone ++ caller.toSeq, kinds = kinds)
+        val kinds = (caller.toSeq.map(_.label -> CallerKind) ++ gone.map(_.label -> GoneOwnerKind) ++ goneEditor.map(_.label -> GoneEditorKind) ++
+            editors.map(_.label -> EditorKind) ++ ownerKey.map(_.label -> OwnerKind)).toMap
+        HeldTo(reads = ownerKey ++ editors, limits = gone ++ goneEditor ++ caller.toSeq, kinds = kinds)
     }
 
     object ProductionEffects extends Effects {
@@ -275,10 +317,28 @@ object TapRunner {
         // Test runs keep it: the API layer previews the staged file, then releases.
         var scriptResult: TapScriptResult = null
 
-        // Only update status in DB for real runs, not tests
+        // Only update status in DB for real runs, not tests.
+        // The running mark carries this process's id, and the run is live in
+        // this process from just before the mark until after its last status
+        // write (the finally below), so a mark no run is behind any more is
+        // cleared by TapRunningReset (plans/stories/tap-definition-writes-serialised.md).
+        // Every final status write clears the id.
         if (push) {
-            val runningConfig = tapConfig.copy(lastRunStatus = "running", lastRunTime = now, lastRunError = null, lastRunTrigger = trigger)
-            fx.updateRunState(tapConfig, TapConfigIO.runFieldsOf(runningConfig))
+            registerLiveRun(tapConfig.name)
+            try {
+                val runningConfig = tapConfig.copy(
+                    lastRunStatus = "running",
+                    lastRunTime = now,
+                    lastRunError = null,
+                    lastRunTrigger = trigger,
+                    lastRunInstance = TapRunInstance.id
+                )
+                fx.updateRunState(tapConfig, TapConfigIO.runFieldsOf(runningConfig))
+            } catch {
+                case e: Throwable =>
+                    unregisterLiveRun(tapConfig.name)
+                    throw e
+            }
         }
 
         try {
@@ -293,7 +353,7 @@ object TapRunner {
             val owner = () => { if (ownerRead.isEmpty) ownerRead = Some(ownerOf(tapConfig, fx)); ownerRead.get }
             val refused = if (push) feedRefusalWith(tapConfig, owner, fx) else None
             if (refused.isDefined) {
-                val (action, msg) = refused.get
+                val FeedRefusal(action, msg, reason) = refused.get
                 val durationMs = System.currentTimeMillis() - startMs
                 // Structural: a retry hits the same wall, so it is not retry-safe.
                 fx.updateRunState(
@@ -305,19 +365,20 @@ object TapRunner {
                             lastRunRecordCount = 0,
                             lastRunError = msg,
                             lastRunTrigger = trigger,
+                            lastRunInstance = null,
                             // the script did not run: the last run's callback mark is kept
                             lastRunRetrySafe = false
                         )
                     )
                 )
                 writeRunLog(tapConfig.name, now, "failure", 0, null, null, msg, mode, durationMs, scriptCommitSha = tapConfig.scriptCommitSha)
-                TapOwnerScopeReport.feedRefused(tapConfig, action, trigger, msg, actingAs)
+                TapOwnerScopeReport.feedRefused(tapConfig, action, trigger, msg, actingAs, reason)
                 return TapScriptResult(null, 0, msg)
             }
 
             // Who the callback reads are held to (E1 a, E1b): decided before the
             // script runs; a failed lookup fails the run here.
-            val held = heldToWith(tapConfig, mode, actingAs, owner, () => fx.resolveLastEditor(tapConfig.name))
+            val held = heldToWith(tapConfig, mode, actingAs, owner, () => fx.resolveScriptAuthor(tapConfig))
 
             // Incremental-sync state from the last committed run (null on first run /
             // non-incremental taps). Read for test runs too — a test should exercise
@@ -346,14 +407,22 @@ object TapRunner {
                 // A timeout arrives here with the script's logs and a PARTIAL record
                 // count (the rows that reached the staging file before the kill); both
                 // go on the run log below. lastRunRecordCount stays 0 — nothing landed.
+                // A run held by the gone-script-author rule whose reads were
+                // refused fails the same way on every retry, and an agent fix is
+                // platform-authored and cannot lift the hold: not retry-safe, and
+                // the error names the remedy (the scheduler then asks no AI fix
+                // and opens no incident, as for a feed refusal).
+                val goneAuthor = readsHeldByGoneAuthor(held, result)
+                val error = if (goneAuthor) goneAuthorError(tapConfig, result.error) else result.error
                 if (push) {
                     val failedConfig = tapConfig.copy(
                         lastRunStatus = "failure",
                         lastRunTime = now,
                         lastRunRecordCount = 0,
-                        lastRunError = result.error,
+                        lastRunError = error,
                         lastRunTrigger = trigger,
-                        lastRunRetrySafe = true,
+                        lastRunInstance = null,
+                        lastRunRetrySafe = !goneAuthor,
                         lastRunUsedCallback = result.usedCallback
                     )
                     fx.updateRunState(tapConfig, TapConfigIO.runFieldsOf(failedConfig))
@@ -365,13 +434,13 @@ object TapRunner {
                     result.recordCount,
                     result.dataType,
                     result.logs,
-                    result.error,
+                    error,
                     mode,
                     durationMs,
                     scriptCommitSha = tapConfig.scriptCommitSha,
                     queuedMs = result.queuedMs
                 )
-                return result
+                return if (goneAuthor) result.copy(error = error, readsHeldByGoneAuthor = true, scriptError = result.error) else result
             }
 
             if (result.recordCount == 0) {
@@ -396,6 +465,7 @@ object TapRunner {
                             lastRunRecordCount = 0,
                             lastRunError = missingMsg,
                             lastRunTrigger = trigger,
+                            lastRunInstance = null,
                             lastRunRetrySafe = false,
                             lastRunUsedCallback = result.usedCallback
                         )
@@ -431,6 +501,7 @@ object TapRunner {
                         lastRunRecordCount = 0,
                         lastRunError = null,
                         lastRunTrigger = trigger,
+                        lastRunInstance = null,
                         lastRunRetrySafe = false,
                         lastRunUsedCallback = result.usedCallback,
                         retryCount = 0
@@ -483,6 +554,7 @@ object TapRunner {
                     lastRunDataType = result.dataType,
                     lastRunColumns = result.columns,
                     lastRunTrigger = trigger,
+                    lastRunInstance = null,
                     lastRunRetrySafe = false,
                     lastRunUsedCallback = result.usedCallback,
                     retryCount = 0
@@ -528,6 +600,7 @@ object TapRunner {
                         lastRunRecordCount = 0,
                         lastRunError = failure,
                         lastRunTrigger = trigger,
+                        lastRunInstance = null,
                         lastRunRetrySafe = !feedStarted,
                         lastRunUsedCallback = scriptResult != null && scriptResult.usedCallback
                     )
@@ -548,12 +621,53 @@ object TapRunner {
                 )
                 TapScriptResult(null, 0, failure)
         } finally {
+            // After the last status write, whether it landed or threw.
+            if (push) unregisterLiveRun(tapConfig.name)
             // Real and scratch runs: every StreamNotifier hand-off has adopted
             // (moved) what it needs out of the tap's staging directory, so drop
             // the directory now.
             if (push || scratch) TapScriptRunner.release(scriptResult)
         }
     }
+
+    /** This process's runs in progress, a count per tap name (two runs of
+      * one tap may overlap). Read by the tick rule of [[TapRunningReset]]. */
+    private val liveRuns = new java.util.concurrent.ConcurrentHashMap[String, Integer]()
+
+    private[util] def registerLiveRun(tapName: String): Unit = { liveRuns.merge(tapName, 1, (a: Integer, b: Integer) => a + b); () }
+
+    private[util] def unregisterLiveRun(tapName: String): Unit = {
+        liveRuns.computeIfPresent(tapName, (_: String, n: Integer) => if (n <= 1) null else Integer.valueOf(n - 1))
+        ()
+    }
+
+    private[util] def isLive(tapName: String): Boolean = liveRuns.containsKey(tapName)
+
+    /** True when the run was held by the gone-script-author rule (its token
+      * carries [[ai.datris.auth.TapRunTokens.NoReads]]) and the callback
+      * refused at least one of its reads by a limit
+      * ([[TapScriptResult.limitRefusedReads]]: not a write, a chat route, or
+      * a read an identity behind the run lacks the capability for). Decided
+      * from the run's own held identities and refusals, never from the
+      * script's error text. */
+    private[util] def readsHeldByGoneAuthor(held: ai.datris.auth.TapRunTokens.HeldTo, result: TapScriptResult): Boolean =
+        held != null && result != null && result.limitRefusedReads &&
+            Option(held.limits).getOrElse(Nil).exists(rk => rk != null && rk.label == ai.datris.auth.TapRunTokens.NoReadsLabel)
+
+    /** The run error of a failed run held by the gone-script-author rule whose
+      * reads were refused: one sentence saying what holds it and naming the
+      * remedy (true whether or not the refused read is why the script
+      * failed), then the script's own error. */
+    private[util] def goneAuthorError(tap: TapConfig, scriptError: String): String =
+        "Tap '" + tap.name + "': its script's reads of pipelines and taps are refused because the user or key that last changed its script " +
+            "no longer exists, and a failed run is not retried automatically until a current user or key that holds the reads takes the script " +
+            "over (Take over the script in the tap's Change owner dialog, or POST /api/v1/tap/script with takeOverScript: true). Script error: " +
+            scriptError
+
+    /** The audit text of such a run: the script's own error first, so the
+      * bounded audit row keeps most of it, then a short reason. */
+    private[util] def goneAuthorAuditText(scriptError: String): String =
+        "Script error: " + scriptError + " (pipeline and tap reads refused: the script's last editor no longer exists; take the script over)"
 
     /** The script's logs with the callback reads its held token refused
       * appended (lead ruling 5): method, route pattern, status, and which

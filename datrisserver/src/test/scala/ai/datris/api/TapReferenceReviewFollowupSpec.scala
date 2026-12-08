@@ -98,7 +98,7 @@ class TapReferenceReviewFollowupSpec extends AnyFunSuite with BeforeAndAfterEach
     )
 
     private def lookups(taps: Seq[TapConfig] = Seq(salesTap, legacyTap, ledgerTap)): Lookups =
-        Lookups(() => taps, n => secretOwners.get(n), () => "datris-taps/")
+        Lookups(() => taps, n => secretOwners.get(n), () => "datris-taps/", () => Nil)
 
     // ================================================================ finding 1: generate and test of a tap not saved yet
 

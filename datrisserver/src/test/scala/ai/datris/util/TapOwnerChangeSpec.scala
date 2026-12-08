@@ -297,4 +297,83 @@ class TapOwnerChangeSpec extends AnyFunSuite with BeforeAndAfterEach {
         val withSecret = tap.copy(secretName = "weather")
         intercept[Exception](decide(withSecret, "builder", Resolved(builder), salesOrders, _ => throw new IllegalStateException("vault down")))
     }
+
+    // ================================================================ plans/stories/tap-run-warned-rules-enforced.md
+
+    // Story: the four tap-run rules `datris doctor` warned about in v1.65.0 are
+    // enforced. D4 (a): an owner change to a load-checked but NOT limited key
+    // (the rag-builder shape) that may not load into the tap's stored target is
+    // refused with the existing "may not load into the tap's target pipeline"
+    // text, since the next run of such a tap is refused (E9). And an owner
+    // change on a tap whose last script editor no longer exists names that
+    // editor in the warnings and in `heldBy` (the answer's lastScriptEditors),
+    // so the dialog offers the take-over.
+
+    /** The shipped rag-builder template: load-checked (`pipeline:run:owner=self`) but not limited (unscoped read). */
+    private val ragShape = key(
+        "rag-builder",
+        "pipeline:create",
+        "pipeline:read",
+        "pipeline:run:owner=self",
+        "tap:create",
+        "tap:read",
+        "tap:run:owner=self",
+        "document:upload",
+        "search:vector",
+        "job:read"
+    )
+    private val ragDocs = PipelineConfig(name = "rag-docs", catalog = "Docs", createdByKeyLabel = "rag-builder")
+
+    test("D4: a load-checked, not limited key that may not load into the tap's target is refused with the may-not-load text") {
+        val feedsFinance = tap.copy(targetPipeline = "finance-ledger")
+        assert(ai.datris.auth.CallerVisibility.loadChecked(ragShape) && !ai.datris.auth.CallerVisibility.limited(ragShape), "precondition: the E9 shape")
+        assert(
+            TapAPIController.identityMayWriteStoredTap(ragShape, feedsFinance.copy(createdByKeyLabel = "rag-builder")),
+            "precondition: it may write the tap, so only the load rule can refuse it"
+        )
+        val reason = refusedReason(decide(feedsFinance, "rag-builder", Resolved(ragShape), financeLedger))
+        assert(reason.contains("may not load into the tap's target pipeline 'finance-ledger'"), reason)
+    }
+
+    test("D4: the refusal is the predicate the run refuses on (TapOwnerScopeScan.feedOutsideLoadChecked)") {
+        assert(TapOwnerScopeScan.feedOutsideLoadChecked(Resolved(ragShape), financeLedger))
+        decide(tap.copy(targetPipeline = "finance-ledger"), "rag-builder", Resolved(ragShape), financeLedger) match {
+            case Refused(_) =>
+            case other => fail("the run of this tap would be refused, so handing it over must be: " + other)
+        }
+    }
+
+    test("pin (passes today and after), D4: the same key is accepted for a tap aimed at a pipeline it created, or with no target") {
+        decide(tap.copy(targetPipeline = "rag-docs"), "rag-builder", Resolved(ragShape), ragDocs) match {
+            case Accepted(_) =>
+            case other => fail("expected accepted, got " + other)
+        }
+        decide(tap.copy(targetPipeline = null), "rag-builder", Resolved(ragShape), null) match {
+            case Accepted(_) =>
+            case other => fail("expected accepted, got " + other)
+        }
+    }
+
+    test("pin (passes today and after), D4: a missing target for a load-checked, not limited owner is not refused (out of scope)") {
+        decide(tap.copy(targetPipeline = "not-created-yet"), "rag-builder", Resolved(ragShape), null) match {
+            case Accepted(_) =>
+            case other => fail("expected accepted, got " + other)
+        }
+    }
+
+    test("a tap whose last script editor no longer exists: the change is accepted and the warnings and heldBy name that editor") {
+        val reads = tap.copy(lastRunUsedCallback = true)
+        val gone: () => List[(String, List[Resolution])] = () => List("gone-agent" -> List(ai.datris.auth.TapPrincipal.Unresolved))
+        val w = warningsOf(TapOwnerChange.decide(reads, "session:ada", Resolved(session(ada)), salesOrders, noSecret, gone))
+        assert(w.exists(_.contains("'gone-agent'")), "the warnings do not name the gone last script editor: " + w)
+        assert(w.exists(x => x.contains("takeOverScript") || x.contains("Take over the script")), "names the take-over: " + w)
+        assert(TapOwnerChange.heldBy(reads, "session:ada", gone).map(_._1) == List("gone-agent"))
+    }
+
+    test("pin (passes today and after): with API keys off, or a tap whose last run did not read through the callback, a gone editor is not named") {
+        val gone: () => List[(String, List[Resolution])] = () => List("gone-agent" -> List(ai.datris.auth.TapPrincipal.Unresolved))
+        assert(TapOwnerChange.heldBy(tap.copy(lastRunUsedCallback = false), "session:ada", gone).isEmpty)
+        ScopeDenialFixtures.install(ScopeDenialFixtures.auditEnv().copy(useAuditLog = false, useApiKeys = false))
+        assert(TapOwnerChange.heldBy(tap.copy(lastRunUsedCallback = true), "session:ada", gone).isEmpty)
+    }
 }

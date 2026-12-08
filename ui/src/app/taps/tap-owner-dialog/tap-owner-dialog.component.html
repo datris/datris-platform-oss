@@ -9,6 +9,7 @@
 
     <div class="modal-body">
       <p class="owner-current">Owner: <strong>{{ result?.changed === true ? label(result.owner) : currentLabel }}</strong></p>
+      <p class="owner-current owner-script-author" *ngIf="scriptAuthorLabel">Script author: <strong>{{ scriptAuthorLabel }}</strong></p>
       <p class="owner-note" *ngIf="step !== 'done'">
         A tap's runs feed only where its owner may load. With API keys on, its script's reads are held to the access
         of its owner and of whoever last changed its script. Changing the owner does not change who last changed the script.
@@ -77,32 +78,32 @@
 
       <!-- Step 3: result -->
       <div class="owner-result" *ngIf="step === 'done' && result">
-        <ng-container *ngIf="result.changed === true">
-          <p class="owner-success">Owner changed from {{ label(result.previousOwner) }} to {{ label(result.owner) }}.</p>
-          <ng-container *ngIf="warnings.length > 0">
-            <p class="owner-warn-head">The tap self-check will report:</p>
-            <ul class="owner-warnings">
-              <li *ngFor="let w of warnings">{{ w }}</li>
-            </ul>
-          </ng-container>
-          <p class="owner-hint" *ngIf="warnings.length === 0">The tap self-check has nothing to report for this owner.</p>
-          <div class="owner-takeover-box" *ngIf="heldBy.length > 0">
-            <ng-container *ngIf="signedInAs">
-              <p class="owner-hint">
-                To have the tap's reads held to you instead, take over its script: the tap is left as it is and a new version
-                names you as its last script editor. Taking it over replaces the previous last script editor's limits with yours, so read the script first.
-              </p>
-              <button class="btn-secondary owner-takeover" (click)="takeOver()" [disabled]="takeOverBusy || !!takeOverDone">Take over the script as {{ signedInAs }}</button>
-            </ng-container>
-            <p class="owner-hint" *ngIf="!signedInAs">
-              With user sign-in off, changes made in this UI are not attributed to a person, so they cannot take over the script.
-              To take it over, call POST /api/v1/tap/script with the tap's name and takeOverScript: true, using an API key that holds the reads the script makes.
-            </p>
-            <p class="owner-success" *ngIf="takeOverDone">{{ takeOverDone }}</p>
-            <div class="owner-error" *ngIf="takeOverError">{{ takeOverError }}</div>
-          </div>
-        </ng-container>
+        <p class="owner-success" *ngIf="result.changed === true">Owner changed from {{ label(result.previousOwner) }} to {{ label(result.owner) }}.</p>
         <p class="owner-success" *ngIf="result.changed !== true">{{ label(result.owner) }} already owns this tap; nothing was changed.</p>
+        <!-- Shown after a change and when the owner was already this one: the
+             last script editor holds the tap's reads whoever owns it. -->
+        <ng-container *ngIf="warnings.length > 0">
+          <p class="owner-warn-head">The tap self-check will report:</p>
+          <ul class="owner-warnings">
+            <li *ngFor="let w of warnings">{{ w }}</li>
+          </ul>
+        </ng-container>
+        <p class="owner-hint" *ngIf="result.changed === true && warnings.length === 0">The tap self-check has nothing to report for this owner.</p>
+        <div class="owner-takeover-box" *ngIf="heldBy.length > 0">
+          <ng-container *ngIf="signedInAs">
+            <p class="owner-hint">
+              To have the tap's reads held to you instead, take over its script: the tap is left as it is and a new version
+              names you as its last script editor. Taking it over replaces the previous last script editor's limits with yours, so read the script first.
+            </p>
+            <button class="btn-secondary owner-takeover" (click)="takeOver()" [disabled]="takeOverBusy || !!takeOverDone">Take over the script as {{ signedInAs }}</button>
+          </ng-container>
+          <p class="owner-hint" *ngIf="!signedInAs">
+            With user sign-in off, changes made in this UI are not attributed to a person, so they cannot take over the script.
+            To take it over, call POST /api/v1/tap/script with the tap's name and takeOverScript: true, using an API key that holds the reads the script makes.
+          </p>
+          <p class="owner-success" *ngIf="takeOverDone">{{ takeOverDone }}</p>
+          <div class="owner-error" *ngIf="takeOverError">{{ takeOverError }}</div>
+        </div>
       </div>
     </div>
 

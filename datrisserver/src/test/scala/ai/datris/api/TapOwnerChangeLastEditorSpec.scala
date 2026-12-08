@@ -422,4 +422,58 @@ class TapOwnerChangeLastEditorSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(TapOwnerChange.Remedy.contains("Any user or key that may update the tap can take its script over"), TapOwnerChange.Remedy)
         assert(TapOwnerChange.Remedy.contains("read the script first"), TapOwnerChange.Remedy)
     }
+
+    // ================================================================ plans/stories/tap-script-author-field.md
+
+    // Story: A tap remembers who wrote its script. The owner change reads a
+    // tap carrying a recorded author (`scriptAuthor` + `scriptAuthorKind`)
+    // from the tap (TapScriptAuthor), never through the IO's history reads
+    // (`lastEditor`, `authorOutcome`), which stay the fallback for
+    // unrecorded taps; `lastScriptEditors` keeps its name, shape and value form.
+
+    test("a recorded author whose version left the history: the answer still names it, holds the run to it, and reads no history") {
+        val n = "olk-recorded"
+        val w = new World(tapOfK(n).copy(scriptAuthor = "rag-k", scriptAuthorKind = "key"))
+        w.versions.clear()
+        for (i <- 30 to 35) w.versions += TapLastEditor.Snapshot(i, "t", "ui", "updated", tapOfK(n).copy(description = "d" + i))
+        var historyReads = 0
+        val io = w.ownerIO.copy(
+            lastEditor = x => { historyReads += 1; w.lookup.lastScriptAuthors(x) },
+            authorOutcome = x => { historyReads += 1; w.lookup.outcome(x) }
+        )
+        val body = new java.util.HashMap[String, String]()
+        body.put("name", n)
+        body.put("user", "ada")
+        val r = new TapAPIController().changeTapOwnerWith(body, adminRequest("/api/v1/tap/owner"), io)
+        assert(r.getStatusCode.value == 200, r.getBody)
+        val o = JsonParser.parseString(r.getBody).getAsJsonObject
+        assert(o.getAsJsonArray("lastScriptEditors").asScala.map(_.getAsString).toList == List("rag-k"), o.toString)
+        val ws = warnings(o)
+        assert(ws.exists(_.contains("last script editor 'rag-k'")), ws.toString)
+        assert(!ws.exists(_.contains("no longer in the tap's history")), "a recorded author is not 'unknown': " + ws)
+        assert(historyReads == 0, "the version history was read for a recorded tap")
+        // the owner change keeps the author
+        assert(w.tap(n).scriptAuthor == "rag-k" && w.tap(n).scriptAuthorKind == "key", w.tap(n).toString)
+    }
+
+    // Review follow-up 1: a tap recorded with no person or key author (kind
+    // `none`, e.g. created by the platform and backfilled so) still gets
+    // v1.65.0's "not recorded" warning, with no history read.
+    test("a tap recorded with kind none whose last run used the callback: the answer says the script's author is not recorded") {
+        val n = "olk-none"
+        val w = new World(tapOfK(n).copy(scriptAuthor = null, scriptAuthorKind = "none", lastRunUsedCallback = true))
+        var historyReads = 0
+        val io = w.ownerIO.copy(
+            lastEditor = x => { historyReads += 1; w.lookup.lastScriptAuthors(x) },
+            authorOutcome = x => { historyReads += 1; w.lookup.outcome(x) }
+        )
+        val body = new java.util.HashMap[String, String]()
+        body.put("name", n)
+        body.put("user", "ada")
+        val r = new TapAPIController().changeTapOwnerWith(body, adminRequest("/api/v1/tap/owner"), io)
+        assert(r.getStatusCode.value == 200, r.getBody)
+        val ws = warnings(JsonParser.parseString(r.getBody).getAsJsonObject)
+        assert(ws.exists(x => x.contains("not recorded") && x.contains("Take over the script")), ws.toString)
+        assert(historyReads == 0, "the version history was read for a recorded tap")
+    }
 }

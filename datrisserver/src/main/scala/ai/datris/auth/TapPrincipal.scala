@@ -20,11 +20,13 @@ import ai.datris.util.{APIKeyValidator, UserStore}
   * are [[Unresolved]]. A store failure throws: it is never [[Full]] and never
   * [[Unresolved]].
   *
-  * The feed rule of plans/stories/tap-runs-hold-owner-scope-enforced.md
-  * decides on [[resolve]] (v1.64.0's rule, [[resolveEnforcedWith]]). The
-  * key-store-first lookup of reserved-looking labels (E7) and the last
-  * editor's resolution ([[editorWith]], E6) are reported by the
-  * `tap.owner_scope` doctor row in this release and decide nothing yet. */
+  * A run decides on [[resolve]] ([[resolveWith]]: with API keys on, an
+  * owner `anonymous` that is also the label of a live key is that key, E7)
+  * and holds its callback reads to the script author through one editor
+  * rule ([[editorWith]] / [[authorWith]]: a name that is both a user and a
+  * key is both, E6 b; an author that no longer exists is [[Unresolved]],
+  * E6 d). The `tap.owner_scope` doctor row lists the taps these rules
+  * refuse or hold (plans/stories/tap-run-warned-rules-enforced.md). */
 object TapPrincipal {
 
     sealed trait Resolution
@@ -57,9 +59,9 @@ object TapPrincipal {
 
     private def blank(s: String): Boolean = s == null || s.trim.isEmpty
 
-    /** v1.64.0's rule, the one a run is decided on in this release. Pure core.
-      * `findUser(username)` and `keyByLabel(label)` are the store reads;
-      * either may throw, and the throw propagates. */
+    /** The owner rule without E7's lookup: platform labels are [[Full]] with
+      * no read. Pure core. `findUser(username)` and `keyByLabel(label)` are
+      * the store reads; either may throw, and the throw propagates. */
     def resolveEnforcedWith(label: String, findUser: String => Option[User], keyByLabel: String => Option[ResolvedKey]): Resolution =
         if (blank(label) || PlatformLabels.contains(label)) Full
         else if (label.startsWith(SessionPrefix)) {
@@ -68,19 +70,19 @@ object TapPrincipal {
             else findUser(username).map(u => Resolved(APIKeyValidator.resolveFromSession(u))).getOrElse(Unresolved)
         } else keyByLabel(label).map(Resolved(_)).getOrElse(Unresolved)
 
-    /** The owner rule with E7 (b)'s lookup: with API keys on, a reserved-looking
-      * label ([[ReservedLooking]]) resolves to the non-revoked key of that name
-      * when one exists, falling back to [[resolveEnforcedWith]]. With API keys
-      * off nothing more is looked up. Reported only in this release (the
-      * doctor row lists the taps it would change). */
+    /** The owner rule a run decides on, with E7's lookup: with API keys on, a
+      * reserved-looking label ([[ReservedLooking]]) resolves to the
+      * non-revoked key of that name when one exists, falling back to
+      * [[resolveEnforcedWith]]. With API keys off nothing more is looked up.
+      * `ui` and `recovery-agent` are never looked up. */
     def resolveWith(label: String, findUser: String => Option[User], keyByLabel: String => Option[ResolvedKey]): Resolution =
         if (label != null && ReservedLooking.contains(label) && keysOn)
             keyByLabel(label).map(Resolved(_)).getOrElse(resolveEnforcedWith(label, findUser, keyByLabel))
         else resolveEnforcedWith(label, findUser, keyByLabel)
 
     /** The identities a version author (the last editor of a tap) stands for
-      * today, with E6 (b) and (d) and E7 (b). Pure; either read may throw, and
-      * the throw propagates (never "no identity", never unresolved).
+      * today, as a run is held to it (E6 b and d). Pure; either read may
+      * throw, and the throw propagates (never "no identity", never unresolved).
       *  - null, blank: Nil (no identity), no read.
       *  - `system`, `agent`: with API keys on, the non-revoked key of that name
       *    when one exists; otherwise Nil. With API keys off, no read.
@@ -102,30 +104,34 @@ object TapPrincipal {
             if (user.isEmpty && key.isEmpty) List(Unresolved) else user ++ key
         }
 
-    /** The last editor as the run is held to it in this release (lead
-      * rulings 1 and 2 on E6 b / d and E7): v1.64.0's reading of a version
-      * author. Null, blank, `system`, `agent`: Nil (no identity, no read). A
-      * `session:<user>` label, or a bare name of a stored user (VersionActor
-      * stamps the signed-in username), is that user; any other bare name is a
-      * key label ([[resolveEnforcedWith]]; a revoked or unknown key is
-      * [[Unresolved]], which the run does not narrow by in this release). A
-      * read that fails throws. */
-    def editorEnforcedWith(author: String, findUser: String => Option[User], keyByLabel: String => Option[ResolvedKey]): List[Resolution] =
-        if (blank(author) || NoIdentityAuthors.contains(author)) Nil
-        else if (author.startsWith(SessionPrefix) || PlatformLabels.contains(author)) List(resolveEnforcedWith(author, findUser, keyByLabel))
-        else
-            findUser(author) match {
-                case Some(u) => List(Resolved(APIKeyValidator.resolveFromSession(u)))
-                case None => List(resolveEnforcedWith(author, findUser, keyByLabel))
-            }
+    /** The identities a tap's RECORDED script author stands for
+      * (plans/stories/tap-script-author-field.md): `user` is that one user
+      * (`session:<username>`; a deleted user is [[Unresolved]]), `key` is that
+      * one key and never a user of the same name (a revoked or unknown key is
+      * [[Unresolved]]), `history` (a version author the backfill copied) is
+      * read by the one editor rule ([[editorWith]]: a bare name that is both a
+      * user and a live key is both; neither is [[Unresolved]]), `none` and a blank
+      * author are nobody (Nil, no read). Any other kind is read as `history`.
+      * A read that fails throws. */
+    def authorWith(label: String, kind: String, findUser: String => Option[User], keyByLabel: String => Option[ResolvedKey]): List[Resolution] =
+        kind match {
+            case "none" => Nil
+            case _ if blank(label) => Nil
+            case "user" =>
+                val username = if (label.startsWith(SessionPrefix)) label.substring(SessionPrefix.length) else label
+                if (username.trim.isEmpty) List(Unresolved)
+                else List(findUser(username).map(u => Resolved(APIKeyValidator.resolveFromSession(u)): Resolution).getOrElse(Unresolved))
+            case "key" => List(keyByLabel(label).map(k => Resolved(k): Resolution).getOrElse(Unresolved))
+            case _ => editorWith(label, findUser, keyByLabel)
+        }
 
-    /** Live [[editorEnforcedWith]]. */
-    def editorEnforced(author: String): List[Resolution] = editorEnforcedWith(author, UserStore.find, APIKeyValidator.resolveByLabel)
+    /** Live [[authorWith]]. */
+    def author(label: String, kind: String): List[Resolution] = authorWith(label, kind, UserStore.find, APIKeyValidator.resolveByLabel)
 
     /** Live: users through [[UserStore.find]], keys through
-      * [[APIKeyValidator.resolveByLabel]]; v1.64.0's rule
-      * ([[resolveEnforcedWith]]), which the feed rule decides on. */
-    def resolve(label: String): Resolution = resolveEnforcedWith(label, UserStore.find, APIKeyValidator.resolveByLabel)
+      * [[APIKeyValidator.resolveByLabel]]; the owner rule a run decides on
+      * ([[resolveWith]]). */
+    def resolve(label: String): Resolution = resolveWith(label, UserStore.find, APIKeyValidator.resolveByLabel)
 
     /** Live [[editorWith]]. */
     def editor(author: String): List[Resolution] = editorWith(author, UserStore.find, APIKeyValidator.resolveByLabel)

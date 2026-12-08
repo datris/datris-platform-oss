@@ -107,7 +107,9 @@ object TapOwnerChange {
                             "catalog's taps or may not change taps. Grant it edit on the catalog, or pick another owner; an administrator " +
                             "or a full-access key can always own a tap."
                     )
-                else if (TapOwnerScopeScan.feedOutsideOwner(resolution, storedTarget))
+                // A run of the tap would be refused (the feed rule: a limited owner, or
+                // one whose loads are checked, E9), so the tap is not handed to it.
+                else if (TapOwnerScopeScan.feedOutsideOwner(resolution, storedTarget) || TapOwnerScopeScan.feedOutsideLoadChecked(resolution, storedTarget))
                     Refused(
                         "The new owner may not load into the tap's target pipeline '" + String.valueOf(tap.targetPipeline) + "'. Grant it " +
                             "edit on that pipeline's catalog, point the tap at a pipeline it may load into, or pick another owner; an " +
@@ -127,24 +129,39 @@ object TapOwnerChange {
     /** The last script editors that narrow the tap's callback reads whoever
       * owns it (lead ruling 2 on the whole-branch review, finding A1; one,
       * or every examined author when the script's author is not established,
-      * finding 2): (author, the identity that narrows), in the lookup's
-      * order. Only while API keys are on, for a tap whose last run read
-      * through the callback (as the doctor row), and not the new owner.
-      * `lastEditor` is read only then; a throw propagates. */
+      * finding 2): (author, the identity that narrows, or None for an author
+      * that no longer exists, which leaves the script no pipeline or tap read),
+      * in the lookup's order. Only while API keys are on, for a tap whose last
+      * run read through the callback (as the doctor row), and not the new
+      * owner. `lastEditor` is read only then; a throw propagates. */
     def heldBy(
         tap: TapConfig,
         newLabel: String,
         lastEditor: () => List[(String, List[TapPrincipal.Resolution])]
-    ): List[(String, ResolvedKey)] = {
+    ): List[(String, Option[ResolvedKey])] = {
         val keysOn = Option(ai.datris.model.DatrisEnvironment.values).exists(_.useApiKeys)
         if (!keysOn || tap == null || !tap.lastRunUsedCallback) Nil
         else
             Option(lastEditor()).getOrElse(Nil).flatMap { case (author, identities) =>
-                identities.collectFirst {
-                    case Resolved(rk) if rk != null && rk.label != newLabel && TapOwnerScopeScan.narrowsReads(rk) => (author, rk)
-                }
+                if (identities.contains(Unresolved)) List((author, None))
+                else
+                    identities.collectFirst {
+                        case Resolved(rk) if rk != null && rk.label != newLabel && TapOwnerScopeScan.narrowsReads(rk) => (author, Some(rk))
+                    }
             }
     }
+
+    /** The warnings a change to `newLabel` gives whatever the owner may do:
+      * last script editors that still hold the tap's reads (or no longer
+      * exist), and a script author not recorded or no longer in history.
+      * Also given when `newLabel` is the owner the tap already has, so the
+      * answer still names who holds the reads. A throw propagates. */
+    def heldWarnings(
+        tap: TapConfig,
+        newLabel: String,
+        lastEditor: () => List[(String, List[TapPrincipal.Resolution])],
+        authorOutcome: () => TapLastEditor.Outcome
+    ): List[String] = editorWarnings(tap, newLabel, lastEditor) ++ authorWarnings(tap, authorOutcome)
 
     /** Authors named in the warning before "and N more". */
     private val Named = TapOwnerScopeScan.EditorsNamed
@@ -154,24 +171,37 @@ object TapOwnerChange {
         newLabel: String,
         lastEditor: () => List[(String, List[TapPrincipal.Resolution])]
     ): List[String] = {
-        val held = heldBy(tap, newLabel, lastEditor)
-        if (held.isEmpty) Nil
-        else {
-            // Under CAPABILITY_ENFORCEMENT=log-only a missing capability is
-            // logged, not applied; only catalog and ownership limits apply (E2).
-            val logOnly = !ai.datris.config.CapabilityInterceptor.enforcing
-            val (applied, logged) = held.partition { case (_, rk) => !logOnly || CallerVisibility.limited(rk) }
-            def names(xs: List[(String, ResolvedKey)]): String =
-                xs.take(Named).map { case (a, rk) => "'" + a + "' (it " + TapOwnerScopeScan.narrowingWords(rk).getOrElse("") + ")" }.mkString(", ") +
-                    (if (xs.size > Named) " and " + (xs.size - Named) + " more" else "")
-            val who = if (held.size == 1) "the tap's last script editor " else "each possible last script editor of the tap "
-            (if (applied.isEmpty) Nil else List(TapOwnerChange.heldToLastEditor(who + names(applied)))) ++
-                (if (logged.isEmpty) Nil
-                 else
-                     List(
-                         "Callback reads would be held to " + who + names(logged) + ", but CAPABILITY_ENFORCEMENT=log-only logs a missing " +
-                             "capability rather than applying it; once it is enforced, changing the owner does not change that. " + Remedy
-                     ))
+        val all = heldBy(tap, newLabel, lastEditor)
+        val gone = all.collect { case (a, None) => a }
+        val held = all.collect { case (a, Some(rk)) => (a, rk) }
+        val goneWarning =
+            if (gone.isEmpty) Nil
+            else {
+                val names = gone.take(Named).map("'" + _ + "'").mkString(", ") + (if (gone.size > Named) " and " + (gone.size - Named) + " more" else "")
+                List(
+                    "The tap's last script editor " + names + " no longer exists (a deleted user or a revoked key), so its script reads no pipelines or taps " +
+                        "through the platform whoever owns the tap: changing the owner does not change that. " + Remedy
+                )
+            }
+        goneWarning ++ {
+            if (held.isEmpty) Nil
+            else {
+                // Under CAPABILITY_ENFORCEMENT=log-only a missing capability is
+                // logged, not applied; only catalog and ownership limits apply (E2).
+                val logOnly = !ai.datris.config.CapabilityInterceptor.enforcing
+                val (applied, logged) = held.partition { case (_, rk) => !logOnly || CallerVisibility.limited(rk) }
+                def names(xs: List[(String, ResolvedKey)]): String =
+                    xs.take(Named).map { case (a, rk) => "'" + a + "' (it " + TapOwnerScopeScan.narrowingWords(rk).getOrElse("") + ")" }.mkString(", ") +
+                        (if (xs.size > Named) " and " + (xs.size - Named) + " more" else "")
+                val who = if (held.size == 1) "the tap's last script editor " else "each possible last script editor of the tap "
+                (if (applied.isEmpty) Nil else List(TapOwnerChange.heldToLastEditor(who + names(applied)))) ++
+                    (if (logged.isEmpty) Nil
+                     else
+                         List(
+                             "Callback reads would be held to " + who + names(logged) + ", but CAPABILITY_ENFORCEMENT=log-only logs a missing " +
+                                 "capability rather than applying it; once it is enforced, changing the owner does not change that. " + Remedy
+                         ))
+            }
         }
     }
 
@@ -186,7 +216,8 @@ object TapOwnerChange {
 
     /** Warnings for a tap with no last script editor to hold its reads (round
       * 3): its last author is no longer in its history, or it was never
-      * recorded (a seed or platform creation). Only while API keys are on, for
+      * recorded (a seed or platform creation). A tap carrying a recorded
+      * script author (TapScriptAuthor) is never "no longer in its history". Only while API keys are on, for
       * a tap whose last run read through the callback. A throw propagates. */
     private def authorWarnings(tap: TapConfig, authorOutcome: () => TapLastEditor.Outcome): List[String] = {
         val keysOn = Option(ai.datris.model.DatrisEnvironment.values).exists(_.useApiKeys)
@@ -195,9 +226,9 @@ object TapOwnerChange {
             Option(authorOutcome()) match {
                 case Some(TapLastEditor.Unknown) =>
                     List(
-                        "The script's last author is no longer in the tap's history as kept or read (no version naming a person or key is in it: older " +
-                            "versions were pruned past the kept-version cap or not read, or every change was made as the platform's own identity, " +
-                            "such as the UI with user sign-in off), so its " +
+                        "The script was last changed before the upgrade that records a tap's script author, and its last author is no longer in the " +
+                            "tap's history as kept or read (no version naming a person or key is in it: older versions were removed or not read, or " +
+                            "every change was made as the platform's own identity, such as the UI with user sign-in off), so its " +
                             "callback reads are held to its owner only. " + TakeOverHow
                     )
                 case Some(TapLastEditor.NoEditor(true)) =>

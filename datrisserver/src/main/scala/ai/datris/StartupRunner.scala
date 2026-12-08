@@ -363,6 +363,14 @@ class StartupRunner extends ApplicationRunner {
         // their version history isn't empty. Idempotent — skips entities that
         // already have version records.
         ai.datris.util.VersionBackfill.run()
+        // A tap left marked running by an earlier server process (stopped
+        // mid-run) is stored as failed with a restart message, so the
+        // scheduler runs it again at its next slot (TapRunningReset).
+        ai.datris.util.TapRunningReset.atStartup()
+        // Record each tap's script author from its version history, once, on a
+        // background thread (plans/stories/tap-script-author-field.md); never
+        // blocks or fails startup.
+        ai.datris.util.TapScriptAuthor.backfill()
         // Unity Catalog sync state of pipelines that no longer exist.
         ai.datris.util.UnityCatalogStaleState.cleanupOrphans()
         if (kafkaConsumerEnabled)
@@ -502,16 +510,16 @@ class StartupRunner extends ApplicationRunner {
             if (pipelineMaxPayloadMB >= 0 && pipelineMaxPayloadMB == tapMaxOutputMB)
                 logger.warn(
                     "TAP_MAX_OUTPUT_MB is deprecated; the per-run payload disk budget resolved to " + pipelineMaxPayloadMB +
-                        " MB. Rename it to PIPELINE_MAX_PAYLOAD_MB; the alias goes away next release."
+                        " MB. Rename it to PIPELINE_MAX_PAYLOAD_MB; the alias goes away in a later release."
                 )
             else if (pipelineMaxPayloadMB >= 0)
                 logger.warn(
                     "TAP_MAX_OUTPUT_MB=" + tapMaxOutputMB + " is deprecated and ignored because PIPELINE_MAX_PAYLOAD_MB=" +
-                        pipelineMaxPayloadMB + " is set. Remove TAP_MAX_OUTPUT_MB; the alias goes away next release."
+                        pipelineMaxPayloadMB + " is set. Remove TAP_MAX_OUTPUT_MB; the alias goes away in a later release."
                 )
             else
                 logger.warn(
-                    "TAP_MAX_OUTPUT_MB=" + tapMaxOutputMB + " is deprecated; it is honoured as the per-run payload disk budget for this release. " +
+                    "TAP_MAX_OUTPUT_MB=" + tapMaxOutputMB + " is deprecated; it is still honoured as the per-run payload disk budget and goes away in a later release. " +
                         "Rename it to PIPELINE_MAX_PAYLOAD_MB (MB, 0 = unlimited, default " + StagingArea.DefaultPayloadBudgetMB + ")."
                 )
         }

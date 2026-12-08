@@ -516,4 +516,92 @@ class TapChangeOwnerRouteSpec extends AnyFunSuite with BeforeAndAfterEach {
         val refused = TapAPIController.storedTapWriteRefusal(req(oldBuilder), after.catalog, after.createdByKeyLabel)
         assert(refused.exists(_.getStatusCode.value == 403), "the previous owner no longer updates it: " + refused)
     }
+
+    // ================================================================ plans/stories/tap-run-warned-rules-enforced.md
+
+    // Story: the four tap-run rules `datris doctor` warned about in v1.65.0 are
+    // enforced. D4 (a): POST /tap/owner naming a load-checked but NOT limited
+    // key (the rag-builder shape) that may not load into the tap's target is
+    // 409 with the existing "may not load into the tap's target pipeline" text
+    // (v1.65.0: 200). And the answer of a change on a tap whose last script
+    // editor no longer exists names it in `warnings` and `lastScriptEditors`,
+    // so the dialog offers the take-over; for an unrecorded tap and for every
+    // recorded kind (a revoked recorded key, a deleted recorded user).
+
+    private val ragShape = key(
+        "rag-builder",
+        "pipeline:create",
+        "pipeline:read",
+        "pipeline:run:owner=self",
+        "tap:create",
+        "tap:read",
+        "tap:run:owner=self",
+        "document:upload",
+        "search:vector",
+        "job:read"
+    )
+    private val ragDocs = PipelineConfig(name = "rag-docs", catalog = "Docs", createdByKeyLabel = "rag-builder")
+
+    test("D4: handing a tap to a load-checked, not limited key that may not load into its target is 409 with the may-not-load text, and nothing is written") {
+        val s = new Store(
+            reads = Seq(stored.copy(targetPipeline = "finance-ledger")),
+            pipelines = Seq(salesOrders, financeLedger, ragDocs),
+            keys = Seq(builder, oldBuilder, salesKey, fullKey, ragShape)
+        )
+        val r = status(s, req(adminSession), body("name" -> "orders-feed", "key" -> "rag-builder"))
+        assert(r.getStatusCode.value == 409, r.getStatusCode + " " + r.getBody)
+        assert(errorOf(r).contains("may not load into the tap's target pipeline 'finance-ledger'"), r.getBody)
+        assert(s.writes.isEmpty && s.versionWrites.isEmpty, s.writes.toString)
+        assert(ownerChangeRows.isEmpty, audit.toString)
+    }
+
+    test("pin (passes today and after), D4: the same key may own a tap aimed at a pipeline it created") {
+        val s = new Store(
+            reads = Seq(stored.copy(targetPipeline = "rag-docs")),
+            pipelines = Seq(salesOrders, financeLedger, ragDocs),
+            keys = Seq(builder, oldBuilder, salesKey, fullKey, ragShape)
+        )
+        val o = ok(s, req(adminSession), body("name" -> "orders-feed", "key" -> "rag-builder"))
+        assert(o.get("changed").getAsBoolean, o.toString)
+        assert(s.writes.size == 1 && s.writes.head.createdByKeyLabel == "rag-builder")
+    }
+
+    private def strings(o: JsonObject, field: String): List[String] = o.getAsJsonArray(field).asScala.map(_.getAsString).toList
+
+    test("a change on a tap whose last script editor no longer exists names it in warnings and lastScriptEditors (unrecorded tap)") {
+        val s = new Store(reads = Seq(stored.copy(lastRunUsedCallback = true)))
+        val io = s.io.copy(lastEditor = _ => List("gone-agent"))
+        val r = new TapAPIController().changeTapOwnerWith(body("name" -> "orders-feed", "user" -> "ada"), req(adminSession), io)
+        assert(r.getStatusCode.value == 200, r.getStatusCode + " " + r.getBody)
+        val o = JsonParser.parseString(r.getBody).getAsJsonObject
+        assert(strings(o, "warnings").exists(_.contains("'gone-agent'")), "the warnings do not name the gone last script editor: " + o)
+        assert(strings(o, "lastScriptEditors") == List("gone-agent"), o.toString)
+    }
+
+    test("a change on a tap whose recorded script author no longer exists (revoked key, deleted user) names it, with no version history read") {
+        for ((author, kind, shown) <- Seq(("revoked-agent", "key", "revoked-agent"), ("session:departed", "user", "departed"))) {
+            val s = new Store(reads = Seq(stored.copy(lastRunUsedCallback = true, scriptAuthor = author, scriptAuthorKind = kind)))
+            val io = s.io.copy(lastEditor = n => fail("version history read for a recorded tap: " + n))
+            val r = new TapAPIController().changeTapOwnerWith(body("name" -> "orders-feed", "user" -> "ada"), req(adminSession), io)
+            assert(r.getStatusCode.value == 200, kind + ": " + r.getStatusCode + " " + r.getBody)
+            val o = JsonParser.parseString(r.getBody).getAsJsonObject
+            assert(strings(o, "warnings").exists(_.contains("'" + shown + "'")), kind + ": " + o)
+            assert(strings(o, "lastScriptEditors") == List(shown), kind + ": " + o)
+        }
+    }
+
+    // Review follow-up: the same-owner answer also names who still holds the reads, so the
+    // dialog offers the take-over when the operator re-picks the current owner.
+    test("a same-owner answer on a tap whose last script editor no longer exists names it in warnings and lastScriptEditors, and writes nothing") {
+        val s = new Store(reads = Seq(stored.copy(lastRunUsedCallback = true)))
+        val io = s.io.copy(lastEditor = _ => List("gone-agent"))
+        val r = new TapAPIController().changeTapOwnerWith(body("name" -> "orders-feed", "key" -> "old-builder"), req(adminSession), io)
+        assert(r.getStatusCode.value == 200, r.getStatusCode + " " + r.getBody)
+        val o = JsonParser.parseString(r.getBody).getAsJsonObject
+        assert(!o.get("changed").getAsBoolean, o.toString)
+        assert(strings(o, "lastScriptEditors") == List("gone-agent"), o.toString)
+        assert(strings(o, "warnings").exists(w => w.contains("'gone-agent'") && w.contains("Take over the script")), o.toString)
+        assert(s.writes.isEmpty && s.versionWrites.isEmpty, s.writes.toString)
+        assert(ownerChangeRows.isEmpty, audit.toString)
+    }
 }

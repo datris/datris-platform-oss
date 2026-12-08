@@ -289,7 +289,7 @@ describe('TapOwnerDialogComponent', () => {
   });
 
   it('after a change shows previous and new owner and each warning verbatim', () => {
-    const w1 = "the owner no longer exists; scheduled runs will feed nothing and callback reads will stay in the tap's own catalog";
+    const w1 = 'taps of a limited owner whose target pipeline does not exist; their runs fail when they feed, a save by an API key whose loads are checked is refused until the pipeline exists, and once it exists runs feed it only if the owner may load into it';
     const w2 = "secret <b>weather-key</b> & 'other' is outside the owner's access";
     tapSvc.changeTapOwner.and.returnValue(of({
       name: 'tap_one', owner: 'ci-bot', previousOwner: 'session:ed', changed: true, warnings: [w1, w2]
@@ -395,6 +395,22 @@ describe('TapOwnerDialogComponent', () => {
     expect(t).not.toContain('Owner changed from');
   });
 
+  it('a same-owner answer naming a last script editor that no longer exists shows its warning and offers the take-over', () => {
+    auth.userAuthEnabled = true;
+    const warning = "The tap's last script editor 'gone-agent' no longer exists (a deleted user or a revoked key), so its script reads no pipelines or taps through the platform whoever owns the tap: changing the owner does not change that.";
+    tapSvc.changeTapOwner.and.returnValue(of({
+      name: 'tap_one', owner: 'ci-bot', previousOwner: 'ci-bot', changed: false, warnings: [warning], lastScriptEditors: ['gone-agent']
+    }));
+    open('ci-bot');
+    pickSide('key');
+    changeTo('ci-bot');
+    const t = text();
+    expect(t).toMatch(/ci-bot( \(API key\))? already owns this tap; nothing was changed\./);
+    expect(t).toContain(warning);
+    expect(t).not.toContain('nothing to report for this owner');
+    expect(el.querySelector('.owner-takeover')).withContext('take-over offered for an unchanged owner').not.toBeNull();
+  });
+
   it("a 409 shows the server's text and keeps the dialog open", () => {
     const msg = "Key 'sales-agent' could not edit this tap where it is (catalog 'Finance'); pick an owner that may edit the tap's catalog.";
     tapSvc.changeTapOwner.and.returnValue(throwError(() => new HttpErrorResponse({ status: 409, error: { error: msg } })));
@@ -495,5 +511,77 @@ describe('TapOwnerDialogComponent', () => {
     click('.owner-confirm');
     expect(tapSvc.changeTapOwner).toHaveBeenCalledTimes(1);
     expect(wire(tapSvc.changeTapOwner.calls.mostRecent()?.args[1])).toEqual({ user: 'ed' });
+  });
+
+  // plans/stories/tap-script-author-field.md, Decision 8: one read-only line,
+  // "Script author: <ownerLabel(scriptAuthor)>", when the tap carries a
+  // user, key or history author. New inputs (names pinned here):
+  // `scriptAuthor` (raw) and `scriptAuthorKind` ('user' | 'key' | 'history' |
+  // 'none' | absent).
+  function openWithAuthor(author: string | null, kind: string | null): void {
+    fixture = TestBed.createComponent(TapOwnerDialogComponent);
+    comp = fixture.componentInstance as any;
+    comp.name = 'tap_one';
+    comp.currentOwner = 'session:ed';
+    comp.scriptAuthor = author;
+    comp.scriptAuthorKind = kind;
+    el = fixture.nativeElement as HTMLElement;
+    settle();
+  }
+
+  it('shows the recorded script author of kind user or key as a read-only line', () => {
+    openWithAuthor('session:ada', 'user');
+    expect(text()).toContain('Script author: ada (user)');
+    openWithAuthor('rag-k', 'key');
+    expect(text()).toContain('Script author: rag-k (API key)');
+  });
+
+  it('shows a backfilled (history) author', () => {
+    openWithAuthor('rag-k', 'history');
+    expect(text()).toContain('Script author: rag-k');
+  });
+
+  it('shows no script author line for kind none or a tap not recorded yet', () => {
+    openWithAuthor(null, 'none');
+    expect(text()).not.toContain('Script author');
+    openWithAuthor(null, null);
+    expect(text()).not.toContain('Script author');
+  });
+
+  it('the script author line is not editable', () => {
+    openWithAuthor('rag-k', 'key');
+    const inputs = Array.from(el.querySelectorAll('input[type=text]')) as HTMLInputElement[];
+    expect(inputs.some(i => (i.value || '').includes('rag-k'))).toBeFalse();
+  });
+
+  // Review follow-up 6: after a take-over the line names the new author, not the old one.
+  function openHeldWithAuthor(author: string, kind: string): void {
+    auth.userAuthEnabled = true;
+    heldAnswer();
+    open('rag-k');
+    comp.scriptAuthor = author;
+    comp.scriptAuthorKind = kind;
+    settle();
+  }
+
+  it('after a take-over the script author line names the taker as the server recorded it', () => {
+    tapSvc.takeOverScript = jasmine.createSpy('takeOverScript').and.returnValue(
+      of({ scriptPath: 'p1', storage: 'minio', scriptEditor: 'admin', scriptAuthor: 'session:admin', scriptAuthorKind: 'user' }));
+    openHeldWithAuthor('rag-k', 'key');
+    expect(text()).toContain('Script author: rag-k (API key)');
+    pickSide('key');
+    changeTo('ci-bot');
+    click('.owner-takeover');
+    expect(text()).toContain('Script author: admin (user)');
+    expect(text()).not.toContain('Script author: rag-k');
+  });
+
+  it('after a take-over whose answer carries no recorded author, the line names the signed-in taker as a user', () => {
+    tapSvc.takeOverScript = jasmine.createSpy('takeOverScript').and.returnValue(of({ scriptPath: 'p1', storage: 'minio' }));
+    openHeldWithAuthor('rag-k', 'key');
+    pickSide('key');
+    changeTo('ci-bot');
+    click('.owner-takeover');
+    expect(text()).toContain('Script author: admin (user)');
   });
 });

@@ -53,6 +53,10 @@ export class TapOwnerDialogComponent implements OnInit {
   @Input() name = '';
   /** The tap's stored owner (`createdByKeyLabel`, raw). */
   @Input() currentOwner: string | null | undefined = null;
+  /** The tap's recorded script author (`scriptAuthor`, raw): who last changed its code. */
+  @Input() scriptAuthor: string | null | undefined = null;
+  /** Its kind (`scriptAuthorKind`): 'user' | 'key' | 'history' | 'none', or absent (not recorded yet). */
+  @Input() scriptAuthorKind: string | null | undefined = null;
   /** The dialog was dismissed (after a change too). */
   @Output() closed = new EventEmitter<void>();
   /** Emitted once per 200 answer with `changed: true`; carries the answer. */
@@ -98,6 +102,24 @@ export class TapOwnerDialogComponent implements OnInit {
   }
 
   get currentLabel(): string { return ownerLabel(this.currentOwner); }
+
+  /** The read-only "Script author" line, or '' when the tap carries no user,
+   *  key or history author. A user or key reads as an owner does; a history
+   *  author (a version author recorded from the tap's history, which may be a
+   *  user's name or a key's label) is shown as stored. */
+  get scriptAuthorLabel(): string {
+    const author = (this.scriptAuthor ?? '').trim();
+    if (!author) return '';
+    switch (this.scriptAuthorKind) {
+      case 'user':
+      case 'key':
+        return ownerLabel(author);
+      case 'history':
+        return author;
+      default:
+        return '';
+    }
+  }
 
   userOptionText(u: UserListItem): string {
     return u.username + ' (' + u.role + (u.restricted ? ', restricted' : '') + ')';
@@ -189,6 +211,16 @@ export class TapOwnerDialogComponent implements OnInit {
         if (res && res.error) { this.takeOverError = String(res.error); return; }
         const who = res?.scriptEditor ? ownerLabel(String(res.scriptEditor)) : ownerLabel('session:' + this.signedInAs);
         this.takeOverDone = 'The last script editor is now ' + who + '.';
+        // The recorded script author is now the taker: show it as the server
+        // recorded it, else as the signed-in user who took it over.
+        if (res?.scriptAuthor && res?.scriptAuthorKind) {
+          this.scriptAuthor = String(res.scriptAuthor);
+          this.scriptAuthorKind = String(res.scriptAuthorKind);
+        } else {
+          const editor = res?.scriptEditor ? String(res.scriptEditor) : this.signedInAs;
+          this.scriptAuthor = editor.startsWith('session:') ? editor : 'session:' + editor;
+          this.scriptAuthorKind = 'user';
+        }
       },
       error: (err) => { this.takeOverBusy = false; this.takeOverError = httpErrorText(err, 'The script could not be taken over.'); }
     });

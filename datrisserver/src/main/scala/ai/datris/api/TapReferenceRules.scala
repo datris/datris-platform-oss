@@ -54,7 +54,8 @@ import ai.datris.util.{CatalogOps, MinioCodeStore}
   *    it keeps) must be inside the tap script area (save, test, version
   *    restore, run). A repository reference is judged against the enabled
   *    code repository's path prefix, read only for a tap stored in a
-  *    repository.
+  *    repository, or any recorded earlier path prefix
+  *    ([[repoInAnyArea]]).
   *  - 7: save, test and generate naming a secret that the caller's tap read
   *    does not cover (`tap:read` on the tap's catalog with the secret's owner
   *    as owner), for a caller whose tap read is scoped.
@@ -77,11 +78,15 @@ object TapReferenceRules {
     /** `allTaps`: every stored tap (read only for a limited caller with a new
       * or changed reference). `secretOwner`: outer None = no such secret,
       * inner = its `createdByKeyLabel`. `repoPathPrefix`: the enabled code
-      * repository's path prefix, "" for none. */
+      * repository's path prefix, "" for none. `repoEarlierPrefixes`: its
+      * recorded earlier path prefixes (`TapScriptOwnership.earlierOf`), read
+      * only when rule 6 judges a repository path that is not under the
+      * current prefix. */
     case class Lookups(
         allTaps: () => Seq[TapConfig],
         secretOwner: String => Option[Option[String]],
-        repoPathPrefix: () => String
+        repoPathPrefix: () => String,
+        repoEarlierPrefixes: () => Seq[String]
     )
 
     val Save = "save"
@@ -145,6 +150,43 @@ object TapReferenceRules {
             }
         }
 
+    /** True when `p` is in, or is, the `pipelines` folder of the path prefix
+      * `prefix` (any of its [[prefixForms]]). */
+    def inPipelinesOf(p: String, prefix: String): Boolean =
+        p != null && prefixForms(prefix).exists { f =>
+            p.startsWith(f) && {
+                val rest = p.substring(f.length)
+                rest.startsWith("pipelines/") || rest == "pipelines"
+            }
+        }
+
+    /** True when `p` is a repository path inside the tap script area for
+      * the current path prefix `prefix` or any of the recorded earlier
+      * prefixes `earlier`: inside the current prefix's area ([[repoInArea]],
+      * which leaves out its own `pipelines` folder), or inside an earlier
+      * prefix's area while not in the `pipelines` folder of ANY of those
+      * prefixes (as [[ai.datris.util.TapScriptOwnership.ownRepo]] judges).
+      * So a path inside the current area is inside even when it lies in an
+      * earlier prefix's `pipelines` folder (earlier "" and current
+      * `pipelines/taps/`, or current "" and earlier `taps/` with
+      * `taps/pipelines/x.py`), as rules 3 and 5 judge it; v1.65.0 accepted
+      * it. A pipeline CodeGen script of an earlier prefix
+      * (`<earlier>pipelines/<pipeline>/data-quality.py` or
+      * `transformation.py`, [[ai.datris.util.ScriptPaths.isPipelineScript]])
+      * is never inside. An earlier prefix of "" or "/" means the repository root was the
+      * script area (scripts stored before a prefix was set). The area rule
+      * 6, the doctor scan's outside-area group and the code repository
+      * store's read warning judge a script already stored by this. Rules 3
+      * and 5 (a new or changed reference) use the current prefix only
+      * ([[repoInArea]]). */
+    def repoInAnyArea(p: String, prefix: String, earlier: Seq[String]): Boolean = {
+        val before = Option(earlier).getOrElse(Nil).filter(_ != null)
+        val all = prefix +: before
+        val pipelineScript =
+            before.exists(e => prefixForms(e).exists(f => p != null && p.startsWith(f) && ai.datris.util.ScriptPaths.isPipelineScript(p.substring(f.length))))
+        p != null && !pipelineScript && (repoInArea(p, prefix) || (!all.exists(inPipelinesOf(p, _)) && before.exists(repoInArea(p, _))))
+    }
+
     /** True when the repository paths `a` and `b` are one script: the same
       * file once normalised. */
     def sameRepoScript(a: String, b: String): Boolean =
@@ -197,9 +239,7 @@ object TapReferenceRules {
       * no secret and not an HTTP tap. Only such a tap is exempt from the
       * rules; any other tap whose name starts with `__catalog__` is judged
       * as any tap. */
-    def genuinePlaceholder(t: TapConfig): Boolean =
-        t != null && CatalogOps.Placeholder.is(t.name) && !t.isHttp && nonEmpty(t.scriptPath).isEmpty &&
-            nonEmpty(t.scriptRepoPath).isEmpty && Option(t.secretName).forall(_.trim.isEmpty)
+    def genuinePlaceholder(t: TapConfig): Boolean = CatalogOps.Placeholder.genuine(t)
 
     /** The finding for `candidate` (the tap as sent, after the save's catalog
       * rules) over `stored` (the stored tap of that name, or null) at `site`:
@@ -254,7 +294,7 @@ object TapReferenceRules {
             val source = if (carries && site != Restore) stored else candidate
             if (effectiveBuiltIn(source).exists(p => !builtInInArea(p)))
                 return Seq(Finding(6, Enforced, "a script outside the tap script area", TapArea))
-            if (effectiveRepo(source).exists(p => !repoInArea(p, prefix)))
+            if (effectiveRepo(source).exists(p => !repoInAnyArea(p, prefix, lookups.repoEarlierPrefixes())))
                 return Seq(Finding(6, Enforced, "a script outside the tap script area", prefix))
         }
 

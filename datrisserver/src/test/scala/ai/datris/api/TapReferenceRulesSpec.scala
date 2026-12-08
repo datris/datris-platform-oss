@@ -202,7 +202,8 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
         val lookups: Lookups = Lookups(
             allTaps = () => { tapsRead.incrementAndGet(); allTaps },
             secretOwner = n => { secretsRead.incrementAndGet(); secretOwners.get(n) },
-            repoPathPrefix = () => RepoPrefix
+            repoPathPrefix = () => RepoPrefix,
+            () => Nil
         )
     }
 
@@ -334,7 +335,7 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
     test("rule 3: a hidden tap whose stored reference is written in another spelling is matched by the plain spelling of the same file") {
         val oddBuiltIn = financeTap.copy(name = "finance-odd", scriptPath = "tap-scripts//finance-odd_5e5e5e5e.py/")
         val oddRepo = financeRepoTap.copy(name = "finance-odd-repo", scriptRepoPath = "datris-taps//finance-odd-repo.py")
-        val lookups = Lookups(() => allTaps ++ Seq(oddBuiltIn, oddRepo), n => secretOwners.get(n), () => RepoPrefix)
+        val lookups = Lookups(() => allTaps ++ Seq(oddBuiltIn, oddRepo), n => secretOwners.get(n), () => RepoPrefix, () => Nil)
         for (rk <- Seq(rita, salesKey); site <- Sites3) {
             val a = TapReferenceRules.judge(Some(rk), site, newTap("new-tap", "tap-scripts/finance-odd_5e5e5e5e.py"), null, lookups)
             assert(rule3At(site, a), rk.label + " " + site + ": " + a)
@@ -363,7 +364,7 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
             val path = TapReferenceRules.normalizePrefix(prefix) + name + ".py"
             assert(TapReferenceRules.repoInArea(path, prefix), prefix + " " + path)
             for (rk <- limited; site <- EnforcedSites) {
-                val lk = Lookups(() => allTaps, n => secretOwners.get(n), () => TapReferenceRules.normalizePrefix(prefix))
+                val lk = Lookups(() => allTaps, n => secretOwners.get(n), () => TapReferenceRules.normalizePrefix(prefix), () => Nil)
                 val fs = TapReferenceRules.judge(Some(rk), site, newRepoTap(name, path), null, lk)
                 assert(enforced(fs).isEmpty, rk.label + " " + site + " '" + path + "': " + fs)
             }
@@ -413,7 +414,7 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
             assert(!literal.exists(_.rule == 3), rk.label + ": " + literal)
             assert(enforced(judge(rk, TapReferenceRules.Save, newTap("%2e%2e%2fnew-tap", "tap-scripts/%2e%2e%2fnew-tap_1a2b3c4d.py"), null)).isEmpty, rk.label)
             val hiddenLiteral = financeTap.copy(name = "finance-pct", scriptPath = "tap-scripts/finance%2dpct_1.py")
-            val lk = Lookups(() => allTaps :+ hiddenLiteral, n => secretOwners.get(n), () => RepoPrefix)
+            val lk = Lookups(() => allTaps :+ hiddenLiteral, n => secretOwners.get(n), () => RepoPrefix, () => Nil)
             val fs = TapReferenceRules.judge(Some(rk), TapReferenceRules.Save, newTap("new-tap", hiddenLiteral.scriptPath), null, lk)
             assert(enforced(fs).nonEmpty, rk.label + ": the literal reference of a hidden tap is refused: " + fs)
         }
@@ -852,7 +853,7 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     private class CountedPrefix(prefix: String = RepoPrefix) {
         val prefixReads = new AtomicInteger(0)
-        val lookups: Lookups = Lookups(() => allTaps, n => secretOwners.get(n), () => { prefixReads.incrementAndGet(); prefix })
+        val lookups: Lookups = Lookups(() => allTaps, n => secretOwners.get(n), () => { prefixReads.incrementAndGet(); prefix }, () => Nil)
     }
 
     test(
@@ -903,7 +904,10 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
         optimize = (_, _, _, _, _, _, _) => fail("not called")
     )
 
-    test("rule 7 at POST /tap/generate: a request naming no tap is not refused or audited, as on v1.64.0 (known gap: its name is made up)") {
+    // Re-pinned by plans/stories/tap-placeholder-name-and-small-gaps.md (Gap
+    // B, B1 (a)): the v1.65.0 known gap is closed; the same request is now
+    // refused before the model and audited.
+    test("rule 7 at POST /tap/generate: a request naming no tap is refused and audited like a tap not saved yet (was: not checked)") {
         for (blank <- Seq(None, Some(""), Some("   "))) {
             val seen = mutable.Buffer[String]()
             val b = new java.util.HashMap[String, String]()
@@ -912,10 +916,10 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
             b.put("secretName", "ada-weather")
             val before = audit.synchronized(audit.toList).count(_.action == "reference-would-be-refused")
             val (r, warns) = withWarns(new TapAPIController().generateScriptWith(b, req(builder, "/api/v1/tap/generate")._1, generateIO(seen)))
-            assert(r.getStatusCode.value == 200, r.getBody)
-            assert(!warns.exists(_.contains("access does not cover")), warns.mkString("\n"))
-            assert(audit.synchronized(audit.toList).count(_.action == "reference-would-be-refused") == before)
-            assert(seen.size == 1, seen.toString)
+            assert(r.getStatusCode.value == 403, r.getBody)
+            assert(warns.exists(_.contains("access does not cover")), warns.mkString("\n"))
+            assert(audit.synchronized(audit.toList).count(_.action == "reference-would-be-refused") == before + 1)
+            assert(seen.isEmpty, seen.toString)
         }
     }
 
@@ -988,7 +992,8 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(
             TapAPIController.referenceRefusal(req(admin)._1, TapReferenceRules.Save, newTap("sink-down", "uploads/x.py"), null, new Counted().lookups).isDefined
         )
-        val failing = Lookups(() => throw new IllegalStateException("mongo down"), _ => throw new IllegalStateException("vault down"), () => RepoPrefix)
+        val failing =
+            Lookups(() => throw new IllegalStateException("mongo down"), _ => throw new IllegalStateException("vault down"), () => RepoPrefix, () => Nil)
         // fail closed with a clear answer (review round 2): 503, nothing run or written
         val failed = TapAPIController.referenceRefusal(req(builder)._1, TapReferenceRules.Run, builderTap.copy(secretName = "ada-weather"), builderTap, failing)
         assert(failed.exists(_.getStatusCode.value == 503), failed.map(_.getBody))
@@ -1077,7 +1082,7 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     private val folderTaps = allTaps :+ financeFolder
 
-    private def folderLookups(prefix: String = RepoPrefix): Lookups = Lookups(() => folderTaps, n => secretOwners.get(n), () => prefix)
+    private def folderLookups(prefix: String = RepoPrefix): Lookups = Lookups(() => folderTaps, n => secretOwners.get(n), () => prefix, () => Nil)
 
     /** Paths that differ from the hidden tap's only in a separator or case. */
     private val similarToHidden = Seq(RepoPrefix + "finance_ledger.py", RepoPrefix + "finance/Ledger.py", RepoPrefix + "Finance/ledger.py")
@@ -1129,7 +1134,13 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
             assert(out.isRight && store.writes.size == 1, rk.label + " '" + n + "': " + out)
             val (r, _) = req(rk, "/api/v1/tap/test")
             assert(
-                TapAPIController.referenceRefusal(r, TapReferenceRules.Test, body, null, Lookups(() => allTaps, n => secretOwners.get(n), () => RepoPrefix)).isEmpty,
+                TapAPIController.referenceRefusal(
+                    r,
+                    TapReferenceRules.Test,
+                    body,
+                    null,
+                    Lookups(() => allTaps, n => secretOwners.get(n), () => RepoPrefix, () => Nil)
+                ).isEmpty,
                 rk.label + " " + n
             )
         }
@@ -1180,7 +1191,7 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
             for (p <- Seq(written, canonical)) {
                 assert(TapReferenceRules.repoInArea(p, TapReferenceRules.normalizePrefix(prefix)), prefix + " " + p)
                 for (rk <- limited; site <- EnforcedSites) {
-                    val lk = Lookups(() => allTaps, n => secretOwners.get(n), () => TapReferenceRules.normalizePrefix(prefix))
+                    val lk = Lookups(() => allTaps, n => secretOwners.get(n), () => TapReferenceRules.normalizePrefix(prefix), () => Nil)
                     val fs = TapReferenceRules.judge(Some(rk), site, newRepoTap("new-tap", p), null, lk)
                     assert(fs.isEmpty, rk.label + " " + site + " prefix '" + prefix + "' '" + p + "': " + fs)
                 }
@@ -1200,7 +1211,7 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
             )
             assert(TapReferenceRules.repoInArea(pre + "pipelines_sales-orders_transformation.py", pre), prefix)
             for (p <- outside; rk <- limited; site <- EnforcedSites) {
-                val lk = Lookups(() => allTaps, n => secretOwners.get(n), () => pre)
+                val lk = Lookups(() => allTaps, n => secretOwners.get(n), () => pre, () => Nil)
                 val fs = TapReferenceRules.judge(Some(rk), site, newRepoTap("new-tap", p), null, lk)
                 assert(rule3At(site, fs), rk.label + " " + site + " prefix '" + prefix + "' '" + p + "': " + fs)
             }
@@ -1216,7 +1227,7 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
             val out = new TapAPIController().saveTapInternalWith(body, null, req(rk)._1, restored = false, io)
             assert(out.isRight && store.writes.size == 1, rk.label + " prefix '" + prefix + "': " + out)
             val (r, _) = req(rk, "/api/v1/tap/test")
-            val lk = Lookups(() => allTaps, n => secretOwners.get(n), () => pre)
+            val lk = Lookups(() => allTaps, n => secretOwners.get(n), () => pre, () => Nil)
             assert(TapAPIController.referenceRefusal(r, TapReferenceRules.Test, body, null, lk).isEmpty, rk.label + " prefix '" + prefix + "'")
         }
     }
@@ -1274,6 +1285,166 @@ class TapReferenceRulesSpec extends AnyFunSuite with BeforeAndAfterEach {
             store.nothingDone()
             val ok = new Store()
             assert(save(rk, ok, newRepoTap("pipelines-x", RepoPrefix + "pipelines-x.py")).isRight, rk.label)
+        }
+    }
+
+    // ================================================================ story: tap-placeholder-name-and-small-gaps, Part B
+    //
+    // plans/stories/tap-placeholder-name-and-small-gaps.md, Gap B (B1 (a)):
+    // `generateScriptWith` runs the secret rule (rule 7) for a request naming
+    // no tap too. For an unnamed request no stored tap is read (stored =
+    // null); the catalog is `secretCatalog(request, tapName, body catalog,
+    // null)`, and `ownerOnly` when it is null (a key is judged on the
+    // secret's creator alone; a user limited to catalogs in its default
+    // catalog). The refusal and its audit row do not present the made-up
+    // `tap-<millis>` name as a tap. The test above at "rule 7 at POST
+    // /tap/generate: a request naming no tap is not refused or audited" pins
+    // the v1.65.0 gap and is rewritten by the implementer, deliberately.
+
+    private val Fallback = "tap-1700000000000"
+
+    /** A user limited to two catalogs: no default catalog, so with no `catalog` in the body none is usable. */
+    private val rhea = session(
+        User("rhea", "h", User.RoleEditor, null, null, null, restricted = true, catalogGrants = grants("Sales" -> "edit", "HR" -> "edit"))
+    )
+
+    private def unnamedBody(blank: Option[String], secret: String, catalog: String = null): java.util.Map[String, String] = {
+        val b = new java.util.HashMap[String, String]()
+        b.put("description", "fetch the weather")
+        blank.foreach(b.put("tapName", _))
+        if (secret != null) b.put("secretName", secret)
+        if (catalog != null) b.put("catalog", catalog)
+        b
+    }
+
+    private val Blanks: Seq[Option[String]] = Seq(None, Some(""), Some("   "))
+
+    private def refusedRows(): List[AuditEntry] =
+        audit.synchronized(audit.toList).filter(e => e.action == "reference-would-be-refused" && e.outcome == "denied")
+
+    private def generateUnnamed(rk: ResolvedKey, body: java.util.Map[String, String], seen: mutable.Buffer[String]): ResponseEntity[String] =
+        new TapAPIController().generateScriptWith(body, req(rk, "/api/v1/tap/generate")._1, generateIO(seen), Fallback)
+
+    test(
+        "Gap B: an unnamed generate with a secret a scoped key's tap read does not cover is 403 naming tap:read, before the model; nothing stored; audited denied"
+    ) {
+        for (blank <- Blanks; catalog <- Seq(null, "Sales")) {
+            val seen = mutable.Buffer[String]()
+            val before = refusedRows().size
+            val r = generateUnnamed(builder, unnamedBody(blank, "ada-weather", catalog), seen)
+            val what = "tapName " + blank + ", catalog " + catalog
+            assert(r.getStatusCode.value == 403, what + ": " + r.getStatusCode + " " + r.getBody)
+            assert(r.getBody.contains("tap:read"), what + ": " + r.getBody)
+            assert(seen.isEmpty, what + ": no model call, nothing stored: " + seen)
+            val rows = refusedRows().drop(before)
+            assert(rows.size == 1, what + ": " + rows)
+            val md = rows.head.metadata.getOrElse(fail("no metadata"))
+            assert(md.get("rule").getAsString == "7" && md.get("enforced").getAsBoolean, md.toString)
+            assert(!rows.head.resourceName.exists(_.contains(Fallback)), what + ": the made-up name is not presented as a tap: " + rows.head)
+            assert(!r.getBody.contains(Fallback), what + ": " + r.getBody)
+        }
+    }
+
+    test("Gap B: an unnamed generate by a user limited to catalogs with no usable catalog is 404, before the model; nothing stored") {
+        for (blank <- Blanks) {
+            val seen = mutable.Buffer[String]()
+            val before = refusedRows().size
+            val r = generateUnnamed(rhea, unnamedBody(blank, "ada-weather"), seen)
+            assert(r.getStatusCode.value == 404, blank + ": " + r.getStatusCode + " " + r.getBody)
+            assert(seen.isEmpty, "no model call: " + seen)
+            assert(refusedRows().size == before + 1, refusedRows().toString)
+            assert(!r.getBody.contains(Fallback), "the made-up name is not presented as a tap: " + r.getBody)
+        }
+    }
+
+    test(
+        "Gap B, pin (passes today and after): an unnamed generate answers 200 as before with a covered secret, a covered catalog, no secret, or an unscoped caller"
+    ) {
+        val cases: Seq[(String, ResolvedKey, String, String)] = Seq(
+            ("the key's own secret", builder, "builder-secret", null),
+            ("a key whose tap read names Sales: the secret's creator alone is judged", salesKey, "ada-weather", null),
+            ("a user limited to catalogs naming a catalog it may use", rhea, "ada-weather", "Sales"),
+            ("a user limited to one catalog (its default catalog)", rita, "ada-weather", null),
+            ("no secret, key", builder, null, null),
+            ("no secret, user limited to catalogs", rhea, null, null)
+        ) ++ unrestricted.map(rk => ("unscoped " + Option(rk).map(_.label).getOrElse("no identity"), rk, "ada-weather", null))
+        for ((what, rk, secret, catalog) <- cases; blank <- Blanks) {
+            val seen = mutable.Buffer[String]()
+            val r = generateUnnamed(rk, unnamedBody(blank, secret, catalog), seen)
+            assert(r.getStatusCode.value == 200, what + ", tapName " + blank + ": " + r.getBody)
+            assert(seen.size == 1, what + ": " + seen)
+        }
+    }
+
+    // ================================================================ story: tap-placeholder-name-and-small-gaps, Part C (C2 (a))
+    //
+    // Rule 6 counts a recorded earlier path prefix as inside the tap script
+    // area (a loosening against v1.65.0); rules 3 and 5 (a limited caller's
+    // new or changed reference) stay current-prefix only. Seam: `Lookups`
+    // and `TapSaveIO` gain a last field `repoEarlierPrefixes: () =>
+    // Seq[String]` (TapPlaceholderGapsReflect).
+
+    private val Earlier = "old-prefix/"
+    private val earlierTap = newRepoTap("repo-tap", Earlier + "repo-tap.py").copy(createdByKeyLabel = "session:ada")
+
+    private def earlierLookups(earlier: String = Earlier): Lookups =
+        TapPlaceholderGapsReflect.lookups(() => allTaps, n => secretOwners.get(n), () => RepoPrefix, () => Seq(earlier))
+
+    private def earlierLookupsOrToday(): Lookups =
+        TapPlaceholderGapsReflect.lookupsOrToday(() => allTaps, n => secretOwners.get(n), () => RepoPrefix, () => Seq(Earlier))
+
+    test("C2: a repository script under a recorded earlier prefix is inside the area for rule 6 at save, test and run, for every caller (was: refused)") {
+        for (
+            earlier <- Seq(Earlier, "old-prefix"); rk <- unrestricted ++ limited;
+            site <- Seq(TapReferenceRules.Save, TapReferenceRules.Test, TapReferenceRules.Run)
+        ) {
+            val fs = TapReferenceRules.judge(Option(rk), site, earlierTap.copy(description = "x"), earlierTap, earlierLookups(earlier))
+            assert(!refusedBy(fs, 6), String.valueOf(rk) + " " + site + " '" + earlier + "': " + fs)
+            assert(enforced(fs).isEmpty, String.valueOf(rk) + " " + site + ": " + fs)
+        }
+    }
+
+    test("C2: an unrestricted caller's version restore of a script under a recorded earlier prefix is not refused by rule 6 (was: refused)") {
+        val live = newRepoTap("repo-tap", RepoPrefix + "repo-tap.py")
+        for (rk <- unrestricted) {
+            val fs = TapReferenceRules.judge(Option(rk), TapReferenceRules.Restore, live.copy(scriptRepoPath = Earlier + "repo-tap.py"), live, earlierLookups())
+            assert(enforced(fs).isEmpty, String.valueOf(rk) + ": " + fs)
+        }
+    }
+
+    test(
+        "C2, pin (passes today and after): under a recorded earlier prefix the pipelines folder, an empty segment and an unrecorded prefix stay outside (rule 6)"
+    ) {
+        for (
+            p <- Seq(Earlier + "pipelines/p/transformation.py", Earlier + "pipelines", Earlier + "/repo-tap.py", Earlier + "./repo-tap.py", "other/repo-tap.py")
+        ) {
+            val t = earlierTap.copy(scriptRepoPath = p)
+            for (rk <- unrestricted ++ limited) {
+                val fs = TapReferenceRules.judge(Option(rk), TapReferenceRules.Run, t, t, earlierLookupsOrToday())
+                assert(refusedBy(fs, 6), String.valueOf(rk) + " '" + p + "': " + fs)
+            }
+        }
+    }
+
+    test(
+        "C2, pin (passes today and after): rules 3 and 5 stay current-prefix only: a limited caller's new reference under a recorded earlier prefix is refused"
+    ) {
+        for (rk <- limited; site <- Sites3) {
+            val fs = TapReferenceRules.judge(Some(rk), site, newRepoTap("new-tap", Earlier + "new-tap.py"), null, earlierLookupsOrToday())
+            assert(rule3At(site, fs), rk.label + " " + site + ": " + fs)
+        }
+    }
+
+    test("C2 at POST /tap: a stored repository tap under a recorded earlier prefix saves again, with its reference sent or kept (was: 400 naming the prefix)") {
+        for (
+            rk <- Seq(admin, fullKey, null, salesKey, rita);
+            body <- Seq(earlierTap.copy(description = "changed"), earlierTap.copy(description = "kept", scriptRepoPath = null))
+        ) {
+            val store = new Store(allTaps :+ earlierTap)
+            val io = TapPlaceholderGapsReflect.saveIOWithEarlier(store.io, () => Seq(Earlier))
+            val out = new TapAPIController().saveTapInternalWith(body, null, req(rk)._1, restored = false, io)
+            assert(out.isRight, String.valueOf(rk) + " " + body.scriptRepoPath + ": " + out.left.toOption.map(_.getBody))
+            assert(store.writes.size == 1 && store.writes.head.scriptRepoPath == earlierTap.scriptRepoPath, store.writes.toString)
         }
     }
 }

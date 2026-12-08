@@ -850,4 +850,13 @@ class CatalogArchiveSpec extends AnyFunSuite {
         val rec = contentsOf(back).codegenRecords("orders")("dataQuality")
         assert(rec == stripCodeGenRecordForExport(liveRecord()), rec)
     }
+
+    // plans/stories/tap-script-author-field.md, Decision 5: the script author
+    // names a user or key of the exporting install; export clears it, as the owner.
+    test("an exported tap carries no script author") {
+        for (kind <- Seq("user", "key", "history", "none")) {
+            val s = stripTapForExport(fullTap("minio").copy(scriptAuthor = "rag-k", scriptAuthorKind = kind))
+            assert(s.scriptAuthor == null && s.scriptAuthorKind == null, kind + ": " + s)
+        }
+    }
 }

@@ -107,7 +107,9 @@ class TapVersionRestoreWriteSpec extends AnyFunSuite {
         assert(EntityVersionAPIController.tapRestoreWriteConfig(created, null) eq created)
     }
 
-    test("wiring: the restore writes tapRestoreWriteConfig(stamped, fresh) under the lock, after the re-check") {
+    // Re-pinned by plans/stories/tap-definition-writes-serialised.md (Decision 1):
+    // the write is made on the tap re-read under the tap's lock (`locked`), still after the re-check on `fresh`.
+    test("wiring: the restore writes tapRestoreWriteConfig(stamped, locked) under the lock, after the re-check") {
         val rel = "src/main/scala/ai/datris/api/TapAPIController.scala"
         val file = Seq(java.nio.file.Paths.get(rel), java.nio.file.Paths.get("datrisserver", rel))
             .find(java.nio.file.Files.isRegularFile(_)).getOrElse(fail(rel + " not found"))
@@ -115,7 +117,7 @@ class TapVersionRestoreWriteSpec extends AnyFunSuite {
         val lock = src.indexOf("CatalogOps.withCatalogLock {", src.indexOf("def saveTapCore("))
         val fresh = src.indexOf("val fresh = io.readTap(", lock)
         val recheck = src.indexOf(".tapRestoreRecheck(", fresh)
-        val write = src.indexOf("io.writeVersioned(EntityVersionAPIController.tapRestoreWriteConfig(stamped, fresh)", recheck)
+        val write = src.indexOf("io.writeVersioned(EntityVersionAPIController.tapRestoreWriteConfig(stamped, locked)", recheck)
         assert(lock > 0 && fresh > lock && recheck > fresh && write > recheck, s"$lock $fresh $recheck $write")
     }
 }

@@ -6,10 +6,12 @@ Pins (pass before and after the server change; the story needs no Python change)
 - the row passes through merge_report byte for byte;
 - a warn from it makes a full `datris doctor` exit 1 (warn), never 2 (error).
 
-Docs (Step 4; fail until written):
+Docs (Step 4; re-pinned for plans/stories/approval-restricted-approver-enforced.md,
+where the next release's change is enforced):
 - docs/doctor.mdx "The checks" table has exactly one `approvals.restricted_approver`
-  row among the server checks, saying it never errors and naming the log-only case;
-- docs/agent-policy.mdx names the row and announces what the next release does.
+  row among the server checks, saying it never errors and naming the log-only case,
+  and no longer announcing a next release;
+- docs/agent-policy.mdx names the row, and announces no next release for it.
 """
 import os
 import sys
@@ -66,13 +68,14 @@ def test_docs_doctor_mdx_has_one_restricted_approver_row_among_the_server_checks
     assert "never errors" in lower, row
     assert "log-only" in lower, "names the CAPABILITY_ENFORCEMENT=log-only case: " + row
     assert "limited to specific catalogs" in lower or "restricted" in lower, row
-    assert "next release" in lower, "says what the next release does: " + row
+    assert "next release" not in lower, "enforced now; announces no next release: " + row
     cli_only = next(i for i, line in enumerate(lines) if line.startswith("| `volumes.anonymous`"))
     assert lines.index(row) < cli_only, "a server check; it belongs above the CLI-only rows"
 
 
-def test_docs_agent_policy_announces_the_next_release_and_names_the_doctor_row():
+def test_docs_agent_policy_no_longer_announces_the_next_release_and_names_the_doctor_row():
     text = _read("agent-policy.mdx")
     assert ROW_ID in text, "docs/agent-policy.mdx names the doctor row"
     paragraph = next((p for p in text.split("\n\n") if ROW_ID in p), "")
-    assert "next release" in paragraph.lower(), "the note announcing the next release: " + paragraph
+    assert paragraph, "a paragraph names the doctor row"
+    assert "next release" not in paragraph.lower(), "enforced now; the note announces no next release: " + paragraph

@@ -44,9 +44,13 @@ import scala.collection.mutable
   * whose user holds everything the approver holds, the `ui` key as the
   * requester, API keys off, and any request that is not a verified replay.
   *
-  * In every case the identity the replay runs with is the one it ran with on
-  * v1.64.0: Part R changes no outcome. */
-class RestrictedApproverWarnLogSpec extends AnyFunSuite with BeforeAndAfterEach {
+  * Re-pinned for Part E (plans/stories/approval-restricted-approver-enforced.md):
+  * the WARN line is gone. The formerly affected replays are now refused (an
+  * agent key's request: 403 `approver_restricted`, token unused) or held to
+  * both users' access (another user's chat: `heldToRequester`), and no
+  * approval replay writes a WARN line. The not-affected cases run as on
+  * v1.64.0. */
+class RestrictedApproverReplayOutcomeSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     /** Restricted editor: owns Finance, views Sales. */
     private val pia: User =
@@ -143,66 +147,78 @@ class RestrictedApproverWarnLogSpec extends AnyFunSuite with BeforeAndAfterEach 
         assert(o.identity.contains(released(approver)), what + ": the identity changed: " + o.identity)
     }
 
-    private def assertOneLine(id: String, warns: List[String], what: String): Unit = {
-        val lines = linesFor(id, warns)
-        assert(lines.size == 1, what + ": expected exactly one WARN line naming " + id + ", got " + lines.size + ": " + warns)
-        assert(lines.head.toLowerCase.contains("next release"), what + ": the line says what the next release does: " + lines.head)
-        assert(!lines.head.contains(Token), what + ": the line never carries the replay token: " + lines.head)
+    /** Part E: an agent key's request approved by a restricted user is
+      * refused 403 approver_restricted in TenantInterceptor; the token is unused. */
+    private def assertRefused(o: Outcome, id: String, what: String): Unit = {
+        assert(!o.tenant && !o.policy, what + ": expected the refusal, got the identity " + o.identity)
+        assert(o.resp.status == 403, what + ": " + o.resp.status + " " + o.resp.body)
+        assert(o.resp.body == TenantInterceptor.ApproverRestrictedReplayBody, what + ": " + o.resp.body)
+        assert(o.identity.isEmpty, what + ": no identity attached: " + o.identity)
+        assert(!store.consumed.contains(id), what + ": the token was used")
+    }
+
+    /** Part E: another user's chat runs with the approver held to the requester. */
+    private def assertFolded(o: Outcome, approver: User, requester: User, what: String): Unit = {
+        assert(o.tenant && o.policy, what + ": refused: " + o.resp.status + " " + o.resp.body)
+        val fold = TenantInterceptor.heldToRequester(released(approver), TenantInterceptor.onBehalfOfIdentity(uiLegacy, requester))
+        assert(o.identity.contains(fold), what + ": " + o.identity)
+        assert(fold != released(approver), what + ": the fold drops a capability the approver holds")
     }
 
     private def assertNoLine(id: String, warns: List[String], what: String): Unit =
         assert(linesFor(id, warns).isEmpty, what + ": no WARN line expected for " + id + ": " + linesFor(id, warns))
 
-    // ================================================================ affected: one WARN line, outcome unchanged
+    // ================================================================ formerly affected: refused or folded, no WARN line
 
-    test("a restricted user approving an agent key's request logs one WARN naming the approval, and the replay runs exactly as before") {
+    test("a restricted user approving an agent key's request: the replay is refused 403, the token unused, and no WARN line") {
         val (o, warns) = withWarns(replay(deleteAction("pa_rw_ops", keyActor(opsAgent), approver = "olga"), "olga"))
-        assertRanAsReleased(o, olga, "ops-agent approved by olga")
-        assertOneLine("pa_rw_ops", warns, "ops-agent approved by olga")
+        assertRefused(o, "pa_rw_ops", "ops-agent approved by olga")
+        assertNoLine("pa_rw_ops", warns, "ops-agent approved by olga")
     }
 
     test(
-        "a request both may make (a Sales-limited key deleting in Sales, approved by Sales's owner) is still logged: the next release refuses every key request a restricted user approves"
+        "a request both may make (a Sales-limited key deleting in Sales, approved by Sales's owner) is refused too: every key request a restricted user approves"
     ) {
         val (o, warns) = withWarns(replay(deleteAction("pa_rw_both", keyActor(salesDeleter), approver = "olga"), "olga"))
-        assertRanAsReleased(o, olga, "sales-deleter approved by olga")
-        assertOneLine("pa_rw_both", warns, "sales-deleter approved by olga")
+        assertRefused(o, "pa_rw_both", "sales-deleter approved by olga")
+        assertNoLine("pa_rw_both", warns, "sales-deleter approved by olga")
     }
 
-    test("a key with no metadata (legacy full access) approved by a restricted user is logged") {
+    test("a key with no metadata (legacy full access) approved by a restricted user is refused") {
         val (o, warns) = withWarns(replay(deleteAction("pa_rw_old", keyActor(oldAgent), approver = "pia"), "pia"))
-        assertRanAsReleased(o, pia, "old-agent approved by pia")
-        assertOneLine("pa_rw_old", warns, "old-agent approved by pia")
+        assertRefused(o, "pa_rw_old", "old-agent approved by pia")
+        assertNoLine("pa_rw_old", warns, "old-agent approved by pia")
     }
 
-    test("another user's chat whose user holds less than the restricted approver (a viewer) is logged: the fold would drop a capability") {
+    test("another user's chat whose user holds less than the restricted approver (a viewer) runs with the folded identity, no WARN line") {
         val (o, warns) = withWarns(replay(deleteAction("pa_rw_vic", chatActor(vic), approver = "olga"), "olga"))
-        assertRanAsReleased(o, olga, "vic's chat approved by olga")
-        assertOneLine("pa_rw_vic", warns, "vic's chat approved by olga")
+        assertFolded(o, olga, vic, "vic's chat approved by olga")
+        assertNoLine("pa_rw_vic", warns, "vic's chat approved by olga")
     }
 
-    test("another restricted user's chat holding other catalogs is logged: the fold would drop a capability") {
+    test("another restricted user's chat holding other catalogs runs with the folded identity, no WARN line") {
         val (o, warns) = withWarns(replay(deleteAction("pa_rw_pia_chat", chatActor(pia), approver = "olga"), "olga"))
-        assertRanAsReleased(o, olga, "pia's chat approved by olga")
-        assertOneLine("pa_rw_pia_chat", warns, "pia's chat approved by olga")
+        assertFolded(o, olga, pia, "pia's chat approved by olga")
+        assertNoLine("pa_rw_pia_chat", warns, "pia's chat approved by olga")
     }
 
-    test("the same replay sent twice logs once: one line per replay, the used token is not a replay") {
+    test("the same refused replay sent twice is refused both times and logs nothing") {
         val pa = deleteAction("pa_rw_twice", keyActor(opsAgent), approver = "olga")
         val (_, warns) = withWarns {
-            assertRanAsReleased(replay(pa, "olga"), olga, "first")
-            send(pa, replayHeaders(pa.id, "olga"))
+            assertRefused(replay(pa, "olga"), pa.id, "first")
+            assertRefused(send(pa, replayHeaders(pa.id, "olga")), pa.id, "second")
         }
-        assertOneLine("pa_rw_twice", warns, "sent twice")
+        assertNoLine("pa_rw_twice", warns, "sent twice")
+        assert(!warns.exists(_.toLowerCase.contains("next release")), warns.toString)
     }
 
-    test("two affected approvals give one line each") {
+    test("two refused approvals log nothing") {
         val (_, warns) = withWarns {
             replay(deleteAction("pa_rw_a", keyActor(opsAgent), approver = "olga"), "olga")
             replay(deleteAction("pa_rw_b", keyActor(salesDeleter), approver = "olga"), "olga")
         }
-        assertOneLine("pa_rw_a", warns, "first approval")
-        assertOneLine("pa_rw_b", warns, "second approval")
+        assertNoLine("pa_rw_a", warns, "first approval")
+        assertNoLine("pa_rw_b", warns, "second approval")
     }
 
     // ================================================================ not affected: no line, outcome unchanged

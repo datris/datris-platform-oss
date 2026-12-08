@@ -245,7 +245,7 @@ class TapScriptStoreOwnFileSpec extends AnyFunSuite with BeforeAndAfterEach {
                 TapReferenceRules.Save,
                 TapConfig(name = name, description = "d", targetPipeline = "sales-orders", catalog = "Sales", scriptPath = "uploads/x.csv"),
                 null,
-                TapReferenceRules.Lookups(() => Nil, _ => None, () => Prefix)
+                TapReferenceRules.Lookups(() => Nil, _ => None, () => Prefix, () => Nil)
             )
             .getOrElse(fail("no rule 3 answer for " + rk.label))
 

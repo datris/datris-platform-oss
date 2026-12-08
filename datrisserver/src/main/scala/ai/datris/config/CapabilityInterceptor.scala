@@ -382,7 +382,7 @@ class CapabilityInterceptor extends HandlerInterceptor {
                     // Only a caller that holds the capability reaches
                     // here: one that does not keeps the does-not-hold
                     // or inert-scope 403 below.
-                    val message = CallerVisibility.InstallWideRequestMessage
+                    val message = CallerVisibility.installWideMessageFor(Some(rk), "this request")
                     logger.info(
                         "capability check: route={} {} required={}:{} key={} outcome=deny (scope-limited caller, install-wide route)",
                         Array[AnyRef](logMethod, logPath, resource, action, LogSafe.text(rk.label)): _*
@@ -450,7 +450,7 @@ class CapabilityInterceptor extends HandlerInterceptor {
                     // refusal above holds whether or not the caller
                     // holds the capability. Enforce mode keeps the
                     // does-not-hold / inert-scope answers above.
-                    val message = CallerVisibility.InstallWideRequestMessage
+                    val message = CallerVisibility.installWideMessageFor(Some(rk), "this request")
                     logger.info(
                         "capability check: route={} {} required={}:{} key={} outcome=deny (log-only; scope-limited caller, install-wide route)",
                         Array[AnyRef](logMethod, logPath, resource, action, LogSafe.text(rk.label)): _*

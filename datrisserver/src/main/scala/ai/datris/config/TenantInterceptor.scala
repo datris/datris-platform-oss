@@ -97,8 +97,9 @@ object TenantInterceptor {
 
     /** The approver's identity for an approval replay, used where the
       * replay does not run with its requester's (API keys off, the
-      * platform's own key as the requester, or a restricted approver:
-      * [[replayIdentity]]): with no approver named (user sign-in off)
+      * platform's own key as the requester, or, held to the requesting
+      * user's, a restricted approver of a chat: [[replayIdentity]]): with
+      * no approver named (user sign-in off)
       * the carrier itself; an admin or an approver who is not restricted
       * the carrier's bundle relabelled `session:<approver>`; a restricted
       * approver their own narrowed bundle. */
@@ -138,6 +139,22 @@ object TenantInterceptor {
     val RequesterUserGoneBody: String =
         "{\"error\":\"The user whose chat requested this action no longer exists, so the approved action was not carried out\",\"errorKind\":\"requester_user_gone\"}"
 
+    /** `errorKind` of the 403 a user limited to specific catalogs gets when
+      * approving a request made with an agent's API key. */
+    val ApproverRestrictedErrorKind: String = "approver_restricted"
+
+    /** Body of that 403 from `ApprovalsAPIController.approve`: the approval
+      * stays pending. */
+    val ApproverRestrictedBody: String =
+        "{\"error\":\"This request was made with an agent's API key. A user who is not limited to specific catalogs must approve it. It is still pending.\",\"errorKind\":\"" +
+            ApproverRestrictedErrorKind + "\"}"
+
+    /** Body of the same refusal from a verified replay ([[replayIdentity]]):
+      * the approval was already decided and ends failed, so it is not pending
+      * and cannot be approved again. Same `errorKind`. */
+    val ApproverRestrictedReplayBody: String =
+        "{\"error\":\"This request was made with an agent's API key. A user who is not limited to specific catalogs must approve it. This approval was not carried out; ask the agent to request it again.\",\"errorKind\":\"" + ApproverRestrictedErrorKind + "\"}"
+
     /** Body of the 503 a verified approval replay gets when the key store or
       * the user store could not be read to check its requester. */
     val RequesterUncheckedBody: String =
@@ -167,13 +184,13 @@ object TenantInterceptor {
       *   - a store that cannot be read refuses 503: nothing runs.
       * `approver` is None when no person is named (user sign-in off). For a
       * chat or a key approved by a restricted user (limited to some
-      * catalogs), the requester is checked as above and the replay then runs
-      * with that approver's own identity ([[approverIdentity]]: their
-      * narrowed session bundle, which owns what the replay creates), as
-      * before; when the next release would answer it differently
-      * ([[needsUnrestrictedApprover]], or a chat whose [[heldToRequester]]
-      * fold drops a capability) one WARN line names the approval, and
-      * nothing else changes. Otherwise the result is the requester's identity unchanged,
+      * catalogs), the requester is checked as above first (401/503); then a
+      * key requester is refused 403 [[ApproverRestrictedReplayBody]] (approve
+      * refuses it up front, so this is reached only when the approver became
+      * restricted after the click, or an older instance approved it), and a
+      * chat runs with the approver's identity held to the requesting user's
+      * ([[heldToRequester]]: still the approver's label, which owns what the
+      * replay creates). Otherwise the result is the requester's identity unchanged,
       * so the rules for keys apply exactly as on a direct call by that key
       * and what the replay creates is the requester's. */
     private[config] def replayIdentity(
@@ -210,12 +227,14 @@ object TenantInterceptor {
                     ))
             }
         if (approver.exists(_.isRestricted))
-            requester.map { rq =>
-                val approverSide = approverIdentity(carrier, approver)
-                // Part R (report only): the identity stays the approver's, as
-                // released; the next release refuses or narrows these.
-                if (nextReleaseDiffers(pa, approver, useApiKeys, chat, approverSide, rq)) warnRestrictedApprover(pa, approver, chat)
-                approverSide
+            requester.flatMap { rq =>
+                // An agent key's request needs an approver who is not
+                // restricted (approve refuses it up front; this catches an
+                // approver restricted since the click, or an older instance).
+                if (!chat) Left((HttpServletResponse.SC_FORBIDDEN, ApproverRestrictedReplayBody, "approval approver is limited to specific catalogs"))
+                // Another user's chat: what both the approver and the
+                // requesting user may do.
+                else Right(heldToRequester(approverIdentity(carrier, approver), rq))
             }
         else requester
     }
@@ -249,59 +268,15 @@ object TenantInterceptor {
                 restrictedSession = true
             )
 
-    /** True when the next release refuses this approval up front: the
-      * approver is restricted, API keys are on, and the requester is an API
-      * key other than the platform's own `ui` key (chats are folded with
-      * [[heldToRequester]], not refused). Pure. In this release it only
-      * decides whether a replay is logged. */
-    private[config] def needsUnrestrictedApprover(pa: PendingAction, approver: Option[User], useApiKeys: Boolean): Boolean =
+    /** True when a restricted approver may not approve `pa`: the approver
+      * is restricted (limited to specific catalogs), API keys are on, and the
+      * requester is an API key other than the platform's own `ui` key
+      * (chats are folded with [[heldToRequester]], not refused). Pure.
+      * `ApprovalsAPIController.approve` refuses such an approval up front
+      * (403 [[ApproverRestrictedBody]], still pending); [[replayIdentity]]
+      * refuses the replay the same way ([[ApproverRestrictedReplayBody]]). */
+    private[datris] def needsUnrestrictedApprover(pa: PendingAction, approver: Option[User], useApiKeys: Boolean): Boolean =
         useApiKeys && approver.exists(_.isRestricted) && agentKeyRequester(pa)
-
-    /** Would the next release answer this replay differently: refused up
-      * front ([[needsUnrestrictedApprover]]), or a chat whose fold
-      * ([[heldToRequester]]) drops a capability the approver holds. */
-    private def nextReleaseDiffers(
-        pa: PendingAction,
-        approver: Option[User],
-        useApiKeys: Boolean,
-        chat: Boolean,
-        approverSide: ResolvedKey,
-        requesterSide: ResolvedKey
-    ): Boolean =
-        try needsUnrestrictedApprover(pa, approver, useApiKeys) || (chat && heldToRequester(approverSide, requesterSide) != approverSide)
-        catch { case e: Exception if scala.util.control.NonFatal(e) => false }
-
-    private val replayLogger = LoggerFactory.getLogger("ai.datris.config.TenantInterceptor")
-
-    private[config] val WarnedApprovalsMax = 1024
-
-    /** Approval ids already warned about, most recent last, at most
-      * [[WarnedApprovalsMax]]: one line per approval, bounded memory. */
-    private val warnedApprovals: java.util.Map[String, java.lang.Boolean] = java.util.Collections.synchronizedMap(
-        new java.util.LinkedHashMap[String, java.lang.Boolean](64, 0.75f, false) {
-            override def removeEldestEntry(e: java.util.Map.Entry[String, java.lang.Boolean]): Boolean = size() > WarnedApprovalsMax
-        }
-    )
-
-    /** One WARN line per affected approval: names the approval id, the
-      * approver and the requester's label (never the replay token), and
-      * what the next release does. Never throws. */
-    private def warnRestrictedApprover(pa: PendingAction, approver: Option[User], chat: Boolean): Unit =
-        try
-            if (warnedApprovals.put(pa.id, java.lang.Boolean.TRUE) == null) {
-                val who = LogSafe.text(approver.map(_.username).getOrElse("")).take(64)
-                val requester = LogSafe.text(pa.actor.label).take(64)
-                val next =
-                    if (chat) "the next release holds it to what both the approver and the requesting user may do"
-                    else "the next release refuses this approval and leaves it pending for a user not limited to specific catalogs"
-                replayLogger.warn(
-                    "Approval " + LogSafe.text(pa.id).take(64) + " of a request by '" + requester + "' was approved by '" + who +
-                        "', a user limited to specific catalogs; it runs with the approver's access as before, but " + next +
-                        // the doctor row counts agent-key requests only
-                        (if (chat) "" else " (datris doctor: approvals.restricted_approver)")
-                )
-            }
-        catch { case e: Exception if scala.util.control.NonFatal(e) => () }
 
     /** Request attribute TenantInterceptor sets on a request it verified as
       * the replay of an approved action ([[ReplayAuthority]]) and gave the
@@ -448,8 +423,9 @@ class TenantInterceptor extends AsyncHandlerInterceptor {
       *   - the replay of an approved action (PolicyReplay: the header names
       *     the approver) that [[ReplayAuthority]] verifies runs with the
       *     requester's current access ([[TenantInterceptor.replayIdentity]]);
-      *     approved by a restricted user it runs, once the requester is
-      *     checked, with that approver's own identity; a requester that no longer
+      *     approved by a restricted user, once the requester is checked, an
+      *     agent key's request is refused 403 and another user's chat runs
+      *     with the approver's identity held to that user's; a requester that no longer
       *     exists is refused 401 and an unreadable key, user or approval
       *     store 503 before anything runs or the token is used. The same
       *     holds for a replay that names no approver (user sign-in off, or
@@ -464,7 +440,7 @@ class TenantInterceptor extends AsyncHandlerInterceptor {
       * The audit log attributes the action to the person (for a replay, the
       * approver, with the requester as `originalActor`); owner tagging uses
       * the identity's label (for a replay, the requester's; the restricted
-      * approver's when that approver approved it).
+      * approver's when that approver approved another user's chat).
       *
       * Any other key sending the header is ignored — and the attempt is
       * itself recorded as a security event. */

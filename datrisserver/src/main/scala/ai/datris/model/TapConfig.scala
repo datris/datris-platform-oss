@@ -94,7 +94,30 @@ case class TapConfig(
     // changes nothing about a run. Kept as stored on a save (bodies are
     // ignored, like `lastTestRun*`), kept on a version restore, cleared on
     // catalog export. Absent on taps not run since the upgrade → false.
-    lastRunUsedCallback: Boolean = false
+    lastRunUsedCallback: Boolean = false,
+    // Server-owned: who last changed the code this tap runs (TapScriptAuthor),
+    // the identity its callback reads are held to beside the owner.
+    // `scriptAuthorKind`: "user" (`scriptAuthor` = session:<username>), "key"
+    // (an API key label), "history" (a version author's bare name, recorded
+    // by the startup backfill or by TapScriptAuthor.settle for a writer that
+    // did not stamp the request author; read as a version author: the user of
+    // that name and the live key of that label, both when both exist; when
+    // neither exists the script reads no pipelines or taps) or "none" (no person or key
+    // changed the code; `scriptAuthor` null). Absent (null) = not recorded
+    // yet: derived from the version history (TapLastEditor). Set only by
+    // TapScriptAuthor.settle inside TapConfigIO.writeVersionedWith and by the
+    // backfill; a save body naming either is ignored, like `createdByKeyLabel`;
+    // cleared on catalog export. Flat strings for the Gson round-trip.
+    scriptAuthor: String = null,
+    scriptAuthorKind: String = null,
+    // Server-stamped by a real run beside `lastRunStatus = "running"`: the id
+    // of the server process running it (TapRunInstance), cleared with the
+    // run's final status. Lets a restart, or this process's scheduler tick,
+    // clear a "running" mark no run is behind any more (TapRunningReset,
+    // plans/stories/tap-definition-writes-serialised.md). A run field: kept as
+    // stored on a save and a version restore, cleared on catalog export.
+    // Absent (null) on taps stored by v1.65.0 or not running.
+    lastRunInstance: String = null
 ) {
 
     /** True when this tap is a user-hosted HTTP endpoint rather than a

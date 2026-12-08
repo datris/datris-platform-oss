@@ -24,14 +24,65 @@ object CatalogOps {
 
         def name(catalog: String): String = prefix + catalog
 
+        /** The name has the placeholder prefix. A name alone never decides
+          * that a tap is a placeholder: a real tap may carry the prefix
+          * (created before the prefix was refused); use [[genuine]] on the tap. */
         def is(itemName: String): Boolean = itemName != null && itemName.startsWith(prefix)
 
-        /** Does placeholder tap `t` keep `catalog` alive? The UI groups a
+        private def blank(s: String): Boolean = s == null || s.trim.isEmpty
+
+        /** A catalog placeholder as stored: a `__catalog__` name, not an HTTP
+          * tap, no `scriptPath`, no `scriptRepoPath`, no (non-blank) secret.
+          * Any other tap whose name carries the prefix is a real tap
+          * everywhere (members, export, dependencies, the reference rules).
+          * `enabled` and the target are not part of the test (legacy
+          * placeholders may carry either). */
+        def genuine(t: TapConfig): Boolean =
+            t != null && is(t.name) && !t.isHttp && blank(t.scriptPath) && blank(t.scriptRepoPath) && blank(t.secretName)
+
+        /** The shape a new placeholder must have to be saved: [[genuine]],
+          * and no target pipeline and no schedule (what the UI and the
+          * catalog routes create). */
+        def shaped(t: TapConfig): Boolean = genuine(t) && blank(t.targetPipeline) && blank(t.cronExpression)
+
+        /** The 400 text for a tap name with the placeholder prefix. */
+        val NameRefusal: String =
+            "A tap name may not start with `" + prefix + "`: that prefix is reserved for catalog placeholders. Choose another name."
+
+        /** The name rule of a tap save: `candidate` (the body) over `stored`
+          * (the stored tap of that name, or null). None when the name has no
+          * prefix, when a real tap of that name is stored (it keeps saving),
+          * when nothing is stored and the body is placeholder-[[shaped]], and
+          * when a stored genuine placeholder stays genuine (no target or
+          * schedule added); else the refusal text. */
+        def nameRefusal(candidate: TapConfig, stored: TapConfig): Option[String] =
+            if (candidate == null || !is(candidate.name)) None
+            else if (stored != null && !genuine(stored)) None
+            else if (stored == null) { if (shaped(candidate)) None else Some(NameRefusal) }
+            else {
+                def keeps(sent: String, was: String): Boolean = blank(sent) || (!blank(was) && sent.trim == was.trim)
+                if (genuine(candidate) && keeps(candidate.targetPipeline, stored.targetPipeline) && keeps(candidate.cronExpression, stored.cronExpression))
+                    None
+                else Some(NameRefusal)
+            }
+
+        /** The name rule of a script upload or a named script generation for
+          * `name`: refused unless a real tap of that name is stored
+          * (`stored`, read only for a prefix name). */
+        def scriptNameRefusal(name: String, stored: => TapConfig): Option[String] =
+            if (!is(name)) None
+            else {
+                val s = stored
+                if (s != null && !genuine(s)) None else Some(NameRefusal)
+            }
+
+        /** Does placeholder tap `t` keep `catalog` alive? Only a [[genuine]]
+          * placeholder does. The UI groups a
           * placeholder by its `catalog` field, so that field wins; the name
           * suffix is only a fallback when the field is empty. Legacy
           * placeholders can carry a name that differs from their catalog. */
         def belongsTo(t: TapConfig, catalog: String): Boolean =
-            t != null && is(t.name) && catalog != null && {
+            genuine(t) && catalog != null && {
                 if (t.catalog != null && t.catalog.nonEmpty) t.catalog == catalog
                 else t.name.substring(prefix.length) == catalog
             }
@@ -71,10 +122,11 @@ object CatalogOps {
     }
 
     /** Taps and pipelines whose `catalog` equals `catalog` exactly (the UI
-      * groups by exact value). Placeholders are never members. */
+      * groups by exact value). Genuine placeholders are never members; a
+      * real tap whose name carries the placeholder prefix is. */
     def members(taps: Seq[TapConfig], pipelines: Seq[PipelineConfig], catalog: String): Members =
         Members(
-            taps = taps.filter(t => t != null && t.catalog == catalog && !Placeholder.is(t.name)),
+            taps = taps.filter(t => t != null && t.catalog == catalog && !Placeholder.genuine(t)),
             pipelines = pipelines.filter(p => p != null && p.catalog == catalog)
         )
 

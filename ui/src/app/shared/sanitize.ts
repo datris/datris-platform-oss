@@ -28,14 +28,30 @@ export function findCaseTwin(name: string, existing: string[]): string | null {
   return existing.find(e => e !== name && e.toLowerCase() === lower) ?? null;
 }
 
+/** Name prefix of the hidden taps that keep an empty catalog visible. */
+export const CATALOG_PLACEHOLDER_PREFIX = '__catalog__';
+
+/** A catalog placeholder tap, decided on the tap, never on its name alone
+ *  (same test as the server's CatalogOps.Placeholder.genuine): a name
+ *  starting with `__catalog__`, not an HTTP tap, no `scriptPath`, no
+ *  `scriptRepoPath`, no (non-blank) `secretName`. A real tap that carries the
+ *  prefix (created before new taps were refused the prefix) is a tap.
+ *  `enabled` is not part of the test. */
+export function isCatalogPlaceholder(t: any): boolean {
+  if (!t) return false;
+  const blank = (v: any) => v == null || String(v).trim() === '';
+  return (t.name || '').startsWith(CATALOG_PLACEHOLDER_PREFIX) &&
+    String(t.scriptKind || '').toLowerCase() !== 'http' &&
+    blank(t.scriptPath) && blank(t.scriptRepoPath) && blank(t.secretName);
+}
+
 /** Catalog a tap contributes to the catalog list: its `catalog` field, or for
  *  a `__catalog__` placeholder with an empty field (legacy), the name suffix.
  *  Same rule the Catalog tab uses to group placeholders. Empty when none. */
-export function tapCatalogName(t: { name?: string; catalog?: string } | null | undefined): string {
+export function tapCatalogName(t: any): string {
   if (!t) return '';
   if (t.catalog) return t.catalog;
-  const name = t.name || '';
-  return name.startsWith('__catalog__') ? name.substring('__catalog__'.length) : '';
+  return isCatalogPlaceholder(t) ? (t.name || '').substring(CATALOG_PLACEHOLDER_PREFIX.length) : '';
 }
 
 /** Message shown when a catalog create or rename hits a case-only twin. */

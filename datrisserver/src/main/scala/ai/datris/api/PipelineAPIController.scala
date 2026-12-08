@@ -907,20 +907,37 @@ class PipelineAPIController {
                     }
                 val toMove = PipelineRename.tapsToRepoint(taps, name)
                 val tapNote = "target pipeline renamed " + name + " -> " + newName + " by " + actor
+                // Each tap is re-read and re-pointed under its own lock, one at
+                // a time (plans/stories/tap-definition-writes-serialised.md,
+                // Decision 3): a tap pointed elsewhere, handed to another owner
+                // or deleted and created again since it was listed is left as
+                // it is and named in a warning; a run status landing meanwhile
+                // is kept.
+                val changedMeanwhile = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
                 val tapResult = CatalogOps.execute(toMove.map(_.name)) { n =>
-                    val live = TapConfigIO.read(env.tapTableName, n)
-                    if (live == null) throw new DatrisException("Tap " + n + " no longer exists")
-                    if (live.targetPipeline == name) TapConfigIO.writeVersioned(PipelineRename.repointed(live, newName), tapNote, actor)
+                    val repointed = TapMemberSteps.repointMember(
+                        n,
+                        name,
+                        n => TapConfigIO.read(env.tapTableName, n),
+                        live =>
+                            TapConfigIO.updateIfSame(n, live)(_.targetPipeline == name)(live =>
+                                TapConfigIO.writeVersioned(PipelineRename.repointed(live, newName), tapNote, actor)
+                            )
+                    )
+                    if (!repointed) changedMeanwhile.add(n)
                 }
-                val moved = toMove.filter(t => tapResult.ok.contains(t.name))
                 val visibleTap: String => Boolean = n =>
                     toMove.find(_.name == n).exists(t =>
                         CapabilityCheck.grants(request, "tap", "read", CatalogOps.scopeContext(t.catalog, t.createdByKeyLabel))
                     )
-                val (visibleFailed, hiddenFailed) = tapResult.failed.partition { case (n, _) => visibleTap(n) }
+                val report = TapMemberSteps.repointReport(toMove, tapResult, changedMeanwhile.asScala.toSet, visibleTap, newName)
+                val moved = report.moved
+                val visibleFailed = report.visibleFailed
+                changedMeanwhile.asScala.foreach(n =>
+                    logger.warn("Rename " + name + " -> " + newName + ": tap " + n + " changed during the rename; not re-pointed")
+                )
                 tapResult.failed.foreach { case (n, err) => logger.warn("Rename " + name + " -> " + newName + ": tap " + n + " not re-pointed: " + err) }
-                if (hiddenFailed.nonEmpty)
-                    warnings += hiddenFailed.size + " tap(s) you cannot see could not be re-pointed to " + newName + "; an administrator can re-point them"
+                warnings ++= report.warnings
 
                 // 5. Old name's versions and scripts, then the old config row last.
                 try EntityVersionIO.deleteAllForEntity(env.pipelineVersionTableName, name)
@@ -1611,7 +1628,7 @@ object PipelineAPIController {
       * `what` says what the route does; the message names nothing else. A
       * key's refusal is noted for the audit log under `required`. */
     def installWideRefusal(request: HttpServletRequest, what: String, required: String): ResponseEntity[String] = {
-        val message = ai.datris.auth.CallerVisibility.installWideMessage(what)
+        val message = ai.datris.auth.CallerVisibility.installWideMessageFor(CapabilityCheck.resolvedKey(request), what)
         if (!CapabilityCheck.isRestrictedSession(request))
             ai.datris.audit.AuditLog.noteScopeDenial(request, required, message + " (key '" + CapabilityCheck.resolvedKey(request).map(_.label).orNull + "')")
         capabilityDenied(new DatrisException(message))
