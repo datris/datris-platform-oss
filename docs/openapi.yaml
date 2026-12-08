@@ -5044,9 +5044,11 @@ paths:
         '403':
           description: 'The key''s `secret:write` scope does not cover this secret (for example a `secret:write:_type=tap` key writing a non-tap secret), the field-protection key material needs `protect:admin`, or AI secrets are locked on a trial. Body: `{"error": "capability denied", "errorKind": "capability_denied", "message": ...}` for scope denials'
         '409':
-          description: 'The change would alter the field-protection key material and orphan existing ciphertexts. Body: `{"error": ...}`'
+          description: 'The change would alter the field-protection key material and orphan existing ciphertexts, or (saving `ui-api-key`) the stored API keys changed while the save was in progress and nothing was changed. Body: `{"error": ...}`'
         '500':
-          description: Error
+          description: 'Error, including a write the secret store refused (never reported as success). Body: `{"error": "Secret operation failed"}`'
+        '503':
+          description: 'The stored secret could not be read at that moment, so nothing was changed; retry later. Body: `{"error": "Could not read the secret store; nothing was changed"}` (saving `ui-api-key`, which also reads the stored API keys, may answer `Could not read the key store; nothing was changed`)'
     delete:
       tags: [Secrets]
       summary: Delete a secret
@@ -5073,6 +5075,8 @@ paths:
           description: 'The field-protection key secret cannot be deleted through the API (it would orphan every ciphertext). Body: `{"error": ...}`'
         '500':
           description: Error
+        '503':
+          description: 'The secret could not be read at that moment, so nothing was deleted; retry later. Body: `{"error": "Could not read the secret store; nothing was changed"}`'
 
   # ── Schema Generation ────────────────────────────────────
 
@@ -7951,6 +7955,8 @@ paths:
             `Insufficient role`.
         '500':
           description: Error
+        '503':
+          description: 'The key store could not be read at that moment. Nothing was changed; retry later, do not re-issue. Body: `{"error": "Could not read the key store; nothing was changed"}`'
     post:
       tags: [API Keys]
       summary: Issue a new API key (admin)
@@ -8018,9 +8024,11 @@ paths:
             store is unreachable. A signed-in user without the role gets `403`
             `Insufficient role`.
         '409':
-          description: A key with this label already exists
+          description: 'A key with this label already exists (`key with label ''<label>'' already exists`), or the key store changed while this request was in progress (another writer, such as the vault CLI): `{"error": "The key store changed while this request was in progress; nothing was changed"}`, nothing changed, retry'
         '500':
-          description: Error
+          description: 'Error, including a write the secret store refused (never reported as success)'
+        '503':
+          description: 'The key store could not be read at that moment. Nothing was changed; retry later, do not re-issue. Body: `{"error": "Could not read the key store; nothing was changed"}`'
 
   /api/v1/keys/{label}:
     delete:
@@ -8053,9 +8061,13 @@ paths:
             store is unreachable. A signed-in user without the role gets `403`
             `Insufficient role`.
         '404':
-          description: Key not found
+          description: Key not found (only when the key store was read and has no such label)
+        '409':
+          description: 'The key store changed while this request was in progress (another writer, such as the vault CLI). Nothing was changed; retry. Body: `{"error": "The key store changed while this request was in progress; nothing was changed"}`'
         '500':
-          description: Error
+          description: 'Error, including a write the secret store refused (never reported as success)'
+        '503':
+          description: 'The key store could not be read at that moment. Nothing was changed; retry later, do not re-issue. Body: `{"error": "Could not read the key store; nothing was changed"}`'
 
   /api/v1/keys/{label}/rotate:
     post:
@@ -8092,9 +8104,13 @@ paths:
             store is unreachable. A signed-in user without the role gets `403`
             `Insufficient role`.
         '404':
-          description: Key not found
+          description: Key not found (only when the key store was read and has no such label)
+        '409':
+          description: 'The key store changed while this request was in progress (another writer, such as the vault CLI). Nothing was changed; retry. Body: `{"error": "The key store changed while this request was in progress; nothing was changed"}`'
         '500':
-          description: Error
+          description: 'Error, including a write the secret store refused (never reported as success)'
+        '503':
+          description: 'The key store could not be read at that moment. Nothing was changed; retry later, do not re-issue. Body: `{"error": "Could not read the key store; nothing was changed"}`'
 
   /api/v1/keys/capabilities/catalog:
     get:

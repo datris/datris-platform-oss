@@ -10,7 +10,7 @@ import com.google.gson.{Gson, JsonArray, JsonObject, JsonParser}
 import ai.datris.auth.CapabilityScopes
 import ai.datris.config.RequiresRole
 import ai.datris.model.{Capability, DatrisEnvironment, DatrisException, UserContext}
-import ai.datris.util.{APIKeyValidator, SecretsUtil}
+import ai.datris.util.{APIKeyValidator, SecretMapStore, SecretWriteConflict, StoreUnreadableException, StoreWriteException}
 import org.slf4j.{Logger, LoggerFactory}
 import org.springframework.http.{HttpStatus, MediaType, ResponseEntity}
 import org.springframework.web.bind.annotation._
@@ -60,8 +60,10 @@ class KeysAPIController {
         try {
             logger.info("API endpoint GET /keys called")
 
-            val apiKeys = SecretsUtil.getSecretMap(apiKeysSecretName).map(_.asScala.toMap).getOrElse(Map.empty[String, String])
-            val metadata = SecretsUtil.getSecretMap(metadataSecretName).map(_.asScala.toMap).getOrElse(Map.empty[String, String])
+            // Display only (no write follows), so no lock; a read that could
+            // not be completed answers 503, never an empty list.
+            val apiKeys = SecretMapStore.readPlain(apiKeysSecretName, KeyStore).getOrElse(Map.empty[String, String])
+            val metadata = SecretMapStore.readPlain(metadataSecretName, KeyStore).getOrElse(Map.empty[String, String])
 
             val rows = new JsonArray()
             apiKeys.keys.toSeq.sorted.foreach { label =>
@@ -72,9 +74,7 @@ class KeysAPIController {
             response.add("keys", rows)
             new ResponseEntity[String](new Gson().toJson(response), HttpStatus.OK)
         } catch {
-            case e: Exception =>
-                logger.error("Error listing keys: " + Throwables.getStackTraceAsString(e))
-                ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](errorJson(e.getMessage))
+            case e: Exception => failure("listing keys", e)
         }
     }
 
@@ -105,11 +105,6 @@ class KeysAPIController {
 
             logger.info("API endpoint POST /keys called for label=" + label + ", capabilities=" + capStrings.size)
 
-            // Ensure label is unique.
-            val existingKeys = SecretsUtil.getSecretMap(apiKeysSecretName).map(_.asScala.toMap).getOrElse(Map.empty[String, String])
-            if (existingKeys.contains(label))
-                return ResponseEntity.status(HttpStatus.CONFLICT).body[String](errorJson("key with label '" + label + "' already exists"))
-
             val value = generateKeyValue()
             val now = nowTimestamp()
             val createdBy = currentAdminUsername()
@@ -117,15 +112,32 @@ class KeysAPIController {
             // a revoke + re-issue under the same label mints a new one, so
             // the audit log can tell the two keys apart.
             val keyId = generateKeyId()
-
-            // 1) Add to oss/api-keys (preserve other labels).
-            writeApiKeysWithLabel(existingKeys, label, value)
-
-            // 2) Write metadata blob.
             val metaJson = buildMetadataJson(capabilities.map(_.raw), now, createdBy, revoked = false, None, None, Some(keyId))
-            writeMetadataWithLabel(label, metaJson)
 
-            APIKeyValidator.invalidateCache()
+            // Both secrets are locked and read before any write; the label
+            // check is decided on the map read under the lock. Metadata is
+            // written first, then the key: a failure in between leaves an
+            // unused metadata entry, never a live key without metadata
+            // (which would be legacy full access).
+            val keysPath = apiKeysSecretName
+            val metaPath = metadataSecretName
+            var wrote = false
+            val duplicate =
+                try
+                    SecretMapStore.withLocks(keysPath, metaPath) {
+                        val keys = SecretMapStore.read(keysPath, KeyStore)
+                        val meta = SecretMapStore.read(metaPath, KeyStore)
+                        if (keys.data.contains(label)) true
+                        else {
+                            SecretMapStore.write(meta, meta.data + (label -> metaJson), KeyStore)
+                            wrote = true
+                            SecretMapStore.write(keys, keys.data + (label -> value), KeyStore)
+                            false
+                        }
+                    }
+                finally if (wrote) APIKeyValidator.invalidateCache()
+            if (duplicate)
+                return ResponseEntity.status(HttpStatus.CONFLICT).body[String](errorJson("key with label '" + label + "' already exists"))
 
             val response = new JsonObject()
             response.addProperty("label", label)
@@ -137,9 +149,7 @@ class KeysAPIController {
 
             new ResponseEntity[String](new Gson().toJson(response), HttpStatus.OK)
         } catch {
-            case e: Exception =>
-                logger.error("Error issuing key: " + Throwables.getStackTraceAsString(e))
-                ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](errorJson(e.getMessage))
+            case e: Exception => failure("issuing key", e)
         }
     }
 
@@ -154,30 +164,40 @@ class KeysAPIController {
         try {
             logger.info("API endpoint DELETE /keys/" + label + " called")
 
-            val existingKeys = SecretsUtil.getSecretMap(apiKeysSecretName).map(_.asScala.toMap).getOrElse(Map.empty[String, String])
-            if (!existingKeys.contains(label))
-                return ResponseEntity.status(HttpStatus.NOT_FOUND).body[String](errorJson("key with label '" + label + "' not found"))
-
             val now = nowTimestamp()
             val revokedBy = currentAdminUsername()
-            val existingMeta = readMetadata(label)
-            val newMeta = buildMetadataJson(
-                capabilities = existingMeta.flatMap(parseCapabilities).getOrElse(Seq.empty),
-                createdAt = existingMeta.flatMap(m => Option(m.get("createdAt")).filterNot(_.isJsonNull).map(_.getAsString)).getOrElse(now),
-                createdBy = existingMeta.flatMap(m => Option(m.get("createdBy")).filterNot(_.isJsonNull).map(_.getAsString)).getOrElse(""),
-                revoked = true,
-                revokedAt = Some(now),
-                revokedBy = Some(revokedBy),
-                keyId = existingMeta.flatMap(m => Option(m.get("keyId")).filterNot(_.isJsonNull).map(_.getAsString))
-            )
-            writeMetadataWithLabel(label, newMeta)
-            APIKeyValidator.invalidateCache()
+            val keysPath = apiKeysSecretName
+            val metaPath = metadataSecretName
+            var wrote = false
+            val found =
+                try
+                    SecretMapStore.withLocks(keysPath, metaPath) {
+                        val keys = SecretMapStore.read(keysPath, KeyStore)
+                        if (!keys.data.contains(label)) false
+                        else {
+                            val meta = SecretMapStore.read(metaPath, KeyStore)
+                            val existingMeta = parseMetadata(label, meta.data.get(label))
+                            val newMeta = buildMetadataJson(
+                                capabilities = existingMeta.flatMap(parseCapabilities).getOrElse(Seq.empty),
+                                createdAt = existingMeta.flatMap(m => Option(m.get("createdAt")).filterNot(_.isJsonNull).map(_.getAsString)).getOrElse(now),
+                                createdBy = existingMeta.flatMap(m => Option(m.get("createdBy")).filterNot(_.isJsonNull).map(_.getAsString)).getOrElse(""),
+                                revoked = true,
+                                revokedAt = Some(now),
+                                revokedBy = Some(revokedBy),
+                                keyId = existingMeta.flatMap(m => Option(m.get("keyId")).filterNot(_.isJsonNull).map(_.getAsString))
+                            )
+                            SecretMapStore.write(meta, meta.data + (label -> newMeta), KeyStore)
+                            wrote = true
+                            true
+                        }
+                    }
+                finally if (wrote) APIKeyValidator.invalidateCache()
+            if (!found)
+                return ResponseEntity.status(HttpStatus.NOT_FOUND).body[String](errorJson("key with label '" + label + "' not found"))
 
             new ResponseEntity[String]("{\"status\":\"revoked\",\"label\":\"" + escape(label) + "\"}", HttpStatus.OK)
         } catch {
-            case e: Exception =>
-                logger.error("Error revoking key: " + Throwables.getStackTraceAsString(e))
-                ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](errorJson(e.getMessage))
+            case e: Exception => failure("revoking key", e)
         }
     }
 
@@ -192,14 +212,43 @@ class KeysAPIController {
         try {
             logger.info("API endpoint POST /keys/" + label + "/rotate called")
 
-            val existingKeys = SecretsUtil.getSecretMap(apiKeysSecretName).map(_.asScala.toMap).getOrElse(Map.empty[String, String])
-            if (!existingKeys.contains(label))
-                return ResponseEntity.status(HttpStatus.NOT_FOUND).body[String](errorJson("key with label '" + label + "' not found"))
-
             val newValue = generateKeyValue()
-            writeApiKeysWithLabel(existingKeys, label, newValue)
-            mirrorIntoWellKnownSecret(label, newValue)
-            APIKeyValidator.invalidateCache()
+            val keysPath = apiKeysSecretName
+            val wellKnown = wellKnownPath(label)
+            var wrote = false
+            val found =
+                try
+                    SecretMapStore.withLocks((keysPath +: wellKnown.toSeq): _*) {
+                        val keys = SecretMapStore.read(keysPath, KeyStore)
+                        if (!keys.data.contains(label)) false
+                        else {
+                            // Read the mirror before any write.
+                            val mirror = wellKnown.map(p => SecretMapStore.read(p, KeyStore))
+                            SecretMapStore.write(keys, keys.data + (label -> newValue), KeyStore)
+                            wrote = true
+                            mirror.foreach { m =>
+                                try {
+                                    SecretMapStore.write(m, m.data + ("apiKey" -> newValue), KeyStore)
+                                    logger.info("Rotate '" + label + "': mirrored new value into " + m.path)
+                                } catch {
+                                    case e: Exception =>
+                                        // Put the old value back so the key and its
+                                        // well-known copy never disagree.
+                                        if (!restore(keys))
+                                            throw new StoreWriteException(
+                                                KeyStore,
+                                                "Could not write the key store; the key was rotated but its copy for the UI was not updated: rotate it again",
+                                                e
+                                            )
+                                        throw e
+                                }
+                            }
+                            true
+                        }
+                    }
+                finally if (wrote) APIKeyValidator.invalidateCache()
+            if (!found)
+                return ResponseEntity.status(HttpStatus.NOT_FOUND).body[String](errorJson("key with label '" + label + "' not found"))
 
             val response = new JsonObject()
             response.addProperty("label", label)
@@ -207,9 +256,7 @@ class KeysAPIController {
             response.addProperty("rotatedAt", nowTimestamp())
             new ResponseEntity[String](new Gson().toJson(response), HttpStatus.OK)
         } catch {
-            case e: Exception =>
-                logger.error("Error rotating key: " + Throwables.getStackTraceAsString(e))
-                ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](errorJson(e.getMessage))
+            case e: Exception => failure("rotating key", e)
         }
     }
 
@@ -271,17 +318,45 @@ class KeysAPIController {
     // Helpers
     // ------------------------------------------------------------------
 
-    private def readMetadata(label: String): Option[JsonObject] = {
-        val map = SecretsUtil.getSecretMap(metadataSecretName).map(_.asScala.toMap).getOrElse(Map.empty[String, String])
-        map.get(label).flatMap { json =>
-            try Some(JsonParser.parseString(json).getAsJsonObject)
+    /** The store name in key-route answers ("Could not read the key store; ..."). */
+    private val KeyStore = "key"
+
+    /** A store failure answers ApiErrors' 503 (unreadable), 409 (changed
+      * while in progress) or 500 (write failed or refused), with the store's
+      * own text kept out of the answer and the log; anything else keeps the
+      * 500 with its message. */
+    private def failure(what: String, e: Exception): ResponseEntity[String] = e match {
+        case _: StoreUnreadableException | _: SecretWriteConflict | _: StoreWriteException =>
+            logger.error("Error " + what + ": " + e.getMessage)
+            ApiErrors.internal(e)
+        case _ =>
+            logger.error("Error " + what + ": " + Throwables.getStackTraceAsString(e))
+            ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](errorJson(e.getMessage))
+    }
+
+    /** Write `before`'s map back over its path after a later write of the
+      * same change failed (the lock is still held, so the version is the one
+      * this change wrote). True when restored. */
+    private def restore(before: SecretMapStore.Read): Boolean =
+        try {
+            SecretMapStore.write(before.copy(version = before.version.map(_ + 1)), before.data, KeyStore)
+            logger.warn("Restored " + before.path + " after a failed write of the same change")
+            true
+        } catch {
+            case e: Exception =>
+                logger.error("Could not restore " + before.path + " after a failed write: " + e.getClass.getSimpleName)
+                false
+        }
+
+    private def parseMetadata(label: String, json: Option[String]): Option[JsonObject] =
+        json.flatMap { j =>
+            try Some(JsonParser.parseString(j).getAsJsonObject)
             catch {
                 case e: Exception =>
                     logger.warn("Malformed API key metadata JSON for label '" + label + "'", e)
                     None
             }
         }
-    }
 
     private def parseCapabilities(meta: JsonObject): Option[Seq[String]] = {
         if (!meta.has("capabilities")) return None
@@ -312,50 +387,22 @@ class KeysAPIController {
         new Gson().toJson(obj)
     }
 
-    /** Write a single (label, value) pair into oss/api-keys, preserving every
-      * other label already there. Vault writes are full-map replacements, so
-      * we have to read-modify-write. */
-    private def writeApiKeysWithLabel(existing: Map[String, String], label: String, value: String): Unit = {
-        val updated = new java.util.LinkedHashMap[String, Object]()
-        existing.foreach { case (k, v) => if (k != label) updated.put(k, v) }
-        updated.put(label, value)
-        SecretsUtil.writeSecret(apiKeysSecretName, updated)
-    }
-
-    /** Same pattern for the metadata secret. */
-    private def writeMetadataWithLabel(label: String, jsonString: String): Unit = {
-        val existing = SecretsUtil.getSecretMap(metadataSecretName).map(_.asScala.toMap).getOrElse(Map.empty[String, String])
-        val updated = new java.util.LinkedHashMap[String, Object]()
-        existing.foreach { case (k, v) => if (k != label) updated.put(k, v) }
-        updated.put(label, jsonString)
-        SecretsUtil.writeSecret(metadataSecretName, updated)
-    }
-
     /** Some labels have a parallel "well-known" secret used by other parts of
       * the platform — e.g. `ui` is mirrored to `oss/ui-api-key` so the UI's
       * `/api/v1/auth/ui-key` endpoint can hand the value to the browser.
       * Without this mirror, a rotate from the Keys tab updates the validation
       * source but leaves the well-known record stale, and the next browser
-      * request 401s.
+      * request 401s. Rotate writes the key, then its `apiKey` here (every
+      * other field kept).
       *
       * This is the rotate-side counterpart to the auto-mirror in
       * `SecretsAPIController.putSecret` which fires when the operator edits
       * the well-known secret directly. Both paths now keep the two records
       * in sync. */
-    private def mirrorIntoWellKnownSecret(label: String, newValue: String): Unit = {
-        val wellKnownPath: Option[String] = label match {
-            case "ui" => Some(DatrisEnvironment.current.environment + "/ui-api-key")
-            // Add future well-known labels here: cli, external-mcp, etc.
-            case _ => None
-        }
-        wellKnownPath.foreach { path =>
-            val existing = SecretsUtil.getSecretMap(path).map(_.asScala.toMap).getOrElse(Map.empty[String, String])
-            val updated = new java.util.LinkedHashMap[String, Object]()
-            existing.foreach { case (k, v) => if (k != "apiKey") updated.put(k, v) }
-            updated.put("apiKey", newValue)
-            SecretsUtil.writeSecret(path, updated)
-            logger.info("Rotate '" + label + "': mirrored new value into " + path)
-        }
+    private def wellKnownPath(label: String): Option[String] = label match {
+        case "ui" => Some(DatrisEnvironment.current.environment + "/ui-api-key")
+        // Add future well-known labels here: cli, external-mcp, etc.
+        case _ => None
     }
 
     /** 32 random bytes hex-encoded — 64 character lowercase string. Strong

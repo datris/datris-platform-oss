@@ -1,6 +1,8 @@
 package ai.datris.util
 
 import io.github.jopenlibs.vault.{Vault, VaultConfig}
+import io.github.jopenlibs.vault.api.WriteOptions
+import io.github.jopenlibs.vault.response.LogicalResponse
 import org.slf4j.{Logger, LoggerFactory}
 
 class VaultSecretsUtil(val vault: Vault) extends SecretsManagerUtility {
@@ -40,7 +42,7 @@ class VaultSecretsUtil(val vault: Vault) extends SecretsManagerUtility {
         try {
             val response = vault.logical().read(s"secret/$secretName")
             // A missing RestResponse is unknown, not success: -1 fails closed.
-            val status = Option(response.getRestResponse).map(_.getStatus).getOrElse(-1)
+            val status = VaultSecretsUtil.statusOf(response)
             val result = VaultSecretsUtil.readResult(status, response.getData)
             result.failed.foreach(e => logger.error("Vault read failed for secret path: secret/" + secretName + ": " + e.getMessage))
             result
@@ -73,9 +75,56 @@ class VaultSecretsUtil(val vault: Vault) extends SecretsManagerUtility {
         }
     }
 
+    /** Decision on the HTTP status, never on exceptions alone: the driver
+      * throws for 5xx and 412 but answers 400/403/404 as an ordinary
+      * response, which used to read as a successful write. Anything but
+      * 200/204 now throws. */
     override def writeSecret(secretName: String, data: java.util.Map[String, Object]): Unit = {
         SecretNames.requireSafePath(secretName)
-        vault.logical().write(s"secret/$secretName", data)
+        val response = vault.logical().write(s"secret/$secretName", data)
+        VaultSecretsUtil.writeResult(VaultSecretsUtil.statusOf(response)).get
+    }
+
+    /** As [[tryGetSecretMap]], with the KV v2 version from the read's data
+      * metadata. A 200 carrying data but no version fails closed: a
+      * check-and-set write needs it. */
+    override def tryGetSecretMapVersioned(secretName: String): scala.util.Try[Option[(java.util.Map[String, String], Long)]] = {
+        if (!SecretNames.isSafePath(secretName)) return scala.util.Failure(new ai.datris.model.DatrisException(SecretNames.InvalidMessage))
+        try {
+            val response = vault.logical().read(s"secret/$secretName")
+            val status = VaultSecretsUtil.statusOf(response)
+            val result = VaultSecretsUtil.readResult(status, response.getData).flatMap {
+                case None => scala.util.Success(None)
+                case Some(m) =>
+                    val version = Option(response.getDataMetadata).flatMap(md => Option(md.getVersion)).map(_.longValue)
+                    version match {
+                        case Some(v) => scala.util.Success(Some((m, v)))
+                        case None => scala.util.Failure(new ai.datris.model.DatrisException("Vault read returned no version"))
+                    }
+            }
+            result.failed.foreach(e => logger.error("Vault read failed for secret path: secret/" + secretName + ": " + e.getMessage))
+            result
+        } catch {
+            case e: Exception =>
+                logger.error("Vault read failed for secret path: secret/" + secretName, e)
+                scala.util.Failure(e)
+        }
+    }
+
+    /** KV v2 check-and-set write: stored only when the secret's current
+      * version is `version`. A mismatch (KV v2 answers 400 "check-and-set
+      * parameter did not match the current version") throws
+      * [[SecretWriteConflict]]; any other answer but 200/204 throws. */
+    override def writeSecretCas(secretName: String, data: java.util.Map[String, Object], version: Long): Unit = {
+        SecretNames.requireSafePath(secretName)
+        val response = vault.logical().write(s"secret/$secretName", data, null, new WriteOptions().checkAndSet(java.lang.Long.valueOf(version)))
+        val status = VaultSecretsUtil.statusOf(response)
+        VaultSecretsUtil.writeResult(status) match {
+            case scala.util.Success(_) => ()
+            case scala.util.Failure(e) =>
+                if (VaultSecretsUtil.isCasMismatch(status, VaultSecretsUtil.bodyOf(response))) throw new SecretWriteConflict()
+                throw e
+        }
     }
 
     override def deleteSecret(secretName: String): Unit = {
@@ -94,6 +143,26 @@ object VaultSecretsUtil {
             case 404 => scala.util.Success(None)
             case other => scala.util.Failure(new ai.datris.model.DatrisException(s"Vault read returned HTTP $other"))
         }
+
+    /** Pure classification of a Vault KV write: 200 and 204 succeed,
+      * anything else (400, 403, 404, 412, 5xx, unknown) is a failure. */
+    def writeResult(status: Int): scala.util.Try[Unit] =
+        status match {
+            case 200 | 204 => scala.util.Success(())
+            case other => scala.util.Failure(new ai.datris.model.DatrisException(s"Vault write returned HTTP $other"))
+        }
+
+    /** A KV v2 check-and-set refusal: a 400 whose body names check-and-set. */
+    private[util] def isCasMismatch(status: Int, body: String): Boolean =
+        status == 400 && body != null && body.toLowerCase.contains("check-and-set")
+
+    /** The HTTP status of a driver response; -1 (fails closed) when unknown. */
+    private[util] def statusOf(response: LogicalResponse): Int =
+        Option(response).flatMap(r => Option(r.getRestResponse)).map(_.getStatus).getOrElse(-1)
+
+    private[util] def bodyOf(response: LogicalResponse): String =
+        Option(response).flatMap(r => Option(r.getRestResponse)).flatMap(r => Option(r.getBody))
+            .map(b => new String(b, java.nio.charset.StandardCharsets.UTF_8)).getOrElse("")
 }
 
 object VaultSecretsUtilBuilder {

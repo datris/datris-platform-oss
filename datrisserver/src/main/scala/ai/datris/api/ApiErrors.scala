@@ -7,7 +7,7 @@ Copyright (C) 2026 Datris (https://datris.ai)
 
 import ai.datris.config.CapabilityInterceptor
 import ai.datris.model.{DatrisException, ValidationException}
-import ai.datris.util.APIKeyValidator
+import ai.datris.util.{APIKeyValidator, SecretWriteConflict, StoreUnreadableException}
 import com.google.gson.JsonObject
 import org.springframework.http.{HttpStatus, MediaType, ResponseEntity}
 
@@ -50,6 +50,14 @@ object ApiErrors {
             if (d.getMessage == APIKeyValidator.MissingKeyMessage)
                 (HttpStatus.UNAUTHORIZED.value, AuthenticationRequiredBody)
             else CapabilityInterceptor.rejectionResponse(d.getMessage)
+        // A secret store read that could not be completed before a change:
+        // nothing was written (SecretMapStore). The message names the store
+        // only, never its address or the underlying error.
+        case u: StoreUnreadableException =>
+            (HttpStatus.SERVICE_UNAVAILABLE.value, errorBody(u.getMessage))
+        // A check-and-set write refused: the secret changed after it was read.
+        case c: SecretWriteConflict =>
+            (HttpStatus.CONFLICT.value, errorBody(c.getMessage))
         case v: ValidationException =>
             (HttpStatus.BAD_REQUEST.value, errorBody(firstLine(v)))
         case _ =>

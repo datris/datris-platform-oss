@@ -107,6 +107,40 @@ A revoked key is rejected with `401 {"error":"API key is revoked or invalid"}` o
 
 Revoked keys cannot be un-revoked. Issue a new key instead.
 
+## When the key store cannot be read
+
+Every key change reads the stored keys first and writes them back whole, so a change only goes ahead when that read succeeds. Issuing, rotating, revoking and listing keys answer:
+
+| Answer | When | What to do |
+|---|---|---|
+| `503 {"error":"Could not read the key store; nothing was changed"}` | The secret store could not be read at that moment (unreachable, timed out, sealed, or the server's token may not read it). Nothing was written and no key was issued, rotated or revoked | Retry once the secret store is reachable. Do not issue a replacement key: the existing keys are untouched |
+| `409 {"error":"The key store changed while this request was in progress; nothing was changed"}` | The stored keys were changed from outside the server (for example with the `vault` CLI) between the read and the write. Nothing is retried automatically | Retry the change |
+| `500` | The secret store refused the write. A refused write is reported as a failure, never as a key that was issued | Check the server log and the secret store, then retry |
+
+Two key changes made at the same time no longer interfere: both are kept. Saving a secret (`PUT /api/v1/secrets/{name}`) or deleting one answers `503 {"error":"Could not read the secret store; nothing was changed"}` in the same situation, before anything is written; saving `ui-api-key` reads the stored keys too and can answer either text.
+
+When the [recovery agent](/incidents) is on and the key store cannot be read at startup, the server does not issue the `recovery-agent` key, logs `could not read the key store; the recovery-agent key was not issued and nothing was changed` at `ERROR`, and starts normally. The agent does not act without its key; the next restart issues it.
+
+## Restoring the key store
+
+Vault keeps earlier versions of each secret (10 by default), and every key change writes one new version. If the stored keys were ever replaced by mistake, roll them back from the vault container using the root token from the init file on the `vault-data` volume (`/vault/file/datris-init.txt`, line `Initial Root Token`):
+
+```bash
+docker compose exec vault sh
+export VAULT_ADDR=http://127.0.0.1:8200
+export VAULT_TOKEN=<Initial Root Token from /vault/file/datris-init.txt>
+
+# List the versions and pick the last good one
+vault kv metadata get secret/oss/api-keys
+vault kv rollback -version=<N> secret/oss/api-keys
+
+# The same for the capability and revocation records
+vault kv metadata get secret/oss/api-key-metadata
+vault kv rollback -version=<N> secret/oss/api-key-metadata
+```
+
+Replace `oss` with your environment name if you changed it. A rollback writes the chosen version again as a new version, so it can itself be rolled back. Restored keys validate again within 60 seconds.
+
 ## How requests get logged
 
 Each authenticated request emits a structured line in the datris container log:

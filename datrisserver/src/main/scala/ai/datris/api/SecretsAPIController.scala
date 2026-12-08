@@ -11,7 +11,7 @@ import ai.datris.audit.AuditLog
 import ai.datris.auth.{CapabilityCheck, CapabilityDeniedException, ResolvedKeyAccess}
 import ai.datris.config.RequiresRole
 import ai.datris.model.DatrisEnvironment
-import ai.datris.util.{APIKeyValidator, FieldProtectionKey, SecretNames, SecretsRetrieverUtil, SecretsUtil}
+import ai.datris.util.{APIKeyValidator, FieldProtectionKey, SecretMapStore, SecretNames, SecretsRetrieverUtil, SecretsUtil}
 import jakarta.servlet.http.HttpServletRequest
 import org.slf4j.{Logger, LoggerFactory}
 import org.springframework.http.{HttpStatus, MediaType, ResponseEntity}
@@ -23,7 +23,7 @@ import scala.collection.JavaConverters._
 @RequestMapping(Array("/api/v1"))
 @RequiresRole(Array("admin"))
 class SecretsAPIController {
-    import SecretsAPIController.{isSensitive, mergeIncoming, FieldProtectionSecret}
+    import SecretsAPIController.{isSensitive, mergeIncoming, FieldProtectionSecret, SecretStore}
 
     private val logger: Logger = LoggerFactory.getLogger(classOf[SecretsAPIController])
 
@@ -161,111 +161,156 @@ class SecretsAPIController {
             rejectIfTrialAiSecret(name).getOrElse {
                 val env = DatrisEnvironment.current.environment
                 val secretPath = env + "/" + name
+                val apiKeysPath = env + "/api-keys"
+                val isUiKey = name == "ui-api-key"
 
-                // Existing secret at the same path — used to preserve sensitive fields
-                // when the request sends them as the masked placeholder.
-                val existing = SecretsUtil.getSecretMap(secretPath).map(_.asScala).getOrElse(scala.collection.mutable.Map.empty[String, String])
+                // The read, the decisions made on it and the write(s) happen
+                // under the path lock (plus api-keys' for the UI key mirror,
+                // taken together in SecretMapStore's one lock order). Audit,
+                // cache invalidation and the AI config reload run after it.
+                var wroteUiKey = false
+                val outcome: Either[ResponseEntity[String], Option[(String, Set[String])]] =
+                    try SecretMapStore.withLocks((if (isUiKey) Seq(secretPath, apiKeysPath) else Seq(secretPath)): _*) {
 
-                val json = JsonParser.parseString(body).getAsJsonObject
+                            // Existing secret at the same path — used to preserve sensitive fields
+                            // when the request sends them as the masked placeholder. A read
+                            // that could not be completed answers 503 here, before the scope
+                            // check and before any write: only a definite "not found" is empty.
+                            val existing = scala.collection.mutable.Map[String, String]() ++
+                                SecretMapStore.readPlain(secretPath, SecretStore).getOrElse(Map.empty[String, String])
 
-                // In-action capability scope check for `secret:write:_type=tap`
-                // keys. The interceptor's scope-agnostic gate already confirmed
-                // the key holds `secret:write` for some scope; we now verify
-                // the actual target satisfies the key's scope predicates.
-                // For an EXISTING secret its stored _type is authoritative — a
-                // scoped key cannot re-tag a platform secret by claiming
-                // `_type: tap` in the payload. A BRAND-NEW secret is scoped by
-                // the _type it declares (a tap-scoped key creating a secret
-                // tagged tap is exactly the intended workflow; declaring no
-                // _type leaves the context empty and the scoped key denied).
-                // Server-side parallel to the Python `_type=tap` filter on the
-                // MCP path — both retained for defense in depth.
-                val existingType = existing.get("_type").getOrElse("")
-                val incomingType =
-                    if (json.has("_type") && json.get("_type").isJsonPrimitive) json.get("_type").getAsString else ""
-                val effectiveType = if (existing.nonEmpty) existingType else incomingType
-                val scopeContext = if (effectiveType.nonEmpty) Map("_type" -> effectiveType)
-                else Map.empty[String, String]
-                CapabilityCheck.assertScope(request, "secret", "write", scopeContext)
+                            val json = JsonParser.parseString(body).getAsJsonObject
 
-                // Merge the request body against the stored secret (mask / empty
-                // preserves a stored sensitive value; ai-keys merges omitted keys
-                // back). See the companion object's mergeIncoming.
-                val primitiveEntries = json.entrySet().asScala.toSeq.collect {
-                    case entry if entry.getValue.isJsonPrimitive => entry.getKey -> entry.getValue.getAsString
-                }
-                val incoming = mergeIncoming(name, existing.toMap, primitiveEntries)
+                            // In-action capability scope check for `secret:write:_type=tap`
+                            // keys. The interceptor's scope-agnostic gate already confirmed
+                            // the key holds `secret:write` for some scope; we now verify
+                            // the actual target satisfies the key's scope predicates.
+                            // For an EXISTING secret its stored _type is authoritative — a
+                            // scoped key cannot re-tag a platform secret by claiming
+                            // `_type: tap` in the payload. A BRAND-NEW secret is scoped by
+                            // the _type it declares (a tap-scoped key creating a secret
+                            // tagged tap is exactly the intended workflow; declaring no
+                            // _type leaves the context empty and the scoped key denied).
+                            // Server-side parallel to the Python `_type=tap` filter on the
+                            // MCP path — both retained for defense in depth.
+                            val existingType = existing.get("_type").getOrElse("")
+                            val incomingType =
+                                if (json.has("_type") && json.get("_type").isJsonPrimitive) json.get("_type").getAsString else ""
+                            val effectiveType = if (existing.nonEmpty) existingType else incomingType
+                            val scopeContext = if (effectiveType.nonEmpty) Map("_type" -> effectiveType)
+                            else Map.empty[String, String]
+                            CapabilityCheck.assertScope(request, "secret", "write", scopeContext)
 
-                // Field protection 7: the key secret's hmac `key` cannot be changed
-                // or removed here (409); enc.v<n> / encCurrent edits need
-                // protect:admin (403), must be well formed (400) and are audited.
-                // A round-trip of masks/blanks passes with plain secret:write.
-                val guard: Either[ResponseEntity[String], Option[(String, Set[String])]] =
-                    if (name == FieldProtectionSecret) fieldProtectionGuard(request, existing.toMap, incoming, json.keySet.asScala.toSet)
-                    else Right(None)
+                            // Merge the request body against the stored secret (mask / empty
+                            // preserves a stored sensitive value; ai-keys merges omitted keys
+                            // back). See the companion object's mergeIncoming.
+                            val primitiveEntries = json.entrySet().asScala.toSeq.collect {
+                                case entry if entry.getValue.isJsonPrimitive => entry.getKey -> entry.getValue.getAsString
+                            }
+                            val incoming = mergeIncoming(name, existing.toMap, primitiveEntries)
 
-                guard match {
+                            // Field protection 7: the key secret's hmac `key` cannot be changed
+                            // or removed here (409); enc.v<n> / encCurrent edits need
+                            // protect:admin (403), must be well formed (400) and are audited.
+                            // A round-trip of masks/blanks passes with plain secret:write.
+                            val guard: Either[ResponseEntity[String], Option[(String, Set[String])]] =
+                                if (name == FieldProtectionSecret) fieldProtectionGuard(request, existing.toMap, incoming, json.keySet.asScala.toSet)
+                                else Right(None)
+
+                            guard match {
+                                case Left(refused) => Left(refused)
+                                case Right(keyAudit) =>
+                                    // Special-case the codegen secret: if the request omits or blanks out apiKey,
+                                    // copy it from the AI primary secret at {env}/ai-primary. This lets the UI
+                                    // omit the apiKey when the user wants codegen to reuse the main key without
+                                    // re-entering it.
+                                    if (name == "codegen") {
+                                        val providedApiKey = Option(incoming.get("apiKey")).map(_.asInstanceOf[String]).getOrElse("")
+                                        if (providedApiKey.isEmpty) {
+                                            // Fails closed like the read above: a codegen secret is
+                                            // never saved without the key because ai-primary could
+                                            // not be read at that moment.
+                                            val mainKey = SecretMapStore.readPlain(env + "/ai-primary", SecretStore)
+                                                .flatMap(m => m.get("apiKey"))
+                                                .filter(_.nonEmpty)
+                                            mainKey.foreach(k => incoming.put("apiKey", k))
+                                        }
+                                    }
+
+                                    // Provider-change apiKey clearing — applies to every AI section. When
+                                    // the user switches a section's provider (e.g. Anthropic → OpenAI), the
+                                    // masked-preservation step above blindly keeps the OLD provider's
+                                    // apiKey, which would fail with 401 at runtime. Drop the preserved key
+                                    // so the loader picks it up from the env-var fallback.
+                                    //
+                                    // BUT only clear a *preserved* (masked/absent) key — never a fresh key
+                                    // the user typed for the NEW provider in this same request. The
+                                    // masked-preservation step above can't tell the two apart, so we look
+                                    // at the raw request: a real, non-masked apiKey means the user is
+                                    // switching provider AND supplying the new provider's key at once.
+                                    if (Set("ai-primary", "codegen", "embedding", "web-search").contains(name)) {
+                                        val incomingProvider = Option(incoming.get("provider")).map(_.asInstanceOf[String].toLowerCase).getOrElse("")
+                                        val existingProvider = existing.get("provider").map(_.toLowerCase).getOrElse("")
+                                        val rawRequestApiKey =
+                                            if (json.has("apiKey") && json.get("apiKey").isJsonPrimitive) json.get("apiKey").getAsString
+                                            else ""
+                                        val freshApiKeyProvided = rawRequestApiKey.nonEmpty && rawRequestApiKey != "••••••••"
+                                        if (
+                                            existingProvider.nonEmpty && incomingProvider.nonEmpty &&
+                                            existingProvider != incomingProvider && !freshApiKeyProvided
+                                        ) {
+                                            logger.info(
+                                                "PUT /secrets/" + name + ": provider changed from '" + existingProvider + "' to '" + incomingProvider + "' — clearing preserved apiKey (will resolve from env var if available)"
+                                            )
+                                            incoming.remove("apiKey")
+                                        }
+                                    }
+
+                                    // Owner-tag the secret with the issuing key's label. Preserve on
+                                    // update so ownership reflects who created the secret, not who
+                                    // last edited it. Skip if the existing secret already has a
+                                    // value to avoid clobbering.
+                                    val existingOwner = existing.get("createdByKeyLabel").filter(_.nonEmpty)
+                                    existingOwner match {
+                                        case Some(prior) =>
+                                            incoming.put("createdByKeyLabel", prior)
+                                        case None =>
+                                            ResolvedKeyAccess.keyLabel(request).foreach(label =>
+                                                incoming.put("createdByKeyLabel", label)
+                                            )
+                                    }
+
+                                    // The UI key mirror reads api-keys before either secret is written.
+                                    val uiValue =
+                                        if (isUiKey) Option(incoming.get("apiKey")).map(_.asInstanceOf[String]).filter(_.nonEmpty) else None
+                                    val apiKeysRead = uiValue.map(_ => SecretMapStore.read(apiKeysPath, SecretStore))
+
+                                    SecretMapStore.writePlain(secretPath, incoming, SecretStore)
+                                    if (isUiKey) wroteUiKey = true
+
+                                    // Mirror the UI identity's key value into oss/api-keys under
+                                    // the reserved `ui` label so it actually validates at the auth
+                                    // layer. Without this, saving a new value here would break the
+                                    // UI and the Assistant on the next request (key not recognized).
+                                    // If the mirror fails, the UI key secret is put back as it was
+                                    // and the save answers the failure (never a 200 whose key
+                                    // does not validate).
+                                    for (v <- uiValue; read <- apiKeysRead) {
+                                        try mirrorUiKeyIntoApiKeys(read, v)
+                                        catch {
+                                            case e: Exception =>
+                                                restoreSecret(secretPath, if (existing.isEmpty) None else Some(existing.toMap))
+                                                throw e
+                                        }
+                                    }
+                                    Right(keyAudit)
+                            }
+                        }
+                    finally if (wroteUiKey) APIKeyValidator.invalidateCache()
+
+                outcome match {
                     case Left(refused) => refused
                     case Right(keyAudit) =>
-                        // Special-case the codegen secret: if the request omits or blanks out apiKey,
-                        // copy it from the AI primary secret at {env}/ai-primary. This lets the UI
-                        // omit the apiKey when the user wants codegen to reuse the main key without
-                        // re-entering it.
-                        if (name == "codegen") {
-                            val providedApiKey = Option(incoming.get("apiKey")).map(_.asInstanceOf[String]).getOrElse("")
-                            if (providedApiKey.isEmpty) {
-                                val mainKey = SecretsUtil.getSecretMap(env + "/ai-primary")
-                                    .flatMap(m => Option(m.get("apiKey")))
-                                    .filter(_.nonEmpty)
-                                mainKey.foreach(k => incoming.put("apiKey", k))
-                            }
-                        }
-
-                        // Provider-change apiKey clearing — applies to every AI section. When
-                        // the user switches a section's provider (e.g. Anthropic → OpenAI), the
-                        // masked-preservation step above blindly keeps the OLD provider's
-                        // apiKey, which would fail with 401 at runtime. Drop the preserved key
-                        // so the loader picks it up from the env-var fallback.
-                        //
-                        // BUT only clear a *preserved* (masked/absent) key — never a fresh key
-                        // the user typed for the NEW provider in this same request. The
-                        // masked-preservation step above can't tell the two apart, so we look
-                        // at the raw request: a real, non-masked apiKey means the user is
-                        // switching provider AND supplying the new provider's key at once.
-                        if (Set("ai-primary", "codegen", "embedding", "web-search").contains(name)) {
-                            val incomingProvider = Option(incoming.get("provider")).map(_.asInstanceOf[String].toLowerCase).getOrElse("")
-                            val existingProvider = existing.get("provider").map(_.toLowerCase).getOrElse("")
-                            val rawRequestApiKey =
-                                if (json.has("apiKey") && json.get("apiKey").isJsonPrimitive) json.get("apiKey").getAsString
-                                else ""
-                            val freshApiKeyProvided = rawRequestApiKey.nonEmpty && rawRequestApiKey != "••••••••"
-                            if (
-                                existingProvider.nonEmpty && incomingProvider.nonEmpty &&
-                                existingProvider != incomingProvider && !freshApiKeyProvided
-                            ) {
-                                logger.info(
-                                    "PUT /secrets/" + name + ": provider changed from '" + existingProvider + "' to '" + incomingProvider + "' — clearing preserved apiKey (will resolve from env var if available)"
-                                )
-                                incoming.remove("apiKey")
-                            }
-                        }
-
-                        // Owner-tag the secret with the issuing key's label. Preserve on
-                        // update so ownership reflects who created the secret, not who
-                        // last edited it. Skip if the existing secret already has a
-                        // value to avoid clobbering.
-                        val existingOwner = existing.get("createdByKeyLabel").filter(_.nonEmpty)
-                        existingOwner match {
-                            case Some(prior) =>
-                                incoming.put("createdByKeyLabel", prior)
-                            case None =>
-                                ResolvedKeyAccess.keyLabel(request).foreach(label =>
-                                    incoming.put("createdByKeyLabel", label)
-                                )
-                        }
-
-                        SecretsUtil.writeSecret(secretPath, incoming)
-
                         // Field protection 7: an admin edit of the key material is audited
                         // with the field names only, never the values.
                         // The next run must read the new encCurrent / enc.v<n>, not the
@@ -274,22 +319,6 @@ class SecretsAPIController {
                             FieldProtectionKey.invalidate(env)
                             try AuditLog.record(request, "key", action, FieldProtectionSecret, fields.toSeq.sorted.mkString(","))
                             catch { case e: Exception => logger.warn("audit record failed: " + e.getMessage) }
-                        }
-
-                        // Mirror the UI identity's key value into oss/api-keys under
-                        // the reserved `ui` label so it actually validates at the auth
-                        // layer. Without this, saving a new value here would break the
-                        // UI and the Assistant on the next request (key not recognized).
-                        if (name == "ui-api-key") {
-                            val incomingValue = Option(incoming.get("apiKey")).map(_.asInstanceOf[String]).filter(_.nonEmpty)
-                            incomingValue.foreach { v =>
-                                try mirrorUiKeyIntoApiKeys(env, v)
-                                catch {
-                                    case e: Exception =>
-                                        logger.warn("Failed to mirror ui-api-key into oss/api-keys: " + e.getMessage)
-                                }
-                            }
-                            APIKeyValidator.invalidateCache()
                         }
 
                         // Hot-reload AI config when an AI secret changes — no restart required.
@@ -336,24 +365,28 @@ class SecretsAPIController {
 
                 // Scope check before deletion — a key with
                 // `secret:write:_type=tap` may only delete tap secrets.
-                // Look up the existing secret's _type to feed the check.
-                val existing = SecretsUtil.getSecretMap(secretPath).map(_.asScala).getOrElse(scala.collection.mutable.Map.empty[String, String])
-                val existingType = existing.get("_type").getOrElse("")
-                val scopeContext = if (existingType.nonEmpty) Map("_type" -> existingType)
-                else Map.empty[String, String]
-                CapabilityCheck.assertScope(request, "secret", "write", scopeContext)
+                // Look up the existing secret's _type to feed the check, under
+                // the path lock; a read that could not be completed answers 503
+                // and deletes nothing.
+                SecretMapStore.withLocks(secretPath) {
+                    val existing = SecretMapStore.readPlain(secretPath, SecretStore).getOrElse(Map.empty[String, String])
+                    val existingType = existing.get("_type").getOrElse("")
+                    val scopeContext = if (existingType.nonEmpty) Map("_type" -> existingType)
+                    else Map.empty[String, String]
+                    CapabilityCheck.assertScope(request, "secret", "write", scopeContext)
 
-                // Deleting the field-protection secret would mint a new hmac key
-                // on the next protected run and orphan every ciphertext: refused
-                // for everyone, the same 409 as a `key` change.
-                FieldProtectionSecretGuard.deleteDecision(name) match {
-                    case Some(FieldProtectionSecretGuard.Reject409(message)) =>
-                        logger.warn("DELETE /secrets/" + name + " refused: the field-protection key secret cannot be deleted through the API")
-                        ResponseEntity.status(HttpStatus.CONFLICT).contentType(MediaType.APPLICATION_JSON)
-                            .body[String]("{\"error\": " + new Gson().toJson(message) + "}")
-                    case _ =>
-                        SecretsUtil.deleteSecret(secretPath)
-                        new ResponseEntity[String]("{\"status\": \"ok\"}", HttpStatus.OK)
+                    // Deleting the field-protection secret would mint a new hmac key
+                    // on the next protected run and orphan every ciphertext: refused
+                    // for everyone, the same 409 as a `key` change.
+                    FieldProtectionSecretGuard.deleteDecision(name) match {
+                        case Some(FieldProtectionSecretGuard.Reject409(message)) =>
+                            logger.warn("DELETE /secrets/" + name + " refused: the field-protection key secret cannot be deleted through the API")
+                            ResponseEntity.status(HttpStatus.CONFLICT).contentType(MediaType.APPLICATION_JSON)
+                                .body[String]("{\"error\": " + new Gson().toJson(message) + "}")
+                        case _ =>
+                            SecretMapStore.backend.deleteSecret(secretPath)
+                            new ResponseEntity[String]("{\"status\": \"ok\"}", HttpStatus.OK)
+                    }
                 }
             }
         } catch {
@@ -411,19 +444,31 @@ class SecretsAPIController {
 
     /** Copy a new UI-identity key value into the `ui` slot of oss/api-keys so
       * the auth layer recognizes it. Other labels in the map are preserved
-      * (we read, update one slot, write back). Called when the operator saves
+      * (`read` was taken under the api-keys lock before any write; the write
+      * is check-and-set with the version read). Called when the operator saves
       * a new value in the ui-api-key secret; without this mirror, the new
       * value would be unknown to APIKeyValidator and the next UI request
       * would 401. */
-    private def mirrorUiKeyIntoApiKeys(env: String, newValue: String): Unit = {
-        val apiKeysPath = env + "/api-keys"
-        val existing = SecretsUtil.getSecretMap(apiKeysPath).map(_.asScala).getOrElse(scala.collection.mutable.Map.empty[String, String])
-        val updated = new java.util.LinkedHashMap[String, Object]()
-        existing.foreach { case (k, v) => if (k != "ui") updated.put(k, v) }
-        updated.put("ui", newValue)
-        SecretsUtil.writeSecret(apiKeysPath, updated)
-        logger.info("PUT /secrets/ui-api-key: mirrored value into " + apiKeysPath + " under label 'ui'")
+    private def mirrorUiKeyIntoApiKeys(read: SecretMapStore.Read, newValue: String): Unit = {
+        SecretMapStore.write(read, read.data + ("ui" -> newValue), SecretStore)
+        logger.info("PUT /secrets/ui-api-key: mirrored value into " + read.path + " under label 'ui'")
     }
+
+    /** Put a secret back as it was read (deleted when it was absent) after a
+      * later write of the same save failed. Best effort: logged, never thrown. */
+    private def restoreSecret(path: String, before: Option[Map[String, String]]): Unit =
+        try {
+            before match {
+                case Some(m) =>
+                    val j = new java.util.LinkedHashMap[String, Object]()
+                    m.foreach { case (k, v) => j.put(k, v) }
+                    SecretMapStore.writePlain(path, j, SecretStore)
+                case None => SecretMapStore.backend.deleteSecret(path)
+            }
+            logger.warn("Restored " + path + " after the UI key mirror failed")
+        } catch {
+            case e: Exception => logger.error("Could not restore " + path + " after the UI key mirror failed: " + e.getClass.getSimpleName)
+        }
 }
 
 object SecretsAPIController {
@@ -437,6 +482,9 @@ object SecretsAPIController {
             .body[String](ai.datris.util.CatalogOps.capabilityDeniedBody(e.getMessage))
 
     val FailedBody = "{\"error\":\"Secret operation failed\"}"
+
+    /** The store name in secret-route answers ("Could not read the secret store; ..."). */
+    private[api] val SecretStore = "secret"
 
     /** Catch-all response: key rejections keep ApiErrors' 401/503 shape;
       * anything else is a fixed message, never the exception text (a secret
