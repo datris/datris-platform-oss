@@ -183,9 +183,22 @@ object TapReferenceRules {
     def repoInAnyArea(p: String, prefix: String, earlier: Seq[String]): Boolean = {
         val before = Option(earlier).getOrElse(Nil).filter(_ != null)
         val all = prefix +: before
-        val pipelineScript =
-            before.exists(e => prefixForms(e).exists(f => p != null && p.startsWith(f) && ai.datris.util.ScriptPaths.isPipelineScript(p.substring(f.length))))
-        p != null && !pipelineScript && (repoInArea(p, prefix) || (!all.exists(inPipelinesOf(p, _)) && before.exists(repoInArea(p, _))))
+        p != null && !earlierPipelineScript(p, before) && (repoInArea(p, prefix) || (!all.exists(inPipelinesOf(p, _)) && before.exists(repoInArea(p, _))))
+    }
+
+    /** True when `p` is a pipeline CodeGen script of one of the earlier
+      * prefixes `before` (never inside, [[repoInAnyArea]]). */
+    private def earlierPipelineScript(p: String, before: Seq[String]): Boolean =
+        before.exists(e => prefixForms(e).exists(f => p != null && p.startsWith(f) && ai.datris.util.ScriptPaths.isPipelineScript(p.substring(f.length))))
+
+    /** True when `p` is in (or is) the `pipelines` folder of the current
+      * prefix or of a recorded earlier one, or is a pipeline CodeGen script
+      * of an earlier prefix: the parts of [[repoInAnyArea]] that keep a path
+      * outside the area whatever earlier prefix is recorded, so only moving
+      * the script brings it inside. */
+    def repoInPipelinesFolder(p: String, prefix: String, earlier: Seq[String]): Boolean = {
+        val before = Option(earlier).getOrElse(Nil).filter(_ != null)
+        p != null && (earlierPipelineScript(p, before) || (prefix +: before).exists(inPipelinesOf(p, _)))
     }
 
     /** True when the repository path `p` is outside the tap script area of
@@ -195,6 +208,14 @@ object TapReferenceRules {
       * doctor scan and rule 6 judge it. */
     def repoOutsideArea(p: String, cfg: CodeRepoConfig): Boolean =
         !repoInAnyArea(p, normalizePrefix(cfg.pathPrefix), TapScriptOwnership.earlierOf(cfg))
+
+    /** True when the repository path `p`, judged against `cfg` as
+      * [[repoOutsideArea]] judges it, is in a `pipelines` folder of the
+      * current or a recorded earlier prefix or is an earlier prefix's
+      * pipeline CodeGen script ([[repoInPipelinesFolder]]): recording a
+      * further earlier prefix cannot bring it inside the area. */
+    def repoOutsideOnlyMovable(p: String, cfg: CodeRepoConfig): Boolean =
+        repoInPipelinesFolder(p, normalizePrefix(cfg.pathPrefix), TapScriptOwnership.earlierOf(cfg))
 
     /** True when the repository paths `a` and `b` are one script: the same
       * file once normalised. */

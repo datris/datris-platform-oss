@@ -186,11 +186,13 @@ leaving the earlier file in place. To give such a tap its own file now, record t
 A tap whose script sits in the code repository outside the tap script area (under neither the
 current nor a recorded earlier path prefix, or in a `pipelines/` folder) is refused its next save,
 test, version restore and manual run, and a scheduled run of such a tap fails before its script is
-read, with an error naming the tap, the path and the path prefix; it is not retried and gets no
-AI fix suggestion. The tap editor still shows the script. `datris doctor` lists it under
-[`tap.references`](/doctor#the-checks) as an error. To run it again, record the earlier prefix it
-sits under in `earlierPathPrefixes`, or move the tap's script to built-in storage and back, which
-stores it at the tap's own path under the current path prefix.
+read, with an error naming the tap, the path and the path prefix; with the repository enabled it
+is not retried and gets no AI fix suggestion (with the repository disabled, such a tap fails as any
+code repository tap does while it is disabled). The tap editor still shows the script.
+`datris doctor` lists it under [`tap.references`](/doctor#the-checks) as an error. To run it
+again, record the earlier prefix it sits under in `earlierPathPrefixes`, or move the tap's script
+to built-in storage and back, which stores it at the tap's own path under the current path prefix.
+A script in a `pipelines/` folder is never inside the area, so for it only the move helps.
 
 A catalog restore into an install that stores tap scripts in a code repository follows the same
 rule as a first upload: a restored tap whose live copy has no repository file of its own (it is

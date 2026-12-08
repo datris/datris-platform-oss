@@ -818,7 +818,8 @@ object DoctorService {
                 "Script outside the tap script area: on built-in storage, store the script again from the tap editor or through the script upload, " +
                     "which writes it under tap-scripts/, then save the tap; in a code repository, move the tap's script to built-in storage and back, " +
                     "which stores it at the tap's own path under the current path prefix, or, if the script sits under a path prefix the code repository " +
-                    "used before, record that prefix on the code repository settings (earlierPathPrefixes). Script file not the tap's own: if the tap was stored under a " +
+                    "used before and not in a pipelines/ folder (a script in a pipelines/ folder is never inside the area, so only the move helps), " +
+                    "record that prefix on the code repository settings (earlierPathPrefixes). Script file not the tap's own: if the tap was stored under a " +
                     "path prefix the code repository used before, record that earlier prefix on the code repository settings (earlierPathPrefixes); " +
                     "otherwise move the tap's script to built-in storage and back. Script shared across catalogs or owners: give each tap its own copy, " +
                     "on built-in storage by storing the script again under that tap's name, in a code repository by moving the tap's script to built-in " +

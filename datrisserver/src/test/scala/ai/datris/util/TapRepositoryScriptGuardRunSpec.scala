@@ -162,38 +162,46 @@ class TapRepositoryScriptGuardRunSpec extends AnyFunSuite with BeforeAndAfterEac
     private def refusalHead(t: TapConfig): String =
         "Tap '" + t.name + "' was not run: its script '" + t.scriptRepoPath + "' in the code repository is outside the tap script area"
 
-    private def assertRefusalText(err: String, t: TapConfig, prefix: String): Unit = {
+    /** `onlyMove` (review follow-up 1): a path in a pipelines/ folder, or an
+      * earlier prefix's pipeline CodeGen script, which no recorded prefix
+      * brings inside the area, is offered the storage move only. */
+    private def assertRefusalText(err: String, t: TapConfig, prefix: String, onlyMove: Boolean = false): Unit = {
         assert(err != null, "no error")
         assert(err.startsWith(refusalHead(t)), err)
         val first500 = err.take(500)
         assert(first500.contains(t.name) && first500.contains(t.scriptRepoPath), "tap and path within the audit row's 500 characters: " + err)
         assert(first500.contains("path prefix '" + prefix + "'"), "names the path prefix (D5): " + err)
         assert(err.contains("built-in storage and back"), "remedy 1, the storage move: " + err)
-        assert(err.contains("earlierPathPrefixes"), "remedy 2, record the earlier prefix: " + err)
+        if (onlyMove) {
+            assert(!err.contains("earlierPathPrefixes"), "a pipelines/ folder path is not offered the earlier-prefix remedy: " + err)
+            assert(err.contains("pipelines/ folder is never inside the area"), "says why only the move helps: " + err)
+        } else assert(err.contains("earlierPathPrefixes"), "remedy 2, record the earlier prefix: " + err)
         assert(!TapOwnerScopeReport.isFeedRefusal(t.name, err), "not matched by the feed-refusal text test: " + err)
         assert(!err.contains(PastGuard), err)
     }
 
-    /** Refused cases: (configuration, path, prefix as named in the message). */
+    /** Refused cases: (configuration, path, only the storage move is offered). */
     private val PipelineFile: String = ScriptPaths.PipelineScriptFiles.head
-    private val refusedCases: Seq[(String, CodeRepoConfig, String)] = Seq(
-        ("outside every prefix", Repo, "elsewhere/x.py"),
-        ("in the current prefix's pipelines/ folder", Repo, "datris-taps/pipelines/orders/x.py"),
-        ("in an earlier prefix's pipelines/ folder", Repo, "old-taps/pipelines/orders/x.py"),
-        ("a pipeline CodeGen script of an earlier prefix, current prefix empty", cfg("", "taps/"), "taps/pipelines/orders/" + PipelineFile),
-        ("in pipelines/ with no prefix configured", cfg(""), "pipelines/orders/x.py")
+    private val refusedCases: Seq[(String, CodeRepoConfig, String, Boolean)] = Seq(
+        ("outside every prefix", Repo, "elsewhere/x.py", false),
+        ("in the current prefix's pipelines/ folder", Repo, "datris-taps/pipelines/orders/x.py", true),
+        ("in an earlier prefix's pipelines/ folder", Repo, "old-taps/pipelines/orders/x.py", true),
+        ("a pipeline CodeGen script of an earlier prefix, current prefix empty", cfg("", "taps/"), "taps/pipelines/orders/" + PipelineFile, true),
+        ("in pipelines/ with no prefix configured", cfg(""), "pipelines/orders/x.py", true),
+        // review follow-up 1: recording the pipelines/ folder itself as an earlier prefix does not bring it inside
+        ("in the current pipelines/ folder with that folder recorded as an earlier prefix", cfg("taps/", "taps/pipelines/"), "taps/pipelines/x.py", true)
     )
 
     // ================================================================ Acceptance 1: a cron run outside the area is refused
 
-    for ((what, c, path) <- refusedCases) {
+    for ((what, c, path, onlyMove) <- refusedCases) {
         test("a cron run of a repository tap " + what + " is refused: flagged, failure, not retry-safe, cron, one run-log row, nothing read or run") {
             val w = new World(() => Some(c))
             val t = repoTap(uniq("outside"), path)
             val r = runIn(w, t)
             assert(R.scriptOutsideArea(r), "the result carries the typed flag: " + r)
             val prefix = ai.datris.api.TapReferenceRules.normalizePrefix(c.pathPrefix)
-            assertRefusalText(r.error, t, prefix)
+            assertRefusalText(r.error, t, prefix, onlyMove)
             assert(r.recordCount == 0 && r.staged == null, r.toString)
             val stamped = w.tapWrites.last
             assert(stamped.lastRunStatus == "failure", stamped.toString)
@@ -215,6 +223,27 @@ class TapRepositoryScriptGuardRunSpec extends AnyFunSuite with BeforeAndAfterEac
         val r = runIn(w, t, trigger = "manual")
         assert(R.scriptOutsideArea(r), r.toString)
         assert(w.tapWrites.last.lastRunTrigger == "manual" && !w.tapWrites.last.lastRunRetrySafe, w.tapWrites.last.toString)
+    }
+
+    test("review follow-up 1: the two message variants, exactly") {
+        val outside = repoTap("variant-a", "elsewhere/x.py")
+        assert(
+            R.scriptAreaRefusal(outside, () => Some(Repo)).contains(
+                "Tap 'variant-a' was not run: its script 'elsewhere/x.py' in the code repository is outside the tap script area (path prefix " +
+                    "'datris-taps/' or a recorded earlier prefix, not in a pipelines/ folder). Move the tap's script to built-in storage and back, " +
+                    "which stores it at the tap's own path under the current path prefix, or record the prefix it sits under in the code " +
+                    "repository's earlierPathPrefixes."
+            )
+        )
+        val inPipelines = repoTap("variant-b", "datris-taps/pipelines/x.py")
+        assert(
+            R.scriptAreaRefusal(inPipelines, () => Some(Repo)).contains(
+                "Tap 'variant-b' was not run: its script 'datris-taps/pipelines/x.py' in the code repository is outside the tap script area " +
+                    "(path prefix 'datris-taps/' or a recorded earlier prefix, not in a pipelines/ folder). A script in a pipelines/ folder is " +
+                    "never inside the area, so recording a prefix does not help: move the tap's script to built-in storage and back, which " +
+                    "stores it at the tap's own path under the current path prefix."
+            )
+        )
     }
 
     // ================================================================ Acceptance 2: the scheduler

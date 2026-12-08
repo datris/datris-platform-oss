@@ -117,12 +117,19 @@ object TapRunner {
     }
 
     /** The run error of a run refused by the script area guard: what was
-      * refused (tap, path, prefix) first, then both remedies. */
-    private[util] def scriptOutsideAreaError(tap: TapConfig, path: String, prefix: String): String =
+      * refused (tap, path, prefix) first, then the remedy. `onlyMove`: the
+      * path is in a `pipelines` folder (or is an earlier prefix's pipeline
+      * CodeGen script), which no recorded prefix brings inside the area, so
+      * only the storage move is offered. */
+    private[util] def scriptOutsideAreaError(tap: TapConfig, path: String, prefix: String, onlyMove: Boolean = false): String =
         "Tap '" + tap.name + "' was not run: its script '" + path + "' in the code repository is outside the tap script area (path prefix '" +
-            prefix + "' or a recorded earlier prefix, not in a pipelines/ folder). Move the tap's script to built-in storage and back, which " +
-            "stores it at the tap's own path under the current path prefix, or record the prefix it sits under in the code repository's " +
-            "earlierPathPrefixes."
+            prefix + "' or a recorded earlier prefix, not in a pipelines/ folder). " +
+            (if (onlyMove)
+                 "A script in a pipelines/ folder is never inside the area, so recording a prefix does not help: move the tap's script to " +
+                     "built-in storage and back, which stores it at the tap's own path under the current path prefix."
+             else
+                 "Move the tap's script to built-in storage and back, which stores it at the tap's own path under the current path prefix, " +
+                     "or record the prefix it sits under in the code repository's earlierPathPrefixes.")
 
     /** The script area guard of a run (plans/stories/tap-repository-script-guard-enforced.md,
       * D1 a, D2, D5): Some(run error) when the run would read the stored
@@ -140,7 +147,12 @@ object TapRunner {
         ai.datris.api.TapReferenceRules.effectiveRepo(tap).flatMap { path =>
             Option(enabledRepo()).flatten.collect {
                 case cfg if ai.datris.api.TapReferenceRules.repoOutsideArea(path, cfg) =>
-                    scriptOutsideAreaError(tap, path, ai.datris.api.TapReferenceRules.normalizePrefix(cfg.pathPrefix))
+                    scriptOutsideAreaError(
+                        tap,
+                        path,
+                        ai.datris.api.TapReferenceRules.normalizePrefix(cfg.pathPrefix),
+                        onlyMove = ai.datris.api.TapReferenceRules.repoOutsideOnlyMovable(path, cfg)
+                    )
             }
         }
     }

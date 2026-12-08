@@ -144,6 +144,33 @@ class TapRepositoryGuardScanRunAgreeSpec extends AnyFunSuite {
         }
     }
 
+    // ================================================================ review follow-up 2: a DISABLED repository
+    //
+    // Outside the agreement, pinned as it is today (no behaviour change):
+    // with the repository disabled, liveScan judges against prefix "" and no
+    // earlier prefixes (CodeRepoConfigIO.readEnabled() is None), so a path in
+    // pipelines/ is listed under outsideArea; the run guard is not defined
+    // (enabledRepo None) and the run fails with TapDisabledMessage, unflagged.
+
+    private def scanListsDisabled(t: TapConfig): Boolean = {
+        val res = TapReferenceScan.scan(List(t), _ => TapPrincipal.Full, _ => None, () => "", () => Nil)
+        assert(res.unreadable.isEmpty, res.toString)
+        res.findings.exists(f => f.group == TapReferenceScan.OutsideArea && f.name == t.name)
+    }
+
+    test("pin: with the repository disabled the scan lists pipelines/ paths while the run guard refuses nothing") {
+        val disabledRows = Seq(
+            (repoTap("d-pipelines", "pipelines/x.py"), true),
+            (repoTap("d-pipelines-codegen", "pipelines/orders/" + PipelineFile), true),
+            (repoTap("d-plain", "taps/a.py"), false),
+            (repoTap("d-elsewhere", "elsewhere/a.py"), false)
+        )
+        for ((t, listed) <- disabledRows) {
+            assert(scanListsDisabled(t) == listed, t.scriptRepoPath + ": scan lists " + !listed)
+            assert(TapRepositoryGuardReflect.scriptAreaRefusal(t, () => None).isEmpty, t.scriptRepoPath + ": the guard refuses with the repository disabled")
+        }
+    }
+
     test("pin (passes today and after): the scan and rule 6 agree over the table, and the table holds both outcomes") {
         val listed = table.filter { case (_, t, c) => scanListsRepo(t, c) }.map(_._1)
         for ((label, t, c) <- table) assert(scanListsRepo(t, c) == ruleSixInRepository(t, c), label)
