@@ -1,28 +1,35 @@
 # Release Notes
 
-## v1.65.0 — December 6, 2026
+## v1.66.0 — December 8, 2026
 
-**Row functions keep values in their own columns, the tap access rules `datris doctor` has been reporting are now enforced, and changes to one tap at the same time no longer undo each other.**
+**A tap remembers who wrote its script, the remaining tap and approval rules are enforced, and changes made to a tap at the same moment no longer replace each other.**
 
-- **Row functions keep values in their own columns.** When a pipeline's source and destination list columns in a different order, or the destination has a column the file does not, each value now lands in its own column. Loads that put values in the wrong column, or failed, now load correctly.
-- **Change a tap's owner from the UI.** Administrators get a Change owner action on each tap. The result shows whose access the tap's runs are held to, and offers "Take over the script" when the previous script editor's limits would still apply.
-- **The tap rules `datris doctor` has been reporting are now enforced.** A tap's script must be in the tap script area. A user or key limited to some catalogs can point a tap only at its own script or one it can read, and can use only the secrets its access covers. A run is refused before the script starts when the tap's owner may not load into the target pipeline, or no longer exists.
-- **A tap script reads only what the people behind the tap may read.** With API keys on, what a script reads through the platform is held to the tap's owner and whoever last edited its script. A test is held to whoever runs it.
-- **AI script review needs permission to change the tap.**
-- **Changes to one tap at the same time no longer undo each other.** A run that ends during a save, a delete or an owner change leaves the other change in place, and edits made during a run survive it. A change that would collide is refused with a message asking you to retry, and nothing is written.
-- **Failed scheduled tap runs are recorded as failures in the audit log.** They were recorded as successful before.
-- **`datris doctor` warns earlier.** New warnings list approvals given by users limited to some catalogs, and tap ownership conditions that the next release will enforce.
-- **Security hardening.** Several fixes tighten what limited users and API keys can do with taps, and the base images and the bundled object store image are updated. We recommend upgrading.
+- **A tap remembers who wrote its script.** The script's author is now stored on the tap, so the limits that follow the author no longer lapse as version history grows. The Change owner dialog shows the author.
+- **The tap ownership conditions `datris doctor` warned about are now enforced.** A tap owned by a key that may not load into the tap's target pipeline no longer runs, and a tap cannot be handed to such a key. When a script author's name belongs to both a user and a key, the script is held to both.
+- **A tap whose script author no longer exists reads nothing through the platform until someone takes the script over.** This is stricter than the previous release announced. See "Before you upgrade".
+- **Approvals by users limited to some catalogs.** Such a user can no longer approve a request made by an agent key; the request stays pending for a user who is not limited. Their approval of another user's chat request runs with the narrower of the two users' access.
+- **Changes at the same moment no longer replace each other.** Two creates of the same tap name give one tap and one refusal. A restore, a recovery revert, a catalog rename or removal and a pipeline rename leave a tap that changed underneath as it is, and tell you.
+- **A tap left marked as running clears itself.** After a restart it is marked failed with the reason and runs at its next scheduled time. It no longer waits for a manual run.
+- **Catalog placeholder names are reserved.** A tap can no longer be created under the name a catalog uses for its placeholder. Existing taps with such a name keep working and are now listed, counted and exported like any other tap.
+- **Generating a script without naming a tap is checked.** The request is held to the same secret rule as a named one.
+- **Earlier path prefixes count again.** With tap scripts in a code repository, a script stored under a prefix you recorded as an earlier one is inside the tap script area.
+- **Security hardening.** Several fixes tighten what limited users and API keys can do with taps and approvals. We recommend upgrading.
 
-**Upgrading:** update the CLI first (`pip install -U datris-mcp-server` or `brew upgrade datris`) and run `datris doctor --pre-upgrade`, then `docker compose pull && docker compose up -d`; the server, UI, MCP server and tap runner images changed, and the compose file moves to a newer object store image. Nothing is migrated; one index is added to the tap version history at startup. Things to check:
+**Before you upgrade,** on your current version:
 
-- **Taps listed by `datris doctor`.** A tap the tap checks report as an error is refused after the upgrade: it will not save, test or run until it is fixed. The message for each tap says what to do, usually change its owner or store its script again.
-- **`datris doctor` in scripts.** The tap checks now report errors, so a run that exited 1 for them exits 2.
-- **Taps owned or last edited by a limited key.** With API keys on, their scripts read less through the platform than before. An administrator can change the owner, or take the script over, to replace those limits. With API keys off nothing is narrowed.
-- **Audit log reports.** Scheduled tap runs that fail now count as failures, so failure counts can rise without anything new going wrong.
-- **Automation that saves taps.** A save no longer changes a tap's run status, test status or owner, whatever the request says. A save that collides with another change is refused and can be retried. When an access check cannot be completed the request is refused, not let through.
-- **A tap left marked as running after a restart** is not scheduled until you run it once by hand.
-- **Row-function pipelines.** When source and destination columns differ, records sent to REST and message destinations change shape to match the destination. A column the function returns for only some rows loads empty in the others. A run fails, naming the columns, when a key, merge or partition column that only the function provides has no value in some row.
-- **New API keys cannot be labelled `anonymous`, `recovery-agent`, `system` or `agent`.** Existing keys keep working.
+- **Run `datris doctor` and take over the script of every tap it lists for a script editor that no longer exists.** Do the same for any tap whose script was last changed by an API key you have since revoked or a user you have since deleted, even if doctor does not list it. After the upgrade such a tap is still scheduled, but its script reads no pipelines or taps and fails if it depends on them, until the script is taken over. The previous release said these taps would keep reading within their own catalog; they do not.
+- **Taps owned by a key that may not load into their target pipeline:** point the tap at a pipeline the key may load into, or change the tap's owner.
+- **Pending approvals:** have a user who is not limited to specific catalogs decide any request made by an agent key.
+- **Stop the old server before starting the new one.** An approval approved on the old version and carried out on the new one can fail and must be requested again.
 
-Agents using the published skill get the updated guidance with skill 1.7.31.
+**Upgrading:** update the CLI first (`pip install -U datris-mcp-server` or `brew upgrade datris`) and run `datris doctor --pre-upgrade`, then `docker compose pull && docker compose up -d`; the server, UI and MCP server images changed. Nothing is migrated. On first start the server records each tap's script author in the background and resets taps left marked as running. Things to check:
+
+- **`datris doctor` in scripts.** The tap ownership findings are now errors, so a run that exited 1 for them exits 2. A tap named like a catalog placeholder is a new warning. The approvals check no longer warns.
+- **Tap scripts in a code repository, outside the path prefix.** Scheduled runs of these taps still work in this release and log a daily warning. The next release stops them. Move each script into the tap script area, or record the earlier prefix.
+- **Runs that are not retried.** A run that fails because its script's reads were refused for a missing author is not retried and is not sent to the recovery agent. The error says to take the script over.
+- **Taps that were marked as running** when the server last stopped show as failed once, with a message saying the server restarted.
+- **Automation that creates or moves taps.** A create that collides with another answers a conflict and can be retried. A catalog rename that leaves a tap behind lists it as failed; move that tap by saving it, since sending the rename again is refused.
+- **Automation that saves taps.** The script author and run details are set by the server and ignored in a save.
+- **Audit log reports.** Refused approvals and refused tap runs add denied rows.
+
+Agents using the published skill get the updated guidance with skill 1.7.38.
