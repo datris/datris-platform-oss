@@ -1377,6 +1377,163 @@ class DoctorServiceSpec extends AnyFunSuite {
         assert(SharedRun.limitText(15000L) == "15 s" && SharedRun.limitText(20L) == "20 ms")
     }
 
+    // Story: Doctor: a call made after a shared scan has ended never gets that
+    // scan's result (plans/stories/doctor-shared-run-failed-run-race.md).
+    // The window: FutureTask sets its outcome and wakes waiters before it
+    // calls done(), which is where the entry leaves `inflight`. The
+    // `beforeForget` hook (called in done() before the remove) holds a
+    // finished run in `inflight` so the window is forced, not hoped for.
+    // No Thread.sleep: every step waits on a latch.
+
+    /** SharedRun(threadName, timeoutMs, onWait, beforeForget), the story's
+      * Step 1 signature. Built by reflection so this spec compiles before the
+      * hook exists; until then each test that needs it fails here. */
+    private def sharedRunWithForgetHook[T](threadName: String, timeoutMs: Long, onWait: () => Unit, beforeForget: () => Unit): SharedRun[T] = {
+        val ctor = classOf[SharedRun[_]].getConstructors
+            .find(c =>
+                c.getParameterTypes.toList == List(classOf[String], java.lang.Long.TYPE, classOf[Function0[_]], classOf[Function0[_]])
+            )
+            .getOrElse(
+                fail(
+                    "SharedRun has no beforeForget hook: expected SharedRun(threadName: String, timeoutMs: Long, " +
+                        "onWait: () => Unit = () => (), beforeForget: () => Unit = () => ()) (story Step 1)"
+                )
+            )
+        ctor.newInstance(threadName, java.lang.Long.valueOf(timeoutMs), onWait, beforeForget).asInstanceOf[SharedRun[T]]
+    }
+
+    test("SharedRun: a call made after a failed run has ended runs again, even before the run is forgotten") {
+        val forgetting = latch()
+        val hold = latch()
+        try {
+            val runs = new java.util.concurrent.atomic.AtomicInteger(0)
+            val shared =
+                sharedRunWithForgetHook[String]("spec-shared-run-held-fail", 10000L, () => (), () => { forgetting.countDown(); await(hold); () })
+            val e = intercept[IllegalStateException](shared.get("env", () => { runs.incrementAndGet(); throw new RuntimeException("mongo down") }))
+            assert(e.getMessage == "mongo down", e.getMessage)
+            assert(await(forgetting), "the ended run is held in done(), still in inflight")
+            val second =
+                try shared.get("env", () => { runs.incrementAndGet(); "ok" })
+                catch { case x: IllegalStateException => fail("handed the ended run's failure instead of running again: " + x.getMessage) }
+            assert(second == "ok", second)
+            assert(runs.get == 2, "two bodies ran: " + runs.get)
+        } finally hold.countDown()
+    }
+
+    test("SharedRun: a call made after a successful run has ended runs again, even before the run is forgotten") {
+        val forgetting = latch()
+        val hold = latch()
+        try {
+            val runs = new java.util.concurrent.atomic.AtomicInteger(0)
+            val shared =
+                sharedRunWithForgetHook[String]("spec-shared-run-held-ok", 10000L, () => (), () => { forgetting.countDown(); await(hold); () })
+            assert(shared.get("env", () => { runs.incrementAndGet(); "one" }) == "one")
+            assert(await(forgetting), "the ended run is held in done(), still in inflight")
+            val second = shared.get("env", () => { runs.incrementAndGet(); "two" })
+            assert(second == "two", "handed the ended run's result instead of running again: " + second)
+            assert(runs.get == 2, "two bodies ran: " + runs.get)
+        } finally hold.countDown()
+    }
+
+    test("SharedRun: a held-back forget of an ended run does not drop the run that replaced it") {
+        val forgetting = latch()
+        val hold = latch()
+        val release = latch()
+        try {
+            val runs = new java.util.concurrent.atomic.AtomicInteger(0)
+            val waits = new java.util.concurrent.Semaphore(0)
+            val firstRunThread = new java.util.concurrent.atomic.AtomicReference[Thread](null)
+            val shared = sharedRunWithForgetHook[String](
+                "spec-shared-run-held-replace",
+                10000L,
+                () => waits.release(),
+                () => {
+                    firstRunThread.compareAndSet(null, Thread.currentThread())
+                    forgetting.countDown()
+                    await(hold)
+                    ()
+                }
+            )
+            def waiting(what: String): Unit = assert(waits.tryAcquire(10, java.util.concurrent.TimeUnit.SECONDS), what)
+            // run 1 ends and is held in done()
+            assert(shared.get("env", () => { runs.incrementAndGet(); "one" }) == "one")
+            waiting("caller 1 waited")
+            assert(await(forgetting), "run 1 is held in done(), still in inflight")
+            // caller 2 starts run 2, whose body waits on `release`
+            val two = new String("two")
+            val body = () => { runs.incrementAndGet(); await(release); two }
+            val answers = new java.util.concurrent.ConcurrentHashMap[Int, AnyRef]()
+            def caller(n: Int) = new Thread(() => {
+                answers.put(
+                    n,
+                    try shared.get("env", body)
+                    catch { case e: Exception => e }
+                ); ()
+            })
+            val caller2 = caller(2)
+            caller2.start()
+            waiting("caller 2 is waiting")
+            // run 1's forget now goes ahead; its thread ends once done() returns
+            hold.countDown()
+            val t1 = firstRunThread.get
+            assert(t1 != null, "run 1's thread was seen in beforeForget")
+            t1.join(10000)
+            assert(!t1.isAlive, "run 1's forget has finished")
+            // caller 3 arrives while run 2 is still in flight
+            val caller3 = caller(3)
+            caller3.start()
+            waiting("caller 3 is waiting")
+            release.countDown()
+            caller2.join(10000)
+            caller3.join(10000)
+            assert(runs.get == 2, "run 1 and run 2 only; caller 3 joined run 2: " + runs.get + " " + answers)
+            assert(answers.get(2) eq two, "caller 2 got run 2's result: " + answers.get(2))
+            assert(answers.get(3) eq answers.get(2), "callers 2 and 3 got the same object: " + answers)
+        } finally { hold.countDown(); release.countDown() }
+    }
+
+    // Pins for the same story: behaviour that must not change. Each passes
+    // today and after.
+
+    test("SharedRun (pin, passes today and after): callers that overlap a run in flight share it, one body, one object; another key runs on its own") {
+        val waiting = new java.util.concurrent.CountDownLatch(3)
+        val release = latch()
+        try {
+            val runs = new java.util.concurrent.atomic.AtomicInteger(0)
+            val shared = new SharedRun[AnyRef]("spec-shared-run-pin-share", 10000L, () => waiting.countDown())
+            val result = new Object
+            val body = () => { runs.incrementAndGet(); await(release); result }
+            val answers = new java.util.concurrent.ConcurrentLinkedQueue[AnyRef]()
+            val callers = (1 to 3).map(_ =>
+                new Thread(() =>
+                    answers.add(try shared.get("env", body)
+                    catch { case e: Exception => e })
+                )
+            )
+            callers.foreach(_.start())
+            assert(await(waiting), "all three callers are waiting on the run in flight")
+            assert(shared.get("other-env", () => "other") == "other", "another key is not held by the run in flight")
+            release.countDown()
+            callers.foreach(_.join(10000))
+            assert(runs.get == 1, "one run for all three: " + runs.get)
+            assert(answers.size == 3 && answers.asScala.forall(_ eq result), answers.toString)
+        } finally release.countDown()
+    }
+
+    test("SharedRun (pin, passes today and after): the time-limit message for starter and joiner") {
+        val release = latch()
+        val started = latch()
+        try {
+            val shared = new SharedRun[String]("spec-shared-run-pin-limit", 20L)
+            val first = intercept[IllegalStateException](shared.get("env-a", () => { started.countDown(); await(release); "late" }))
+            assert(first.getMessage == "the scan did not finish within 20 ms", first.getMessage)
+            assert(await(started))
+            val joiner = intercept[IllegalStateException](shared.get("env-a", () => "never runs: env-a is still in flight"))
+            assert(joiner.getMessage == "the scan did not finish within 20 ms", joiner.getMessage)
+            assert(SharedRun.limitText(LiveProbes.TapOwnerScanTimeoutMs) == "15 s")
+        } finally release.countDown()
+    }
+
     test("LiveProbes waits 15 s at most for the tap owner scan") {
         assert(LiveProbes.TapOwnerScanTimeoutMs == 15000L)
     }
