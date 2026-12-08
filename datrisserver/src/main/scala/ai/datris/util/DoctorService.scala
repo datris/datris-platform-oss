@@ -1371,29 +1371,41 @@ object DoctorService {
       * `threadName`, shared by every caller that asks while it runs: each
       * caller waits at most `timeoutMs` (from its own call) for the shared
       * result, then gets an IllegalStateException saying the run did not
-      * finish in time (the run itself goes on, and a call after it ends
-      * starts a new one). A failure of `body` is rethrown to every waiting
-      * caller as an IllegalStateException carrying its message. `onWait` is
-      * called just before a caller starts waiting (a spec seam). */
-    final class SharedRun[T](threadName: String, timeoutMs: Long, onWait: () => Unit = () => ()) {
+      * finish in time (the run itself goes on, and callers that arrive while
+      * it still runs join it). A failure of `body` is rethrown to every
+      * waiting caller as an IllegalStateException carrying its message.
+      *
+      * A call never receives the outcome, failure or success, of a run that
+      * had ended when the call was made: an ended run still waiting to be
+      * forgotten is dropped and the call starts a new run. Once any caller
+      * has an answer from a run, no later call joins that run.
+      *
+      * Spec seams: `onWait` is called just before a caller starts waiting;
+      * `beforeForget` is called on the run's thread after the run has ended
+      * and before its entry is removed. Production callers pass neither. */
+    final class SharedRun[T](threadName: String, timeoutMs: Long, onWait: () => Unit = () => (), beforeForget: () => Unit = () => ()) {
         private val inflight = new java.util.concurrent.ConcurrentHashMap[String, java.util.concurrent.FutureTask[T]]()
 
         private final class Run(key: String, body: () => T) extends java.util.concurrent.FutureTask[T](() => body()) {
-            override protected def done(): Unit = { inflight.remove(key, this); () }
+            override protected def done(): Unit = { beforeForget(); inflight.remove(key, this); () }
         }
 
         def get(key: String, body: () => T): T = {
             val mine = new Run(key, body)
-            val running = inflight.putIfAbsent(key, mine)
-            val task: java.util.concurrent.FutureTask[T] =
-                if (running != null) running
-                else {
+            var task: java.util.concurrent.FutureTask[T] = null
+            while (task == null) {
+                val running = inflight.putIfAbsent(key, mine)
+                if (running == null) {
                     val thread = new Thread(mine, threadName)
                     thread.setDaemon(true)
                     try thread.start()
                     catch { case e: Throwable => inflight.remove(key, mine); throw e }
-                    mine
-                }
+                    task = mine
+                } else if (running.isDone) {
+                    // ended before this call: never hand out its outcome
+                    inflight.remove(key, running)
+                } else task = running
+            }
             onWait()
             try task.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
             catch {
