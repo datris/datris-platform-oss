@@ -18,11 +18,18 @@ import java.util.UUID
 class FileNotifier private[controller] (
     statusUtil: StatusUtil,
     archiveMetadata: (String, PipelineMetadata) => Unit,
-    readConfig: String => PipelineConfig
+    readConfig: String => PipelineConfig,
+    readAllConfigs: () => Seq[PipelineConfig]
 ) {
+
+    /** Spec seam without a pipeline listing: a missing pipeline is reported
+      * with the plain not-configured text. */
+    private[controller] def this(statusUtil: StatusUtil, archiveMetadata: (String, PipelineMetadata) => Unit, readConfig: String => PipelineConfig) =
+        this(statusUtil, archiveMetadata, readConfig, () => Nil)
+
     // Defaults are resolved per instance, so production still picks up the
     // tenant's DatrisEnvironment.current set by newFileReceived.
-    def this() = this(FileNotifier.defaultStatusUtil, FileNotifier.archiveMetadata, FileNotifier.readConfig)
+    def this() = this(FileNotifier.defaultStatusUtil, FileNotifier.archiveMetadata, FileNotifier.readConfig, () => FileNotifier.readAll())
 
     private val logger: Logger = LoggerFactory.getLogger(classOf[FileNotifier])
 
@@ -51,7 +58,7 @@ class FileNotifier private[controller] (
 
             val config = readConfig(metadata.pipeline)
             if (config == null)
-                throw new DatrisException("Pipeline: " + metadata.pipeline + " is not configured in the NoSQL database")
+                throw new DatrisException(FileNotifier.notStoredText(metadata.pipeline, readAllConfigs))
 
             // Read the data (includes schema evolution). Staged under the run
             // token so JobRunner.run()'s finally removes the files with the run.
@@ -99,4 +106,22 @@ object FileNotifier {
 
     private[controller] def readConfig(pipeline: String): PipelineConfig =
         PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, pipeline)
+
+    private[controller] def readAll(): Seq[PipelineConfig] =
+        PipelineConfigIO.readAll(DatrisEnvironment.current.pipelineTableName)
+
+    /** The error of a file dropped under a pipeline name that is not stored.
+      * A file drop is not followed to a renamed pipeline (the object stays in
+      * the raw bucket, unloaded): when the name was renamed to a single live
+      * pipeline (`PipelineAliases.ownerOf`) the text names it; otherwise, or
+      * when the listing cannot be read, the plain not-configured text. */
+    private[controller] def notStoredText(pipeline: String, readAllConfigs: () => Seq[PipelineConfig]): String = {
+        val renamedTo =
+            try Option(PipelineAliases.ownerOf(pipeline, Option(readAllConfigs()).getOrElse(Nil))).map(_.name).filter(n => n != null && n != pipeline)
+            catch { case _: Exception => None }
+        renamedTo match {
+            case Some(q) => "Pipeline " + pipeline + " was renamed to " + q + "; nothing was loaded. Use " + q + "."
+            case None => "Pipeline: " + pipeline + " is not configured in the NoSQL database"
+        }
+    }
 }

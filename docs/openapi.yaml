@@ -2636,7 +2636,11 @@ paths:
         finished by sending it again. Audited as `pipeline` / `rename` on the
         old name with `newName` in the metadata. A caller who cannot see
         every pipeline gets the taken-name 409 for a new name that a pipeline
-        hidden from it had before it was renamed (`previousNames`).
+        hidden from it had before it was renamed (`previousNames`). A tap
+        run already under way when its target is renamed loads into the
+        renamed pipeline and says so in its run log; an upload caught by the
+        rename answers 409 on the upload naming the new name, and nothing of
+        it is loaded.
       parameters:
         - in: path
           name: name
@@ -3732,9 +3736,22 @@ paths:
             containers is not named by them. Nothing is staged and no status row is
             written. Body:
             `{"error": "capability denied", "errorKind": "capability_denied", "message": "..."}`.
+        '409':
+          description: >-
+            The pipeline was renamed while the upload was in progress. Nothing
+            was loaded and the upload is not sent to the new name. Body:
+            `{"error": "Pipeline <old> was renamed to <new> while this upload was in progress; nothing was loaded. Send the file to <new>."}`
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
         '500':
           description: >-
-            Error, including an unregistered pipeline, or a CSV header with a
+            Error, including an unregistered pipeline (also one deleted while
+            the upload was in progress), or a CSV header with a
             new column whose name the destination cannot hold (a control
             character, a name equal to an existing or another new column once
             spaces and letter case are ignored, or longer than the destination

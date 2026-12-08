@@ -178,6 +178,9 @@ class TapFeedOwnerScopeSpec extends AnyFunSuite with BeforeAndAfterEach {
         override def commitState(s: TapState): Unit = { commits.incrementAndGet(); () }
         override def writeRunLog(log: TapRunLog): Unit = synchronized { runLogs += log; () }
         override def readPipeline(name: String): PipelineConfig = pipelines.get(name).orNull
+        // plans/stories/pipeline-rename-during-tap-run.md: a target not stored at
+        // feed time is looked up among the stored pipelines (to follow a rename).
+        override def readAllPipelines(): Seq[PipelineConfig] = pipelines.values.toList
         override def submit(
             staged: StagedPayload,
             sizeHint: Long,
@@ -493,7 +496,10 @@ class TapFeedOwnerScopeSpec extends AnyFunSuite with BeforeAndAfterEach {
         val (fx, r, scripts) = runCounting(t, owners, trigger = "manual")
         assert(scripts == 1, "the script runs")
         assert(r.error == null || !TapOwnerScopeReport.isFeedRefusal(t.name, r.error), String.valueOf(r.error))
-        assert(fx.submits.toList == List("not-created-yet"), fx.submits.toString)
+        // Re-pinned (plans/stories/pipeline-rename-during-tap-run.md, D3): a
+        // target that is not stored and that no rename leads to is never fed.
+        assert(fx.submits.isEmpty, fx.submits.toString)
+        assert(r.error == TapRunner.targetGoneError("not-created-yet"), String.valueOf(r.error))
         assert(feedRows(t.name).isEmpty)
     }
 

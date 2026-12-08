@@ -70,6 +70,12 @@ object TapRunner {
         def writeRunLog(log: TapRunLog): Unit
         def readPipeline(name: String): PipelineConfig
 
+        /** Every stored pipeline, to follow a target renamed while the run
+          * was under way ([[feedTarget]]). Read on the run thread, outside
+          * every lock, and only when the target is not stored at feed time.
+          * May throw: the run then fails, retry-safe, nothing fed. */
+        def readAllPipelines(): Seq[PipelineConfig] = PipelineConfigIO.readAll(DatrisEnvironment.current.pipelineTableName)
+
         /** Hand a staged payload to one pipeline run; returns the job's
           * pipeline token. `configOverride` null = the stored config. */
         def submit(
@@ -157,6 +163,31 @@ object TapRunner {
         }
     }
 
+    /** The run error of a run whose target pipeline is not stored and cannot
+      * be followed (plans/stories/pipeline-rename-during-tap-run.md, D3). */
+    private[util] def targetGoneError(pipeline: String): String =
+        "Target pipeline " + pipeline + " no longer exists (it was deleted, or renamed and the new name could not be determined); nothing was loaded. " +
+            "Point the tap at a pipeline and run it again."
+
+    /** The run-log line of a run that followed its target's rename (D2). */
+    private[util] def followedLine(from: String, to: String): String =
+        "target pipeline " + from + " was renamed to " + to + " during this run; loaded into " + to
+
+    /** Where a run whose target is `name` feeds (D2, D3). Pure. `stored` is
+      * the stored config of `name` (null when not stored), `all` every stored
+      * pipeline. A stored target is itself; otherwise only a rename is
+      * followed: the single live pipeline listing `name` in `previousNames`
+      * ([[PipelineAliases.ownerOf]]; a chain resolves to the last name).
+      * Deleted, or listed by several pipelines: Left(the D3 text). A name
+      * freed by a rename and reused by a new pipeline is that pipeline. */
+    private[util] def feedTarget(name: String, stored: PipelineConfig, all: Seq[PipelineConfig]): Either[String, String] =
+        if (stored != null) Right(name)
+        else
+            Option(PipelineAliases.ownerOf(name, Option(all).getOrElse(Nil))).map(_.name).filter(n => n != null && n.nonEmpty) match {
+                case Some(q) => Right(q)
+                case None => Left(targetGoneError(name))
+            }
+
     private def ownerUncheckable(tap: TapConfig, why: String): DatrisException =
         new DatrisException("Tap '" + tap.name + "' was not run: its owner could not be checked (" + why + ")")
 
@@ -182,7 +213,9 @@ object TapRunner {
       * ([[TapOwnerScopeScan.feedOutsideOwner]] for a limited owner,
       * [[TapOwnerScopeScan.feedOutsideLoadChecked]] for one that is not, E9:
       * the predicates the doctor row uses). A target not stored is left to the
-      * feed. A store failure, or a lookup that answers nothing, throws. */
+      * feed, which follows a rename or fails the run ([[feedTarget]]; the rule
+      * is evaluated again on a followed target). A store failure, or a lookup
+      * that answers nothing, throws. */
     private[util] def feedRefusal(tap: TapConfig, fx: Effects): Option[(String, String)] =
         feedRefusalWith(tap, () => ownerOf(tap, fx), fx).map(r => (r.action, r.message))
 
@@ -358,10 +391,12 @@ object TapRunner {
         sdf.setTimeZone(TimeZone.getTimeZone(DatrisEnvironment.current.dateTimezone))
         val now = sdf.format(new Date())
         val startMs = System.currentTimeMillis()
-        // Flipped just before the first pipeline submission. A failure with this
-        // still false provably fed nothing downstream, so an automatic re-run
-        // cannot double-write (the retry-safety gate).
+        // Flipped immediately before the first pipeline submission (records or
+        // the first document). A failure with this still false provably fed
+        // nothing downstream, so an automatic re-run cannot double-write (the
+        // retry-safety gate).
         var feedStarted = false
+        val markFed: () => Unit = () => feedStarted = true
         // The script result, so the finally can drop the tap run's own staging
         // directory once the last StreamNotifier hand-off is done (real runs).
         // Test runs keep it: the API layer previews the staged file, then releases.
@@ -610,21 +645,90 @@ object TapRunner {
                 return result
             }
 
+            // A failure decided before anything is fed that a retry hits again
+            // (the target cannot be followed, or the followed target is
+            // refused by the feed rule): stored not retry-safe, nothing fed,
+            // the cursor not committed.
+            def unfed(msg: String): TapScriptResult = {
+                if (push) {
+                    val failedConfig = tapConfig.copy(
+                        lastRunStatus = "failure",
+                        lastRunTime = now,
+                        lastRunRecordCount = 0,
+                        lastRunError = msg,
+                        lastRunTrigger = trigger,
+                        lastRunInstance = null,
+                        lastRunRetrySafe = false,
+                        lastRunUsedCallback = result.usedCallback
+                    )
+                    fx.updateRunState(tapConfig, TapConfigIO.runFieldsOf(failedConfig))
+                }
+                writeRunLog(
+                    tapConfig.name,
+                    now,
+                    "failure",
+                    0,
+                    result.dataType,
+                    result.logs,
+                    msg,
+                    mode,
+                    System.currentTimeMillis() - startMs,
+                    scriptCommitSha = tapConfig.scriptCommitSha,
+                    queuedMs = result.queuedMs
+                )
+                result.copy(error = msg)
+            }
+
             // Push to pipeline if requested, records exist, and a target pipeline is configured
+            var followed: Option[String] = None
             val (processedCount, pipelineTokens) =
                 if (
                     (push || scratch) && result.staged != null && !result.staged.isEmpty && result.recordCount > 0 &&
                     tapConfig.targetPipeline != null && tapConfig.targetPipeline.nonEmpty
                 ) {
-                    feedStarted = true
                     val feed = TapFeedInfo(tapConfig.name, now, tapConfig.scriptCommitSha, declaredSource(tapConfig))
-                    if (scratch) {
-                        // The scratch destination holds records, not documents:
-                        // a document tap's rehearsal feeds nothing and returns
-                        // no tokens (the caller verifies it with the real run).
-                        if (result.dataType == "document") (result.recordCount, new java.util.ArrayList[String]())
-                        else feedScratch(tapConfig, result, publisherToken, feed)
-                    } else feedPipeline(tapConfig, result, publisherToken, feed)
+                    // The scratch destination holds records, not documents:
+                    // a document tap's rehearsal feeds nothing and returns
+                    // no tokens (the caller verifies it with the real run).
+                    if (scratch && result.dataType == "document") (result.recordCount, new java.util.ArrayList[String]())
+                    else {
+                        // The target as it is now (plans/stories/pipeline-rename-during-tap-run.md):
+                        // a target renamed while the run was under way is
+                        // followed (D2), one that cannot be followed fails the
+                        // run (D3). Read on the run thread, outside every lock.
+                        val target = tapConfig.targetPipeline
+                        val stored = fx.readPipeline(target)
+                        val resolved: Either[String, (String, PipelineConfig)] =
+                            if (stored != null) Right((target, stored))
+                            else
+                                feedTarget(target, null, fx.readAllPipelines()) match {
+                                    case Left(msg) => Left(msg)
+                                    case Right(q) =>
+                                        val qc = fx.readPipeline(q)
+                                        if (qc == null) Left(targetGoneError(target)) else Right((q, qc))
+                                }
+                        resolved match {
+                            case Left(msg) => return unfed(msg)
+                            case Right((name, targetConfig)) =>
+                                val fedTap = if (name == target) tapConfig else tapConfig.copy(targetPipeline = name)
+                                if (name != target) {
+                                    followed = Some(name)
+                                    logger.info("TapRunner: tap '" + tapConfig.name + "': " + followedLine(target, name))
+                                    // The feed rule, again, on the followed target
+                                    // (the owner already read at run start).
+                                    val refusedNow = if (push) feedRefusalWith(fedTap, owner, fx) else None
+                                    if (refusedNow.isDefined) {
+                                        val FeedRefusal(action, refusal, reason) = refusedNow.get
+                                        val msg = refusal + " (Target pipeline '" + target + "' was renamed to '" + name +
+                                            "' during this run; nothing was loaded.)"
+                                        TapOwnerScopeReport.feedRefused(fedTap, action, trigger, msg, actingAs, reason)
+                                        return unfed(msg)
+                                    }
+                                }
+                                if (scratch) feedScratch(fedTap, result, publisherToken, feed, targetConfig, markFed)
+                                else feedPipeline(fedTap, result, publisherToken, feed, targetConfig, markFed)
+                        }
+                    }
                 } else (result.recordCount, new java.util.ArrayList[String]())
 
             if (push) {
@@ -651,13 +755,19 @@ object TapRunner {
 
             val tokensOut = if (pipelineTokens.isEmpty) null else pipelineTokens
             val pubOut = if (tokensOut == null) null else publisherToken
+            val runLogs = followed match {
+                case Some(q) =>
+                    val line = "[datris] " + followedLine(tapConfig.targetPipeline, q)
+                    Option(result.logs).filter(_.nonEmpty).map(_ + "\n" + line).getOrElse(line)
+                case None => result.logs
+            }
             writeRunLog(
                 tapConfig.name,
                 now,
                 "success",
                 processedCount,
                 result.dataType,
-                result.logs,
+                runLogs,
                 null,
                 mode,
                 durationMs,
@@ -868,35 +978,51 @@ object TapRunner {
     /** [[feedPipeline]] with the pipeline's destination replaced by `scratch`
       * (every other destination null): the rows go through the real source
       * parsing, DQ and transformation and land only under `_scratch/`. */
-    private def feedScratch(tapConfig: TapConfig, result: TapScriptResult, publisherToken: String, tapFeed: TapFeedInfo): (Int, java.util.List[String]) = {
+    private def feedScratch(
+        tapConfig: TapConfig,
+        result: TapScriptResult,
+        publisherToken: String,
+        tapFeed: TapFeedInfo,
+        stored: PipelineConfig,
+        markFed: () => Unit
+    ): (Int, java.util.List[String]) = {
         if (result.dataType == "document")
             throw new DatrisException("Scratch verification is not supported for document taps (the scratch destination holds records, not documents)")
-        val stored = effects.readPipeline(tapConfig.targetPipeline)
         if (stored == null)
             throw new DatrisException("Pipeline: " + tapConfig.targetPipeline + " is not configured in the NoSQL database")
         // Keep the destination schema (transformations / row functions read
         // it); every destination kind is replaced by scratch.
         val storedSchema = Option(stored.destination).map(_.schemaProperties).orNull
         val scratchConfig = stored.copy(destination = Destination(schemaProperties = storedSchema, scratch = ScratchConfig()))
-        feedPipeline(tapConfig, result, publisherToken, tapFeed, scratchConfig)
+        feedRecords(tapConfig, result, publisherToken, tapFeed, scratchConfig, scratchConfig, markFed)
     }
 
+    /** Feed the run's output to `tapConfig.targetPipeline`, whose stored
+      * config (read by the caller) is `stored`. */
     private def feedPipeline(
         tapConfig: TapConfig,
         result: TapScriptResult,
         publisherToken: String,
         tapFeed: TapFeedInfo,
-        configOverride: PipelineConfig = null
-    ): (Int, java.util.List[String]) = {
-        if (result.dataType == "document") {
-            return feedDocumentPipeline(tapConfig, result, publisherToken, tapFeed)
-        }
+        stored: PipelineConfig,
+        markFed: () => Unit
+    ): (Int, java.util.List[String]) =
+        if (result.dataType == "document") feedDocumentPipeline(tapConfig, result, publisherToken, tapFeed, stored, markFed)
+        else feedRecords(tapConfig, result, publisherToken, tapFeed, stored, null, markFed)
 
+    private def feedRecords(
+        tapConfig: TapConfig,
+        result: TapScriptResult,
+        publisherToken: String,
+        tapFeed: TapFeedInfo,
+        pipelineConfig: PipelineConfig,
+        configOverride: PipelineConfig,
+        markFed: () => Unit
+    ): (Int, java.util.List[String]) = {
         logger.info("TapRunner: feeding " + result.recordCount + " records to pipeline: " + tapConfig.targetPipeline +
             (if (configOverride != null) " (scratch destination)" else ""))
 
         // Check what format the pipeline expects
-        val pipelineConfig = if (configOverride != null) configOverride else effects.readPipeline(tapConfig.targetPipeline)
         val pipelineExpectsCsv = pipelineConfig != null &&
             pipelineConfig.source != null &&
             pipelineConfig.source.fileAttributes != null &&
@@ -906,20 +1032,30 @@ object TapRunner {
         // staged file, fed through the InputStream overload so schema evolution
         // and the CSV parser run exactly as for an upload. JSON / XML / text
         // pipelines adopt the staged file as-is — no bytes through the heap.
-        val pipelineToken = if (pipelineExpectsCsv) {
-            val delimiter = CsvAttributes.delimiterOf(pipelineConfig)
-            val (feed, filename) = projectForCsv(result, delimiter, "tap-" + tapConfig.name)
-            effects.submit(feed, feed.bytes, filename, tapConfig.targetPipeline, publisherToken, tapFeed, configOverride)
-        } else
-            effects.submit(
-                result.staged,
-                result.staged.bytes,
-                "tap-" + tapConfig.name + ".json",
-                tapConfig.targetPipeline,
-                publisherToken,
-                tapFeed,
-                configOverride
-            )
+        // A target renamed or deleted between the run's target read and this
+        // hand-off is refused by the notifier before anything is staged for
+        // it: the run fails with the plain text (D3), not the store's.
+        val pipelineToken =
+            try if (pipelineExpectsCsv) {
+                    val delimiter = CsvAttributes.delimiterOf(pipelineConfig)
+                    val (feed, filename) = projectForCsv(result, delimiter, "tap-" + tapConfig.name)
+                    markFed()
+                    effects.submit(feed, feed.bytes, filename, tapConfig.targetPipeline, publisherToken, tapFeed, configOverride)
+                } else {
+                    markFed()
+                    effects.submit(
+                        result.staged,
+                        result.staged.bytes,
+                        "tap-" + tapConfig.name + ".json",
+                        tapConfig.targetPipeline,
+                        publisherToken,
+                        tapFeed,
+                        configOverride
+                    )
+                }
+            catch {
+                case _: ai.datris.controller.PipelineNotStoredException => throw new DatrisException(targetGoneError(tapConfig.targetPipeline))
+            }
         logger.info("TapRunner: submitted job for pipeline: " + tapConfig.targetPipeline + ", token: " + pipelineToken)
         val tokens = new java.util.ArrayList[String]()
         tokens.add(pipelineToken)
@@ -947,7 +1083,9 @@ object TapRunner {
         tapConfig: TapConfig,
         result: TapScriptResult,
         publisherToken: String,
-        tapFeed: TapFeedInfo
+        tapFeed: TapFeedInfo,
+        pipelineConfig: PipelineConfig,
+        markFed: () => Unit
     ): (Int, java.util.List[String]) = {
         import scala.collection.JavaConverters._
         logger.info("TapRunner: document tap '" + tapConfig.name + "' returned " + result.recordCount + " documents")
@@ -958,7 +1096,8 @@ object TapRunner {
         // Belt-and-suspenders compatibility check: the save-time guard in TapAPIController
         // already rejects incompatible combinations, but the pipeline config could have
         // been reshaped after the tap was saved. Re-check before feeding.
-        val pipelineConfig = PipelineConfigIO.read(env.pipelineTableName, tapConfig.targetPipeline)
+        // `pipelineConfig` is the target as the run resolved it (through
+        // effects.readPipeline, a rename followed).
         DocumentTapValidator.incompatibilityReason(pipelineConfig) match {
             case Some(reason) =>
                 val msg = "Target pipeline '" + tapConfig.targetPipeline + "' is not compatible with document tap: " + reason
@@ -1044,6 +1183,7 @@ object TapRunner {
                             )
 
                             try {
+                                markFed()
                                 val jobContext = new StreamNotifier().process(rawBytes, filename, tapConfig.targetPipeline, publisherToken, tapFeed)
                                 GlobalJobContext.addJobContext(jobContext)
                                 tokens.add(jobContext.pipelineToken)

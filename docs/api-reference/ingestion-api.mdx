@@ -39,6 +39,13 @@ pt-abc12345-6789-...
 
 For compressed files, the response is `200 OK` with the single pipeline token of the batch job (CSV batch mode, or a single-file archive), or the plain-text summary `N file(s) submitted` when each extracted file was submitted as its own job.
 
+**Errors:**
+
+| Status | When |
+|--------|------|
+| `409` | The pipeline was renamed while the upload was in progress (after the upload was accepted and before its file was handed to the pipeline). Nothing was loaded; the body names the new name: `{"error": "Pipeline sales_data was renamed to sales_data_v2 while this upload was in progress; nothing was loaded. Send the file to sales_data_v2."}`. An upload is never sent to the new name for you: send the file again to the name given. |
+| `500` | The pipeline does not exist (`Pipeline '<name>' is not registered. Use POST /api/v1/pipeline to register it first.`), including a pipeline deleted while the upload was in progress, or the upload failed. |
+
 ---
 
 ## Generate Pipeline Schema
