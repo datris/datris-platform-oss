@@ -145,7 +145,14 @@ class StreamNotifier private[controller] (
                 // whatever stageData wrote before failing.
                 StagingArea.delete(pipelineToken)
                 logger.error(pipelineToken + ": stream ingest failed before the job started", e)
-                writeErrorEvent(e)
+                e match {
+                    // No status event: nothing ran under this token, and the
+                    // caller reports the case (a tap run follows the rename
+                    // and may succeed; an upload answers 409 or 500 and
+                    // writes its own error status).
+                    case _: PipelineNotStoredException =>
+                    case _ => writeErrorEvent(e)
+                }
                 e match {
                     // Thrown as-is so a caller can tell the case apart (the
                     // upload route names a rename; a tap run follows it).

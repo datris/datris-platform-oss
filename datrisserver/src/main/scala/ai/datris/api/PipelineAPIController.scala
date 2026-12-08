@@ -2889,18 +2889,6 @@ object PipelineAPIController {
         ResponseEntity.status(status).contentType(MediaType.APPLICATION_JSON).body[String](o.toString)
     }
 
-    /** POST /pipelines/{name}/rename, before anything is written, in this
-      * order: missing (404, [[pipelineNotFound]]); scope, own on the
-      * pipeline's catalog (`pipeline:delete`: a restricted session that
-      * cannot see it gets the same 404, one that can see it but does not own
-      * it 403; an API key's scope miss 403); the new name (400); Unity Catalog
-      * sync (400); a job initialized or processing (409); a taken new name
-      * (409) unless it holds this pipeline from a rename that stopped half
-      * way (`resumable` and `priorAttempt`, [[PipelineRename.priorAttempt]]
-      * on the stored version history); a free new name that a pipeline hidden
-      * from the caller lists in `previousNames` (`hiddenAliasClaim`, the same
-      * 409). None = go ahead. The vector-container and authority rules are
-      * never consulted: the destination does not change. */
     /** The first checks of [[renameRefusal]]: no such pipeline (404), one
       * the caller may not see (404) or may not own (403). */
     private[api] def renameAccessRefusal(request: HttpServletRequest, name: String, old: PipelineConfig): Option[ResponseEntity[String]] = {
@@ -2926,6 +2914,18 @@ object PipelineAPIController {
     /** The rename's pre-check config read (spec seam). */
     @volatile private[api] var renamePreCheckRead: (String, String) => PipelineConfig = (table, name) => PipelineConfigIO.read(table, name)
 
+    /** POST /pipelines/{name}/rename, before anything is written, in this
+      * order: missing (404, [[pipelineNotFound]]); scope, own on the
+      * pipeline's catalog (`pipeline:delete`: a restricted session that
+      * cannot see it gets the same 404, one that can see it but does not own
+      * it 403; an API key's scope miss 403); the new name (400); Unity Catalog
+      * sync (400); a job initialized or processing (409); a taken new name
+      * (409) unless it holds this pipeline from a rename that stopped half
+      * way (`resumable` and `priorAttempt`, [[PipelineRename.priorAttempt]]
+      * on the stored version history); a free new name that a pipeline hidden
+      * from the caller lists in `previousNames` (`hiddenAliasClaim`, the same
+      * 409). None = go ahead. The vector-container and authority rules are
+      * never consulted: the destination does not change. */
     def renameRefusal(
         request: HttpServletRequest,
         name: String,

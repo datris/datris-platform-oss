@@ -207,9 +207,39 @@ object TapRunner {
             "Point the tap at a pipeline and run it again."
 
     /** A failure decided before anything (more) is fed: the run is stored
-      * failed, not retry-safe, the cursor not committed. `targetGone` marks
-      * the D3 case ([[TapScriptResult.targetGone]]). */
-    private[util] final class UnfedFailure(message: String, val targetGone: Boolean) extends DatrisException(message)
+      * failed (retry-safe only as `retrySafe` says), the cursor not
+      * committed. `targetGone` marks the D3 case
+      * ([[TapScriptResult.targetGone]]). */
+    private[util] final class UnfedFailure(
+        message: String,
+        val targetGone: Boolean,
+        val retrySafe: Boolean = false,
+        // The text when `n` documents were loaded before this failure (a
+        // document run); null when the text does not depend on it.
+        val afterLoaded: Int => String = null,
+        // A feed refusal on a followed target: audited by the run with the
+        // final text ((tap as fed, audit action, reason)).
+        val refusal: Option[(TapConfig, String, String)] = None
+    ) extends DatrisException(message) {
+
+        /** This failure in a document run that loaded `n` documents first:
+          * the text says so, and it is never retry-safe. */
+        def withLoaded(n: Int): UnfedFailure =
+            if (n <= 0) this
+            else
+                new UnfedFailure(
+                    if (afterLoaded != null) afterLoaded(n) else message + " (" + n + " document(s) were loaded before this failure; the rest were not.)",
+                    targetGone,
+                    retrySafe = false,
+                    afterLoaded = afterLoaded,
+                    refusal = refusal
+                )
+    }
+
+    /** A store failure while resolving the target again at a hand-off: the
+      * run fails, retry-safe when nothing was handed over (`retrySafe`). */
+    private[util] def refollowStoreFailure(e: Exception, retrySafe: Boolean): UnfedFailure =
+        new UnfedFailure(Option(e.getMessage).filter(_.nonEmpty).getOrElse(e.getClass.getSimpleName), targetGone = false, retrySafe = retrySafe)
 
     /** D3 for a document run that loaded some documents before its target
       * disappeared. */
@@ -696,12 +726,17 @@ object TapRunner {
                 return result
             }
 
-            // A failure decided before anything is fed that a retry hits again
-            // (the target cannot be followed, or the followed target is
-            // refused by the feed rule): stored not retry-safe, the cursor not
-            // committed. `targetGone`: the D3 case, for which the scheduler
-            // asks no AI fix and opens no incident.
+            // A failure decided before anything (more) is fed: the target cannot
+            // be followed, the followed target is refused by the feed rule
+            // (audited here, with the final text), or a store read failed
+            // while resolving the target again at a hand-off. Stored retry-safe
+            // only as `u.retrySafe` says (nothing handed over and a retry can
+            // pass); the cursor not committed. `targetGone`: the D3 case, for
+            // which the scheduler asks no AI fix and opens no incident.
             def unfed(u: UnfedFailure): TapScriptResult = {
+                u.refusal.foreach { case (fedTap, action, reason) =>
+                    TapOwnerScopeReport.feedRefused(fedTap, action, trigger, u.getMessage, actingAs, reason)
+                }
                 if (push) {
                     val failedConfig = tapConfig.copy(
                         lastRunStatus = "failure",
@@ -710,7 +745,7 @@ object TapRunner {
                         lastRunError = u.getMessage,
                         lastRunTrigger = trigger,
                         lastRunInstance = null,
-                        lastRunRetrySafe = false,
+                        lastRunRetrySafe = u.retrySafe,
                         lastRunUsedCallback = result.usedCallback
                     )
                     fx.updateRunState(tapConfig, TapConfigIO.runFieldsOf(failedConfig))
@@ -743,7 +778,7 @@ object TapRunner {
             var followed: Option[String] = None
             def resolveTarget(name: String): (String, PipelineConfig) = {
                 val original = tapConfig.targetPipeline
-                val gone = new UnfedFailure(targetGoneError(original), targetGone = true)
+                val gone = new UnfedFailure(targetGoneError(original), targetGone = true, afterLoaded = n => targetGonePartialError(original, n))
                 val stored = fx.readPipeline(name)
                 if (stored != null) return (name, stored)
                 val q = feedTarget(name, null, fx.readAllPipelines()) match {
@@ -763,9 +798,13 @@ object TapRunner {
                     val refusedNow = if (push) feedRefusalWith(fedTap, owner, fx) else None
                     if (refusedNow.isDefined) {
                         val FeedRefusal(action, refusal, reason) = refusedNow.get
-                        val msg = refusal + " (Target pipeline '" + original + "' was renamed to '" + q + "' during this run; nothing was loaded.)"
-                        TapOwnerScopeReport.feedRefused(fedTap, action, trigger, msg, actingAs, reason)
-                        throw new UnfedFailure(msg, targetGone = false)
+                        val renamed = refusal + " (Target pipeline '" + original + "' was renamed to '" + q + "' during this run; "
+                        throw new UnfedFailure(
+                            renamed + "nothing was loaded.)",
+                            targetGone = false,
+                            afterLoaded = n => renamed + n + " document(s) were loaded before that and the rest were not.)",
+                            refusal = Some((fedTap, action, reason))
+                        )
                     }
                     followed = Some(q)
                     logger.info("TapRunner: tap '" + tapConfig.name + "': " + followedLine(original, q))
@@ -1128,7 +1167,14 @@ object TapRunner {
             try submitTo(tapConfig.targetPipeline, pipelineConfig)
             catch {
                 case _: ai.datris.controller.PipelineNotStoredException =>
-                    val (q, qc) = refollow(tapConfig.targetPipeline)
+                    // Nothing was handed over (the typed answer proves it): a
+                    // store failure while resolving again is retry-safe.
+                    val (q, qc) =
+                        try refollow(tapConfig.targetPipeline)
+                        catch {
+                            case u: UnfedFailure => throw u
+                            case e: Exception => throw refollowStoreFailure(e, retrySafe = true)
+                        }
                     try submitTo(q, qc)
                     catch {
                         case _: ai.datris.controller.PipelineNotStoredException =>
@@ -1275,25 +1321,42 @@ object TapRunner {
                                 try fx.submitDocument(rawBytes, filename, target, publisherToken, tapFeed)
                                 catch {
                                     case _: ai.datris.controller.PipelineNotStoredException =>
+                                        // Every way out of here fails the run: the
+                                        // staged row is removed (no "failed" row,
+                                        // which would hide the document from later
+                                        // runs) and the cursor is not committed.
                                         val gone = (u: UnfedFailure) => {
                                             try fx.deleteDocument(tapConfig.name, uri)
                                             catch {
                                                 case e: Exception =>
                                                     logger.warn("TapRunner: could not remove staged ledger row for uri=" + uri + ": " + e.getMessage)
                                             }
-                                            if (processed > 0 && u.targetGone)
-                                                new UnfedFailure(targetGonePartialError(original, processed), targetGone = true)
-                                            else u
+                                            u.withLoaded(processed)
                                         }
                                         val (q, qc) =
-                                            try refollow(target)
-                                            catch { case u: UnfedFailure => throw gone(u) }
-                                        checkCompatible(q, qc)
+                                            try {
+                                                val (q, qc) = refollow(target)
+                                                try checkCompatible(q, qc)
+                                                catch {
+                                                    // Structural: a retry meets the same pipeline.
+                                                    case e: Exception => throw new UnfedFailure(e.getMessage, targetGone = false)
+                                                }
+                                                (q, qc)
+                                            } catch {
+                                                case u: UnfedFailure => throw gone(u)
+                                                case e: Exception => throw gone(refollowStoreFailure(e, retrySafe = processed == 0))
+                                            }
                                         target = q
                                         try fx.submitDocument(rawBytes, filename, target, publisherToken, tapFeed)
                                         catch {
                                             case _: ai.datris.controller.PipelineNotStoredException =>
-                                                throw gone(new UnfedFailure(targetGoneError(original), targetGone = true))
+                                                throw gone(
+                                                    new UnfedFailure(
+                                                        targetGoneError(original),
+                                                        targetGone = true,
+                                                        afterLoaded = n => targetGonePartialError(original, n)
+                                                    )
+                                                )
                                         }
                                 }
 

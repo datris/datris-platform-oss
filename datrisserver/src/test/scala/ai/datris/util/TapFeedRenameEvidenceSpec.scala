@@ -71,14 +71,16 @@ class TapFeedRenameEvidenceSpec extends AnyFunSuite with BeforeAndAfterEach {
         )
     )
 
-    private def docPipeline(name: String, previous: Seq[String] = Nil): PipelineConfig =
+    private def docPipeline(name: String, previous: Seq[String] = Nil, catalog: String = "Sales"): PipelineConfig =
         pipeline(name, previous).copy(
+            catalog = catalog,
             source = Source(fileAttributes = FileAttributes(unstructuredAttributes = UnstructuredAttributes())),
             destination = Destination(qdrant = QdrantConfig("rn_docs", ChunkingConfig(), null, null, null))
         )
 
-    private def tap(name: String, target: String = "rn_p", createdAt: String = "2026-12-01 09:00:00 UTC"): TapConfig = TapConfig(
+    private def tap(name: String, target: String = "rn_p", createdAt: String = "2026-12-01 09:00:00 UTC", owner: String = null): TapConfig = TapConfig(
         name = name,
+        createdByKeyLabel = owner,
         description = "d",
         targetPipeline = target,
         scriptPath = "tap-scripts/" + name + "_1a2b3c4d.py",
@@ -102,6 +104,12 @@ class TapFeedRenameEvidenceSpec extends AnyFunSuite with BeforeAndAfterEach {
 
         /** Runs once, at the first hand-off, before it is answered (a rename landing then). */
         @volatile var atFirstHandOff: () => Unit = () => ()
+
+        /** Runs at every hand-off with its index (0 = first), before it is answered. */
+        @volatile var atHandOff: Int => Unit = (_: Int) => ()
+        @volatile var readAllFailure: String = null
+        @volatile var readTapFailure: String = null
+        private var handOffs = 0
         @volatile var submitOverride: (StagedPayload, Long, String, String, String, TapFeedInfo, PipelineConfig) => String = null
         private var handedOff = false
 
@@ -114,6 +122,8 @@ class TapFeedRenameEvidenceSpec extends AnyFunSuite with BeforeAndAfterEach {
 
         private def handOff(p: String): Unit = synchronized {
             if (!handedOff) { handedOff = true; atFirstHandOff() }
+            atHandOff(handOffs)
+            handOffs += 1
             if (!pipelines.containsKey(p)) { refused.add(p); throw new PipelineNotStoredException(p) }
         }
 
@@ -126,8 +136,14 @@ class TapFeedRenameEvidenceSpec extends AnyFunSuite with BeforeAndAfterEach {
             if (readFailure != null) throw new RuntimeException(readFailure)
             pipelines.get(name)
         }
-        override def readAllPipelines(): Seq[PipelineConfig] = pipelines.values.asScala.toList
-        override def readTap(name: String): TapConfig = taps.get(name)
+        override def readAllPipelines(): Seq[PipelineConfig] = {
+            if (readAllFailure != null) throw new RuntimeException(readAllFailure)
+            pipelines.values.asScala.toList
+        }
+        override def readTap(name: String): TapConfig = {
+            if (readTapFailure != null) throw new RuntimeException(readTapFailure)
+            taps.get(name)
+        }
         override def submit(
             staged: StagedPayload,
             sizeHint: Long,
@@ -338,5 +354,99 @@ class TapFeedRenameEvidenceSpec extends AnyFunSuite with BeforeAndAfterEach {
         val r = run(fx, tap("t_locks"), staged())
         assert(r.error != null && r.error.contains("probe: stop"), String.valueOf(r.error))
         assert(seen.asScala.toList == List(("rn_p", 0, 0)), seen.toString)
+    }
+
+    // ---------------------------------------------------------------- round 2
+
+    private def docRows(fx: Fake): Map[String, String] = fx.ledger.asScala.map { case (u, e) => u -> e.status }.toMap
+
+    test("documents: the target deleted at the second hand-off -> the partial D3 text, count 0, cursor not committed, rows as loaded") {
+        val fx = new Fake(Seq(docPipeline("rn_docs_p")))
+        fx.atHandOff = i => if (i == 1) { fx.pipelines.remove("rn_docs_p"); () }
+        val r = run(fx, tap("t_docs_partial", target = "rn_docs_p"), documents(3))
+        val text = "Target pipeline rn_docs_p no longer exists (it was deleted, or renamed and the new name could not be determined); " +
+            "1 document(s) were loaded before that and the rest were not. Point the tap at a pipeline and run it again."
+        assert(r.error == text && r.targetGone, String.valueOf(r.error))
+        val s = fx.lastStatus
+        assert(s.lastRunStatus == "failure" && s.lastRunError == text && s.lastRunRecordCount == 0 && !s.lastRunRetrySafe, s.toString)
+        assert(fx.commits.isEmpty, "cursor not committed")
+        assert(
+            docRows(fx) == Map("s3://docs/1.txt" -> "processed"),
+            "the first document processed, the gone one's row removed, the third never staged: " + docRows(fx)
+        )
+        assert(fx.docSubmits.asScala.toList == List("rn_docs_p"))
+    }
+
+    test("documents: a feed-rule refusal on the followed target after a document loaded names how many loaded") {
+        val sales = ResolvedKey(
+            None,
+            "sales-agent",
+            Capability.parseList(Seq("pipeline:read:catalog=Sales", "pipeline:run:catalog=Sales", "tap:read:catalog=Sales", "tap:create:catalog=Sales")),
+            isLegacyFullAccess = false
+        )
+        val fx = new Fake(
+            Seq(docPipeline("rn_docs_p")),
+            owner = {
+                case "sales-agent" => ai.datris.auth.TapPrincipal.Resolved(sales)
+                case _ => Full
+            }
+        )
+        fx.atHandOff = i => if (i == 1) fx.rename("rn_docs_p", docPipeline("rn_docs_q", previous = Seq("rn_docs_p"), catalog = "Finance"))
+        val r = run(fx, tap("t_docs_refused", target = "rn_docs_p", owner = "sales-agent"), documents(3))
+        assert(r.error != null && r.error.startsWith("Tap 't_docs_refused' was not run: its owner may not load into the target pipeline 'rn_docs_q'"), r.error)
+        assert(
+            r.error.endsWith(
+                "(Target pipeline 'rn_docs_p' was renamed to 'rn_docs_q' during this run; 1 document(s) were loaded before that and the rest were not.)"
+            ),
+            r.error
+        )
+        assert(!r.error.contains("nothing was loaded"), r.error)
+        assert(!fx.lastStatus.lastRunRetrySafe && fx.commits.isEmpty)
+        assert(docRows(fx) == Map("s3://docs/1.txt" -> "processed"), docRows(fx).toString)
+    }
+
+    test("documents: a store failure while resolving again at a hand-off fails the run (retry-safe when nothing loaded); no failed row") {
+        val fx = new Fake(Seq(docPipeline("rn_docs_p")))
+        fx.atFirstHandOff = () => {
+            fx.rename("rn_docs_p", docPipeline("rn_docs_q", previous = Seq("rn_docs_p")))
+            fx.readTapFailure = "tap store unreachable"
+        }
+        val r = run(fx, tap("t_docs_blip", target = "rn_docs_p"), documents(2))
+        assert(r.error == "tap store unreachable" && !r.targetGone, String.valueOf(r.error))
+        assert(fx.lastStatus.lastRunStatus == "failure" && fx.lastStatus.lastRunRetrySafe, fx.lastStatus.toString)
+        assert(fx.commits.isEmpty && fx.docSubmits.isEmpty)
+        assert(fx.ledger.isEmpty && !fx.ledgerWrites.contains("failed"), fx.ledger.toString)
+
+        // After a document loaded: not retry-safe, and the text says one loaded.
+        val fx2 = new Fake(Seq(docPipeline("rn_docs_p")))
+        fx2.atHandOff = i =>
+            if (i == 1) {
+                fx2.rename("rn_docs_p", docPipeline("rn_docs_q", previous = Seq("rn_docs_p")))
+                fx2.readAllFailure = "pipeline listing unreachable"
+            }
+        val r2 = run(fx2, tap("t_docs_blip2", target = "rn_docs_p"), documents(2))
+        assert(r2.error == "pipeline listing unreachable (1 document(s) were loaded before this failure; the rest were not.)", r2.error)
+        assert(!fx2.lastStatus.lastRunRetrySafe && fx2.commits.isEmpty)
+        assert(docRows(fx2) == Map("s3://docs/1.txt" -> "processed"), docRows(fx2).toString)
+    }
+
+    test("documents: a followed target that is not compatible fails the run, not retry-safe; no failed row") {
+        val fx = new Fake(Seq(docPipeline("rn_docs_p")))
+        fx.atFirstHandOff = () => fx.rename("rn_docs_p", pipeline("rn_docs_q", previous = Seq("rn_docs_p")))
+        val r = run(fx, tap("t_docs_incompatible", target = "rn_docs_p"), documents(1))
+        assert(r.error != null && r.error.contains("'rn_docs_q' is not compatible with document tap"), String.valueOf(r.error))
+        assert(!fx.lastStatus.lastRunRetrySafe && fx.commits.isEmpty)
+        assert(fx.ledger.isEmpty && !fx.ledgerWrites.contains("failed"), fx.ledger.toString)
+    }
+
+    test("records: a store failure while resolving again at the hand-off is retry-safe (nothing was handed over)") {
+        val fx = new Fake(Seq(pipeline("rn_p")))
+        fx.atFirstHandOff = () => {
+            fx.rename("rn_p", pipeline("rn_q", previous = Seq("rn_p")))
+            fx.readAllFailure = "pipeline listing unreachable"
+        }
+        val r = run(fx, tap("t_rec_blip"), staged())
+        assert(r.error == "pipeline listing unreachable" && !r.targetGone, String.valueOf(r.error))
+        assert(fx.lastStatus.lastRunStatus == "failure" && fx.lastStatus.lastRunRetrySafe && fx.submits.isEmpty && fx.commits.isEmpty)
     }
 }

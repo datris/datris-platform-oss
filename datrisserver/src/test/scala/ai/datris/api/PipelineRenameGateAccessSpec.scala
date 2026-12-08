@@ -87,4 +87,42 @@ class PipelineRenameGateAccessSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(hidden.isDefined && hidden.get.getStatusCode.value == 404, hidden.toString)
         assert(JsonParser.parseString(hidden.get.getBody).getAsJsonObject.get("error").getAsString.contains("not configured"))
     }
+
+    /** `rk` renames `name` (a Finance pipeline) while an admission of it is open: the answer, and whether a mark was left. */
+    private def renameDuringAdmission(rk: ResolvedKey, name: String): (Int, String) = {
+        PipelineAPIController.renamePreCheckRead = (_, n) => if (n == name) finance(n) else null
+        val inside = new CountDownLatch(1)
+        val release = new CountDownLatch(1)
+        val a = daemon(admit(name) { inside.countDown(); release.await(10, TimeUnit.SECONDS) })
+        val r =
+            try {
+                assert(inside.await(10, TimeUnit.SECONDS))
+                renameAs(rk, name)
+            } finally release.countDown()
+        a.join(10000)
+        assert(beginRename(name), "no mark left behind by " + rk.label)
+        endRename(name)
+        (r.getStatusCode.value, r.getBody)
+    }
+
+    test("a key with pipeline:delete scoped to Sales renaming a Finance pipeline: 403, not the gate's 409, no mark") {
+        val k = ScopeDenialFixtures.key("sales-deleter", "pipeline:read", "pipeline:delete:catalog=Sales")
+        val (status, body) = renameDuringAdmission(k, "rn_fin_a")
+        assert(status == 403 && !body.contains("in progress"), status + " " + body)
+    }
+
+    test("a key with unscoped delete but reads limited to Sales: 403, not the gate's 409, no mark") {
+        val k = ScopeDenialFixtures.key("sales-reader", "pipeline:delete", "pipeline:read:catalog=Sales")
+        val (status, body) = renameDuringAdmission(k, "rn_fin_b")
+        assert(status == 403 && !body.contains("in progress"), status + " " + body)
+    }
+
+    test("a *:* key needs no pre-check and gets the gate's 409") {
+        val k = ScopeDenialFixtures.key("mcp-agent", "*:*")
+        assert(!PipelineAPIController.renameNeedsPreCheck(ScopeDenialFixtures.request(k, "POST", "/api/v1/pipelines/x/rename")._1))
+        val (status, body) = renameDuringAdmission(k, "rn_fin_c")
+        assert(status == 409, status + " " + body)
+        assert(JsonParser.parseString(body).getAsJsonObject.get("error").getAsString ==
+            "Pipeline rn_fin_c has an upload or tap feed in progress; rename it once it has finished")
+    }
 }
