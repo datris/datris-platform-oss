@@ -129,13 +129,14 @@ object CatalogEnableJob {
                     current.startedBy + "). Wait for it to finish or cancel it."
             )
         val tenant = TenantContext.get()
+        // The approver of the approved request that started this job, when
+        // the job's version actor is that request's requester
+        // (plans/stories/approved-request-version-author.md): carried into
+        // the worker so its versions record `approvedBy` too.
+        val approval = ai.datris.auth.VersionApproval.stamp.filter(_.actor == actor)
         val worker = new Thread(
             new Runnable {
-                override def run(): Unit = {
-                    tenant.foreach(TenantContext.set)
-                    try work(candidate, deps)
-                    finally TenantContext.clear()
-                }
+                override def run(): Unit = inJobThread(tenant, approval)(work(candidate, deps))
             },
             "catalog-enable-" + catalog
         )
@@ -216,6 +217,16 @@ object CatalogEnableJob {
         val prev = job.taps.get(name)
         if (prev != null)
             job.taps.put(name, f(prev.copy(phase = phase, reason = reason, updatedAt = System.currentTimeMillis())))
+    }
+
+    /** `body` on a job's worker thread with the starting request's tenant
+      * and approval stamp; both are removed when `body` ends, also when it
+      * throws ([[ai.datris.auth.VersionApproval.within]] restores the
+      * thread's previous stamp), so nothing outlives the job on the thread. */
+    private[util] def inJobThread(tenant: Option[DatrisEnvironment], approval: Option[ai.datris.auth.VersionApproval.Stamp])(body: => Unit): Unit = {
+        tenant.foreach(TenantContext.set)
+        try ai.datris.auth.VersionApproval.within(approval)(body)
+        finally TenantContext.clear()
     }
 
     private def work(job: Job, deps: Deps): Unit = {

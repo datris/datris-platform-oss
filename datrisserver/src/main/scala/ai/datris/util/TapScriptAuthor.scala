@@ -45,7 +45,12 @@ object TapScriptAuthor {
 
     /** The (label, kind) a request lane names for the versioned writes it
       * makes on this thread (`ai.datris.auth.VersionActor.author`); null when
-      * none. Read by [[requestStamped]] inside `TapConfigIO.writeVersionedWith`. */
+      * none. Read by [[requestStamped]] inside `TapConfigIO.writeVersionedWith`.
+      * On the verified replay of an approved request that runs with (or is
+      * held to) the requester's access, that is the REQUESTER, the same
+      * identity the version's `createdBy` names
+      * (plans/stories/approved-request-version-author.md); the approver is
+      * recorded on the version row only (`approvedBy`). */
     private val requestAuthor = new ThreadLocal[(String, String)]()
 
     /** Run `body` (a lane's versioned write) with `author`, the request's

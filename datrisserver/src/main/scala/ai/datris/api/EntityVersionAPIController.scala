@@ -759,7 +759,8 @@ class EntityVersionAPIController {
 
     // ---- shared helpers ---------------------------------------------------
 
-    /** Lightweight list (newest first): version, createdAt, createdBy, changeNote. */
+    /** Lightweight list (newest first): version, createdAt, createdBy, changeNote,
+      * and `approvedBy` on a version an approved request wrote. */
     private def listResponse(table: String, name: String): ResponseEntity[String] = {
         val versions = EntityVersionIO.listVersions(table, name).sortBy(-_.version)
         val arr = new JsonArray()
@@ -768,6 +769,7 @@ class EntityVersionAPIController {
             o.addProperty("version", v.version)
             o.addProperty("createdAt", v.createdAt)
             o.addProperty("createdBy", v.createdBy)
+            if (v.approvedBy != null) o.addProperty("approvedBy", v.approvedBy)
             o.addProperty("changeNote", v.changeNote)
             arr.add(o)
         }
@@ -780,6 +782,7 @@ class EntityVersionAPIController {
         o.addProperty("version", v.version)
         o.addProperty("createdAt", v.createdAt)
         o.addProperty("createdBy", v.createdBy)
+        if (v.approvedBy != null) o.addProperty("approvedBy", v.approvedBy)
         o.addProperty("changeNote", v.changeNote)
         o.addProperty("scriptPath", v.scriptPath)
         o.add("config", JsonParser.parseString(if (v.config == null) "{}" else v.config))

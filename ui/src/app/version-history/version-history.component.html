@@ -42,7 +42,7 @@
               (click)="selectVersion(v.version)">
             <td class="vh-version">v{{ v.version }}<span class="vh-live" *ngIf="isScript && v.isLive"> (live)</span></td>
             <td>{{ v.createdAt }}</td>
-            <td>{{ v.createdBy || '—' }}</td>
+            <td>{{ v.createdBy || '—' }}<span class="vh-approved-by" *ngIf="v.approvedBy"> (approved by {{ v.approvedBy }})</span></td>
             <td *ngIf="isScript">{{ v.origin || '—' }}</td>
             <td class="vh-note-cell">{{ v.changeNote || '—' }}</td>
             <td class="vh-actions">

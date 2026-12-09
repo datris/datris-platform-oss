@@ -1280,7 +1280,10 @@ components:
             changes the code (script, packages, HTTP endpoint, commit, version
             restore, creation) or takes the script over, never by the
             platform's own identities; ignored in a save body; cleared on
-            catalog export.
+            catalog export. A change made through an approved request names
+            its requester (the requesting API key, or session:<username> for
+            a chat), never the approver, where the action runs with the
+            requester's access or is held to it.
         scriptAuthorKind:
           type: string
           nullable: true
@@ -1633,7 +1636,21 @@ components:
           type: string
         createdBy:
           type: string
-          description: Who saved this version (user, API key label, or agent identity)
+          description: >-
+            Who saved this version (user, API key label, or agent identity).
+            For a version written by an approved request, the requester (the
+            requesting API key's label, or session:<username> for a chat),
+            with the approver in approvedBy; the approver itself where the
+            action ran with the approver's access (the platform's own key as
+            requester, or API keys off).
+        approvedBy:
+          type: string
+          nullable: true
+          description: >-
+            Username of the person who approved the request that wrote this
+            version, when createdBy names that request's requester. Absent on
+            every other version, including those written before this field
+            existed and those approved with user sign-in off.
         changeNote:
           type: string
 

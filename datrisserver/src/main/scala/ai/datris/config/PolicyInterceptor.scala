@@ -13,7 +13,7 @@ import jakarta.servlet.http.{HttpServletRequest, HttpServletResponse}
 import org.slf4j.LoggerFactory
 import org.springframework.stereotype.Component
 import org.springframework.web.method.HandlerMethod
-import org.springframework.web.servlet.HandlerInterceptor
+import org.springframework.web.servlet.AsyncHandlerInterceptor
 
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -40,11 +40,14 @@ import java.time.temporal.ChronoUnit
   * but hard-wired: an agent can never change the policy, and can never
   * decide an approval. Inert while `useAgentPolicy` is off. */
 @Component
-class PolicyInterceptor extends HandlerInterceptor {
+class PolicyInterceptor extends AsyncHandlerInterceptor {
 
     private val logger = LoggerFactory.getLogger(getClass)
 
     override def preHandle(request: HttpServletRequest, response: HttpServletResponse, handler: Any): Boolean = {
+        // Never inherit the approver of whatever this thread served last
+        // (the versioned writers read it: ai.datris.auth.VersionApproval).
+        ai.datris.auth.VersionApproval.end()
         if (!PolicyIO.enabled) return true
         // Only a request the dispatcher routes to a controller method is an
         // action: anything else (the not-found answer, static resources) is
@@ -298,6 +301,11 @@ class PolicyInterceptor extends HandlerInterceptor {
                 pa.decidedBy.foreach(m.addProperty("approvedBy", _))
                 pa.reason.foreach(m.addProperty("reason", _))
                 request.setAttribute(AuditLog.MetadataAttr, m)
+                // The approver the versions this replay writes record beside
+                // their author, the requester (approved-request-version-author,
+                // Decision 2): from the verified approval record only; cleared
+                // in afterCompletion / afterConcurrentHandlingStarted.
+                ai.datris.auth.VersionApproval.begin(ai.datris.auth.VersionActor.approvalStamp(request))
                 Some(true)
             case None => Some(rejectReplay(request, response, id))
         }
@@ -331,6 +339,17 @@ class PolicyInterceptor extends HandlerInterceptor {
             )
         }
     }
+
+    /** The approver named for this request's versioned writes is cleared
+      * when the request completes, whatever its outcome. */
+    override def afterCompletion(request: HttpServletRequest, response: HttpServletResponse, handler: Any, ex: Exception): Unit =
+        ai.datris.auth.VersionApproval.end()
+
+    /** Called instead of `afterCompletion` on the servlet thread when the
+      * handler goes async: the thread must not carry the approver into its
+      * next request. */
+    override def afterConcurrentHandlingStarted(request: HttpServletRequest, response: HttpServletResponse, handler: Any): Unit =
+        ai.datris.auth.VersionApproval.end()
 
     private def rejectReplay(request: HttpServletRequest, response: HttpServletResponse, id: String): Boolean = {
         val body = new JsonObject()
