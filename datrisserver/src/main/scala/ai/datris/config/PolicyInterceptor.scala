@@ -19,6 +19,7 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.time.Instant
 import java.time.temporal.ChronoUnit
+import scala.collection.JavaConverters._
 
 /** The agent policy gate. Runs after CapabilityInterceptor (a key that may
   * not do something at all is refused there, as today) and before the role
@@ -275,10 +276,14 @@ class PolicyInterceptor extends AsyncHandlerInterceptor {
         val stored =
             try store.get(id)
             catch { case e: Exception => logger.warn("approval replay lookup failed: " + e.getMessage); None }
-        // Every check runs whatever the outcome of the others, so the refusal
-        // does not tell which one failed (not by its body, nor its timing class).
-        val usable = stored.exists(pa => pa.id == id & PolicyInterceptor.replayable(pa, token))
-        val same = stored.exists(pa => PolicyInterceptor.replayMatches(request, pa))
+        // The presented token is always hashed and compared in constant time,
+        // against the stored hash or a fixed stand-in when there is no record
+        // (PolicyInterceptor.replayable). Only a caller holding the live token
+        // of an approved, unused approval gets its request compared with the
+        // stored one, so the stored body (secret material on PUT /secrets) is
+        // never compared for anyone else. Every refusal has one status and body.
+        val usable = PolicyInterceptor.replayable(stored.filter(_.id == id).orNull, token)
+        val same = usable && PolicyInterceptor.replayMatches(request, stored.get)
         val verified = TenantInterceptor.verifiedReplay(request).exists(_.approvalId == id)
         if (!(usable & same & verified)) {
             logger.info(
@@ -406,15 +411,45 @@ object PolicyInterceptor {
 
     @volatile private[datris] var store: Store = MongoStore
 
+    /** Compared with the presented token's hash when there is no record or
+      * the record holds no hash, so every presentation costs one hash and
+      * one constant-time comparison. Matches no token: the value hashed is
+      * not a hex digest, so no SHA-256 of a token equals it. */
+    private val NoHash: String = "-" * 64
+
     /** An approved action that holds the hash of `token` and is not used
-      * yet. The presented value is hashed and the hashes compared in
-      * constant time; a record without a hash accepts nothing. */
-    def replayable(pa: PendingAction, token: String): Boolean =
-        pa != null && pa.state == PendingAction.Approved && token != null && token.nonEmpty &&
-            pa.replayConsumedAt.isEmpty && pa.replayTokenHash.exists { stored =>
-                val presented = TokenHash.sha256Hex(token)
-                MessageDigest.isEqual(presented.getBytes(StandardCharsets.UTF_8), stored.getBytes(StandardCharsets.UTF_8))
-            }
+      * yet (`pa` may be null: no record). The presented value is always
+      * hashed and compared in constant time, with the stored hash or
+      * [[NoHash]]; the state checks do not short-circuit it. A record
+      * without a hash accepts nothing. */
+    def replayable(pa: PendingAction, token: String): Boolean = {
+        val stored = Option(pa).flatMap(_.replayTokenHash)
+        val presented = TokenHash.sha256Hex(Option(token).getOrElse(""))
+        val hashOk = MessageDigest.isEqual(presented.getBytes(StandardCharsets.UTF_8), stored.getOrElse(NoHash).getBytes(StandardCharsets.UTF_8))
+        val live = pa != null && pa.state == PendingAction.Approved && pa.replayConsumedAt.isEmpty
+        hashOk & stored.isDefined & live & (token != null && token.nonEmpty)
+    }
+
+    /** Test seam: how [[replayMatches]] reads an approval's stored body, the
+      * one place it is read for comparison. */
+    @volatile private[datris] var storedBodyOf: PendingAction => Option[String] = (pa: PendingAction) => pa.body
+
+    /** The `charset` parameters of the request's Content-Type header(s), as sent. */
+    private[datris] def declaredCharsets(request: HttpServletRequest): Seq[String] = {
+        val values = Option(request.getHeaders("Content-Type")).map(e => java.util.Collections.list(e).asScala.toList).filter(_.nonEmpty)
+            .getOrElse(Option(request.getContentType).toList)
+        values.flatMap(v => Option(v).toSeq.flatMap(_.split(';').drop(1))).flatMap { param =>
+            val eq = param.indexOf('=')
+            if (eq > 0 && param.substring(0, eq).trim.equalsIgnoreCase("charset"))
+                Some(param.substring(eq + 1).trim.stripPrefix("\"").stripSuffix("\"").trim)
+            else None
+        }
+    }
+
+    /** A body is decoded as UTF-8 for comparison; one declared in another
+      * charset would reach a handler as other text, so it matches nothing. */
+    private[datris] def charsetAbsentOrUtf8(request: HttpServletRequest): Boolean =
+        declaredCharsets(request).forall(_.equalsIgnoreCase("UTF-8"))
 
     /** Is `request` exactly the approved action `pa`?
       *   - the same canonical method and path ([[ai.datris.auth.RequestPaths]],
@@ -424,17 +459,35 @@ object PolicyInterceptor {
       *   - the same raw query string, byte for byte (absent equals empty): no
       *     decoding, reordering or case folding;
       *   - the same body as stored (the cached bytes decoded as the stored
-      *     body was, absent equals empty); a body that was sent but not
-      *     cached ([[PolicyGate.presentedBody]]) never matches.
-      * The content type is not compared. The resource name is not compared
-      * on its own: it is part of the path, query or body compared here. */
+      *     body was, absent equals empty, compared as UTF-8 bytes in constant
+      *     time); a body that was sent but not cached
+      *     ([[PolicyGate.presentedBody]]) never matches;
+      *   - a request with a body declares no charset, or UTF-8 (any case):
+      *     the body was compared as UTF-8 text, so a handler decoding by
+      *     another declared charset would see other text.
+      * The media type is not compared. The resource name is not compared
+      * on its own: it is part of the path, query or body compared here.
+      * Callers compare a request only for a caller holding the approval's
+      * live token ([[replayable]]), except the refusal row of the platform's
+      * own key re-presenting a used one (noteRefusedReplay). */
     def replayMatches(request: HttpServletRequest, pa: PendingAction): Boolean = {
         val path = ai.datris.auth.RequestPaths.path(request)
         path != null &&
         ai.datris.auth.RequestPaths.method(request) == ai.datris.auth.RequestPaths.method(pa.method) &&
         path == ai.datris.auth.RequestPaths.canonicalOf(pa.path) &&
         Option(request.getQueryString).filter(_.nonEmpty) == pa.query.filter(_.nonEmpty) &&
-        PolicyGate.presentedBody(request).contains(pa.body.filter(_.nonEmpty))
+        (PolicyGate.presentedBody(request) match {
+            case None => false
+            case Some(presented) =>
+                sameText(presented, storedBodyOf(pa).filter(_.nonEmpty)) && (presented.isEmpty || charsetAbsentOrUtf8(request))
+        })
+    }
+
+    /** Both absent, or both present with equal UTF-8 bytes (constant time). */
+    private def sameText(a: Option[String], b: Option[String]): Boolean = (a, b) match {
+        case (None, None) => true
+        case (Some(x), Some(y)) => MessageDigest.isEqual(x.getBytes(StandardCharsets.UTF_8), y.getBytes(StandardCharsets.UTF_8))
+        case _ => false
     }
 
     /** The dedup hash of a request, stored on new actions: over its

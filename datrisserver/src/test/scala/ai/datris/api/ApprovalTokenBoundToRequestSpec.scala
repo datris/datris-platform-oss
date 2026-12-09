@@ -1438,4 +1438,174 @@ class ApprovalTokenBoundToRequestSpec extends AnyFunSuite with BeforeAndAfterAll
     test("filter (passes today and after): a read carrying the approval header is not cached") {
         assert(skips(filterRequest("GET", Some(Json), 20, withHeader = true)))
     }
+
+    // ================================================================ review fix round (added; the tests above are unchanged)
+
+    // ---- E1: an unauthenticated presenter (API keys on): the harness's carrier opt-out
+
+    for (row <- presenterRows)
+        test("Review E1: " + row.name + ": a caller with no key and no session (x-test-no-carrier) presenting a live token on the exact approved request " +
+            "(API keys on) is refused, nothing runs, the token is not used; the platform's replay then runs") {
+            val id = queue(row.a)
+            val tok = "tok-" + id
+            val pa = approveWithToken(id, tok)
+            val r = send(row.a, Seq("x-test-no-carrier" -> "1", token(id, tok)))
+            assert(r.status == 401 || r.status == 403, "unauthenticated presenter: " + r.status + " " + r.body)
+            assert(hitList.isEmpty, "the handler was reached: " + hitList)
+            val rec = record(id)
+            assert(rec.state == PendingAction.Approved && rec.replayConsumedAt.isEmpty && rec.replayTokenHash.contains(TokenHash.sha256Hex(tok)), rec.toString)
+            assertLegitReplayRuns(row.name, pa, tok, row.a)
+        }
+
+    // ---- E2 and ruling B: the exact approved bytes under another content type (API keys off)
+
+    private val RenameNonAscii = post("/pipelines/orders/rename", null, "{\"newName\":\"ventes_été\"}")
+
+    /** Presents the approved bytes of [[RenameNonAscii]] with `contentType` by any caller (keys off). */
+    private def presentAs(contentType: String): (String, String, PendingAction, Resp) = {
+        serve(keys = false)
+        val id = queue(RenameNonAscii, Seq(AuditActor.HeaderAgentSession -> "agent-session-1"))
+        val tok = "tok-" + id
+        val pa = approveWithToken(id, tok)
+        val r = send(RenameNonAscii.copy(contentType = Some(contentType)), openCaller() :+ token(id, tok))
+        (id, tok, pa, r)
+    }
+
+    for (ct <- Seq("text/plain", MultipartType, "application/json; charset=utf-8"))
+        test("Review E2 / ruling B (API keys off): the exact approved bytes presented as " + ct +
+            " (no charset, or UTF-8) match: the media type is not compared; the handler gets exactly the approved bytes and the token is used") {
+            val (id, _, _, r) = presentAs(ct)
+            assert(r.status == 200 && r.body == "handled", r.status + " " + r.body)
+            val hit = assertRanOnce(ct, RenameNonAscii)
+            assert(hit.body.getBytes(StandardCharsets.UTF_8).sameElements(RenameNonAscii.body.get.getBytes(StandardCharsets.UTF_8)), hit.body)
+            assert(record(id).replayConsumedAt.isDefined)
+        }
+
+    for (
+        ct <- Seq(
+            "application/json; charset=ISO-8859-1",
+            "text/plain; charset=iso-8859-1",
+            MultipartType + "; charset=windows-1252",
+            "application/json; charset=\"UTF-16\""
+        )
+    )
+        test(
+            "Review ruling B (API keys off): the exact approved bytes declared in another charset (" + ct + ") are refused, not used; the approved request then replays"
+        ) {
+            val (id, tok, pa, r) = presentAs(ct)
+            assertRefusedIntact(ct, r, id, tok)
+            assertLegitReplayRuns(ct, pa, tok, RenameNonAscii, Some("root"))
+        }
+
+    test("Review ruling B (API keys on): the carrier presenting the exact approved bytes declared ISO-8859-1 is refused, not used") {
+        val id = queue(RenameNonAscii)
+        val tok = "tok-" + id
+        val pa = approveWithToken(id, tok)
+        val r = send(RenameNonAscii.copy(contentType = Some("application/json; charset=ISO-8859-1")), carrier() :+ token(id, tok))
+        assertRefusedIntact("ISO-8859-1", r, id, tok)
+        assertLegitReplayRuns("ISO-8859-1", pa, tok, RenameNonAscii)
+    }
+
+    test("Review ruling B: an approval queued with a non-UTF-8 charset is replayed by the platform declared UTF-8, and runs") {
+        val a = post("/pipelines/orders/rename", null, "{\"newName\":\"orders_v2\"}").copy(contentType = Some("application/json; charset=ISO-8859-1"))
+        val id = queue(a)
+        assert(record(id).contentType.contains("application/json; charset=ISO-8859-1"), record(id).toString)
+        val res = approveVia(id, Some(root))
+        assert(res.getStatusCode.value == 200, res.getBody)
+        val hit = assertRanOnce("queued ISO-8859-1", a)
+        assert(hit.contentType.exists(_.equalsIgnoreCase("application/json; charset=UTF-8")), hit.toString)
+        assert(record(id).state == PendingAction.Executed)
+    }
+
+    test("Review ruling B (unit): PolicyReplay.contentTypeOf keeps the stored type and replaces a charset other than UTF-8") {
+        assert(PolicyReplay.contentTypeOf(None) == "application/json")
+        assert(PolicyReplay.contentTypeOf(Some("application/json")) == "application/json")
+        assert(PolicyReplay.contentTypeOf(Some("application/json; charset=UTF-8")) == "application/json; charset=UTF-8")
+        assert(PolicyReplay.contentTypeOf(Some("application/json; charset=utf-8")) == "application/json; charset=utf-8")
+        assert(PolicyReplay.contentTypeOf(Some("application/json; charset=ISO-8859-1")) == "application/json; charset=UTF-8")
+        assert(PolicyReplay.contentTypeOf(Some("text/plain;charset=\"latin1\";x=1")) == "text/plain; charset=UTF-8;x=1")
+    }
+
+    test("Review ruling B (unit): with a body, a declared charset other than UTF-8 does not match; without a body the charset is not read") {
+        val pa = ai.datris.config.ReplayScopeFixtures.approved(
+            "pa_cs",
+            keyActor(starAgent),
+            "t",
+            method = "POST",
+            path = P + "/tap/run",
+            body = Some("{\"name\":\"t1\"}"),
+            resourceName = Some("t1"),
+            resourceType = "tap",
+            action = "tap:run"
+        )
+        def withCt(ct: String, body: Option[String]) = {
+            val (r, _) = call("POST", P + "/tap/run", None, body)
+            when(r.getContentType).thenReturn(ct)
+            when(r.getHeaders("Content-Type")).thenAnswer(_ => java.util.Collections.enumeration(java.util.Collections.singletonList(ct)))
+            r
+        }
+        assert(matches(withCt("application/json", Some("{\"name\":\"t1\"}")), pa))
+        assert(matches(withCt("application/json; charset=UTF-8", Some("{\"name\":\"t1\"}")), pa))
+        assert(matches(withCt("application/json;CHARSET=\"utf-8\"", Some("{\"name\":\"t1\"}")), pa))
+        assert(!matches(withCt("application/json; charset=ISO-8859-1", Some("{\"name\":\"t1\"}")), pa))
+        assert(!matches(withCt("application/json; charset=UTF-16", Some("{\"name\":\"t1\"}")), pa))
+        assert(matches(withCt("application/json; charset=ISO-8859-1", None), storedDelete.copy(method = "POST", path = P + "/tap/run", query = None)))
+    }
+
+    // ---- finding A: the stored body is compared only for a caller holding the live token
+
+    /** Runs `f` with [[PolicyInterceptor.storedBodyOf]] counting its reads; answers the count. */
+    private def countingBodyReads(f: => Unit): Int = {
+        val n = new java.util.concurrent.atomic.AtomicInteger
+        val prior = PolicyInterceptor.storedBodyOf
+        PolicyInterceptor.storedBodyOf = (pa: PendingAction) => { n.incrementAndGet(); prior(pa) }
+        try f
+        finally PolicyInterceptor.storedBodyOf = prior
+        n.get
+    }
+
+    test(
+        "Review A: for no record, pending, used and a wrong token the stored body is never read for comparison, by any presenter; every refusal is the same 403 body"
+    ) {
+        val row = rows_.find(_.name == "PUT /secrets/{name}").get
+        val a = row.a
+        val answers = scala.collection.mutable.ListBuffer[(String, Resp)]()
+        def present(why: String, id: String, tok: String, keys: Boolean, headers: Seq[(String, String)]): Unit = {
+            serve(keys = keys)
+            hits.clear(); audit.clear()
+            val reads = countingBodyReads(answers += (why -> send(a, headers :+ token(id, tok))))
+            assert(reads == 0, why + ": the stored body was read " + reads + " time(s) for comparison")
+            assert(hitList.isEmpty, why + ": the handler was reached")
+        }
+        def presenters(why: String, id: String, tok: String, withCarrier: Boolean): Unit = {
+            if (withCarrier) present(why + " / the carrier", id, tok, keys = true, carrier())
+            present(why + " / an agent key", id, tok, keys = true, agentKey)
+            present(why + " / any caller, keys off", id, tok, keys = false, openCaller())
+        }
+        serve()
+        presenters("no record", "pa_none", "tok-x", withCarrier = true)
+        serve()
+        val pending = queue(a)
+        presenters("pending", pending, "tok-x", withCarrier = true)
+        serve()
+        val wrong = queue(a)
+        approveWithToken(wrong, "tok-real")
+        presenters("wrong token", wrong, "tok-wrong", withCarrier = true)
+        // used: the platform's own key re-presenting a used token on its
+        // request is the one deliberate comparison (its refusal row names the
+        // approval, Acceptance 7), so the carrier is left out here
+        serve()
+        val (used, usedTok) = executedThroughApprove(a)
+        presenters("used", used, usedTok, withCarrier = false)
+        answers.foreach { case (why, r) => assert(r.status == 403 && errorKind(r.body) == TheRefusal, why + ": " + r.status + " " + r.body) }
+        assert(answers.map(_._2.body).distinct.size == 1, answers.map { case (w, r) => w + " -> " + r.body }.mkString("\n"))
+        // control: the live token on the stored request is compared, and runs
+        serve()
+        val live = queue(a)
+        val pa = approveWithToken(live, "tok-live")
+        hits.clear()
+        val reads = countingBodyReads(assert(platformReplay(record(live), "tok-live").status == 200))
+        assert(reads >= 1, "the live token's request was not compared")
+        assert(record(pa.id).replayConsumedAt.isDefined)
+    }
 }

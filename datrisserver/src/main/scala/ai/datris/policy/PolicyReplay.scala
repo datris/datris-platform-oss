@@ -60,7 +60,7 @@ object PolicyReplay {
         }
         pa.body.foreach { b =>
             req.setEntity(new StringEntity(b, StandardCharsets.UTF_8))
-            req.setHeader("Content-Type", pa.contentType.getOrElse("application/json"))
+            req.setHeader("Content-Type", PolicyReplay.contentTypeOf(pa.contentType))
         }
         req.setHeader(HeaderApproval, pa.id + "." + token)
         approver.foreach(req.setHeader(AuditActor.HeaderOnBehalfOf, _))
@@ -75,6 +75,25 @@ object PolicyReplay {
             try client.close()
             catch { case _: Exception => }
         }
+    }
+
+    /** The Content-Type the replay sends: the stored one (JSON when none),
+      * with a charset other than UTF-8 replaced by `charset=UTF-8`. The body
+      * was stored as UTF-8 text and is sent as UTF-8 bytes, and only a body
+      * declared UTF-8 or undeclared matches its approval
+      * ([[ai.datris.config.PolicyInterceptor.replayMatches]]). */
+    def contentTypeOf(stored: Option[String]): String = {
+        val ct = stored.map(_.trim).filter(_.nonEmpty).getOrElse("application/json")
+        val parts = ct.split(';').toList
+        val params = parts.tail.map { p =>
+            val eq = p.indexOf('=')
+            if (
+                eq > 0 && p.substring(0, eq).trim.equalsIgnoreCase("charset") &&
+                !p.substring(eq + 1).trim.stripPrefix("\"").stripSuffix("\"").trim.equalsIgnoreCase("UTF-8")
+            ) " charset=UTF-8"
+            else p
+        }
+        (parts.head :: params).mkString(";")
     }
 
     /** The reserved `ui` key's value, from Vault. Only needed when API keys
