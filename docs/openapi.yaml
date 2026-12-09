@@ -5794,7 +5794,11 @@ paths:
         content, the script is stored as an ordinary replacement. The
         take-over answer carries `scriptEditor` (the caller) and the tap's
         recorded `scriptAuthor` and `scriptAuthorKind`, or `error`
-        saying why the tap was not repointed. A request made as the
+        saying why the tap was not repointed. A take-over of the same
+        content by the user or key already recorded as the script author
+        (same name and same kind; for an approved request, its requester)
+        writes nothing and answers `changed: false`; a take-over that
+        records the caller answers `changed: true`. A request made as the
         platform's own identity (the UI with user sign-in off) is refused
         with 400. Saving the tap unchanged never changes the last script
         editor.
@@ -5864,6 +5868,19 @@ paths:
                   scriptEditor:
                     type: string
                     description: With takeOverScript, the tap's last script editor now (the caller).
+                  scriptAuthor:
+                    type: string
+                    description: With takeOverScript, the tap's recorded script author.
+                  scriptAuthorKind:
+                    type: string
+                    description: With takeOverScript, the kind of the recorded script author (`user` or `key`).
+                  changed:
+                    type: boolean
+                    description: >-
+                      With a take-over of the same content: `true` when a
+                      version naming the caller was written, `false` when the
+                      caller was already the recorded script author and
+                      nothing was written.
                   error:
                     type: string
                     description: With takeOverScript, why the tap was not repointed (nothing was taken over).

@@ -210,7 +210,12 @@ export class TapOwnerDialogComponent implements OnInit {
         this.takeOverBusy = false;
         if (res && res.error) { this.takeOverError = String(res.error); return; }
         const who = res?.scriptEditor ? ownerLabel(String(res.scriptEditor)) : ownerLabel('session:' + this.signedInAs);
-        this.takeOverDone = 'The last script editor is now ' + who + '.';
+        // A repeat by the identity already recorded as the script author
+        // writes nothing: the server answers `changed: false`.
+        const unchanged = res?.changed === false || String(res?.changed) === 'false';
+        this.takeOverDone = unchanged
+          ? 'You already hold this script. Nothing was changed.'
+          : 'The last script editor is now ' + who + '.';
         // The recorded script author is now the taker: show it as the server
         // recorded it, else as the signed-in user who took it over.
         if (res?.scriptAuthor && res?.scriptAuthorKind) {

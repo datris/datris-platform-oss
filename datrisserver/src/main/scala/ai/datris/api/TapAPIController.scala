@@ -2885,37 +2885,63 @@ class TapAPIController {
                 )
 
             def existingReference(extra: (String, String)*): ResponseEntity[String] = referenceOf(existing, extra: _*)
-            def referenceOf(t: TapConfig, extra: (String, String)*): ResponseEntity[String] = {
-                val same = new java.util.HashMap[String, String]()
+            def referenceOf(t: TapConfig, extra: (String, String)*): ResponseEntity[String] = referenceWith(t, None, extra: _*)
+            // `changed` (a JSON boolean) is answered by a take-over only.
+            def referenceWith(t: TapConfig, changed: Option[Boolean], extra: (String, String)*): ResponseEntity[String] = {
+                val same = new java.util.LinkedHashMap[String, Any]()
                 same.put("scriptPath", t.scriptPath)
                 same.put("storage", if (t.scriptStorage == "github") "github" else store.storage)
                 same.put("scriptRepoPath", t.scriptRepoPath)
                 same.put("scriptCommitSha", t.scriptCommitSha)
                 extra.foreach { case (k, v) => same.put(k, v) }
+                changed.foreach(c => same.put("changed", java.lang.Boolean.valueOf(c)))
                 new ResponseEntity[String](new Gson().toJson(same), HttpStatus.OK)
             }
 
             // The take-over of the same content: one version of the unchanged
             // tap naming the caller, under the tap's lock; nothing stored, no
-            // commit, no repoint, no gate, no test stamp change.
+            // commit, no repoint, no gate, no test stamp change. A repeat by
+            // the identity already recorded as the script author (the pair
+            // the writer would record: on a verified approval replay, the
+            // requester) writes nothing and answers `changed: false`; the
+            // request's ordinary audit row carries `takeOver: true, changed:
+            // false` (no row of its own).
             if (takeOverSame) {
                 val actor = VersionActor.resolve(request)
-                val outcome: Either[ResponseEntity[String], TapConfig] = TapConfigIO.withTapLock(tapName) {
+                val author = VersionActor.author(request)
+                // Right(Some(written)): a take-over was recorded; Right(None): the caller already holds it.
+                val outcome: Either[ResponseEntity[String], Option[TapConfig]] = TapConfigIO.withTapLock(tapName) {
                     val fresh = io.readTap(tapName)
                     if (fresh == null || !TapConfigIO.sameTap(existing, fresh)) Left(TapAPIController.tapReplacedDuringSave(tapName))
                     else if (TapAPIController.accessChanged(existing, fresh) || !TapLastEditor.sameCode(existing, fresh))
                         Left(TapAPIController.tapChangedDuringWrite(tapName))
-                    else Right(TapScriptAuthor.by(VersionActor.author(request)) { io.writeVersioned(fresh, TapLastEditor.TakeOverNote, actor) })
+                    else if (TapScriptAuthor.sameAuthor(fresh, author)) Right(None)
+                    else Right(Some(TapScriptAuthor.by(author) { io.writeVersioned(fresh, TapLastEditor.TakeOverNote, actor) }))
                 }
                 outcome match {
                     case Left(refused) => return refused
+                    case Right(None) =>
+                        val md = new com.google.gson.JsonObject
+                        md.addProperty("takeOver", true)
+                        md.addProperty("changed", false)
+                        request.setAttribute(
+                            ai.datris.audit.AuditLog.MetadataAttr,
+                            TapAPIController.mergedAuditMetadata(request.getAttribute(ai.datris.audit.AuditLog.MetadataAttr), md)
+                        )
+                        return referenceWith(
+                            existing,
+                            Some(false),
+                            "scriptEditor" -> actor,
+                            "scriptAuthor" -> author._1,
+                            "scriptAuthorKind" -> author._2
+                        )
                     // The recorded script author too, so the dialog can show it.
-                    case Right(written) =>
+                    case Right(Some(written)) =>
                         val recordedAs =
                             if (written != null && written.scriptAuthorKind != null)
                                 Seq("scriptAuthor" -> written.scriptAuthor, "scriptAuthorKind" -> written.scriptAuthorKind)
                             else Nil
-                        return existingReference(Seq("scriptEditor" -> actor) ++ recordedAs: _*)
+                        return referenceWith(existing, Some(true), Seq("scriptEditor" -> actor) ++ recordedAs: _*)
                 }
             }
 
