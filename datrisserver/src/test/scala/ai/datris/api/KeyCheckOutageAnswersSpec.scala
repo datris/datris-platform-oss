@@ -142,7 +142,8 @@ class KeyCheckOutageAnswersSpec extends AnyFunSuite with BeforeAndAfterEach with
         try { APIKeyValidator.resolveKey(Value); fail("the key resolved") }
         catch {
             case d: ai.datris.model.DatrisException => CapabilityInterceptor.rejectionResponse(d.getMessage)
-            case _: Exception => CapabilityInterceptor.rejectionResponse(APIKeyValidator.KeyCheckFailedMessage)
+            // TenantInterceptor catches every throwable (a LinkageError included).
+            case _: Throwable => CapabilityInterceptor.rejectionResponse(APIKeyValidator.KeyCheckFailedMessage)
         } finally APIKeyValidator.invalidateCache()
     }
 
@@ -167,6 +168,144 @@ class KeyCheckOutageAnswersSpec extends AnyFunSuite with BeforeAndAfterEach with
             KeyStoreReflect.setBackend(new ai.datris.util.KeyStoreBackend((_: String, _: Array[AnyRef]) => throw new IllegalStateException("half-built")))
             assertInterceptorAnswer(s.call(Value), 503, CheckFailedBody)
         }
+    }
+
+    // ---------------------------------------------------------------- /mcp/activity (its own answers)
+
+    private def mcpGet(k: String) = new MCPActivityAPIController().getActivity(k, "0", req("GET", "/api/v1/mcp/activity"))
+    private def mcpDelete(k: String) = new MCPActivityAPIController().clearActivity(k, req("DELETE", "/api/v1/mcp/activity"))
+    private val McpAuthBody = """{"server_time":0,"sessions":[],"calls":[],"error":"API key is revoked or invalid","errorKind":"auth"}"""
+
+    private def assertNoDetail(r: ResponseEntity[_]): Unit =
+        assert(!bodyOf(r).contains(KeysPath) && !bodyOf(r).contains("agent") && !bodyOf(r).contains("half-built"), bodyOf(r))
+
+    test("GET /mcp/activity: the key secret deleted or unparseable metadata answers 200 errorKind=auth with the fixed text (was the raw text)") {
+        KeyStoreReflect.setBackend(new KeyStoreFake().backend)
+        val absent = mcpGet(Value)
+        assert(absent.getStatusCode.value == 200 && bodyOf(absent) == McpAuthBody, absent.getStatusCode + " " + bodyOf(absent))
+        assertNoDetail(absent)
+        KeyStoreReflect.setBackend(fake.backend)
+        fake.seed(MetaPath, Map("agent" -> "{not json"))
+        val unparseable = mcpGet(Value)
+        assert(unparseable.getStatusCode.value == 200 && bodyOf(unparseable) == McpAuthBody, bodyOf(unparseable))
+    }
+
+    test("GET /mcp/activity: a fault in the check answers 503 (was 200 errorKind=unreachable); an outage 503; a bad key 200 errorKind=auth") {
+        KeyStoreReflect.setBackend(new ai.datris.util.KeyStoreBackend((_: String, _: Array[AnyRef]) => throw new IllegalStateException("half-built")))
+        val fault = mcpGet(Value)
+        assert(fault.getStatusCode.value == 503 && bodyOf(fault) == CheckFailedBody, fault.getStatusCode + " " + bodyOf(fault))
+        KeyStoreReflect.setBackend(fake.backend)
+        fake.failRead(KeysPath, KeyStoreFake.Timeout)
+        val outage = mcpGet(Value)
+        assert(outage.getStatusCode.value == 503 && bodyOf(outage) == OutageBody, bodyOf(outage))
+        fake.healRead(KeysPath)
+        val bad = mcpGet("unknown-key-value")
+        assert(bad.getStatusCode.value == 200 && bodyOf(bad).contains("\"errorKind\":\"auth\"") && bodyOf(bad).contains("Invalid x-api-key"), bodyOf(bad))
+    }
+
+    test("DELETE /mcp/activity: the three failures answer as the interceptor does (were 502)") {
+        KeyStoreReflect.setBackend(new KeyStoreFake().backend)
+        assertInterceptorAnswer(mcpDelete(Value), 401, CapabilityInterceptor.RejectedKeyBody)
+        KeyStoreReflect.setBackend(fake.backend)
+        fake.seed(MetaPath, Map("agent" -> "{not json"))
+        assertInterceptorAnswer(mcpDelete(Value), 401, CapabilityInterceptor.RejectedKeyBody)
+        KeyStoreReflect.setBackend(new ai.datris.util.KeyStoreBackend((_: String, _: Array[AnyRef]) => throw new IllegalStateException("half-built")))
+        assertInterceptorAnswer(mcpDelete(Value), 503, CheckFailedBody)
+    }
+
+    // ---------------------------------------------------------------- validate keeps the original, logs it, catches LinkageError
+
+    private def validateFailure(): ai.datris.util.KeyCheckException =
+        intercept[ai.datris.util.KeyCheckException](APIKeyValidator.validate(Value))
+
+    test("validate keeps the original failure as the cause in every wrapped arm") {
+        fake.failRead(KeysPath, KeyStoreFake.Timeout)
+        val outage = validateFailure()
+        assert(outage.getMessage == APIKeyValidator.KeyStoreUnavailableMessage)
+        assert(outage.getCause.isInstanceOf[ai.datris.util.KeyStoreUnavailableException], String.valueOf(outage.getCause))
+
+        KeyStoreReflect.setBackend(new KeyStoreFake().backend)
+        val absent = validateFailure()
+        assert(absent.getMessage == APIKeyValidator.RejectedKeyMessage)
+        assert(absent.getCause != null && absent.getCause.getClass == classOf[ai.datris.model.DatrisException], String.valueOf(absent.getCause))
+        assert(absent.getCause.getMessage.contains(KeysPath), "the cause keeps the detail: " + absent.getCause.getMessage)
+
+        val boom = new IllegalStateException("half-built")
+        KeyStoreReflect.setBackend(new ai.datris.util.KeyStoreBackend((_: String, _: Array[AnyRef]) => throw boom))
+        val fault = validateFailure()
+        assert(fault.getMessage == APIKeyValidator.KeyCheckFailedMessage && (fault.getCause eq boom), String.valueOf(fault.getCause))
+    }
+
+    test("a LinkageError in the check answers 503 as at the interceptor; a fatal error is not caught") {
+        val linkage = new NoClassDefFoundError("ai/datris/Half")
+        KeyStoreReflect.setBackend(new ai.datris.util.KeyStoreBackend((_: String, _: Array[AnyRef]) => throw linkage))
+        val e = validateFailure()
+        assert(e.getMessage == APIKeyValidator.KeyCheckFailedMessage && (e.getCause eq linkage))
+        assertInterceptorAnswer(sites(0).call(Value), 503, CheckFailedBody)
+        KeyStoreReflect.setBackend(
+            new ai.datris.util.KeyStoreBackend((_: String, _: Array[AnyRef]) => throw new ExceptionInInitializerError(new RuntimeException("x")))
+        )
+        assert(validateFailure().getMessage == APIKeyValidator.KeyCheckFailedMessage)
+        val fatal = new StackOverflowError("deep")
+        KeyStoreReflect.setBackend(new ai.datris.util.KeyStoreBackend((_: String, _: Array[AnyRef]) => throw fatal))
+        val thrown = intercept[StackOverflowError](APIKeyValidator.validate(Value))
+        assert(thrown eq fatal)
+    }
+
+    private def warnLines(body: => Unit): List[ch.qos.logback.classic.spi.ILoggingEvent] = {
+        val logger = org.slf4j.LoggerFactory.getLogger(APIKeyValidator.getClass).asInstanceOf[ch.qos.logback.classic.Logger]
+        val appender = new ch.qos.logback.core.read.ListAppender[ch.qos.logback.classic.spi.ILoggingEvent]()
+        appender.start()
+        logger.addAppender(appender)
+        val saved = logger.getLevel
+        logger.setLevel(ch.qos.logback.classic.Level.DEBUG)
+        try { body; appender.list.asScala.toList }
+        finally { logger.detachAppender(appender); logger.setLevel(saved) }
+    }
+
+    test("a wrapped failure is logged once at WARN with the fixed reason and the cause's class, never its message or the key; the stack at DEBUG") {
+        val cases: Seq[(String, () => Unit, String, String)] = Seq(
+            (
+                "absent key secret",
+                () => KeyStoreReflect.setBackend(new KeyStoreFake().backend),
+                APIKeyValidator.RejectedKeyMessage,
+                "ai.datris.model.DatrisException"
+            ),
+            (
+                "unparseable metadata",
+                () => fake.seed(MetaPath, Map("agent" -> "{not json")),
+                APIKeyValidator.RejectedKeyMessage,
+                "ai.datris.model.DatrisException"
+            ),
+            (
+                "fault",
+                () =>
+                    KeyStoreReflect.setBackend(new ai.datris.util.KeyStoreBackend((_: String, _: Array[AnyRef]) =>
+                        throw new IllegalStateException("half-built")
+                    )),
+                APIKeyValidator.KeyCheckFailedMessage,
+                "java.lang.IllegalStateException"
+            )
+        )
+        for ((what, arrange, reason, cls) <- cases) {
+            KeyStoreReflect.setBackend(fake.backend)
+            fake.seed(MetaPath, Map("agent" -> """{"capabilities":["*:*"],"revoked":false,"keyId":"k_1"}"""))
+            arrange()
+            val events = warnLines(sites(0).call(Value))
+            val warns = events.filter(_.getLevel == ch.qos.logback.classic.Level.WARN).map(_.getFormattedMessage)
+            withClue(what + ": ") {
+                assert(warns.size == 1, warns)
+                assert(warns.head.contains(reason) && warns.head.contains("[" + cls + "]"), warns.head)
+                Seq(Value, KeysPath, "agent", "half-built", "not json").foreach(t => assert(!warns.head.contains(t), t + " in " + warns.head))
+                assert(events.exists(e => e.getLevel == ch.qos.logback.classic.Level.DEBUG && e.getThrowableProxy != null), "the stack at DEBUG")
+            }
+        }
+        // The key's own answers and an outage add no line here (as before).
+        KeyStoreReflect.setBackend(fake.backend)
+        fake.seed(MetaPath, Map("agent" -> """{"capabilities":["*:*"],"revoked":false,"keyId":"k_1"}"""))
+        assert(warnLines(sites(0).call("unknown-key-value")).isEmpty)
+        fake.failRead(KeysPath, KeyStoreFake.Timeout)
+        assert(warnLines(sites(0).call(Value)).isEmpty)
     }
 
     test("an application error with a key check's text is not taken for one (by type only)") {
@@ -239,7 +378,6 @@ class KeyCheckOutageAnswersSpec extends AnyFunSuite with BeforeAndAfterEach with
         "TapRunner.scala",
         "TapScriptAuthor.scala",
         "TapLastEditor.scala",
-        "TapOwnerChange.scala",
         "TapOwnerScopeScan.scala",
         "TapReferenceScan.scala"
     )
@@ -247,12 +385,14 @@ class KeyCheckOutageAnswersSpec extends AnyFunSuite with BeforeAndAfterEach with
     /** A body routes the failure through the classifier: after comment lines
       * and leading log lines, its first expression is one of these. */
     private val RoutedStarts =
-        Seq("ApiErrors.internal(", "jsonBytes(ApiErrors.internal(", "SecretsAPIController.failed(", "failed(", "val (status, body) = ApiErrors.classify(")
+        Seq("ApiErrors.internal(", "jsonBytes(ApiErrors.internal(", "SecretsAPIController.failed(", "val (status, body) = ApiErrors.classify(")
 
-    private def routed(body: String): Boolean = {
+    private def routed(body: String, file: String): Boolean = {
+        // `failed(` unqualified only inside SecretsAPIController (its own helper).
+        val starts = if (file == "SecretsAPIController.scala") RoutedStarts :+ "failed(" else RoutedStarts
         val lines = body.split("\n").map(_.trim).filter(l => l.nonEmpty && !l.startsWith("//"))
         val rest = lines.dropWhile(_.startsWith("logger."))
-        rest.headOption.map(_.stripPrefix("return ").trim).exists(h => RoutedStarts.exists(h.startsWith))
+        rest.headOption.map(_.stripPrefix("return ").trim).exists(h => starts.exists(h.startsWith))
     }
 
     private val loader = getClass.getClassLoader
@@ -297,7 +437,8 @@ class KeyCheckOutageAnswersSpec extends AnyFunSuite with BeforeAndAfterEach with
     private def catchesKeyCheck(pattern: String, src: String): Either[String, Boolean] = {
         val p = pattern.trim
         def typ(t: String): Either[String, Boolean] =
-            classFor(t, src).map(c => Right(c.isAssignableFrom(KeyCheck))).getOrElse(Left("unresolved type " + t))
+            // A supertype catches it; a subtype (RevokedKeyException) catches some of it.
+            classFor(t, src).map(c => Right(c.isAssignableFrom(KeyCheck) || KeyCheck.isAssignableFrom(c))).getOrElse(Left("unresolved type " + t))
         val Typed = """^(?:\w+|_)\s*:\s*([\w.]+)$""".r
         val Alts = """^(?:\w+\s*@\s*)?\(?\s*(_\s*:\s*[\w.]+(?:\s*\|\s*_\s*:\s*[\w.]+)+)\s*\)?$""".r
         val Bare = """^[a-z]\w*$""".r
@@ -367,14 +508,14 @@ class KeyCheckOutageAnswersSpec extends AnyFunSuite with BeforeAndAfterEach with
                 case Right(false) => () // cannot catch the key check's failure
                 case Right(true) =>
                     if (guard.isEmpty) {
-                        if (routed(body)) return None
+                        if (routed(body, file)) return None
                         if (ChatFiles(file) && body.contains("AssistantSseSupport.sendEvent")) return None
                         return Some("first broad case does not route through ApiErrors: " + part.trim.take(120))
                     } else if ("""^APIKeyValidator\.isKeyRejection\(\s*\w+\s*\)$""".r.findFirstIn(guard).isDefined) {
-                        return if (routed(body)) None else Some("isKeyRejection case does not route through ApiErrors: " + part.trim.take(120))
+                        return if (routed(body, file)) None else Some("isKeyRejection case does not route through ApiErrors: " + part.trim.take(120))
                     } else if ("""^APIKeyValidator\.isKeyStoreOutage\(\s*\w+\s*\)$""".r.findFirstIn(guard).isDefined) {
                         if (!OutageOnlyFiles(file)) return Some("an outage-only guard outside " + OutageOnlyFiles.mkString(", "))
-                        return if (routed(body)) None else Some("isKeyStoreOutage case does not route through ApiErrors")
+                        return if (routed(body, file)) None else Some("isKeyStoreOutage case does not route through ApiErrors")
                     } else {
                         return Some("a guarded broad case ahead of the key check's: " + part.trim.take(120))
                     }
@@ -471,6 +612,7 @@ class KeyCheckOutageAnswersSpec extends AnyFunSuite with BeforeAndAfterEach with
         assert(k("e: DatrisException") == Right(true))
         assert(k("e: ValidationException") == Right(false))
         assert(k("e: KeyCheckException") == Right(true))
+        assert(k("r: ai.datris.util.RevokedKeyException") == Right(true), "a subtype catches some of the key check's failures")
         assert(k("_: Throwable") == Right(true))
         assert(k("e @ (_: ValidationException | _: DatrisException)") == Right(true))
         assert(k("_: ValidationException | _: java.io.IOException") == Right(false))
@@ -496,6 +638,12 @@ class KeyCheckOutageAnswersSpec extends AnyFunSuite with BeforeAndAfterEach with
         val narrowFirst =
             "\n            case e: ValidationException => bad(e)\n            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)\n        }"
         assert(catchProblem("{" + narrowFirst, "X.scala", src).isEmpty)
+        val bareFailed = "\n            case e: Exception =>\n                failed(e)\n        }"
+        assert(catchProblem("{" + bareFailed, "X.scala", src).isDefined, "bare failed( outside SecretsAPIController")
+        assert(catchProblem("{" + bareFailed, "SecretsAPIController.scala", src).isEmpty)
+        val revokedFirst =
+            "\n            case r: RevokedKeyException => bad(r)\n            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)\n        }"
+        assert(catchProblem("{" + revokedFirst, "X.scala", src + "import ai.datris.util.RevokedKeyException\n").isDefined, "a subtype case ahead")
         val logged = "\n            case e: Exception =>\n                logger.error(\"x\")\n                ApiErrors.internal(e)\n        }"
         assert(catchProblem("{" + logged, "X.scala", src).isEmpty)
     }

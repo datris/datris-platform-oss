@@ -66,9 +66,12 @@ describe('TapRunComponent — the pipeline the run loaded into', () => {
   it('a second run starts from the tap target again', () => {
     runAnswer = { status: 'success', recordCount: 3, persisted: true, targetPipeline: 'orders_v2' };
     component.runTap();
-    runAnswer = { status: 'success', recordCount: 1, persisted: true, targetPipeline: 'orders' };
+    expect(component.sentTo).toBe('orders_v2');
+    // The second answer names no pipeline: the first run's answer must not linger.
+    runAnswer = { status: 'success', recordCount: 1, persisted: true };
     component.runTap();
     fixture.detectChanges();
+    expect(component.sentTo).toBe('orders');
     expect(sentToText()).toBe('sent to pipeline: orders');
   });
 });

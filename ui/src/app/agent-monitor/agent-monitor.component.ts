@@ -72,6 +72,16 @@ export class AgentMonitorComponent implements OnInit, OnDestroy, AfterViewChecke
     this.loadData();
   };
 
+  /** The server's own answer when the activity request failed with one
+   * (a key-check fault, a key-store outage); empty otherwise. */
+  connProblem = '';
+
+  /** The header's connection text. */
+  get connLabel(): string {
+    if (this.connected) return 'connected';
+    return this.connProblem || 'mcp-server unreachable';
+  }
+
   constructor(private service: AgentMonitorService) { }
 
   ngOnInit(): void {
@@ -232,6 +242,7 @@ export class AgentMonitorComponent implements OnInit, OnDestroy, AfterViewChecke
     const requestedSince = this.since;
     this.service.getActivity(requestedSince).subscribe({
       next: (data) => {
+        this.connProblem = '';
         this.error = data.error || '';
         this.connected = !data.error;
         if (data.server_time) this.since = data.server_time;
@@ -244,7 +255,12 @@ export class AgentMonitorComponent implements OnInit, OnDestroy, AfterViewChecke
       },
       error: (err) => {
         this.connected = false;
-        this.error = err?.message || 'Failed to reach server';
+        // The body's `error` (e.g. 503 "API key could not be checked" or
+        // "API key store unavailable"), not Angular's transport text.
+        this.error = httpErrorText(err, 'Failed to reach server');
+        // An answer from the server names its own problem in the header;
+        // no answer at all (status 0) is an unreachable server.
+        this.connProblem = err?.status ? this.error : '';
       }
     });
   }

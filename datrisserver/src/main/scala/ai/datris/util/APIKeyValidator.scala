@@ -58,15 +58,35 @@ object APIKeyValidator {
       * (TenantInterceptor.rejectionReason), so a controller answers exactly
       * what the interceptor answers: an absent key secret or unparseable
       * metadata is a rejected key (401), any throwable that is not the
-      * check's own answer is [[KeyCheckFailedMessage]] (503). */
+      * check's own answer is [[KeyCheckFailedMessage]] (503), a
+      * [[LinkageError]] from a half-built environment included (the
+      * interceptor catches every throwable; fatal errors and interrupts are
+      * not caught here). The original is the cause; those two kinds are
+      * logged by [[logWrapped]] (the interceptor logs its own path, which
+      * calls `resolveKey`, never this). */
     def validate(apiKey: String): Unit =
         try checkKey(apiKey)
         catch {
             case k: KeyCheckException => throw k
             case o: KeyStoreUnavailableException => throw new KeyCheckException(o.getMessage, o)
-            case d: DatrisException => throw new KeyCheckException(RejectedKeyMessage, d)
-            case scala.util.control.NonFatal(e) => throw new KeyCheckException(KeyCheckFailedMessage, e)
+            case d: DatrisException => throw logWrapped(new KeyCheckException(RejectedKeyMessage, d))
+            case scala.util.control.NonFatal(e) => throw logWrapped(new KeyCheckException(KeyCheckFailedMessage, e))
+            case e: LinkageError => throw logWrapped(new KeyCheckException(KeyCheckFailedMessage, e))
         }
+
+    private val logger = org.slf4j.LoggerFactory.getLogger(getClass)
+
+    /** One WARN line for a key check a controller made that failed for a
+      * cause other than the key's own answer: the fixed reason and the
+      * cause's class, never its message (it may name a secret path or a key
+      * label) and never the key; the stack trace at DEBUG. */
+    private[util] def logWrapped(k: KeyCheckException): KeyCheckException = {
+        logger.warn(
+            "Rejected presented x-api-key in a controller check: " + LogSafe.text(k.getMessage) + " [" + k.getCause.getClass.getName + "]"
+        )
+        logger.debug("x-api-key check fault", k.getCause)
+        k
+    }
 
     private def checkKey(apiKey: String): Unit = {
         if (DatrisEnvironment.values.useApiKeys) {
