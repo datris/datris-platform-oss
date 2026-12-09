@@ -166,22 +166,38 @@ object CatalogOps {
             pipelines = pipelines.filter(p => p != null && p.catalog == catalog)
         )
 
-    /** The members of `catalog` as (kind, name), read the way the catalog
-      * routes read them (every stored tap and pipeline, skipping a document
-      * that does not parse, which those routes skip too), for the agent
-      * policy gate (PolicyTargets.StoreLookups). None when the stored items
-      * cannot be listed. */
+    /** The members of `catalog` as (kind, name), for the agent policy gate
+      * (PolicyTargets.StoreLookups): every stored tap and pipeline read from
+      * the store, matched as [[members]] matches. */
     def memberNames(catalog: String): Option[Seq[(String, String)]] =
         try {
             val env = ai.datris.model.DatrisEnvironment.current
-            val taps = NoSQLDbUtil.getItemsKeysByKeyName(env.tapTableName, "name").flatMap { n =>
-                try Option(TapConfigIO.read(env.tapTableName, n))
-                catch { case _: Exception => None }
-            }
-            val pipelines = NoSQLDbUtil.getItemsKeysByKeyName(env.pipelineTableName, "name").flatMap { n =>
-                try Option(PipelineConfigIO.read(env.pipelineTableName, n))
-                catch { case _: Exception => None }
-            }
+            memberNamesFrom(
+                catalog,
+                () => NoSQLDbUtil.getItemsKeysByKeyName(env.tapTableName, "name"),
+                n => TapConfigIO.read(env.tapTableName, n),
+                () => NoSQLDbUtil.getItemsKeysByKeyName(env.pipelineTableName, "name"),
+                n => PipelineConfigIO.read(env.pipelineTableName, n)
+            )
+        } catch { case _: Exception => None }
+
+    /** [[memberNames]] over the given listing and read functions. None when
+      * the items cannot be listed or ANY item's read throws: the gate cannot
+      * tell a document that never parses (which the catalog routes skip)
+      * from a transient read failure (after which the route's own read may
+      * succeed and act on the item), so a member that cannot be read gives
+      * the unreadable rule. An item gone between listing and read (null) is
+      * no member. */
+    private[datris] def memberNamesFrom(
+        catalog: String,
+        tapNames: () => Seq[String],
+        readTap: String => TapConfig,
+        pipelineNames: () => Seq[String],
+        readPipeline: String => PipelineConfig
+    ): Option[Seq[(String, String)]] =
+        try {
+            val taps = tapNames().flatMap(n => Option(readTap(n)))
+            val pipelines = pipelineNames().flatMap(n => Option(readPipeline(n)))
             val m = members(taps, pipelines, catalog)
             Some(m.taps.map(t => "tap" -> t.name) ++ m.pipelines.map(p => "pipeline" -> p.name))
         } catch {
