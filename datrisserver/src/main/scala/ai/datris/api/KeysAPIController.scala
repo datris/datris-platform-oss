@@ -129,9 +129,15 @@ class KeysAPIController {
                         val meta = SecretMapStore.read(metaPath, KeyStore)
                         if (keys.data.contains(label)) true
                         else {
-                            SecretMapStore.write(meta, meta.data + (label -> metaJson), KeyStore)
+                            // From here a write may land (even one whose answer
+                            // is lost): the validator cache is invalidated
+                            // whatever follows. Each write that reports a
+                            // failure is read back (writeChecked): one that
+                            // landed counts as done, so the key is never left
+                            // stored with its value unreturned behind a 409.
                             wrote = true
-                            SecretMapStore.write(keys, keys.data + (label -> value), KeyStore)
+                            writeChecked(meta, meta.data + (label -> metaJson), label, metaJson)
+                            writeChecked(keys, keys.data + (label -> value), label, value)
                             false
                         }
                     }
@@ -186,8 +192,11 @@ class KeysAPIController {
                                 revokedBy = Some(revokedBy),
                                 keyId = existingMeta.flatMap(m => Option(m.get("keyId")).filterNot(_.isJsonNull).map(_.getAsString))
                             )
-                            SecretMapStore.write(meta, meta.data + (label -> newMeta), KeyStore)
+                            // A write whose answer is lost may have landed:
+                            // invalidate the validator cache either way, and
+                            // read it back (writeChecked).
                             wrote = true
+                            writeChecked(meta, meta.data + (label -> newMeta), label, newMeta)
                             true
                         }
                     }
@@ -224,8 +233,13 @@ class KeysAPIController {
                         else {
                             // Read the mirror before any write.
                             val mirror = wellKnown.map(p => SecretMapStore.read(p, KeyStore))
-                            SecretMapStore.write(keys, keys.data + (label -> newValue), KeyStore)
+                            // From here a write may land (even one whose answer
+                            // is lost): the validator cache is invalidated
+                            // whatever follows. A key write that reports a
+                            // failure but landed is a rotate that happened
+                            // (writeChecked), so its new value is answered.
                             wrote = true
+                            writeChecked(keys, keys.data + (label -> newValue), label, newValue)
                             mirror.foreach { m =>
                                 try {
                                     SecretMapStore.write(m, m.data + ("apiKey" -> newValue), KeyStore)
@@ -338,6 +352,26 @@ class KeysAPIController {
             logger.error("Error " + what + ": " + Throwables.getStackTraceAsString(e))
             ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](errorJson(e.getMessage))
     }
+
+    /** Write `data` over `read`'s path. When the write reports a failure, the
+      * path is read back under the lock already held
+      * ([[SecretMapStore.holds]]): if it holds `value` at `field` the write
+      * landed with its answer lost, and the change carries on as written; if
+      * it does not, the failure stands; if the re-read cannot be completed
+      * either, the answer says the key store may have changed
+      * ([[KeysAPIController.KeyStoreMayHaveChanged]]). A check-and-set
+      * conflict wrote nothing and is passed on as is. */
+    private def writeChecked(read: SecretMapStore.Read, data: Map[String, String], field: String, value: String): Unit =
+        try SecretMapStore.write(read, data, KeyStore)
+        catch {
+            case e: StoreWriteException =>
+                SecretMapStore.holds(read.path, field, value) match {
+                    case Some(true) =>
+                        logger.warn("The write of " + read.path + " reported a failure but was applied")
+                    case Some(false) => throw e
+                    case None => throw new StoreWriteException(KeyStore, KeysAPIController.KeyStoreMayHaveChanged, e)
+                }
+        }
 
     /** Write `before`'s map back over its path after a later write of the
       * same change failed (the lock is still held, so the version is the one
@@ -475,6 +509,11 @@ object KeysAPIController {
       * it landed; nothing was undone. */
     val RotateCopyUnknown =
         "Could not write the key store; the key was rotated but its copy for the UI may not match it: rotate it again"
+
+    /** A key write reported a failure and could not be read back to tell
+      * whether it landed: the key store may hold the change. */
+    val KeyStoreMayHaveChanged =
+        "Could not write the key store; the key store may have changed: check the key list before retrying"
 
     /** Label rules: lowercase alphanumerics, dash, underscore, 1-64 chars.
       * Matches the convention of `ui`, `claude-desktop`, `support-rag-builder`. */
