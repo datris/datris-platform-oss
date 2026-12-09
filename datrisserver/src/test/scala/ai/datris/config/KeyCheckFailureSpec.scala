@@ -103,14 +103,17 @@ class KeyCheckFailureSpec extends AnyFunSuite with BeforeAndAfterEach with Globa
     test("pin: an unknown, rotated-away or revoked key's rejection is 401 with today's body, at the interceptor and a controller") {
         // The key check's own answers (APIKeyValidatorOutageRecoverySpec pins
         // that an unknown or rotated-away value is "Invalid x-api-key").
-        for (e <- Seq(new DatrisException(APIKeyValidator.InvalidKeyMessage), new RevokedKeyException("old"))) {
+        for (e <- Seq(new ai.datris.util.KeyCheckException(APIKeyValidator.InvalidKeyMessage), new RevokedKeyException("old"))) {
             assert(CapabilityInterceptor.rejectionResponse(e.getMessage) == ((401, "{\"error\":\"API key is revoked or invalid\"}")), e.getMessage)
             assert(ApiErrors.classify(e) == ((401, "{\"error\":\"API key is revoked or invalid\"}")), e.getMessage)
         }
     }
 
     test("pin: a missing key is 401 Authentication required at a controller") {
-        assert(ApiErrors.classify(new DatrisException(APIKeyValidator.MissingKeyMessage)) == ((401, "{\"error\":\"Authentication required\"}")))
+        assert(ApiErrors.classify(new ai.datris.util.KeyCheckException(APIKeyValidator.MissingKeyMessage)) == ((
+            401,
+            "{\"error\":\"Authentication required\"}"
+        )))
     }
 
     test("pin: a key-store or metadata read failure stays 503 with today's bodies") {

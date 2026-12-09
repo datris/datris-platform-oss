@@ -42,7 +42,7 @@ class ApiErrorsValidationSpec extends AnyFunSuite {
         val (sRt, bRt) = ApiErrors.classify(new RuntimeException("boom: disk full\n\tat x"))
         assert(sRt == 500 && bRt == "{\"error\":\"boom: disk full\"}")
         assert(ApiErrors.classify(new RevokedKeyException("reader"))._1 == 401)
-        assert(ApiErrors.classify(new DatrisException(APIKeyValidator.MissingKeyMessage))._1 == 401)
-        assert(ApiErrors.classify(new DatrisException(APIKeyValidator.KeyStoreUnavailableMessage))._1 == 503)
+        assert(ApiErrors.classify(new ai.datris.util.KeyCheckException(APIKeyValidator.MissingKeyMessage))._1 == 401)
+        assert(ApiErrors.classify(new ai.datris.util.KeyStoreUnavailableException(APIKeyValidator.KeyStoreUnavailableMessage))._1 == 503)
     }
 }

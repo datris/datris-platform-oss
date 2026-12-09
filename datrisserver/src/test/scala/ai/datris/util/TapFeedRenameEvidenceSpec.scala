@@ -449,4 +449,27 @@ class TapFeedRenameEvidenceSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(r.error == "pipeline listing unreachable" && !r.targetGone, String.valueOf(r.error))
         assert(fx.lastStatus.lastRunStatus == "failure" && fx.lastStatus.lastRunRetrySafe && fx.submits.isEmpty && fx.commits.isEmpty)
     }
+
+    // ---------------------------------------------------------------- the run's answer names where the rows went (review follow-up)
+
+    test("a rename there and back (A to B before the feed, B back to A at the hand-off): the result reports A, where the rows went") {
+        // A was renamed to B before the run's target read; the stored tap points at B.
+        val fx = new Fake(Seq(pipeline("rn_q", previous = Seq("rn_p"))))
+        fx.taps.put("t_back", tap("t_back", target = "rn_q"))
+        // B is renamed back to A as the feed is handed over: the notifier refuses B.
+        fx.atFirstHandOff = () => fx.rename("rn_q", pipeline("rn_p", previous = Seq("rn_p", "rn_q")))
+        val r = run(fx, tap("t_back"), staged(3))
+        assert(r.error == null, String.valueOf(r.error))
+        assert(fx.refused.asScala.toList == List("rn_q"), fx.refused.toString)
+        assert(fx.submits.asScala.toList == List("rn_p"), "the rows went to A: " + fx.submits)
+        assert(r.loadedInto == "rn_p", "the result names a pipeline that no longer exists: " + r.loadedInto)
+    }
+
+    test("a rename landing at the hand-off: the result reports the new name") {
+        val fx = new Fake(Seq(pipeline("rn_p")))
+        fx.atFirstHandOff = () => fx.rename("rn_p", pipeline("rn_q", previous = Seq("rn_p")))
+        val r = run(fx, tap("t_handoff_answer"), staged(3))
+        assert(r.error == null && fx.submits.asScala.toList == List("rn_q"), r.error + " / " + fx.submits)
+        assert(r.loadedInto == "rn_q", String.valueOf(r.loadedInto))
+    }
 }

@@ -60,7 +60,7 @@ class UnityCatalogAPIController {
             try APIKeyValidator.validate(apiKey)
             catch {
                 // The key check's own answer (bad key 401, store outage 503): ApiErrors.classify
-                case e: DatrisException =>
+                case e: Exception if APIKeyValidator.isKeyRejection(e) =>
                     val (status, body) = ApiErrors.classify(e)
                     return respond(HttpStatus.valueOf(status), body, e.getMessage)
             }

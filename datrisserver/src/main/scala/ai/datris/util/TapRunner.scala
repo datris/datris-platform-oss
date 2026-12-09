@@ -778,11 +778,18 @@ object TapRunner {
             var followed: Option[String] = None
             // The pipeline the run fed (before any follow during the feed).
             var fedInto: String = null
+            // The pipeline the last target resolution answered: where the
+            // rows went, also after a rename there and back during the feed
+            // (where `followed` is cleared again).
+            var loadedName: String = null
             def resolveTarget(name: String): (String, PipelineConfig) = {
                 val original = tapConfig.targetPipeline
                 val gone = new UnfedFailure(targetGoneError(original), targetGone = true, afterLoaded = n => targetGonePartialError(original, n))
                 val stored = fx.readPipeline(name)
-                if (stored != null) return (name, stored)
+                if (stored != null) {
+                    loadedName = name
+                    return (name, stored)
+                }
                 val q = feedTarget(name, null, fx.readAllPipelines()) match {
                     case Left(_) => throw gone
                     case Right(n) => n
@@ -811,6 +818,7 @@ object TapRunner {
                     followed = Some(q)
                     logger.info("TapRunner: tap '" + tapConfig.name + "': " + followedLine(original, q))
                 } else followed = None
+                loadedName = q
                 (q, qc)
             }
 
@@ -888,7 +896,7 @@ object TapRunner {
             )
             // The answer names the pipeline the rows were loaded into: the
             // renamed one when the run followed a rename of its target.
-            val loadedInto = if (fedInto == null) null else followed.getOrElse(fedInto)
+            val loadedInto = if (fedInto == null) null else loadedName
             result.copy(publisherToken = pubOut, pipelineTokens = tokensOut, loadedInto = loadedInto)
         } catch {
             case e: Exception =>

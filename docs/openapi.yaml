@@ -415,6 +415,9 @@ components:
                 type: integer
               publisherToken:
                 type: string
+              loadedInto:
+                type: string
+                description: The pipeline the tap's run loaded its rows into (the new name when the run followed a rename of its target). Present only when the run fed a pipeline.
               rollupStatus:
                 type: string
               updatedAt:
@@ -1478,7 +1481,7 @@ components:
         targetPipeline:
           type: string
           nullable: true
-          description: The pipeline configured on the tap (null if none — records will not persist)
+          description: The pipeline configured on the tap (null if none — records will not persist). After a `mode=run` that loaded rows, the pipeline they were loaded into, which is the new name when the run followed a rename of its target.
         persisted:
           type: boolean
           description: True iff records were fed into the target pipeline

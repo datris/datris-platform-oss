@@ -49,7 +49,7 @@
       <div class="status-title">{{ status === 'success' ? 'Tap completed successfully' : 'Tap execution failed' }}</div>
       <div class="status-detail" *ngIf="status === 'success'">
         Fetched {{ recordCount }} records
-        <ng-container *ngIf="persisted === true"> — sent to pipeline: {{ targetPipeline }}</ng-container>
+        <ng-container *ngIf="persisted === true"> — <span class="sent-to">sent to pipeline: {{ sentTo }}</span></ng-container>
         <ng-container *ngIf="persisted === false"> — <strong>not persisted</strong> ({{ persistedReason || 'unknown' }})</ng-container>
       </div>
     </div>

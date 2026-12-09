@@ -17,7 +17,23 @@ import scala.util.{Failure, Success, Try}
 /** A presented key value that matches a known key whose metadata is flagged
   * revoked. Carries the label (never the value) so the audit log can name
   * which revoked key was used. */
-class RevokedKeyException(val label: String) extends DatrisException(s"API key '$label' is revoked")
+class RevokedKeyException(val label: String) extends KeyCheckException(s"API key '$label' is revoked")
+
+/** A failure of a request's own key check, as [[APIKeyValidator.validate]]
+  * raises it: a missing, unknown or revoked key, a key-store or metadata
+  * outage, or anything else the check failed on (the message then is the
+  * interceptor's answer for it, never a secret path or a key label; the
+  * original is the cause). `ApiErrors.classify` answers it by its type, so an
+  * application error with the same text is never taken for one. */
+class KeyCheckException(message: String, cause: Throwable = null) extends DatrisException(message) {
+    if (cause != null) initCause(cause)
+}
+
+/** The key store (`oss/api-keys`) or its metadata could not be read: a
+  * secret-store outage, answered 503 with its message. Raised by every read
+  * of the store (a request's key check, wrapped by `validate` in a
+  * [[KeyCheckException]]; a lookup of another key by label). */
+class KeyStoreUnavailableException(message: String) extends DatrisException(message)
 
 object APIKeyValidator {
 
@@ -37,7 +53,22 @@ object APIKeyValidator {
         .maximumSize(1000)
         .build[String, ResolvedKey]()
 
-    def validate(apiKey: String): Unit = {
+    /** The request's own key check. Every failure is a [[KeyCheckException]]
+      * whose message is the reason the interceptor would record for it
+      * (TenantInterceptor.rejectionReason), so a controller answers exactly
+      * what the interceptor answers: an absent key secret or unparseable
+      * metadata is a rejected key (401), any throwable that is not the
+      * check's own answer is [[KeyCheckFailedMessage]] (503). */
+    def validate(apiKey: String): Unit =
+        try checkKey(apiKey)
+        catch {
+            case k: KeyCheckException => throw k
+            case o: KeyStoreUnavailableException => throw new KeyCheckException(o.getMessage, o)
+            case d: DatrisException => throw new KeyCheckException(RejectedKeyMessage, d)
+            case scala.util.control.NonFatal(e) => throw new KeyCheckException(KeyCheckFailedMessage, e)
+        }
+
+    private def checkKey(apiKey: String): Unit = {
         if (DatrisEnvironment.values.useApiKeys) {
             // Session-cookie auth bypass: if SessionAuthenticator already
             // established UserContext on this request, the caller is an
@@ -51,7 +82,7 @@ object APIKeyValidator {
             if (TapRunTokens.lookup(apiKey).isDefined) return
 
             if (apiKey == null)
-                throw new DatrisException(MissingKeyMessage)
+                throw new KeyCheckException(MissingKeyMessage)
 
             validateAgainst(apiKey, readKeysMap(), readMetadataMap())
         }
@@ -65,7 +96,7 @@ object APIKeyValidator {
       * `metadata` is by-name: it is only read once the value is known. */
     private[util] def validateAgainst(apiKey: String, keys: Map[String, String], metadata: => Map[String, String]): Unit = {
         val label = labelForValue(keys, apiKey)
-            .getOrElse(throw new DatrisException(InvalidKeyMessage))
+            .getOrElse(throw new KeyCheckException(InvalidKeyMessage))
         metadata.get(label).foreach { json =>
             val (revoked, _, _) = parseMetadata(label, json)
             if (revoked) throw new RevokedKeyException(label)
@@ -101,14 +132,26 @@ object APIKeyValidator {
     /** Thrown when the presented value matches no known key. Never echoes the value. */
     val InvalidKeyMessage: String = "Invalid x-api-key"
 
-    /** True when `e` is one of this validator's own rejections (missing,
-      * unknown, revoked, or store outage) — an authentication failure a
-      * controller should answer with 401/503, never a 500. */
+    /** The reason recorded for a key the check rejected for a cause other
+      * than missing, unknown, revoked or an outage (an absent key secret,
+      * unparseable metadata): the text of the interceptor's 401 body. */
+    val RejectedKeyMessage: String = "API key is revoked or invalid"
+
+    /** True when `e` is a failure of the key check ([[KeyCheckException]]:
+      * missing, unknown, revoked, store outage, could not be checked) or a
+      * key-store outage ([[KeyStoreUnavailableException]]): answered by
+      * `ApiErrors.classify` with 401/503, never a 500. By type only: an
+      * application error with the same message is not one. */
     def isKeyRejection(e: Throwable): Boolean = e match {
-        case _: RevokedKeyException => true
-        case d: DatrisException =>
-            val m = d.getMessage
-            m == InvalidKeyMessage || m == MissingKeyMessage || isStoreOutage(m)
+        case _: KeyCheckException | _: KeyStoreUnavailableException => true
+        case _ => false
+    }
+
+    /** True when `e` is a key-store outage, or a key check that failed for
+      * one or for a fault in the server: answered 503, never 401. */
+    def isKeyStoreOutage(e: Throwable): Boolean = e match {
+        case _: KeyStoreUnavailableException => true
+        case k: KeyCheckException => isStoreOutage(k.getMessage)
         case _ => false
     }
 
@@ -123,7 +166,7 @@ object APIKeyValidator {
                 throw new DatrisException(
                     "The Secrets Manager entry for value: " + DatrisEnvironment.values.apiKeysSecretName + " was not found"
                 )
-            case Failure(_) => throw new DatrisException(KeyStoreUnavailableMessage)
+            case Failure(_) => throw new KeyStoreUnavailableException(KeyStoreUnavailableMessage)
         }
 
     private def readMetadataMap(): Map[String, String] =
@@ -137,7 +180,7 @@ object APIKeyValidator {
         result match {
             case Success(Some(m)) => m.asScala.toMap
             case Success(None) => Map.empty[String, String]
-            case Failure(_) => throw new DatrisException(MetadataUnavailableMessage)
+            case Failure(_) => throw new KeyStoreUnavailableException(MetadataUnavailableMessage)
         }
 
     /** Resolves an x-api-key into a `ResolvedKey` carrying its label,
@@ -177,7 +220,7 @@ object APIKeyValidator {
         }
 
         if (apiKey == null || apiKey.isEmpty)
-            throw new DatrisException(MissingKeyMessage)
+            throw new KeyCheckException(MissingKeyMessage)
 
         // API keys enabled: find the label by value.
         resolveAgainst(apiKey, readKeysMap(), readMetadataMap())
@@ -190,7 +233,7 @@ object APIKeyValidator {
       * `ResolvedKey.inertCapabilities`. */
     private[util] def resolveAgainst(apiKey: String, keys: Map[String, String], metadata: => Map[String, String]): ResolvedKey = {
         val label = labelForValue(keys, apiKey)
-            .getOrElse(throw new DatrisException(InvalidKeyMessage))
+            .getOrElse(throw new KeyCheckException(InvalidKeyMessage))
 
         // Look up per-key metadata. Absence = legacy full-access.
         metadata.get(label) match {

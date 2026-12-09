@@ -6,8 +6,8 @@ Copyright (C) 2026 Datris (https://datris.ai)
  */
 
 import ai.datris.config.CapabilityInterceptor
-import ai.datris.model.{DatrisException, ValidationException}
-import ai.datris.util.{APIKeyValidator, SecretWriteConflict, StoreUnreadableException}
+import ai.datris.model.ValidationException
+import ai.datris.util.{APIKeyValidator, KeyCheckException, KeyStoreUnavailableException, SecretWriteConflict, StoreUnreadableException}
 import com.google.gson.JsonObject
 import org.springframework.http.{HttpStatus, MediaType, ResponseEntity}
 
@@ -46,10 +46,16 @@ object ApiErrors {
     /** Pure classification: (status, body) for an exception caught by a
       * controller. */
     def classify(e: Throwable): (Int, String) = e match {
-        case d: DatrisException if APIKeyValidator.isKeyRejection(d) =>
-            if (d.getMessage == APIKeyValidator.MissingKeyMessage)
+        // The key check's own failure (APIKeyValidator.validate), by type:
+        // the interceptor's answer for the same reason.
+        case k: KeyCheckException =>
+            if (k.getMessage == APIKeyValidator.MissingKeyMessage)
                 (HttpStatus.UNAUTHORIZED.value, AuthenticationRequiredBody)
-            else CapabilityInterceptor.rejectionResponse(d.getMessage)
+            else CapabilityInterceptor.rejectionResponse(k.getMessage)
+        // The key store or its metadata could not be read (a lookup of a key
+        // by label outside the request's own check).
+        case o: KeyStoreUnavailableException =>
+            (HttpStatus.SERVICE_UNAVAILABLE.value, errorBody(o.getMessage))
         // A secret store read that could not be completed before a change:
         // nothing was written (SecretMapStore). The message names the store
         // only, never its address or the underlying error.
