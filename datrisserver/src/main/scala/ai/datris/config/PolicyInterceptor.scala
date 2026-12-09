@@ -303,26 +303,34 @@ class PolicyInterceptor extends HandlerInterceptor {
         }
     }
 
-    /** The platform's own carrier presented an approval token on the very
-      * request that approval stores, but it is not a replay
-      * TenantInterceptor verified (its token was already used, or the
-      * approval is no longer approved): the refusal row names that
-      * approval, from its record, and the approver as actor
-      * ([[TenantInterceptor.RefusedReplay]]). Nothing is recorded for a
-      * token any other key presents, or for a request the approval does not
-      * store: the block comes from the server's record, never the header. */
-    private def noteRefusedReplay(request: HttpServletRequest, stored: Option[PendingAction]): Unit =
-        stored.filter(pa => pa.decidedAt.isDefined && pa.state != PendingAction.Rejected && PolicyInterceptor.replayMatches(request, pa)).foreach { pa =>
+    /** The platform's own `ui` key, with API keys on, re-presented the
+      * token of an approval whose token was already used, on the very
+      * request that approval stores: the refusal row names that approval,
+      * from its record, and the approver as actor
+      * ([[TenantInterceptor.RefusedReplay]]). Nothing is recorded otherwise
+      * (API keys off, where any caller may send the headers; another key;
+      * a pending, rejected, or approved-but-unused approval, whose presented
+      * token the server cannot tie to its replay; another request): that
+      * row stays exactly as on v1.66.0. The block comes from the server's
+      * record, never the header. */
+    private def noteRefusedReplay(request: HttpServletRequest, stored: Option[PendingAction]): Unit = {
+        val env = ai.datris.model.DatrisEnvironment.values
+        if (env == null || !env.useApiKeys) return
+        val carrier = Option(request.getAttribute(TenantInterceptor.OnBehalfOfCarrierAttr)).collect { case k: ai.datris.model.ResolvedKey => k }
+            .orElse(ai.datris.auth.ResolvedKeyAccess.fromRequest(request))
+            .filter(_.label == AuditActor.UiKeyLabel)
+        for {
+            c <- carrier
+            pa <- stored
+            if pa.replayConsumedAt.isDefined && pa.decidedAt.isDefined && pa.state != PendingAction.Rejected && PolicyInterceptor.replayMatches(request, pa)
+        } {
             val approver = Option(request.getAttribute(AuditActor.OnBehalfOfAttr)).collect { case u: ai.datris.model.User => u }
-            val carrier = Option(request.getAttribute(TenantInterceptor.OnBehalfOfCarrierAttr)).collect { case k: ai.datris.model.ResolvedKey => k }
-                .orElse(ai.datris.auth.ResolvedKeyAccess.fromRequest(request))
-            carrier.foreach { c =>
-                request.setAttribute(
-                    TenantInterceptor.ReplayRefusedAttr,
-                    TenantInterceptor.RefusedReplay(pa.id, c, approver, pa.actor, TenantInterceptor.approvedByOf(pa, approver))
-                )
-            }
+            request.setAttribute(
+                TenantInterceptor.ReplayRefusedAttr,
+                TenantInterceptor.RefusedReplay(pa.id, c, approver, pa.actor, TenantInterceptor.approvedByOf(pa, approver))
+            )
         }
+    }
 
     private def rejectReplay(request: HttpServletRequest, response: HttpServletResponse, id: String): Boolean = {
         val body = new JsonObject()

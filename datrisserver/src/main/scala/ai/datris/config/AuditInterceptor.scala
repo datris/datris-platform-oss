@@ -32,7 +32,7 @@ import scala.collection.JavaConverters._
 class AuditInterceptor extends HandlerInterceptor {
 
     private val logger = LoggerFactory.getLogger(getClass)
-    private val StartAttr = "ai.datris.audit.startNanos"
+    private val StartAttr = AuditInterceptor.StartAttr
 
     /** Body fields tried, in order, when the entity name is not in the path
       * or query string. Only the name is extracted; the body is never stored. */
@@ -201,6 +201,11 @@ class AuditInterceptor extends HandlerInterceptor {
 }
 
 object AuditInterceptor {
+
+    /** Request attribute set by [[AuditInterceptor.preHandle]] (the last
+      * interceptor) when the request is about to reach its handler. Absent on
+      * a request an earlier interceptor refused. */
+    val StartAttr: String = "ai.datris.audit.startNanos"
 
     /** What the scope denials noted on a request add to its audit record.
       * `scopeDenied`: details for `metadata.scopeDenied` on a classified

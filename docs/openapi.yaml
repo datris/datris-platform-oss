@@ -7788,7 +7788,7 @@ paths:
                               properties:
                                 type:
                                   type: string
-                                  description: '`api-key`, or `assistant` for a chat'
+                                  description: '`api-key`, `assistant` for a chat, or `user` for a signed-in user''s agent session'
                                 label:
                                   type: string
                                 keyLabel:
@@ -7806,8 +7806,11 @@ paths:
                             ranAs:
                               type: string
                               description: >-
-                                Label of the identity the action ran with. Absent where
-                                nothing ran (queued, decisions, a replay refused before it ran)
+                                Label of the identity the action ran with. Only on entries of
+                                an action that actually ran; absent on the queued entry, the
+                                decisions, and any request refused before the action was
+                                reached (requester or store checks, capability, agent policy
+                                token or role refusals)
                             access:
                               type: string
                               enum: [requester, approver-held-to-requester, approver]

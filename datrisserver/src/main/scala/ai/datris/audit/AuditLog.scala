@@ -329,7 +329,12 @@ object AuditLog {
             errorMessage = Some(reason),
             request = Some(requestInfo(request)),
             metadata = Some(md),
-            approval = AuditActor.approvalOf(request)
+            // `ranAs` / `access` only where the action ran: a refusal before
+            // the handler was reached (capability, policy token, role) keeps
+            // who asked and who approved, not an identity nothing ran with.
+            approval = AuditActor.approvalOf(request).map(a =>
+                if (request.getAttribute(ai.datris.config.AuditInterceptor.StartAttr) == null) a.withoutRun else a
+            )
         )
         // Strict with the gate closed: a denial changes nothing, so do not hold
         // the request thread waiting for queue room; count it at once.

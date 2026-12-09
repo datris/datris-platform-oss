@@ -73,11 +73,35 @@ describe('AuditLogComponent — approved request rows', () => {
     }
   } as any;
 
+  const queued: AuditEntry = {
+    id: 'a4',
+    ts: '2026-12-03T10:00:00Z',
+    actor: { type: 'api-key', label: 'sales-deleter', keyLabel: 'sales-deleter', keyId: 'k_sales', legacyFullAccess: false },
+    category: 'policy',
+    action: 'queued',
+    resource: { type: 'pipeline' },
+    outcome: 'success',
+    httpStatus: 202,
+    approval: { id: 'pa_3', requestedBy: { type: 'api-key', label: 'sales-deleter', keyLabel: 'sales-deleter', keyId: 'k_sales' } }
+  };
+
+  const rejected: AuditEntry = {
+    id: 'a5',
+    ts: '2026-12-03T10:06:00Z',
+    actor: { type: 'user', label: 'session:root', keyId: null, username: 'root', role: 'admin', legacyFullAccess: true },
+    category: 'approval',
+    action: 'reject',
+    resource: { type: 'approval', name: 'pa_3' },
+    outcome: 'success',
+    httpStatus: 200,
+    approval: { id: 'pa_3', requestedBy: { type: 'api-key', label: 'sales-deleter', keyLabel: 'sales-deleter', keyId: 'k_sales' } }
+  };
+
   beforeEach(async () => {
     const svc = {
       status: () => of({ enabled: true, dropped: 0, queueDepth: 0 }),
       facets: () => of({ categories: [], actions: [], actors: [], actorTypes: [], windowDays: 30 }),
-      list: () => of({ entries: [plain, approved, heldChat], enabled: true }),
+      list: () => of({ entries: [plain, approved, heldChat, queued, rejected], enabled: true }),
       exportCsv: () => of(new Blob())
     };
     await TestBed.configureTestingModule({
@@ -143,6 +167,14 @@ describe('AuditLogComponent — approved request rows', () => {
   it('the list marks an approved request row, and only that row', () => {
     expect(rowText(approved)).toContain('approved request');
     expect(rowText(plain)).not.toContain('approved request');
+    expect(rowText(plain)).not.toContain('approval request');
+  });
+
+  it('a queued row and a rejected row are marked "approval request", not "approved request"', () => {
+    expect(rowText(queued)).toContain('approval request');
+    expect(rowText(queued)).not.toContain('approved request');
+    expect(rowText(rejected)).toContain('approval request');
+    expect(rowText(rejected)).not.toContain('approved request');
   });
 
   it('passes today and after: a row without approval keeps its tooltip exactly', () => {

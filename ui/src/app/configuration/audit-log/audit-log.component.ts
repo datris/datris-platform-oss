@@ -215,6 +215,14 @@ export class AuditLogComponent implements OnInit, OnDestroy {
     return w ? `${ap.ranAs} (${w})` : ap.ranAs;
   }
 
+  /** "approved request" once a person approved it or the action ran;
+   *  "approval request" on a queued, rejected or refused-approve row. */
+  approvalMarker(e: AuditEntry): string {
+    const ap = e.approval;
+    if (!ap) return '';
+    return ap.approvedBy || ap.ranAs ? 'approved request' : 'approval request';
+  }
+
   approvalMarkerTitle(e: AuditEntry): string {
     const ap = e.approval;
     if (!ap) return '';

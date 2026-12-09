@@ -90,7 +90,7 @@
               <td [title]="actorTitle(e)">
                 <span class="actor-type" [class]="'actor-type type-' + e.actor.type">{{ e.actor.type }}</span>
                 {{ actorDisplay(e) }}
-                <span class="approval-marker" *ngIf="e.approval" [title]="approvalMarkerTitle(e)">approved request</span>
+                <span class="approval-marker" *ngIf="e.approval" [title]="approvalMarkerTitle(e)">{{ approvalMarker(e) }}</span>
               </td>
               <td>{{ e.category }}</td>
               <td>{{ e.action }}</td>

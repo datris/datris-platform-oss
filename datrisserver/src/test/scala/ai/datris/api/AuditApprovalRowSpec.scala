@@ -58,7 +58,7 @@ import scala.collection.JavaConverters._
   * The `approvalId=` chain test reads through the real
   * `AuditLogAPIController.list` over [[AuditLogReadFake]] (seam
   * `AuditLogIO.dbOverride`, named there). */
-class AuditApprovalRowSpec extends AnyFunSuite with BeforeAndAfterEach {
+class AuditApprovalRowSpec extends AnyFunSuite with BeforeAndAfterEach with ai.datris.testsupport.GlobalStateFixture {
 
     // ------------------------------------------------------------ people and keys
 
@@ -804,5 +804,99 @@ class AuditApprovalRowSpec extends AnyFunSuite with BeforeAndAfterEach {
         val spoof = rows.filter(e => e.category == "security" && e.action == "spoofed-on-behalf-of")
         assert(spoof.size == 1, rows.map(show).toString)
         rows.foreach(e => assert(approvalOf(e).isEmpty, show(e)))
+    }
+
+    // ================================================================ review follow-ups (lead rulings 2026-12-08)
+
+    /** A request the platform's `ui` carrier presents for `ed` with
+      * `X-Datris-Approval: <header>` on the stored pipeline delete, judged
+      * with API keys on (or off with `replayKeys = false`). */
+    private def presentToken(header: String, pipeline: String = "sales_orders"): (Int, String) =
+        replayAgain(
+            "DELETE",
+            DeletePath,
+            Some(deleteQuery(pipeline)),
+            None,
+            Seq(AuditActor.HeaderOnBehalfOf -> "ed", PolicyReplay.HeaderApproval -> header)
+        )
+
+    private def deleteName(pipeline: String): Option[String] =
+        PolicyGate.resourceName(call("DELETE", DeletePath, Some(deleteQuery(pipeline)), None)._1)
+
+    private def storedDelete(id: String, pipeline: String = "sales_orders"): PendingAction =
+        approved(id, keyActor(opsAgent), "tok-real", query = Some(deleteQuery(pipeline)), resourceName = deleteName(pipeline))
+
+    /** The v1.66.0 refusal row: the chat shape of `ed` through the carrier, no block. */
+    private def assertV166Refusal(carrierKey: String): Unit = {
+        val d = oneDenied()
+        assert(approvalOf(d).isEmpty, show(d))
+        assert(d.actor.actorType == "assistant" && d.actor.label == "session:ed", d.actor.toString)
+        assert(d.actor.keyLabel.contains(carrierKey), d.actor.toString)
+        assert(deleted.isEmpty, "nothing ran")
+    }
+
+    test("review 1: the ui carrier presenting a never-valid token on an approved, unused approval: no approval block, the v1.66.0 actor") {
+        PendingActionIO.insert(storedDelete("pa_wrong"))
+        val (status, body) = presentToken("pa_wrong.garbage")
+        assert(status == 403 && body.contains("policy_replay_rejected"), status + " " + body)
+        assertV166Refusal("ui")
+    }
+
+    test("review 1: a token for a pending approval adds no block") {
+        PendingActionIO.insert(pending(
+            "pa_pend",
+            keyActor(opsAgent),
+            "DELETE",
+            DeletePath,
+            Some(deleteQuery("sales_orders")),
+            None,
+            "pipeline:delete",
+            deleteName("sales_orders")
+        ))
+        val (status, _) = presentToken("pa_pend.garbage")
+        assert(status == 403)
+        assertV166Refusal("ui")
+    }
+
+    test("review 1: a token for a rejected approval adds no block") {
+        val now = Instant.now()
+        PendingActionIO.insert(
+            pending("pa_rejd", keyActor(opsAgent), "DELETE", DeletePath, Some(deleteQuery("sales_orders")), None, "pipeline:delete", deleteName("sales_orders"))
+                .copy(state = PendingAction.Rejected, decidedBy = Some("root"), decidedAt = Some(now))
+        )
+        val (status, _) = presentToken("pa_rejd.garbage")
+        assert(status == 403)
+        assertV166Refusal("ui")
+    }
+
+    test("review 1: API keys off, a forged header pair on a used approval: no block, and exactly the v1.66.0 actor") {
+        replayKeys = false
+        val now = Instant.now()
+        PendingActionIO.insert(storedDelete("pa_open_used").copy(state = PendingAction.Executed, replayTokenHash = None, replayConsumedAt = Some(now)))
+        // an unauthenticated caller: no key at all, only the two headers
+        val (status, _) =
+            try {
+                ScopeDenialFixtures.install(serverEnv)
+                handle(
+                    "DELETE",
+                    DeletePath,
+                    Some(deleteQuery("sales_orders")),
+                    None,
+                    Seq(AuditActor.HeaderOnBehalfOf -> "ed", PolicyReplay.HeaderApproval -> "pa_open_used.garbage")
+                )
+            } finally { ScopeDenialFixtures.install(approveEnv); TenantContext.clear() }
+        assert(status == 403)
+        assertV166Refusal(AuditActor.Anonymous)
+    }
+
+    test("review 4: a replay refused by the capability step keeps who asked and who approved, but no ranAs or access (nothing ran)") {
+        PendingActionIO.insert(
+            pending("pa_cap_norun", keyActor(salesDeleter), "PUT", SecretPath, None, Some("{\"value\":\"x\"}"), "secret:write", Some("tap-cred"))
+        )
+        approveAs(root, "pa_cap_norun")
+        val d = oneDenied()
+        assertTrail(d, "pa_cap_norun", keyActor(salesDeleter))
+        assert(str(blockOf(d), "approvedBy").contains("root"), show(d))
+        assertNoRun(d)
     }
 }
