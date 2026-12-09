@@ -357,7 +357,9 @@ class KeysAPIController {
       * path is read back under the lock already held
       * ([[SecretMapStore.holds]]): if it holds `value` at `field` the write
       * landed with its answer lost, and the change carries on as written; if
-      * it does not, the failure stands; if the re-read cannot be completed
+      * it does not, the failure stands (unless the write timed out: Vault may
+      * still apply it, so the answer is that the store may have changed); if
+      * the re-read cannot be completed
       * either, the answer says the key store may have changed
       * ([[KeysAPIController.KeyStoreMayHaveChanged]]). A check-and-set
       * conflict wrote nothing and is passed on as is. */
@@ -368,6 +370,10 @@ class KeysAPIController {
                 SecretMapStore.holds(read.path, field, value) match {
                     case Some(true) =>
                         logger.warn("The write of " + read.path + " reported a failure but was applied")
+                    // A write that timed out may still be applied by Vault
+                    // after this re-read: not landed YET is not "not written".
+                    case Some(false) if KeysAPIController.timedOut(e) =>
+                        throw new StoreWriteException(KeyStore, KeysAPIController.KeyStoreMayHaveChanged, e)
                     case Some(false) => throw e
                     case None => throw new StoreWriteException(KeyStore, KeysAPIController.KeyStoreMayHaveChanged, e)
                 }
@@ -514,6 +520,17 @@ object KeysAPIController {
       * whether it landed: the key store may hold the change. */
     val KeyStoreMayHaveChanged =
         "Could not write the key store; the key store may have changed: check the key list before retrying"
+
+    /** Whether `e` (or a cause) is a timeout of the call to the store: the
+      * request may have reached it and may still be applied. Decided on the
+      * exception type, never its message. */
+    private[api] def timedOut(e: Throwable): Boolean =
+        Iterator.iterate(e)(_.getCause).takeWhile(_ != null).take(16).exists {
+            // the Vault driver's java.net.http client (connect and request
+            // timeouts), or a socket read timeout
+            case _: java.net.http.HttpTimeoutException | _: java.net.SocketTimeoutException => true
+            case _ => false
+        }
 
     /** Label rules: lowercase alphanumerics, dash, underscore, 1-64 chars.
       * Matches the convention of `ui`, `claude-desktop`, `support-rag-builder`. */

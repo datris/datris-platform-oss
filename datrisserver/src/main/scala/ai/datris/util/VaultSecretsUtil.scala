@@ -263,18 +263,28 @@ object VaultTimeouts {
 
     val Defaults: VaultTimeouts = VaultTimeouts(DefaultOpenSeconds, DefaultReadSeconds)
 
+    /** Largest accepted value (one hour), so a value in milliseconds never
+      * overflows an Int wherever it is used. */
+    val MaxSeconds = 3600
+
     /** Pure: the timeouts from `lookup` (an environment), and one warning per
-      * value that is set but not a positive whole number of seconds (that
-      * value falls back to its default). Unset or blank: the default. */
+      * value that is set but not a whole number of seconds from 1 to
+      * [[MaxSeconds]] (that value falls back to its default). Unset or blank: the default. */
     def parse(lookup: String => Option[String]): (VaultTimeouts, List[String]) = {
         def one(name: String, default: Int): (Int, Option[String]) =
             lookup(name).map(_.trim).filter(_.nonEmpty) match {
                 case None => (default, None)
                 case Some(raw) =>
-                    scala.util.Try(raw.toInt).toOption.filter(_ > 0) match {
+                    scala.util.Try(raw.toInt).toOption.filter(v => v > 0 && v <= MaxSeconds) match {
                         case Some(v) => (v, None)
                         case None =>
-                            (default, Some(name + "='" + raw.take(32) + "' is not a positive whole number of seconds; using the default of " + default + " s"))
+                            (
+                                default,
+                                Some(
+                                    name + "='" + raw.take(32) + "' is not a whole number of seconds from 1 to " + MaxSeconds + "; using the default of " +
+                                        default + " s"
+                                )
+                            )
                     }
             }
         val (open, w1) = one(OpenEnv, DefaultOpenSeconds)

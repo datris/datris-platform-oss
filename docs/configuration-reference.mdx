@@ -225,11 +225,12 @@ Vault connection is configured via environment variables:
 - `VAULT_OPEN_TIMEOUT` - Seconds to wait for a connection to Vault (default `5`)
 - `VAULT_READ_TIMEOUT` - Seconds to wait for Vault to answer once connected (default `30`)
 
-The two timeouts apply to every call the server makes to Vault: reads, lists, writes, deletes, and the doctor's token check. A value that is not a positive whole number of seconds is ignored with one `WARN` line naming it, and the default is used. The values in effect are logged once at startup (`Vault client: connect timeout 5 s (VAULT_OPEN_TIMEOUT), read timeout 30 s (VAULT_READ_TIMEOUT)`). A call that runs past a timeout fails exactly as a call to an unreachable Vault fails:
+The two timeouts apply to every call the server makes to Vault: reads, lists, writes and deletes. The doctor's token check uses them too but waits at most 5 seconds for each. A value that is not a whole number of seconds from 1 to 3600 is ignored with one `WARN` line naming it, and the default is used. The values in effect are logged once at startup (`Vault client: connect timeout 5 s (VAULT_OPEN_TIMEOUT), read timeout 30 s (VAULT_READ_TIMEOUT)`). A call that runs past a timeout fails exactly as a call to an unreachable Vault fails:
 
 - the key and secret routes answer `503 {"error":"Could not read the key store; nothing was changed"}` (or `... the secret store ...`) and write nothing;
 - API key validation answers the secret-store outage `503`, never `401`;
-- at startup, the step that needed the secret is skipped or fails as on a Vault error (the `recovery-agent` key is not issued and an `ERROR` is logged; a missing MinIO or ActiveMQ secret stops startup; OIDC single sign-on stays off);
+- at startup, the step that needed the secret is skipped or fails as on a Vault error (the `recovery-agent` key is not issued and an `ERROR` is logged; OIDC single sign-on stays off; an unreadable MinIO or ActiveMQ secret makes startup fail). A Vault that does not answer at all therefore stops the server after the read timeout: it logs the error and the container exits; start it again once Vault answers;
+- a key write that times out and does not read back as stored answers `500 {"error":"Could not write the key store; the key store may have changed: check the key list before retrying"}`, since Vault may still apply it;
 - an AI provider key, a destination or tap secret, and the doctor's checks read as not found, as they do while Vault is down.
 
 A Vault call that takes longer than the read timeout (or a connection that takes longer than the connect timeout) and would eventually have succeeded now fails. If your Vault is slow to answer, raise the limits by setting the variables on the `datris` service, for example in a `docker-compose.override.yml`. These are the names the Vault Java driver itself reads, so a value you already set under them keeps its effect.

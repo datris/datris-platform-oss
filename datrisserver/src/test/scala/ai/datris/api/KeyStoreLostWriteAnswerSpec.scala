@@ -189,4 +189,22 @@ class KeyStoreLostWriteAnswerSpec extends AnyFunSuite with BeforeAndAfterEach wi
         intercept[ai.datris.util.RevokedKeyException](KeyStoreFake.resolve(w.scopedValue, w.fake.get(w.ApiKeys).get, w.fake.get(w.Metadata).get))
         assertCacheInvalidated("revoke, answer lost")
     }
+
+    test("a timeout is told from the exception type anywhere in the cause chain, never from its message") {
+        val timeout = new java.net.SocketTimeoutException("Read timed out")
+        assert(KeysAPIController.timedOut(new ai.datris.util.StoreWriteException("key", new RuntimeException(new RuntimeException(timeout)))))
+        assert(KeysAPIController.timedOut(timeout))
+        assert(KeysAPIController.timedOut(new RuntimeException(new java.net.http.HttpTimeoutException("request timed out"))))
+        assert(KeysAPIController.timedOut(new RuntimeException(new java.net.http.HttpConnectTimeoutException("connect timed out"))))
+        assert(!KeysAPIController.timedOut(new ai.datris.util.StoreWriteException("key", new java.io.IOException("Read timed out"))))
+        assert(!KeysAPIController.timedOut(new ai.datris.util.StoreWriteException("key", null)))
+    }
+
+    test("a refused key write that did not land keeps the plain write failure (not a timeout)") {
+        w.seedKeys()
+        w.install()
+        w.fake.refuseWrites(w.ApiKeys, 403)
+        val r = w.rotate("scoped")
+        assert(w.status(r) == 500 && w.error(r) == "Could not write the key store", r.getBody)
+    }
 }

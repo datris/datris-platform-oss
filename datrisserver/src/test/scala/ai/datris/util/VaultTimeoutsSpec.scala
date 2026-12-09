@@ -49,6 +49,17 @@ class VaultTimeoutsSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalS
             assert(w(1).startsWith("VAULT_READ_TIMEOUT=") && w(1).contains("default of 30 s"), w)
         }
 
+    test("an upper bound of one hour, so no millisecond value can overflow: 3600 is accepted, above it falls back with a warning") {
+        assert(VaultTimeouts.MaxSeconds == 3600)
+        assert(parse("VAULT_OPEN_TIMEOUT" -> "3600", "VAULT_READ_TIMEOUT" -> "3600") == ((VaultTimeouts(3600, 3600), Nil)))
+        assert(VaultTimeouts.MaxSeconds.toLong * 1000L <= Int.MaxValue.toLong)
+        for (big <- Seq("3601", "3000000", "2147483647")) {
+            val (t, w) = parse("VAULT_OPEN_TIMEOUT" -> big, "VAULT_READ_TIMEOUT" -> big)
+            assert(t == VaultTimeouts.Defaults && w.size == 2, (big, t, w))
+            assert(w.forall(_.contains("from 1 to 3600")), w)
+        }
+    }
+
     test("one bad value does not affect the other") {
         val (t, w) = parse("VAULT_OPEN_TIMEOUT" -> "7", "VAULT_READ_TIMEOUT" -> "never")
         assert(t == VaultTimeouts(7, 30) && w.size == 1, (t, w))
@@ -123,6 +134,32 @@ class VaultTimeoutsSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalS
         val (d, ms4) = timed(scala.util.Try(client.deleteSecret("test/x")))
         assert(d.isFailure && ms4 < 5000, (d, ms4))
         assert(client.listSecrets("test").isEmpty)
+    }
+
+    test("a key write that times out (Vault may still apply it) answers 'the key store may have changed', not the plain write failure") {
+        val silent = VaultSecretsUtilBuilder.clientFor(silentVault(), "t", VaultTimeouts(1, 1))
+        val w = new KeyStoreWorld
+        w.open()
+        try {
+            w.seedKeys()
+            val before = w.fake.snapshot
+            // reads answered by the in-memory store, writes sent to a Vault that never answers
+            val reads = w.fake.backend
+            KeyStoreReflect.setBackend(new SecretsManagerUtility {
+                def getSecretMap(n: String): Option[java.util.Map[String, String]] = reads.getSecretMap(n)
+                override def tryGetSecretMap(n: String) = reads.tryGetSecretMap(n)
+                override def tryGetSecretMapVersioned(n: String) = reads.tryGetSecretMapVersioned(n)
+                def listSecrets(p: String): List[String] = reads.listSecrets(p)
+                def writeSecret(n: String, d: java.util.Map[String, Object]): Unit = silent.writeSecret(n, d)
+                override def writeSecretCas(n: String, d: java.util.Map[String, Object], v: Long): Unit = silent.writeSecretCas(n, d, v)
+                def deleteSecret(n: String): Unit = silent.deleteSecret(n)
+            })
+            for ((name, r) <- Seq("rotate" -> w.rotate("scoped"), "issue" -> w.issue("new-key", "pipeline:read"), "revoke" -> w.revoke("scoped"))) {
+                assert(w.status(r) == 500, name + ": " + r.getBody)
+                assert(w.error(r) == ai.datris.api.KeysAPIController.KeyStoreMayHaveChanged, name + ": " + r.getBody)
+            }
+            assert(w.fake.snapshot == before, "the in-memory store was written")
+        } finally w.close()
     }
 
     test("the key routes over a Vault that never answers: 503 'Could not read the key store; nothing was changed', no write sent") {

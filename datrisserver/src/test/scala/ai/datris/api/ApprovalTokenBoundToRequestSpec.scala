@@ -1608,4 +1608,30 @@ class ApprovalTokenBoundToRequestSpec extends AnyFunSuite with BeforeAndAfterAll
         assert(reads >= 1, "the live token's request was not compared")
         assert(record(pa.id).replayConsumedAt.isDefined)
     }
+
+    // ---- finding 6: the over-cap pass-through (PrefixedBodyRequest) through the real filters
+
+    test("Review 6: a chunked body over the cache limit WITHOUT the approval header reaches its handler whole, every byte in order") {
+        val big = bodyOfSize(PolicyGate.MaxBodyBytes + 100000)
+        // a person (the carrier on behalf of an administrator) is never gated, so the request runs
+        val r = send(post("/tap/script", null, big).copy(chunked = true), carrier())
+        assert(r.status == 200 && r.body == "handled", r.status + " " + r.body)
+        val h = hitList
+        assert(h.size == 1, h.toString)
+        assert(
+            h.head.body.length == big.length && h.head.body == big,
+            "the handler got " + h.head.body.length + " of " + big.length + " bytes, or not in order"
+        )
+    }
+
+    test("Review 6: the same chunked body over the cache limit WITH a live approval header is refused 403, the handler not reached, the token not used") {
+        val a = post("/tap/script", null, "{\"tapName\":\"t1\",\"script\":\"print(1)\"}")
+        val id = queue(a)
+        val tok = "tok-" + id
+        val pa = approveWithToken(id, tok)
+        val big = bodyOfSize(PolicyGate.MaxBodyBytes + 100000)
+        val r = send(post("/tap/script", null, big).copy(chunked = true), carrier() :+ token(id, tok))
+        assertRefusedIntact("chunked over the cap with the header", r, id, tok)
+        assertLegitReplayRuns("chunked over the cap with the header", pa, tok, a)
+    }
 }

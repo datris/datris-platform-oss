@@ -1669,10 +1669,12 @@ object DoctorService {
                 val token = VaultSecretsUtilBuilder.resolveToken()
                 val conn = new java.net.URL(VaultSecretsUtilBuilder.vaultAddress + "/v1/auth/token/lookup-self")
                     .openConnection().asInstanceOf[java.net.HttpURLConnection]
-                // The same timeouts as every other Vault call (VaultTimeouts).
+                // The Vault timeouts (VaultTimeouts), but never more than the
+                // probe's own 5 s: it runs in the startup doctor, on
+                // GET /api/v1/doctor and on every monitor tick.
                 val t = VaultSecretsUtilBuilder.timeouts
-                conn.setConnectTimeout(t.openSeconds * 1000)
-                conn.setReadTimeout(t.readSeconds * 1000)
+                conn.setConnectTimeout(math.min(t.openSeconds, 5) * 1000)
+                conn.setReadTimeout(math.min(t.readSeconds, 5) * 1000)
                 conn.setRequestProperty("X-Vault-Token", token)
                 val (status, body) =
                     try { (conn.getResponseCode, readAll(conn)) }
