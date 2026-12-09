@@ -173,12 +173,10 @@ class AuditInterceptor extends HandlerInterceptor {
     private def resourceName(request: HttpServletRequest): Option[String] =
         ai.datris.policy.PolicyTargets.auditName(request, auditBody(request))
 
-    private def auditBody(request: HttpServletRequest): Option[String] = {
+    private def auditBody(request: HttpServletRequest): Option[Array[Byte]] = {
         val wrapper = WebUtils.getNativeRequest(request, classOf[ContentCachingRequestWrapper])
         if (wrapper == null) return None
-        val bytes = wrapper.getContentAsByteArray
-        if (bytes == null || bytes.isEmpty) None
-        else Some(new String(bytes, java.nio.charset.StandardCharsets.UTF_8))
+        Option(wrapper.getContentAsByteArray).filter(_.nonEmpty)
     }
 }
 

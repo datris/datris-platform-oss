@@ -637,6 +637,46 @@ class PolicyOverrideAppliesSpec extends AnyFunSuite with BeforeAndAfterAll with 
         assertRan("restore, no create override", restore())
     }
 
+    test("R7 (review): a restore that may overwrite existing members is also judged as their update; mode=new only as a create") {
+        catalogs()
+        val restore = (query: String) =>
+            send(
+                Some(agent),
+                "POST",
+                P + "/catalog/cat_one/restore" + query,
+                Some(multipart(Nil, "backup.zip", "PK")),
+                Some("multipart/form-data; boundary=" + Boundary)
+            )
+        setPolicy(overrides("pipeline:orders_x" -> Map("pipeline:update" -> Deny)))
+        for (q <- Seq("?mode=overwrite&confirm=cat_one", "?mode=OVERWRITE&confirm=cat_one", "?mode=bogus", "?mode=new&mode=overwrite")) {
+            reset()
+            assertDenied("restore " + q, restore(q), Some("cat_one"))
+        }
+        for (q <- Seq("", "?mode=new", "?mode=%20New%20", "?mode=")) {
+            reset()
+            assertRan("restore " + q, restore(q))
+        }
+        // a form field `mode` counts as the handler's @RequestParam does
+        reset()
+        val form = send(
+            Some(agent),
+            "POST",
+            P + "/catalog/cat_one/restore",
+            Some(multipart(Seq("mode" -> "overwrite", "confirm" -> "cat_one"), "backup.zip", "PK")),
+            Some("multipart/form-data; boundary=" + Boundary)
+        )
+        assertDenied("restore, form mode=overwrite", form, Some("cat_one"))
+    }
+
+    test("R7 (review): the catalog name is taken exactly as the handler matches it, never trimmed") {
+        world.members(" cat_sp") = Some(Seq("pipeline" -> "orders_x"))
+        world.members("cat_sp") = Some(Seq("pipeline" -> "orders_y"))
+        setPolicy(overrides("pipeline:orders_x" -> Map("pipeline:update" -> Deny)))
+        assertDenied("rename ' cat_sp'", asAgent("PUT", P + "/catalog/%20cat_sp", Some("""{"newName":"cat_renamed"}""")), Some(" cat_sp"))
+        reset()
+        assertRan("rename 'cat_sp'", asAgent("PUT", P + "/catalog/cat_sp", Some("""{"newName":"cat_renamed"}""")))
+    }
+
     test("R7 / Ruling 1: members that cannot be loaded get the unreadable rule for the member action") {
         world.members("cat_lost") = None
         setPolicy(overrides("pipeline:far_away" -> Map("pipeline:delete" -> Deny)))

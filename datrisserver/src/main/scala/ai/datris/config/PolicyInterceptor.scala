@@ -507,8 +507,18 @@ object PolicyInterceptor {
         val pattern = PolicyTargets.rowFor(method, path).map(_.pattern).getOrElse("")
         val update = Seq(KindPipeline -> "pipeline:update", KindTap -> "tap:update")
         val delete = Seq(KindPipeline -> "pipeline:delete", KindTap -> "tap:delete")
-        if (pattern.endsWith("/restore")) (true, Seq(KindPipeline -> "pipeline:create", KindTap -> "tap:create"))
-        else if (pattern.endsWith("/enable-ordered")) (false, Seq(KindTap -> "tap:run:enable-ordered"))
+        if (pattern.endsWith("/restore")) {
+            // mode=new (the default; blank counts as new) creates; any other
+            // mode (overwrite, or one the handler refuses) may re-save
+            // existing members, so it is also judged as their update.
+            val creates = Seq(KindPipeline -> "pipeline:create", KindTap -> "tap:create")
+            val isNew = Option(request.getParameterValues("mode")).map(_.toSeq).getOrElse(Nil) match {
+                case Seq() => true
+                case Seq(m) => m == null || m.trim.isEmpty || m.trim.equalsIgnoreCase("new")
+                case _ => false
+            }
+            (true, if (isNew) creates else creates ++ Seq(KindPipeline -> "pipeline:update", KindTap -> "tap:update"))
+        } else if (pattern.endsWith("/enable-ordered")) (false, Seq(KindTap -> "tap:run:enable-ordered"))
         else if (method == "PUT") (false, update)
         else if (method == "DELETE")
             Option(request.getParameterValues("mode")).map(_.toSeq).getOrElse(Nil) match {

@@ -8,11 +8,15 @@ Copyright (C) 2026 Datris (https://datris.ai)
 import ai.datris.auth.RequestPaths
 import ai.datris.model.DatrisEnvironment
 import ai.datris.util.{PipelineConfigIO, TapConfigIO}
-import com.google.gson.JsonParser
+import com.fasterxml.jackson.core.{JsonParser, JsonToken}
+import com.fasterxml.jackson.databind.ObjectMapper
 import jakarta.servlet.http.HttpServletRequest
+import org.springframework.http.converter.json.Jackson2ObjectMapperBuilder
 import org.springframework.util.AntPathMatcher
 import org.springframework.web.servlet.HandlerMapping
 
+import java.nio.ByteBuffer
+import java.nio.charset.{CharacterCodingException, CodingErrorAction, StandardCharsets}
 import scala.collection.JavaConverters._
 
 /** What a policy-gateable request acts on, read from the one place its
@@ -29,12 +33,15 @@ import scala.collection.JavaConverters._
   * Query and form values are read as every value of the parameter
   * (`getParameterValues`: multipart form fields included, as the dispatcher
   * has already parsed the request); more than one value is unreadable. Body
-  * fields come only from the body PolicyBodyCacheFilter cached
-  * ([[PolicyGate.bodyString]]), only the route's own field, as the value the
-  * handler binds (the last of a repeated key). A missing, blank or non-string
-  * value, a body sent but not cached, or a body that is not a JSON object is
-  * [[Unreadable]]: the gate then applies the strictest stored rule of that
-  * kind (Ruling 1). */
+  * fields come only from the bytes PolicyBodyCacheFilter cached
+  * ([[PolicyGate.bodyBytes]]), read with the handlers' own Jackson mapper
+  * ([[bodyMapper]]), only the route's own top-level field, as the value the
+  * handler binds (the last of a repeated key for a `Map`-bound handler; a
+  * repeated key is unreadable for a bean-bound one). A missing, blank or
+  * non-string value, a body sent but not cached, a body that is not one JSON
+  * object, or bytes the gate cannot decode exactly as the handler does
+  * ([[readableBytes]]) is [[Unreadable]]: the gate then applies the strictest
+  * stored rule of that kind (Ruling 1). */
 object PolicyTargets {
 
     sealed trait Target
@@ -53,7 +60,11 @@ object PolicyTargets {
     object Source {
         final case class PathVar(variable: String) extends Source
         final case class Query(param: String) extends Source
-        final case class Body(field: String) extends Source
+
+        /** A field of the JSON body. `lastWins`: the handler binds a
+          * `java.util.Map`, so a repeated key binds its last value; otherwise
+          * (a bean bound through its constructor) a repeated key is unreadable. */
+        final case class Body(field: String, lastWins: Boolean) extends Source
 
         /** POST /job/kill: body `pipelineToken`, a run of one pipeline. */
         case object KillToken extends Source
@@ -83,22 +94,22 @@ object PolicyTargets {
         pipeline("POST", "/pipeline/generate", Query("pipeline")),
         pipeline("POST", "/pipeline/upload", Query("pipeline")),
         // R4
-        pipeline("POST", "/pipeline/dest-types", Body("pipeline")),
+        pipeline("POST", "/pipeline/dest-types", Body("pipeline", lastWins = false)),
         // R5: body `name`
-        pipeline("POST", "/pipeline", Body("name")),
-        tap("POST", "/tap", Body("name")),
-        tap("POST", "/tap/test", Body("name")),
-        tap("POST", "/tap/run", Body("name")),
-        tap("POST", "/tap/state", Body("name")),
-        tap("POST", "/tap/owner", Body("name")),
+        pipeline("POST", "/pipeline", Body("name", lastWins = false)),
+        tap("POST", "/tap", Body("name", lastWins = false)),
+        tap("POST", "/tap/test", Body("name", lastWins = false)),
+        tap("POST", "/tap/run", Body("name", lastWins = true)),
+        tap("POST", "/tap/state", Body("name", lastWins = true)),
+        tap("POST", "/tap/owner", Body("name", lastWins = true)),
         // R6: body `tapName`
-        tap("POST", "/tap/script", Body("tapName")),
-        tap("POST", "/tap/fix", Body("tapName")),
-        tap("POST", "/tap/review", Body("tapName")),
-        tap("POST", "/tap/optimize", Body("tapName")),
-        tap("POST", "/tap/generate", Body("tapName")),
-        tap("POST", "/tap/script/pull", Body("tapName")),
-        tap("POST", "/tap/migrate-storage", Body("tapName")),
+        tap("POST", "/tap/script", Body("tapName", lastWins = true)),
+        tap("POST", "/tap/fix", Body("tapName", lastWins = true)),
+        tap("POST", "/tap/review", Body("tapName", lastWins = true)),
+        tap("POST", "/tap/optimize", Body("tapName", lastWins = true)),
+        tap("POST", "/tap/generate", Body("tapName", lastWins = true)),
+        tap("POST", "/tap/script/pull", Body("tapName", lastWins = true)),
+        tap("POST", "/tap/migrate-storage", Body("tapName", lastWins = true)),
         // R7: a catalog; acts on every member
         catalog("POST", "/catalog/{name}/enable-ordered"),
         catalog("DELETE", "/catalog/{name}/enable-ordered"),
@@ -107,7 +118,7 @@ object PolicyTargets {
         catalog("DELETE", "/catalog/{name}"),
         // R8, R9
         pipeline("POST", "/job/kill", KillToken),
-        pipeline("POST", "/protect/reveal", Body("pipeline")),
+        pipeline("POST", "/protect/reveal", Body("pipeline", lastWins = false)),
         // C1: query `name`
         tap("DELETE", "/tap", Query("name")),
         tap("DELETE", "/tap/state", Query("name")),
@@ -180,14 +191,23 @@ object PolicyTargets {
       * so the audit row names the same target without a second lookup. */
     val ResolvedAttr = "ai.datris.policy.target"
 
+    /** The mapper the handlers' JSON bodies are bound with (the
+      * application's Jackson message converter, wired at startup by
+      * ai.datris.config.PolicyBodyMapperWiring; until then, and in specs, one
+      * built as Spring MVC builds it). The gate reads body fields with it, so
+      * the gate and the handler parse the same bytes the same way. Null: the
+      * JSON converter is not one the gate can mirror, and every body target
+      * is unreadable. */
+    @volatile private[datris] var bodyMapper: ObjectMapper = Jackson2ObjectMapperBuilder.json().build[ObjectMapper]()
+
     /** The target of `request`. A gateable route without a row is
       * [[Unreadable]] of its action's resource; a route the policy never
       * gates is [[NoTarget]]. */
-    def resolve(request: HttpServletRequest): Target = resolveWith(request, PolicyGate.bodyString(request), sentButUncached(request))
+    def resolve(request: HttpServletRequest): Target = resolveWith(request, PolicyGate.bodyBytes(request), sentButUncached(request))
 
-    /** [[resolve]] reading the body from `body`; `uncached`: a body was sent
-      * but is not in `body`. */
-    private[datris] def resolveWith(request: HttpServletRequest, body: Option[String], uncached: Boolean): Target = {
+    /** [[resolve]] reading the body from `body` (the bytes as sent);
+      * `uncached`: a body was sent but is not in `body`. */
+    private[datris] def resolveWith(request: HttpServletRequest, body: Option[Array[Byte]], uncached: Boolean): Target = {
         val method = RequestPaths.method(request)
         val path = RequestPaths.path(request)
         rowFor(method, path) match {
@@ -200,24 +220,28 @@ object PolicyTargets {
         }
     }
 
-    private def resolveRow(request: HttpServletRequest, row: Row, path: String, body: Option[String], uncached: Boolean): Target = {
-        def named(v: Option[String]): Target = v.map(_.trim).filter(_.nonEmpty) match {
-            case Some(n) => if (row.kind == KindCatalog) Catalog(n.take(256)) else Named(row.kind, n.take(256))
-            case None => Unreadable(row.kind)
-        }
+    private def resolveRow(request: HttpServletRequest, row: Row, path: String, body: Option[Array[Byte]], uncached: Boolean): Target = {
+        // A pipeline or tap name is trimmed: an override key holds no
+        // whitespace, so `" X"` is judged under X's override (stricter when
+        // the handler does not trim, required where it does). A catalog name
+        // is taken exactly: its routes match members by exact value.
+        def named(v: Option[String]): Target =
+            if (row.kind == KindCatalog) v.filter(_.nonEmpty).map(Catalog(_)).getOrElse(Unreadable(row.kind))
+            else v.map(_.trim).filter(_.nonEmpty).map(Named(row.kind, _)).getOrElse(Unreadable(row.kind))
         row.source match {
             case NoSource => NoTarget
             case PathVar(v) => named(pathVar(request, row, path, v))
             case Query(p) => named(single(request, p))
-            case Body(f) => named(bodyField(body, uncached, f))
+            case Body(f, lastWins) => named(bodyField(request, body, uncached, f, lastWins))
             case KillToken =>
-                bodyField(body, uncached, "pipelineToken").map(_.trim).filter(_.nonEmpty) match {
+                // The token exactly as the handler looks it up.
+                bodyField(request, body, uncached, "pipelineToken", lastWins = true).filter(_.nonEmpty) match {
                     case None => Unreadable(KindPipeline)
                     case Some(token) =>
                         val p =
                             try lookups.pipelineOfRun(token)
                             catch { case _: Exception => None }
-                        p.map(_.trim).filter(_.nonEmpty).map(n => Named(KindPipeline, n.take(256))).getOrElse(Unreadable(KindPipeline))
+                        p.map(_.trim).filter(_.nonEmpty).map(Named(KindPipeline, _)).getOrElse(Unreadable(KindPipeline))
                 }
         }
     }
@@ -242,21 +266,59 @@ object PolicyTargets {
     /** A body was sent and is not cached ([[PolicyGate.presentedBody]]). */
     private def sentButUncached(request: HttpServletRequest): Boolean = PolicyGate.presentedBody(request).isEmpty
 
-    /** The string value of `field` in a JSON-object body (the last of a
-      * repeated key, as the handler binds it); None for anything else. */
-    private def bodyField(body: Option[String], uncached: Boolean, field: String): Option[String] =
-        if (uncached) None
-        else
-            body.flatMap { s =>
-                try {
-                    val el = JsonParser.parseString(s)
-                    if (!el.isJsonObject) None
-                    else
-                        Option(el.getAsJsonObject.get(field)).filter(e => e.isJsonPrimitive && e.getAsJsonPrimitive.isString).map(_.getAsString)
-                } catch {
-                    case _: Exception => None
+    /** Can the gate read these body bytes exactly as the handler's JSON
+      * converter will? Only when the request declares no charset or UTF-8
+      * (the converter then hands the raw bytes to Jackson, which detects the
+      * encoding itself; any other declared charset is decoded by the
+      * converter), the bytes hold no NUL (no UTF-16 or UTF-32 body Jackson
+      * would auto-detect), and they are well-formed UTF-8 (no overlong or
+      * otherwise malformed sequence a lenient decoder reads differently). */
+    private[datris] def readableBytes(request: HttpServletRequest, bytes: Array[Byte]): Boolean =
+        ai.datris.config.PolicyInterceptor.charsetAbsentOrUtf8(request) && !bytes.contains(0.toByte) && strictUtf8(bytes)
+
+    private def strictUtf8(bytes: Array[Byte]): Boolean =
+        try {
+            StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes))
+            true
+        } catch { case _: CharacterCodingException => false }
+
+    /** The string value of top-level `field` in a JSON-object body, read with
+      * [[bodyMapper]] from the bytes as sent: None (unreadable) for a body
+      * the gate cannot read as the handler does ([[readableBytes]]), one
+      * that is not a single JSON object (trailing content included), a
+      * missing or non-string value, and a repeated key unless `lastWins`. */
+    private def bodyField(request: HttpServletRequest, body: Option[Array[Byte]], uncached: Boolean, field: String, lastWins: Boolean): Option[String] = {
+        val mapper = bodyMapper
+        if (uncached || mapper == null) return None
+        body.filter(b => b.nonEmpty && readableBytes(request, b)).flatMap { bytes =>
+            var parser: JsonParser = null
+            try {
+                parser = mapper.createParser(bytes)
+                val first = parser.nextToken()
+                var seen = 0
+                var value: Option[String] = None
+                var t = if (first == JsonToken.START_OBJECT) parser.nextToken() else null
+                while (t == JsonToken.FIELD_NAME) {
+                    val key = parser.currentName()
+                    val v = parser.nextToken()
+                    if (key == field) {
+                        seen += 1
+                        value = if (v == JsonToken.VALUE_STRING) Option(parser.getText) else None
+                    }
+                    parser.skipChildren()
+                    t = parser.nextToken()
                 }
-            }
+                if (first != JsonToken.START_OBJECT || t != JsonToken.END_OBJECT || parser.nextToken() != null) None
+                else if (seen == 0 || (seen > 1 && !lastWins)) None
+                else value
+            } catch {
+                case _: Exception => None
+            } finally if (parser != null) parser.close()
+        }
+    }
 
     /** The name a target carries, for the refusal, the approval and the audit row. */
     def nameOf(target: Target): Option[String] = target match {
@@ -283,7 +345,7 @@ object PolicyTargets {
             .orElse(Option(request.getParameter("name")))
             .orElse(body.flatMap { s =>
                 try {
-                    val el = JsonParser.parseString(s)
+                    val el = com.google.gson.JsonParser.parseString(s)
                     if (!el.isJsonObject) None
                     else {
                         val obj = el.getAsJsonObject
@@ -303,14 +365,15 @@ object PolicyTargets {
       * names the row); the display name otherwise. `body`: the request body
       * as the audit filter or the policy filter holds it. The target the
       * gate already resolved is reused. */
-    def auditName(request: HttpServletRequest, body: Option[String]): Option[String] = {
+    def auditName(request: HttpServletRequest, body: Option[Array[Byte]]): Option[String] = {
         val row = rowFor(RequestPaths.method(request), RequestPaths.path(request))
         row match {
             case Some(r) if r.kind != KindNone =>
                 val target = Option(request.getAttribute(ResolvedAttr)).collect { case t: Target => t }
-                    .getOrElse(resolveWith(request, PolicyGate.bodyString(request).orElse(body), uncached = false))
-                nameOf(target)
-            case _ => displayName(request, PolicyGate.bodyString(request).orElse(body))
+                    .getOrElse(resolveWith(request, PolicyGate.bodyBytes(request).orElse(body), uncached = false))
+                nameOf(target).map(_.take(256))
+            case _ =>
+                displayName(request, PolicyGate.bodyString(request).orElse(body.map(b => new String(b, StandardCharsets.UTF_8))))
         }
     }
 
