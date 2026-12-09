@@ -156,3 +156,47 @@ def test_skill_version_bumped_and_names_the_requester_as_author():
     assert m, "no version line"
     assert tuple(int(x) for x in m.groups()) > SKILL_VERSION_BEFORE, "SKILL.md version not bumped"
     assert "approvedBy" in text, "no line on an approved change's version author"
+
+
+# ---------------------------------------------------------------- review round 1 (2026-12-09)
+
+
+def _upgrade_note():
+    approvals = _flat(_section(_read(POLICY), "Approvals"))
+    m = re.search(r"\*\*Upgrade note \(the author of an approved change\)\.\*\*(.*?)(\*\*Upgrade note|$)", approvals)
+    assert m, "no upgrade note on the author of an approved change"
+    return m.group(1)
+
+
+def test_upgrade_note_finds_pre_upgrade_taps_through_metadata_not_the_approval_filters():
+    note = _upgrade_note()
+    # pre-upgrade audit rows carry the approval only in metadata; approvalId=/requester= filter on approval.*
+    assert "`metadata`" in note and "`originalActor`" in note and "`approvalId`" in note, note
+    assert re.search(r"`approvalId=` and `requester=` filters do not match", note), note
+    assert "resource=" in note and "metadata.originalActor" in note, note
+    assert "GET /api/v1/audit-log?approvalId=" not in note, "the approvalId filter finds no pre-upgrade tap"
+
+
+def test_upgrade_note_remedy_is_a_take_over_or_a_changed_script():
+    note = _upgrade_note()
+    assert "takeOverScript: true" in note
+    assert "store a changed script" in note
+    assert "store its script again" not in note, "re-storing the same script keeps the stored author"
+
+
+def test_upgrade_note_lists_three_deliberate_changes_including_the_limited_approver_of_a_chat():
+    note = _upgrade_note()
+    assert "Three changes are deliberate" in note
+    assert re.search(r"user limited to some catalogs approves another user's chat change to a tap the approver does not own", note), note
+    assert re.search(r"held to the requester and the tap's owner, no longer to the approver", note), note
+
+
+def test_upgrade_note_names_revoked_requesters_and_recovery_agent_proposals():
+    note = _upgrade_note()
+    assert re.search(r"revoked[^.]*deleted[^.]*no pipelines or taps", note), note
+    assert re.search(r"recovery-agent[^.]*keeps the tap's previous script author|keeps the tap's previous script author[^.]*recovery", note), note
+
+
+def test_policy_approvals_name_the_recovery_agent_exception():
+    approvals = _flat(_section(_read(POLICY), "Approvals"))
+    assert "the recovery agent's changes keep the stored author" in approvals
