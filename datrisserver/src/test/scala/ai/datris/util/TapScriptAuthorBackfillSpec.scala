@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.{ScopeDenialFixtures, TapPrincipal}
 import ai.datris.model._
 import org.scalatest.BeforeAndAfterEach
@@ -34,14 +35,14 @@ import scala.collection.mutable
   * }
   * }}}
   */
-class TapScriptAuthorBackfillSpec extends AnyFunSuite with BeforeAndAfterEach {
+class TapScriptAuthorBackfillSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private var savedValues: DatrisEnvironment = _
     override def beforeEach(): Unit = {
         savedValues = DatrisEnvironment.values
-        ScopeDenialFixtures.install(ScopeDenialFixtures.auditEnv())
+        GlobalStateFixture.installEnv(ScopeDenialFixtures.auditEnv())
     }
-    override def afterEach(): Unit = ScopeDenialFixtures.install(savedValues)
+    override def afterEach(): Unit = GlobalStateFixture.installEnv(savedValues)
 
     private def tap(name: String): TapConfig = TapConfig(
         name = name,

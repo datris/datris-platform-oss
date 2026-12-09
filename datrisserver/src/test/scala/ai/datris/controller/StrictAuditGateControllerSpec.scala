@@ -5,12 +5,15 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
-import ai.datris.audit.StrictAuditGate
+import ai.datris.audit.{AuditLog, StrictAuditGate}
+import ai.datris.testsupport.GlobalStateSnapshot
 import jakarta.servlet.http.HttpServletRequest
 import org.apache.kafka.clients.consumer.{ConsumerRecord, ConsumerRecords, MockConsumer, OffsetResetStrategy}
 import org.apache.kafka.common.TopicPartition
 import org.mockito.Mockito.mock
+import org.scalatest.concurrent.Eventually
 import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.time.{Millis, Seconds, Span}
 import org.slf4j.LoggerFactory
 
 import java.time.Duration
@@ -20,13 +23,11 @@ import scala.collection.JavaConverters._
 /** Strict evidence mode (plans/stories/strict-evidence-mode.md): ingest
   * triggers that never pass the HTTP audit gate (the MinIO webhook, the Kafka
   * consumer) refuse or pause while the audit log is not accepting entries. */
-class StrictAuditGateControllerSpec extends AnyFunSuite {
+class StrictAuditGateControllerSpec extends AnyFunSuite with Eventually {
 
     test("the MinIO webhook answers 503 and queues nothing while the strict audit gate is closed") {
         assume(sys.env.getOrElse("MINIO_WEBHOOK_TOKEN", "").isEmpty, "token configured in this environment")
-        val gate = new StrictAuditGate
-        gate.close()
-        try {
+        StrictAuditGate.closed {
             val payload = """{"Records":[{"s3":{"bucket":{"name":"b"},"object":{"key":"k"}}}]}"""
             // fileNotifierQueue is null in the gate's environment: reaching
             // QueueUtil.add would throw, so a 503 here means nothing was queued.
@@ -34,7 +35,20 @@ class StrictAuditGateControllerSpec extends AnyFunSuite {
             assert(resp.getStatusCode.value() == 503, resp.toString)
             assert(resp.getHeaders.getFirst("Retry-After") != null)
             assert(resp.getBody.contains("AUDIT_LOG_STRICT"), resp.getBody)
-        } finally gate.reopen()
+        }
+    }
+
+    test("a gate that fails to close leaves no environment, tenant context or audit override behind") {
+        val before = GlobalStateSnapshot.take()
+        val boom = new RuntimeException("failed while the gate was closed")
+        val thrown = intercept[RuntimeException](StrictAuditGate.closed[Unit] {
+            assert(!AuditLog.acceptingWrites)
+            throw boom
+        })
+        assert(thrown eq boom)
+        val leaked = GlobalStateSnapshot.take().differencesFrom(before)
+        assert(leaked.isEmpty, "left behind: " + leaked.mkString(", "))
+        assert(AuditLog.acceptingWritesOverride == before.acceptingWrites, "the gate override is put back")
     }
 
     private def rec(tp: TopicPartition, offset: Long) = new ConsumerRecord[String, String](tp.topic(), tp.partition(), offset, "k", "v")
@@ -148,10 +162,14 @@ class StrictAuditGateControllerSpec extends AnyFunSuite {
         val runner = new KafkaConsumerRunner("localhost:1", "strict-evidence-spec")
         val t = new Thread(runner, "kafka-consumer-spec")
         t.setDaemon(true)
-        t.start()
-        Thread.sleep(200)
-        assert(runner.stop(10000L), "the loop reported it ended")
-        t.join(10000L)
-        assert(!t.isAlive, "the consumer thread exited")
+        val previousActive = KafkaConsumerRunner.active
+        try {
+            t.start()
+            // run() publishes itself as the active runner once its loop has started.
+            eventually(timeout(Span(10, Seconds)), interval(Span(10, Millis)))(assert(KafkaConsumerRunner.active eq runner, "the loop started"))
+            assert(runner.stop(10000L), "the loop reported it ended")
+            t.join(10000L)
+            assert(!t.isAlive, "the consumer thread exited")
+        } finally KafkaConsumerRunner.active = previousActive
     }
 }

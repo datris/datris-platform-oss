@@ -97,7 +97,7 @@ class TapStagingSpec extends AnyFunSuite with BeforeAndAfterAll {
         kafkaProducerSecretName = null,
         kafkaConsumerConfig = null,
         // The script lane reads mongoDbConfig.database for DATRIS_MONGODB_DATABASE.
-        mongoDbConfig = MongoDBConfig("mongodb://unused", "datris", "datris"),
+        mongoDbConfig = MongoDBConfig("mongodb://unused/?serverSelectionTimeoutMS=200&connectTimeoutMS=200", "datris", "datris"),
         minIOConfig = null,
         activeMQConfig = null,
         aiConfig = null,

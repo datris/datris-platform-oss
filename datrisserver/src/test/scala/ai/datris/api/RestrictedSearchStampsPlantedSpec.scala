@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.HiddenTapScrub
 import ai.datris.config.TenantInterceptor
 import ai.datris.model._
@@ -22,7 +23,7 @@ import org.scalatest.funsuite.AnyFunSuite
   * hidden, and a tap or run read that throws fails closed instead of failing
   * the search. bob: restricted, grants `{Sales: edit}`; taps `t_sales`
   * (Sales), `t_hr_feed` (HR). */
-class RestrictedSearchStampsPlantedSpec extends AnyFunSuite with BeforeAndAfterEach {
+class RestrictedSearchStampsPlantedSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private type Hit = java.util.Map[String, Any]
     private type Hits = java.util.List[java.util.Map[String, Any]]
@@ -49,9 +50,7 @@ class RestrictedSearchStampsPlantedSpec extends AnyFunSuite with BeforeAndAfterE
 
     override def beforeEach(): Unit = {
         savedEnv = DatrisEnvironment.values
-        val e = InMemoryUserDb.env(useAuditLog = true)
-        DatrisEnvironment.init(e)
-        TenantContext.set(e)
+        GlobalStateFixture.installEnv(InMemoryUserDb.env(useAuditLog = true))
     }
 
     override def afterEach(): Unit = {

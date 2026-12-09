@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.model.{Capability, DatrisEnvironment, ResolvedKey, User}
 import ai.datris.util.APIKeyValidator
 import ai.datris.util.InMemoryUserDb.grants
@@ -47,7 +48,7 @@ import org.scalatest.funsuite.AnyFunSuite
   * }}}
   * `resolveWith` keeps its signature; E7 reads `DatrisEnvironment.values.useApiKeys`.
   */
-class TapPrincipalEnforcedSpec extends AnyFunSuite with BeforeAndAfterEach {
+class TapPrincipalEnforcedSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     import TapPrincipal.{Full, Resolved, Unresolved}
 
@@ -55,12 +56,12 @@ class TapPrincipalEnforcedSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     override def beforeEach(): Unit = {
         saved = DatrisEnvironment.values
-        ScopeDenialFixtures.install(ScopeDenialFixtures.auditEnv()) // useApiKeys = true
+        GlobalStateFixture.installEnv(ScopeDenialFixtures.auditEnv()) // useApiKeys = true
     }
 
-    override def afterEach(): Unit = ScopeDenialFixtures.install(saved)
+    override def afterEach(): Unit = GlobalStateFixture.installEnv(saved)
 
-    private def keysOff(): Unit = ScopeDenialFixtures.install(ScopeDenialFixtures.auditEnv().copy(useApiKeys = false))
+    private def keysOff(): Unit = GlobalStateFixture.installEnv(ScopeDenialFixtures.auditEnv().copy(useApiKeys = false))
 
     private def key(label: String, caps: String*): ResolvedKey =
         ResolvedKey(None, label, Capability.parseList(caps), isLegacyFullAccess = false, keyId = Some("k_" + label))

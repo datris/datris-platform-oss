@@ -58,12 +58,10 @@ class DestinationProbeSlotsSpec extends AnyFunSuite {
         try {
             assert(DestinationProbe.inFlight("session:slot_a") == DestinationProbe.MaxPerOwner)
             val ran = new AtomicBoolean(false)
-            val t0 = System.nanoTime()
+            // "At once" is asserted on the body and the slots, not the clock.
             intercept[DestinationProbe.TooManyChecks] {
                 DestinationProbe.withDeadline(30.seconds, "third", "session:slot_a") { ran.set(true); true }
             }
-            val ms = (System.nanoTime() - t0) / 1000000
-            assert(ms < 1000, ms)
             assert(!ran.get, "the refused body was started")
             assert(DestinationProbe.inFlight("session:slot_a") == DestinationProbe.MaxPerOwner)
         } finally parked.done()

@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.model.{DatrisEnvironment, PipelineConfig, StagedPayload, TapConfig, TapFeedInfo, TapRunLog}
 import org.scalatest.BeforeAndAfterEach
@@ -40,7 +41,7 @@ import scala.collection.mutable
   * TapRunner.run makes every status write through `fx.updateRunState(tapConfig, runFieldsOf(<copy>))`
   * and no longer calls `fx.writeTap` itself.
   */
-class TapRunStatusDeltaSpec extends AnyFunSuite with BeforeAndAfterEach {
+class TapRunStatusDeltaSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private val root: Path = Files.createTempDirectory("tap-run-status-delta-spec")
     private val env: DatrisEnvironment = ScopeDenialFixtures
@@ -50,10 +51,10 @@ class TapRunStatusDeltaSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     override def beforeEach(): Unit = {
         savedValues = DatrisEnvironment.values
-        ScopeDenialFixtures.install(env)
+        GlobalStateFixture.installEnv(env)
     }
 
-    override def afterEach(): Unit = ScopeDenialFixtures.install(savedValues)
+    override def afterEach(): Unit = GlobalStateFixture.installEnv(savedValues)
 
     private def jl(xs: String*): java.util.List[String] = new java.util.ArrayList[String](xs.asJava)
 

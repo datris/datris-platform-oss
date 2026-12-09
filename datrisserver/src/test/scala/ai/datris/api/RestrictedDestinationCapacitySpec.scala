@@ -116,13 +116,14 @@ class RestrictedDestinationCapacitySpec extends AnyFunSuite {
             val reads = new AtomicInteger(0)
             val probe: DestinationTargets.Target => Boolean = _ => { probes.incrementAndGet(); false }
             val read: String => Boolean = _ => { reads.incrementAndGet(); false }
-            val t0 = System.nanoTime()
+            // Refused at once: no probe or state read started and no slot taken
+            // (asserted on the slots, not the clock, so a stalled runner cannot fail it).
             // object store: the slot is refused at the Unity Catalog state read
             assertTooMany(save(bob, os("bob_o", "fresh"), probe, read), "object store")
+            assert(DestinationProbe.inFlight(bob.label) == DestinationProbe.MaxPerOwner, "object store: a slot was taken")
             // snowflake: the slot is refused at the probe itself
             assertTooMany(save(bob, snow("bob_s", "fresh_tbl"), probe, read), "snowflake")
-            val ms = (System.nanoTime() - t0) / 1000000
-            assert(ms < 1000, ms)
+            assert(DestinationProbe.inFlight(bob.label) == DestinationProbe.MaxPerOwner, "snowflake: a slot was taken")
             assert(probes.get == 0 && reads.get == 0, (probes.get, reads.get))
         } finally parked.done()
     }

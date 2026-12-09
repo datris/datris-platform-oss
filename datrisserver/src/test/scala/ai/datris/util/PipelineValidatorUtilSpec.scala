@@ -197,42 +197,50 @@ class PipelineValidatorUtilSpec extends AnyFunSuite {
     // --- S3 endpoint SSRF guard (story: objectstore-endpoint-ssrf-and-error-bodies, B1) ------
     // The guard is added in the provider=s3 block AFTER the existing https://
     // check, which itself sits AFTER the destinationBucketOverride check. So the
-    // bucket sentinel above cannot prove the endpoint rule passed; the only
+    // bucket sentinel above cannot prove the endpoint rule passed; the
     // deterministic point after the endpoint block is the existing-pipeline
-    // lookup, `PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, ...)`.
-    // DatrisEnvironment.current is null in unit tests, so reaching the lookup
-    // throws a NullPointerException, never a DatrisException. Acceptance cases
-    // therefore assert "NPE at the lookup"; rejection cases assert the
-    // SsrfGuard DatrisException text. SsrfGuard honours the
-    // `datris.allowPrivateEgress` system property as the runtime equivalent of
-    // DATRIS_ALLOW_PRIVATE_EGRESS; it is set and cleared with try/finally so it
-    // never leaks into other suites in the forked test JVM.
+    // lookup. These cases drive validate's stored-config overload with a
+    // recording lookup (plans/stories/server-tests-order-dependent.md,
+    // Decision 2): acceptance is "validate returned normally and the lookup
+    // was reached once", whatever environment an earlier suite left installed;
+    // rejection cases assert the SsrfGuard DatrisException text. SsrfGuard
+    // honours the `datris.allowPrivateEgress` system property as the runtime
+    // equivalent of DATRIS_ALLOW_PRIVATE_EGRESS; it is set and cleared with
+    // try/finally so it never leaks into other suites in the forked test JVM.
 
     private val ssrfMarker = "private, loopback, or link-local"
 
     private def s3EndpointConfig(provider: String, endpoint: String): PipelineConfig =
         objectStoreConfig(s""""provider":"$provider","destinationBucketOverride":"my-bucket","endpoint":"$endpoint"""")
 
-    /** Runs validate and returns whatever it throws (None on success). */
-    private def validationOutcome(cfg: PipelineConfig): Option[Throwable] =
-        try { PipelineValidatorUtil.validate(cfg); None }
-        catch { case t: Throwable => Some(t) }
+    /** Runs validate with a stored-config lookup that answers "no stored
+      * pipeline" and counts its calls; returns whatever validate threw (None
+      * on success) and the number of lookups. */
+    private def validationOutcomeAndLookups(cfg: PipelineConfig): (Option[Throwable], Int) = {
+        var lookups = 0
+        val outcome =
+            try { PipelineValidatorUtil.validate(cfg, () => { lookups += 1; null }); None }
+            catch { case t: Throwable => Some(t) }
+        (outcome, lookups)
+    }
 
-    private def assertReachedExistingPipelineLookup(outcome: Option[Throwable], label: String): Unit = {
-        assert(outcome.isDefined, s"$label: expected the existing-pipeline lookup to fail on the null DatrisEnvironment, but validate returned")
-        assert(
-            !outcome.get.isInstanceOf[DatrisException],
-            s"$label: endpoint rule must have passed and validate must reach the existing-pipeline lookup; got DatrisException: ${outcome.get.getMessage}"
-        )
-        assert(outcome.get.isInstanceOf[NullPointerException], s"$label: expected the null-DatrisEnvironment NPE sentinel, got ${outcome.get}")
+    /** Runs validate (no stored pipeline) and returns whatever it throws (None on success). */
+    private def validationOutcome(cfg: PipelineConfig): Option[Throwable] = validationOutcomeAndLookups(cfg)._1
+
+    /** The config passed every rule before the existing-pipeline lookup,
+      * reached the lookup exactly once, and validated. */
+    private def assertValidatesThroughExistingPipelineLookup(cfg: PipelineConfig, label: String): Unit = {
+        val (outcome, lookups) = validationOutcomeAndLookups(cfg)
+        assert(outcome.isEmpty, s"$label: expected the config to validate, got ${outcome.orNull}")
+        assert(lookups == 1, s"$label: expected validate to reach the existing-pipeline lookup once, reached it $lookups times")
     }
 
     /** The DatrisException message validate threw, or a readable failure when
-      * the endpoint was NOT rejected (i.e. validate fell through to the lookup NPE). */
+      * the endpoint was NOT rejected. */
     private def ssrfRejection(cfg: PipelineConfig): String =
         validationOutcome(cfg) match {
             case Some(e: DatrisException) => e.getMessage
-            case Some(other) => fail(s"endpoint was not rejected: validate reached the existing-pipeline lookup ($other)")
+            case Some(other) => fail(s"endpoint was not rejected: validate failed with something else ($other)")
             case None => fail("endpoint was not rejected: validate returned normally")
         }
 
@@ -264,8 +272,7 @@ class PipelineValidatorUtilSpec extends AnyFunSuite {
 
     test("provider=s3 with a loopback endpoint is accepted when datris.allowPrivateEgress=true") {
         withPrivateEgress(enabled = true) {
-            val outcome = validationOutcome(s3EndpointConfig("s3", "https://127.0.0.1/some-bucket"))
-            assertReachedExistingPipelineLookup(outcome, "allowPrivateEgress opt-in")
+            assertValidatesThroughExistingPipelineLookup(s3EndpointConfig("s3", "https://127.0.0.1/some-bucket"), "allowPrivateEgress opt-in")
         }
     }
 
@@ -274,10 +281,14 @@ class PipelineValidatorUtilSpec extends AnyFunSuite {
             // Note: provider=minio has no bucket-override requirement either, so
             // the only thing left between the objectStore rules and the lookup
             // is the guard — it must not fire for minio.
-            val outcome = validationOutcome(objectStoreConfig(""""provider":"minio","endpoint":"https://127.0.0.1:9000""""))
-            assertReachedExistingPipelineLookup(outcome, "provider=minio loopback endpoint")
-            val outcome2 = validationOutcome(objectStoreConfig(""""provider":"minio","endpoint":"http://minio:9000""""))
-            assertReachedExistingPipelineLookup(outcome2, "provider=minio http endpoint")
+            assertValidatesThroughExistingPipelineLookup(
+                objectStoreConfig(""""provider":"minio","endpoint":"https://127.0.0.1:9000""""),
+                "provider=minio loopback endpoint"
+            )
+            assertValidatesThroughExistingPipelineLookup(
+                objectStoreConfig(""""provider":"minio","endpoint":"http://minio:9000""""),
+                "provider=minio http endpoint"
+            )
         }
     }
 
@@ -291,8 +302,7 @@ class PipelineValidatorUtilSpec extends AnyFunSuite {
             catch { case _: Exception => false }
         assume(resolvable, s"$host does not resolve on this machine; cannot exercise the public-endpoint path")
         withPrivateEgress(enabled = false) {
-            val outcome = validationOutcome(s3EndpointConfig("s3", s"https://$host"))
-            assertReachedExistingPipelineLookup(outcome, "public AWS endpoint")
+            assertValidatesThroughExistingPipelineLookup(s3EndpointConfig("s3", s"https://$host"), "public AWS endpoint")
         }
     }
 
@@ -309,11 +319,10 @@ class PipelineValidatorUtilSpec extends AnyFunSuite {
     // system property (runtime twin of DATRIS_OBJECTSTORE_BUCKET_ALLOWLIST), set
     // and cleared with try/finally like the SSRF cases above. The rule sits in
     // the objectStore block BEFORE the existing-pipeline lookup, so acceptance
-    // is again "NPE at the lookup" and rejection is a DatrisException naming the
-    // bucket and the variable. The `<env>-data` implicit allowance cannot be
-    // exercised through validate() here: DatrisEnvironment.current is null in
-    // unit tests and pinning a tenant env would send the lookup into Mongo. It
-    // is pinned at the seam in ObjectStoreSparkSpec and covered by the e2e pass.
+    // is again "validated, lookup reached once" and rejection is a
+    // DatrisException naming the bucket and the variable. The `<env>-data`
+    // implicit allowance is pinned at the seam in ObjectStoreSparkSpec and
+    // covered by the e2e pass.
 
     private val allowlistVariable = "DATRIS_OBJECTSTORE_BUCKET_ALLOWLIST"
 
@@ -336,15 +345,13 @@ class PipelineValidatorUtilSpec extends AnyFunSuite {
 
     test("bucket allowlist unset: a provider=minio destinationBucketOverride validates (unchanged behaviour)") {
         withBucketAllowlist(None) {
-            val outcome = validationOutcome(minioOverrideConfig("shared-bucket"))
-            assertReachedExistingPipelineLookup(outcome, "allowlist unset, minio override")
+            assertValidatesThroughExistingPipelineLookup(minioOverrideConfig("shared-bucket"), "allowlist unset, minio override")
         }
     }
 
     test("bucket allowlist set and the minio override is listed: validates") {
         withBucketAllowlist(Some(" team-a , team-b ,, ")) {
-            val outcome = validationOutcome(minioOverrideConfig("team-b"))
-            assertReachedExistingPipelineLookup(outcome, "allowlist set, listed minio override")
+            assertValidatesThroughExistingPipelineLookup(minioOverrideConfig("team-b"), "allowlist set, listed minio override")
         }
     }
 
@@ -352,7 +359,7 @@ class PipelineValidatorUtilSpec extends AnyFunSuite {
         withBucketAllowlist(Some("team-a,team-b")) {
             val err = validationOutcome(minioOverrideConfig("other-env-data")) match {
                 case Some(e: DatrisException) => e.getMessage
-                case Some(other) => fail(s"non-listed minio bucket was not rejected: validate reached the existing-pipeline lookup ($other)")
+                case Some(other) => fail(s"non-listed minio bucket was not rejected: validate failed with something else ($other)")
                 case None => fail("non-listed minio bucket was not rejected: validate returned normally")
             }
             assert(err.contains("other-env-data"), s"message must name the bucket, got: $err")
@@ -362,8 +369,10 @@ class PipelineValidatorUtilSpec extends AnyFunSuite {
 
     test("bucket allowlist set: a provider=s3 destinationBucketOverride validates whether or not it is listed") {
         withBucketAllowlist(Some("team-a")) {
-            val outcome = validationOutcome(objectStoreConfig(""""provider":"s3","destinationBucketOverride":"customer-owned-bucket""""))
-            assertReachedExistingPipelineLookup(outcome, "allowlist set, provider=s3 override not listed")
+            assertValidatesThroughExistingPipelineLookup(
+                objectStoreConfig(""""provider":"s3","destinationBucketOverride":"customer-owned-bucket""""),
+                "allowlist set, provider=s3 override not listed"
+            )
         }
     }
 
@@ -1222,7 +1231,7 @@ class PipelineValidatorUtilSpec extends AnyFunSuite {
         mongoDbSecretName = null,
         kafkaProducerSecretName = null,
         kafkaConsumerConfig = null,
-        mongoDbConfig = ai.datris.model.MongoDBConfig("mongodb://unused", "datris", "datris"),
+        mongoDbConfig = ai.datris.model.MongoDBConfig("mongodb://unused/?serverSelectionTimeoutMS=200&connectTimeoutMS=200", "datris", "datris"),
         minIOConfig = null,
         activeMQConfig = null,
         aiConfig = null,
@@ -1236,12 +1245,11 @@ class PipelineValidatorUtilSpec extends AnyFunSuite {
         provenanceStrict = strict
     )
 
-    private def withProvenanceStrict[A](strict: Boolean)(body: => A): A = {
-        val saved = ai.datris.model.DatrisEnvironment.values
-        ai.datris.model.DatrisEnvironment.values = strictEnv(strict)
-        try body
-        finally ai.datris.model.DatrisEnvironment.values = saved
-    }
+    private def withProvenanceStrict[A](strict: Boolean)(body: => A): A =
+        ai.datris.testsupport.GlobalStateFixture.around {
+            ai.datris.testsupport.GlobalStateFixture.installEnv(strictEnv(strict))
+            body
+        }
 
     private def provenanceConfig(fileAttributes: String, fieldsJson: String): PipelineConfig =
         parse(
@@ -1273,10 +1281,10 @@ class PipelineValidatorUtilSpec extends AnyFunSuite {
         withProvenanceStrict(strict = false) {
             PipelineValidatorUtil.validateProvenance(cfg) // must not throw
         }
-        val saved = ai.datris.model.DatrisEnvironment.values
-        ai.datris.model.DatrisEnvironment.values = null
-        try PipelineValidatorUtil.validateProvenance(cfg) // no environment = default mode
-        finally ai.datris.model.DatrisEnvironment.values = saved
+        ai.datris.testsupport.GlobalStateFixture.around {
+            ai.datris.testsupport.GlobalStateFixture.installEnv(null)
+            PipelineValidatorUtil.validateProvenance(cfg) // no environment = default mode
+        }
     }
 
     test("strict accepts provenance.stamp on an XML source") {

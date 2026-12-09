@@ -77,6 +77,13 @@ class DecisionSitesDispatchSpec extends AnyFunSuite with BeforeAndAfterAll with 
         AuditLog.sinkOverride = (e: AuditEntry) => { entries.add(e); () }
         PolicyInterceptor.store = store
 
+        // The JVM's URL stream handler factory can be set only once per process,
+        // and a suite that ran a SparkSession earlier in this test JVM has set it
+        // (Spark's FsUrlStreamHandlerFactory): Tomcat's own registration would
+        // then fail the context start. This app serves no war:/jar URLs, so
+        // Tomcat runs without it in any suite order
+        // (plans/stories/server-tests-order-dependent.md).
+        org.apache.catalina.webresources.TomcatURLStreamHandlerFactory.disable()
         val base = Files.createTempDirectory("decision-sites").toFile
         tomcat = new Tomcat()
         tomcat.setBaseDir(base.getAbsolutePath)

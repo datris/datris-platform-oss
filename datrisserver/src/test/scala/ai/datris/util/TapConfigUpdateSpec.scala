@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.model.{DatrisEnvironment, EntityVersion, TapConfig}
 import ch.qos.logback.classic.{Level, Logger => LogbackLogger}
@@ -88,7 +89,7 @@ import scala.collection.JavaConverters._
   * }}}
   * `keepLiveOwner` and `sameTap` stay (TapRunStateOwnerSpec pins them).
   */
-class TapConfigUpdateSpec extends AnyFunSuite with BeforeAndAfterEach {
+class TapConfigUpdateSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     import TapWritesReflect._
 
@@ -97,10 +98,10 @@ class TapConfigUpdateSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     override def beforeEach(): Unit = {
         savedValues = DatrisEnvironment.values
-        ScopeDenialFixtures.install(env)
+        GlobalStateFixture.installEnv(env)
     }
 
-    override def afterEach(): Unit = ScopeDenialFixtures.install(savedValues)
+    override def afterEach(): Unit = GlobalStateFixture.installEnv(savedValues)
 
     // ---------------------------------------------------------------- fixtures
 

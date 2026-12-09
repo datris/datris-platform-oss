@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.{CallerVisibility, ScopeDenialFixtures, TapPrincipal, TapRunTokens}
 import ai.datris.auth.TapPrincipal.{Full, Resolution, Resolved}
 import ai.datris.model._
@@ -29,17 +30,17 @@ import scala.collection.mutable
   * by its newest version: an unchanged tap costs one one-document read per
   * run, as before. A store failure throws. The doctor scan uses the same
   * lookup. */
-class TapLastScriptEditorSpec extends AnyFunSuite with BeforeAndAfterEach {
+class TapLastScriptEditorSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private val keysOn: DatrisEnvironment = ScopeDenialFixtures.auditEnv()
     private var savedValues: DatrisEnvironment = _
 
     override def beforeEach(): Unit = {
         savedValues = DatrisEnvironment.values
-        ScopeDenialFixtures.install(keysOn)
+        GlobalStateFixture.installEnv(keysOn)
     }
 
-    override def afterEach(): Unit = ScopeDenialFixtures.install(savedValues)
+    override def afterEach(): Unit = GlobalStateFixture.installEnv(savedValues)
 
     // ---------------------------------------------------------------- versions
 
@@ -448,9 +449,9 @@ class TapLastScriptEditorSpec extends AnyFunSuite with BeforeAndAfterEach {
     }
 
     private def withCap[T](cap: Int)(body: => T): T = {
-        ScopeDenialFixtures.install(ScopeDenialFixtures.auditEnv().copy(versionCap = cap))
+        GlobalStateFixture.installEnv(ScopeDenialFixtures.auditEnv().copy(versionCap = cap))
         try body
-        finally ScopeDenialFixtures.install(keysOn)
+        finally GlobalStateFixture.installEnv(keysOn)
     }
 
     private def kThenPlatform(cap: Int, n: Int): Pruning = {

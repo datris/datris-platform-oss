@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.model._
 import ai.datris.util.SecretNames
@@ -30,7 +31,7 @@ import scala.collection.mutable
   * as TapVersionRestoreSaveChecksSpec does. These pin behaviour that holds
   * today and must keep holding once the owner can be changed.
   */
-class TapSaveOwnerBodySpec extends AnyFunSuite with BeforeAndAfterEach {
+class TapSaveOwnerBodySpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private val env: DatrisEnvironment = ScopeDenialFixtures.auditEnv().copy(useAuditLog = false, useApiKeys = false, mongoDbConfig = null)
     private var savedValues: DatrisEnvironment = _
@@ -39,13 +40,13 @@ class TapSaveOwnerBodySpec extends AnyFunSuite with BeforeAndAfterEach {
     override def beforeEach(): Unit = {
         savedValues = DatrisEnvironment.values
         DatrisEnvironment.init(env)
-        ScopeDenialFixtures.install(env)
+        GlobalStateFixture.installEnv(env)
         savedScope = sys.props.get(SecretNames.TapScopeProperty)
         sys.props(SecretNames.TapScopeProperty) = "tap"
     }
 
     override def afterEach(): Unit = {
-        ScopeDenialFixtures.install(savedValues)
+        GlobalStateFixture.installEnv(savedValues)
         savedScope match {
             case Some(v) => sys.props(SecretNames.TapScopeProperty) = v
             case None => sys.props -= SecretNames.TapScopeProperty

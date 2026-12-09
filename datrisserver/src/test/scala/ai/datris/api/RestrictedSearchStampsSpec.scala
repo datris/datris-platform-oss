@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.HiddenTapScrub
 import ai.datris.config.TenantInterceptor
 import ai.datris.model._
@@ -46,7 +47,7 @@ import scala.collection.mutable
   * }
   * }}}
   */
-class RestrictedSearchStampsSpec extends AnyFunSuite with BeforeAndAfterEach {
+class RestrictedSearchStampsSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private type Hit = java.util.Map[String, Any]
     private type Hits = java.util.List[java.util.Map[String, Any]]
@@ -86,9 +87,7 @@ class RestrictedSearchStampsSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     override def beforeEach(): Unit = {
         savedEnv = DatrisEnvironment.values
-        val e = InMemoryUserDb.env(useAuditLog = true)
-        DatrisEnvironment.init(e)
-        TenantContext.set(e)
+        GlobalStateFixture.installEnv(InMemoryUserDb.env(useAuditLog = true))
     }
 
     override def afterEach(): Unit = {

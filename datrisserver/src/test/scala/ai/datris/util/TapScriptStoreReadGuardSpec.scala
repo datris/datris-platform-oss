@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.model.DatrisEnvironment
 import org.mockito.ArgumentMatchers.{anyString, eq => eqTo}
@@ -23,7 +24,7 @@ import org.scalatest.funsuite.AnyFunSuite
   * Acceptance: "The script store returns nothing for a key outside its own
   * prefix; pipeline script reads are unaffected."
   */
-class TapScriptStoreReadGuardSpec extends AnyFunSuite with BeforeAndAfterEach {
+class TapScriptStoreReadGuardSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private val env: DatrisEnvironment = ScopeDenialFixtures.auditEnv()
     private var savedValues: DatrisEnvironment = _
@@ -31,10 +32,10 @@ class TapScriptStoreReadGuardSpec extends AnyFunSuite with BeforeAndAfterEach {
     override def beforeEach(): Unit = {
         savedValues = DatrisEnvironment.values
         DatrisEnvironment.init(env)
-        ScopeDenialFixtures.install(env)
+        GlobalStateFixture.installEnv(env)
     }
 
-    override def afterEach(): Unit = ScopeDenialFixtures.install(savedValues)
+    override def afterEach(): Unit = GlobalStateFixture.installEnv(savedValues)
 
     private val Bucket = env.environment + "-config"
     private val Script = Some("def fetch():\n    return []")

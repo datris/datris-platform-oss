@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.HiddenTapScrub
 import ai.datris.config.TenantInterceptor
 import ai.datris.model._
@@ -28,7 +29,7 @@ import scala.collection.mutable
   * `_datris_run_id` and `_datris_source` only. bob: restricted, grants
   * `{Sales: edit}`; taps `t_sales` (Sales), `t_hr_feed` (HR), `gone` (not
   * stored); pipeline `orders` in Sales. */
-class RestrictedScratchSubsetSpec extends AnyFunSuite with BeforeAndAfterEach {
+class RestrictedScratchSubsetSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private def req(rk: ResolvedKey, path: String = "/api/v1/pipeline/status"): HttpServletRequest = {
         val r = mock(classOf[HttpServletRequest])
@@ -66,9 +67,7 @@ class RestrictedScratchSubsetSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     override def beforeEach(): Unit = {
         savedEnv = DatrisEnvironment.values
-        val e = InMemoryUserDb.env(useAuditLog = true)
-        DatrisEnvironment.init(e)
-        TenantContext.set(e)
+        GlobalStateFixture.installEnv(InMemoryUserDb.env(useAuditLog = true))
     }
 
     override def afterEach(): Unit = {

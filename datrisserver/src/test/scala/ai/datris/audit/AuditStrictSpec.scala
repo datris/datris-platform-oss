@@ -90,7 +90,7 @@ class AuditStrictSpec extends AnyFunSuite with BeforeAndAfterEach with BeforeAnd
         mongoDbSecretName = null,
         kafkaProducerSecretName = null,
         kafkaConsumerConfig = null,
-        mongoDbConfig = MongoDBConfig("mongodb://unused", "datris", "datris"),
+        mongoDbConfig = MongoDBConfig("mongodb://unused/?serverSelectionTimeoutMS=200&connectTimeoutMS=200", "datris", "datris"),
         minIOConfig = null,
         activeMQConfig = null,
         aiConfig = null,
@@ -140,6 +140,9 @@ class AuditStrictSpec extends AnyFunSuite with BeforeAndAfterEach with BeforeAnd
     }
 
     override def beforeEach(): Unit = {
+        // This spec drives the real audit queue and writer: they must start
+        // empty and idle, whatever an earlier suite did.
+        ai.datris.testsupport.AuditWriterIdle.await()
         savedValues = DatrisEnvironment.values
         store = new FakeStore
         lastSubmitted = null

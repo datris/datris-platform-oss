@@ -5,10 +5,11 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.config.TenantInterceptor
 import ai.datris.model._
-import ai.datris.util.{APIKeyValidator, MongoDBLoader, MongoDBQueryUtil, MongoReservedNames}
+import ai.datris.util.{APIKeyValidator, MongoDBLoader, MongoDBQueryUtil, MongoReservedNames, StatusUtil}
 import com.google.gson.JsonParser
 import com.mongodb.client.{MongoClient, MongoCollection, MongoCursor, MongoDatabase, MongoIterable}
 import jakarta.servlet.http.HttpServletRequest
@@ -29,7 +30,7 @@ import scala.collection.mutable.ArrayBuffer
   * delete leaves such a collection alone with a warning line. The metadata
   * listings neither list nor open them. No MongoDB is reached: the client
   * factories are replaced and count what they build. */
-class MongoReservedDestinationSpec extends AnyFunSuite with BeforeAndAfterEach {
+class MongoReservedDestinationSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private val Internal = "oss"
     private var saved: DatrisEnvironment = _
@@ -47,7 +48,7 @@ class MongoReservedDestinationSpec extends AnyFunSuite with BeforeAndAfterEach {
                 useApiKeys = false,
                 useAuditLog = false,
                 postgresDatabase = "datris",
-                mongoDbConfig = MongoDBConfig("mongodb://unused", "datris", Internal)
+                mongoDbConfig = MongoDBConfig("mongodb://unused/?serverSelectionTimeoutMS=200&connectTimeoutMS=200", "datris", Internal)
             )
         )
 
@@ -93,14 +94,14 @@ class MongoReservedDestinationSpec extends AnyFunSuite with BeforeAndAfterEach {
         PipelineAPIController.mongoDropClientOverride = () => fakeClient()
         MetadataAPIController.mongoClientOverride = () => fakeClient()
         MongoDBQueryUtil.clientFactoryOverride = () => fakeClient()
-        ScopeDenialFixtures.install(env())
+        GlobalStateFixture.installEnv(env())
     }
 
     override def afterEach(): Unit = {
         PipelineAPIController.mongoDropClientOverride = null
         MetadataAPIController.mongoClientOverride = null
         MongoDBQueryUtil.clientFactoryOverride = null
-        ScopeDenialFixtures.install(saved)
+        GlobalStateFixture.installEnv(saved)
     }
 
     // ------------------------------------------------------------ fixtures
@@ -205,7 +206,9 @@ class MongoReservedDestinationSpec extends AnyFunSuite with BeforeAndAfterEach {
     }
 
     test("the internal database name comes from the platform's configuration") {
-        ScopeDenialFixtures.install(env().copy(mongoDbConfig = MongoDBConfig("mongodb://unused", "datris", "platformstate")))
+        GlobalStateFixture.installEnv(env().copy(mongoDbConfig =
+            MongoDBConfig("mongodb://unused/?serverSelectionTimeoutMS=200&connectTimeoutMS=200", "datris", "platformstate")
+        ))
         assertRefused(PipelineAPIController.databaseNameRefusal(structured(mongoDb(dbName = "PlatformState")), null), "configured name")
         assert(PipelineAPIController.databaseNameRefusal(structured(mongoDb(dbName = "oss")), null).isEmpty)
     }
@@ -217,20 +220,44 @@ class MongoReservedDestinationSpec extends AnyFunSuite with BeforeAndAfterEach {
         intercept[Throwable](new MongoDBLoader(ctx).process())
     }
 
+    /** Thrown by [[recordingStatus]] at the loader's first status event, so a
+      * run that got past the reserved-destination check stops there, before it
+      * connects, truncates or writes. */
+    private final class PastTheCheck(val event: String) extends RuntimeException("past the reserved-destination check: " + event)
+
+    private def recordingStatus(): StatusUtil = new StatusUtil {
+        override def info(state: String, description: String): Unit = throw new PastTheCheck(state + ": " + description)
+    }
+
+    /** Runs the loader with a status util that stops it at its first event;
+      * the first event when it got past the check, else what it threw. */
+    private def firstEventPastTheCheck(cfg: PipelineConfig): Either[Throwable, String] = {
+        val ctx = JobContext(null, null, null, cfg, null, null, null, recordingStatus())
+        intercept[Throwable](new MongoDBLoader(ctx).process()) match {
+            case p: PastTheCheck => Right(p.event)
+            case other => Left(other)
+        }
+    }
+
+    private def assertLoadsPastTheCheck(cfg: PipelineConfig, clue: String): Unit = {
+        val db = cfg.destination.database
+        val first = firstEventPastTheCheck(cfg)
+        assert(first == Right("begin: Loading data into MongoDB database: " + db.dbName + ", collection: " + db.table), clue + ": " + first)
+    }
+
     test("the loader fails a run with a reserved destination before it connects, truncates or writes") {
         for ((what, db) <- reservedBlocks; truncate <- Seq(false, true); tx <- Seq(true, false)) {
             val e = load(structured(db.copy(truncateBeforeWrite = truncate, useTransaction = tx)))
             assert(e.isInstanceOf[DatrisException] && e.getMessage == MongoReservedNames.DestinationRefusal, s"$what truncate=$truncate tx=$tx: $e")
         }
         // a stored config with a blank database writes to the default one, checked too
-        ScopeDenialFixtures.install(env().copy(postgresDatabase = "OSS"))
+        GlobalStateFixture.installEnv(env().copy(postgresDatabase = "OSS"))
         assert(load(structured(mongoDb(dbName = "", table = "oss-tap"))).getMessage == MongoReservedNames.DestinationRefusal)
     }
 
     test("the loader goes past the check for an ordinary destination") {
-        // With no status util in the job context, getting past the check fails on it.
-        val e = load(structured(mongoDb(truncate = true)))
-        assert(e.isInstanceOf[NullPointerException], e)
+        // The first status event the loader writes after the check is its "begin".
+        assertLoadsPastTheCheck(structured(mongoDb(truncate = true)), "ordinary destination")
     }
 
     // ------------------------------------------------------------ delete
@@ -265,8 +292,10 @@ class MongoReservedDestinationSpec extends AnyFunSuite with BeforeAndAfterEach {
     }
 
     test("listings omit the system databases, and the internal database (by its configured name) when it holds only platform collections") {
-        val e = env(environment = "dev").copy(mongoDbConfig = MongoDBConfig("mongodb://unused", "datris", "platformstate"))
-        ScopeDenialFixtures.install(e)
+        val e = env(environment = "dev").copy(mongoDbConfig =
+            MongoDBConfig("mongodb://unused/?serverSelectionTimeoutMS=200&connectTimeoutMS=200", "datris", "platformstate")
+        )
+        GlobalStateFixture.installEnv(e)
         listed = Seq("admin", "Config", "local", "platformstate", "datris", "analytics")
         collectionsOf = db => if (db == "platformstate") e.platformCollectionNames :+ "system.js" else Seq("orders")
         val c = new MetadataAPIController()
@@ -297,7 +326,7 @@ class MongoReservedDestinationSpec extends AnyFunSuite with BeforeAndAfterEach {
                 assert(EntityVersionAPIController.pipelineRestoreRefusal(r, stored.copy(version = 2), stored, Nil).isEmpty, s"$kind $who restore")
         }
         for (truncate <- Seq(false, true); tx <- Seq(true, false))
-            assert(load(structured(internalData.copy(truncateBeforeWrite = truncate, useTransaction = tx))).isInstanceOf[NullPointerException])
+            assertLoadsPastTheCheck(structured(internalData.copy(truncateBeforeWrite = truncate, useTransaction = tx)), s"truncate=$truncate tx=$tx load")
         assert(PipelineAPIController.mongoReservedDeleteWarning(structured(internalData)).isEmpty)
         assert(PipelineAPIController.dropMongoDestination(internalData))
         assert(dropped == Seq("oss.legacy_orders"))
@@ -320,7 +349,9 @@ class MongoReservedDestinationSpec extends AnyFunSuite with BeforeAndAfterEach {
     }
 
     test("an install whose data database is the internal database keeps using it for data collections, never platform ones") {
-        ScopeDenialFixtures.install(env().copy(mongoDbConfig = MongoDBConfig("mongodb://unused", Internal, Internal)))
+        GlobalStateFixture.installEnv(env().copy(mongoDbConfig =
+            MongoDBConfig("mongodb://unused/?serverSelectionTimeoutMS=200&connectTimeoutMS=200", Internal, Internal)
+        ))
         val cfg = structured(mongoDb(dbName = Internal, table = "orders"))
         assert(PipelineAPIController.databaseNameRefusal(cfg, null).isEmpty)
         assert(PipelineAPIController.databaseNameRefusal(structured(mongoDb(dbName = Internal, table = "other")), cfg).isEmpty)
@@ -407,7 +438,7 @@ class MongoReservedDestinationSpec extends AnyFunSuite with BeforeAndAfterEach {
             for ((who, r) <- callers)
                 assert(EntityVersionAPIController.pipelineRestoreRefusal(r, stored.copy(version = 2), stored, Nil).isEmpty, s"$coll $who restore")
             for (truncate <- Seq(false, true))
-                assert(load(structured(db.copy(truncateBeforeWrite = truncate))).isInstanceOf[NullPointerException], coll + " load")
+                assertLoadsPastTheCheck(structured(db.copy(truncateBeforeWrite = truncate)), coll + " load")
             assert(PipelineAPIController.mongoReservedDeleteWarning(stored).isEmpty, coll)
             assert(PipelineAPIController.dropMongoDestination(db), coll + " drop")
             val m = new java.util.HashMap[String, Any](); m.put("collection", coll); m.put("database", Internal)
@@ -450,7 +481,7 @@ class MongoReservedDestinationSpec extends AnyFunSuite with BeforeAndAfterEach {
         )
         for (db <- edits) assert(PipelineAPIController.databaseNameRefusal(structured(db), stored).isEmpty, db)
         // a blank or placeholder name resolving to the same database is the same destination
-        ScopeDenialFixtures.install(env().copy(postgresDatabase = Internal))
+        GlobalStateFixture.installEnv(env().copy(postgresDatabase = Internal))
         for (blank <- Seq("", "DATABASE_NAME", "OSS"))
             assert(
                 MongoReservedNames.destinationProblem(mongoDb(dbName = blank, table = "legacy_orders"), DatrisEnvironment.current, stored.destination.database).isEmpty,

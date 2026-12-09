@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.model.{DatrisEnvironment, EntityVersion, TapConfig}
 import org.scalatest.BeforeAndAfterEach
@@ -15,16 +16,16 @@ import java.util.concurrent.{ConcurrentHashMap, CopyOnWriteArrayList}
 /** Review follow-up 2 of plans/stories/tap-definition-writes-serialised.md:
   * the startup seed re-reads each tap under its lock and seeds from that
   * read, so a tap deleted after the listing gets no version row. */
-class VersionSeedRereadSpec extends AnyFunSuite with BeforeAndAfterEach {
+class VersionSeedRereadSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private var savedValues: DatrisEnvironment = _
 
     override def beforeEach(): Unit = {
         savedValues = DatrisEnvironment.values
-        ScopeDenialFixtures.install(ScopeDenialFixtures.auditEnv())
+        GlobalStateFixture.installEnv(ScopeDenialFixtures.auditEnv())
     }
 
-    override def afterEach(): Unit = ScopeDenialFixtures.install(savedValues)
+    override def afterEach(): Unit = GlobalStateFixture.installEnv(savedValues)
 
     private def tap(name: String): TapConfig =
         TapConfig(name = name, description = "listed", targetPipeline = null, createdAt = "2026-01-01 00:00:00", version = 1, updatedAt = "2026-11-01 00:00:00")

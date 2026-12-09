@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.model.{DatrisEnvironment, DatrisException, MongoDBConfig, ResolvedKey, User}
 import ai.datris.util.{APIKeyValidator, MongoDBQueryUtil}
@@ -25,7 +26,7 @@ import java.util.concurrent.atomic.AtomicInteger
   * the database the query runs against, before any client is created. The
   * projection is checked with the filter's operator rule; the limit rule is
   * unchanged. No MongoDB is reached: the client factory is replaced. */
-class MongoQueryDatabaseRuleSpec extends AnyFunSuite with BeforeAndAfterEach {
+class MongoQueryDatabaseRuleSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private val Internal = "oss"
     private val UserDefault = "datris"
@@ -41,7 +42,7 @@ class MongoQueryDatabaseRuleSpec extends AnyFunSuite with BeforeAndAfterEach {
                 environment = environment,
                 useApiKeys = false,
                 useAuditLog = false,
-                mongoDbConfig = MongoDBConfig("mongodb://unused", UserDefault, Internal)
+                mongoDbConfig = MongoDBConfig("mongodb://unused/?serverSelectionTimeoutMS=200&connectTimeoutMS=200", UserDefault, Internal)
             )
         )
 
@@ -70,12 +71,12 @@ class MongoQueryDatabaseRuleSpec extends AnyFunSuite with BeforeAndAfterEach {
         lastDatabase = null
         closed = 0
         MongoDBQueryUtil.clientFactoryOverride = () => fakeClient()
-        ScopeDenialFixtures.install(env())
+        GlobalStateFixture.installEnv(env())
     }
 
     override def afterEach(): Unit = {
         MongoDBQueryUtil.clientFactoryOverride = null
-        ScopeDenialFixtures.install(saved)
+        GlobalStateFixture.installEnv(saved)
     }
 
     private def caseVariants(name: String): Seq[String] =
@@ -156,7 +157,9 @@ class MongoQueryDatabaseRuleSpec extends AnyFunSuite with BeforeAndAfterEach {
     }
 
     test("the internal database name comes from the platform's configuration, not a fixed name") {
-        ScopeDenialFixtures.install(env().copy(mongoDbConfig = MongoDBConfig("mongodb://unused", UserDefault, "platformstate")))
+        GlobalStateFixture.installEnv(env().copy(mongoDbConfig =
+            MongoDBConfig("mongodb://unused/?serverSelectionTimeoutMS=200&connectTimeoutMS=200", UserDefault, "platformstate")
+        ))
         val c = new QueryAPIController()
         assertRefused(c.queryMongoDB(null, body(database = "PlatformState", collection = "oss-user")), "configured internal name")
         assert(c.queryMongoDB(null, body(database = "oss", collection = "oss-user")).getStatusCode.value == 200)

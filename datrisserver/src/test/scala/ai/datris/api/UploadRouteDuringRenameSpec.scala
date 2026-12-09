@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.controller.StreamNotifierSeams
 import ai.datris.controller.StreamNotifierSeams.StoreLessStatusUtil
@@ -32,7 +33,7 @@ import scala.collection.JavaConverters._
   *    not-registered answer, the new name never told;
   *  - an archive whose pipeline goes after its first entry was handed on:
   *    the answer says how many entries already went in. */
-class UploadRouteDuringRenameSpec extends AnyFunSuite with BeforeAndAfterEach {
+class UploadRouteDuringRenameSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private val root: Path = Files.createTempDirectory("upload-route-during-rename-spec")
     private val env: DatrisEnvironment = ScopeDenialFixtures.auditEnv().copy(tempDir = root.toString, useApiKeys = false)
@@ -40,12 +41,12 @@ class UploadRouteDuringRenameSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     override def beforeEach(): Unit = {
         savedValues = DatrisEnvironment.values
-        ScopeDenialFixtures.install(env)
+        GlobalStateFixture.installEnv(env)
     }
 
     override def afterEach(): Unit = {
         FileUploadAPIController.io = FileUploadAPIController.ProductionIO
-        ScopeDenialFixtures.install(savedValues)
+        GlobalStateFixture.installEnv(savedValues)
     }
 
     private def pipeline(name: String, catalog: String = "Sales", previous: Seq[String] = Nil): PipelineConfig = PipelineConfig(

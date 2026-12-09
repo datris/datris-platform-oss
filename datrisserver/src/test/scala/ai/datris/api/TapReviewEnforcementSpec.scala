@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.{CapabilityRoutes, MCPToolRoutes, RouteCheck, ScopeDenialFixtures}
 import ai.datris.config.CapabilityInterceptor
 import ai.datris.model._
@@ -44,7 +45,7 @@ import scala.collection.mutable
   * (the route gate), `reviewScriptWith` (the handler behind the gate, through
   * the `TapAiIO` seam pinned in TapReviewRepointSpec).
   */
-class TapReviewEnforcementSpec extends AnyFunSuite with BeforeAndAfterEach {
+class TapReviewEnforcementSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private val env: DatrisEnvironment = ScopeDenialFixtures.auditEnv()
     private var savedValues: DatrisEnvironment = _
@@ -53,13 +54,13 @@ class TapReviewEnforcementSpec extends AnyFunSuite with BeforeAndAfterEach {
     override def beforeEach(): Unit = {
         savedValues = DatrisEnvironment.values
         DatrisEnvironment.init(env)
-        ScopeDenialFixtures.install(env)
+        GlobalStateFixture.installEnv(env)
         savedScope = sys.props.get(SecretNames.TapScopeProperty)
         sys.props(SecretNames.TapScopeProperty) = "tap"
     }
 
     override def afterEach(): Unit = {
-        ScopeDenialFixtures.install(savedValues)
+        GlobalStateFixture.installEnv(savedValues)
         savedScope match {
             case Some(v) => sys.props(SecretNames.TapScopeProperty) = v
             case None => sys.props -= SecretNames.TapScopeProperty

@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.model.{CodeRepoConfig, DatrisEnvironment}
 import org.scalatest.BeforeAndAfterEach
@@ -27,7 +28,7 @@ import scala.collection.JavaConverters._
   * v1.66.0 WARN and are rewritten by the implementer. The repository store
   * here is a `GithubScriptStore` over a fake configuration and file reader;
   * no repository request is made. */
-class TapRepositoryGuardStoreReadSpec extends AnyFunSuite with BeforeAndAfterEach {
+class TapRepositoryGuardStoreReadSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private val env: DatrisEnvironment = ScopeDenialFixtures.auditEnv()
     private var savedValues: DatrisEnvironment = _
@@ -35,10 +36,10 @@ class TapRepositoryGuardStoreReadSpec extends AnyFunSuite with BeforeAndAfterEac
     override def beforeEach(): Unit = {
         savedValues = DatrisEnvironment.values
         DatrisEnvironment.init(env)
-        ScopeDenialFixtures.install(env)
+        GlobalStateFixture.installEnv(env)
     }
 
-    override def afterEach(): Unit = ScopeDenialFixtures.install(savedValues)
+    override def afterEach(): Unit = GlobalStateFixture.installEnv(savedValues)
 
     private val RepoCfg = CodeRepoConfig(
         repo = "acme/scripts",

@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.controller.StreamNotifierSeams
 import ai.datris.controller.StreamNotifierSeams.{chain, text, StoreLessStatusUtil}
@@ -50,7 +51,7 @@ import scala.collection.JavaConverters._
   * The route end to end (a rename landing while the multipart is staged) is
   * E2E-ONLY.
   */
-class UploadDuringRenameSpec extends AnyFunSuite with BeforeAndAfterEach {
+class UploadDuringRenameSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private val root: Path = Files.createTempDirectory("upload-during-rename-spec")
     private val env: DatrisEnvironment = ScopeDenialFixtures.auditEnv().copy(tempDir = root.toString)
@@ -58,10 +59,10 @@ class UploadDuringRenameSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     override def beforeEach(): Unit = {
         savedValues = DatrisEnvironment.values
-        ScopeDenialFixtures.install(env)
+        GlobalStateFixture.installEnv(env)
     }
 
-    override def afterEach(): Unit = ScopeDenialFixtures.install(savedValues)
+    override def afterEach(): Unit = GlobalStateFixture.installEnv(savedValues)
 
     private def pipeline(name: String, previous: Seq[String] = Nil): PipelineConfig = PipelineConfig(
         name = name,
