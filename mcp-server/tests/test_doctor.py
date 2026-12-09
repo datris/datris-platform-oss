@@ -839,11 +839,16 @@ class _Resp:
 def _full_doctor(tmp_path, monkeypatch, runner_factory, get):
     """`datris doctor --json` with no network: requests.get is `get`, the host
     runner comes from `runner_factory(project_dir)`. Returns the report."""
+    return _full_doctor_with_code(tmp_path, monkeypatch, runner_factory, get)[0]
+
+
+def _full_doctor_with_code(tmp_path, monkeypatch, runner_factory, get, url=DOCTOR_URL):
+    """As _full_doctor, against `url`; returns (report, CLI exit code)."""
     from click.testing import CliRunner
     import requests
     import cli
     monkeypatch.setenv("DATRIS_UPDATE_CHECK", "0")
-    monkeypatch.setenv("DATRIS_URL", DOCTOR_URL)
+    monkeypatch.setenv("DATRIS_URL", url)
     monkeypatch.setattr(doc, "check_mcp_reachable", lambda *a, **k: doc.result("mcp.reachable", "ok", ""))
     monkeypatch.setattr(doc, "check_version_update", lambda *a, **k: doc.result("version.update", "skip", "off"))
     monkeypatch.setattr(doc, "Runner", lambda compose_file=None, project_dir=None: runner_factory(project_dir))
@@ -851,7 +856,7 @@ def _full_doctor(tmp_path, monkeypatch, runner_factory, get):
     (tmp_path / ".env").write_text("USE_API_KEYS=true\n")
     res = CliRunner().invoke(cli.cli, ["doctor", "--json", "--project-dir", str(tmp_path)])
     start = res.output.index("{")
-    return json.loads(res.output[start:])
+    return json.loads(res.output[start:]), res.exit_code
 
 
 def _refused(*a, **k):
@@ -903,7 +908,10 @@ def test_a_startup_503_from_the_doctor_endpoint_is_server_reachable_not_server_d
         def get(url, *a, **k):
             return _Resp(503, body)
 
-        report = _full_doctor(tmp_path, monkeypatch, lambda d: ContainerStateRunner("running 0 0", d), get)
+        report, code = _full_doctor_with_code(tmp_path, monkeypatch, lambda d: ContainerStateRunner("running 0 0", d), get)
+        # Server-side checks were skipped: exit 3, as for an unreachable server.
+        assert code == 3, (body, code)
+        assert "serverChecksSkipped" not in report, report
         ids = [c["id"] for c in report["checks"]]
         assert "server.doctor" not in ids, report["checks"]
         row = _row(report, "server.reachable")
@@ -911,3 +919,79 @@ def test_a_startup_503_from_the_doctor_endpoint_is_server_reachable_not_server_d
         assert "Upgrade the server" not in row["remediation"], row
         word = "starting" if "starting" in body else "failed to start"
         assert word in (row["detail"] + " " + row["remediation"]).lower(), row
+
+
+# Review follow-ups (7b9c1366): the local container is named only for a local
+# DATRIS_URL; a running container that has restarted is named; a container
+# docker does not know, or output it cannot read, keeps today's message.
+
+def _todays_detail(url=DOCTOR_URL):
+    return f"Datris server at {url} unreachable (ConnectionError: connection refused); server-side checks skipped"
+
+
+def test_a_remote_datris_url_never_names_the_local_container(tmp_path, monkeypatch):
+    url = "https://datris.remote.example"
+    runners = []
+
+    def factory(d):
+        r = ContainerStateRunner("exited 1 0", d)
+        runners.append(r)
+        return r
+
+    report, code = _full_doctor_with_code(tmp_path, monkeypatch, factory, _refused, url=url)
+    row = _row(report, "server.reachable")
+    assert row["detail"] == _todays_detail(url), row
+    assert row["remediation"] == TODAY_REMEDIATION
+    assert code == 3
+    assert not any("State.Status" in c for r in runners for c in r.calls)
+
+
+def test_local_urls_name_the_local_container():
+    for url in ("http://localhost:8080", "http://127.0.0.1:8080", "http://[::1]:8080", "http://host.docker.internal:8080",
+                "http://LOCALHOST"):
+        assert doc.is_local_url(url), url
+    for url in ("https://datris.remote.example", "http://10.0.0.5:8080", "http://localhost.example.com", "", "not a url"):
+        assert not doc.is_local_url(url), url
+
+
+def test_unreachable_server_names_a_running_container_that_has_restarted(tmp_path, monkeypatch):
+    report = _full_doctor(tmp_path, monkeypatch, lambda d: ContainerStateRunner("running 0 4", d), _refused)
+    row = _row(report, "server.reachable")
+    assert "running but has restarted 4 times" in row["detail"], row
+    assert "exit code 0" not in row["detail"], row
+    assert "docker compose logs datris" in row["remediation"], row
+    assert doc.datris_container_state(ContainerStateRunner("running 1 4", ".")) == \
+        "the datris container is running but has restarted 4 times, last exit code 1: startup may be failing"
+
+
+def test_a_running_container_that_never_restarted_keeps_todays_message(tmp_path, monkeypatch):
+    report = _full_doctor(tmp_path, monkeypatch, lambda d: ContainerStateRunner("running 0 0", d), _refused)
+    assert _row(report, "server.reachable")["detail"] == _todays_detail()
+
+
+class _InspectRunner(FakeRunner):
+    """docker inspect of the datris container answers (rc, out)."""
+
+    def __init__(self, rc, out, project_dir):
+        super().__init__({}, project_dir)
+        self.answer = (rc, out, "")
+
+    def run(self, args, timeout=60, input_text=None):
+        if args[:2] == ["docker", "inspect"] and "State.Status" in " ".join(args):
+            self.calls.append(" ".join(args))
+            return self.answer
+        return super().run(args, timeout=timeout, input_text=input_text)
+
+
+def test_no_such_container_keeps_todays_message(tmp_path, monkeypatch):
+    r = _InspectRunner(1, "", str(tmp_path))
+    assert doc.datris_container_state(r) is None
+    report = _full_doctor(tmp_path, monkeypatch, lambda d: _InspectRunner(1, "", d), _refused)
+    assert _row(report, "server.reachable")["detail"] == _todays_detail()
+
+
+def test_malformed_inspect_output_keeps_todays_message(tmp_path, monkeypatch):
+    for out in ("", "exited", "exited 1", "exited 1 0 extra", "<no value>"):
+        assert doc.datris_container_state(_InspectRunner(0, out, str(tmp_path))) is None, out
+    report = _full_doctor(tmp_path, monkeypatch, lambda d: _InspectRunner(0, "garbage\n", d), _refused)
+    assert _row(report, "server.reachable")["detail"] == _todays_detail()

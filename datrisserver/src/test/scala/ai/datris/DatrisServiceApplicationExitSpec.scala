@@ -224,6 +224,52 @@ class DatrisServiceApplicationExitSpec extends AnyFunSuite with BeforeAndAfterEa
         assert(statuses.asScala.toList == List(1))
     }
 
+    // ------------------------------------------------------------ review follow-up: the production wiring
+
+    test("main runs startup through runOrExit with exitJvm; exitJvm starts the halt guard before System.exit; nothing else exits") {
+        val file = mainRoot.resolve("ai/datris/DatrisServiceApplication.scala")
+        val app = new String(Files.readAllBytes(file), StandardCharsets.UTF_8)
+        val mainStart = app.indexOf("def main(")
+        val main = app.substring(mainStart, app.indexOf("private[datris] def runOrExit", mainStart))
+        assert(main.contains("runOrExit("), main)
+        assert(main.contains("exitJvm"), main)
+        val exitStart = app.indexOf("private def exitJvm(")
+        assert(exitStart > 0, "no exitJvm")
+        val exitBody = app.substring(exitStart, app.indexOf("\n    }", exitStart))
+        val guardAt = exitBody.indexOf("startHaltGuard(")
+        val exitAt = exitBody.indexOf("System.exit(status)")
+        assert(guardAt > 0 && exitAt > guardAt, "exitJvm must start the halt guard before System.exit(status): " + exitBody)
+        assert(exitBody.contains("Runtime.getRuntime.halt("), exitBody)
+        // System.exit / .halt( nowhere else under src/main.
+        val outside = app.substring(0, exitStart) + app.substring(exitStart + exitBody.length)
+        for (s <- Seq("System.exit", ".halt(")) assert(!outside.contains(s), "found " + s + " outside exitJvm")
+        val others = Files
+            .walk(mainRoot)
+            .iterator()
+            .asScala
+            .filter(p => Files.isRegularFile(p) && p.toString.endsWith(".scala") && p.toAbsolutePath != file.toAbsolutePath)
+            .filter { p =>
+                val src = new String(Files.readAllBytes(p), StandardCharsets.UTF_8)
+                src.contains("System.exit") || src.contains(".halt(")
+            }
+            .toList
+        assert(others.isEmpty, "System.exit or .halt( outside DatrisServiceApplication.exitJvm: " + others)
+    }
+
+    test("runOrExit still exits with 1 when logging the failure throws") {
+        val root = LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME).asInstanceOf[LogbackLogger]
+        val throwing = new ch.qos.logback.core.AppenderBase[ILoggingEvent] {
+            override def append(e: ILoggingEvent): Unit = throw new OutOfMemoryError("unable to create native thread")
+        }
+        throwing.start()
+        root.addAppender(throwing)
+        val exits = ArrayBuffer.empty[Int]
+        try DatrisServiceApplication.runOrExit(failing(new DatrisException(MinioMessage)), (s: Int) => exits += s)
+        finally root.detachAppender(throwing)
+        assert(exits.toList == List(1))
+        assert(ServerReadiness.starting && ServerReadiness.startFailed)
+    }
+
     test("the halt guard does not halt before its delay") {
         val statuses = new java.util.concurrent.ConcurrentLinkedQueue[Int]()
         val t = DatrisServiceApplication.startHaltGuard(1, 2000L, (s: Int) => { statuses.add(s); () })

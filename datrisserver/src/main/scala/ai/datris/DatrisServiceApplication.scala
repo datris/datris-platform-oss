@@ -39,20 +39,24 @@ object DatrisServiceApplication {
         try start()
         catch {
             case e: Throwable =>
-                // Spring has already closed the context (Tomcat stopped); the
-                // gate never opens on a failed startup.
-                try ServerReadiness.failed()
-                catch { case _: Throwable => () }
-                val (status, lastLine) =
-                    try startupExit(e)
-                    catch { case _: Throwable => (StartupFailedExitStatus, startupFailedLine(null, None)) }
+                // Whatever happens below (even an Error while classifying or
+                // logging), exit is called once, with 1 unless the failure
+                // was classified otherwise.
+                var status = StartupFailedExitStatus
                 try {
-                    if (MultiTenantRetired.refusal(e).isEmpty)
-                        logger.error("DatrisServiceApplication startup error: " + Throwables.getStackTraceAsString(e))
+                    // Spring has already closed the context (Tomcat stopped);
+                    // the gate never opens on a failed startup.
+                    try ServerReadiness.failed()
+                    catch { case _: Throwable => () }
+                    val (s, lastLine) = startupExit(e)
+                    status = s
+                    try {
+                        if (MultiTenantRetired.refusal(e).isEmpty)
+                            logger.error("DatrisServiceApplication startup error: " + Throwables.getStackTraceAsString(e))
+                    } catch { case _: Throwable => () }
+                    logger.error(lastLine)
                 } catch { case _: Throwable => () }
-                try logger.error(lastLine)
-                catch { case _: Throwable => () }
-                exit(status)
+                finally exit(status)
         }
 
     /** Exit status of every startup failure other than the multi-tenant
@@ -102,9 +106,11 @@ object DatrisServiceApplication {
     }
 
     /** Ends the JVM with `status`, halting it after [[HaltGuardDelayMs]] if a
-      * shutdown hook keeps it up. */
+      * shutdown hook keeps it up. A guard that cannot be started (no thread
+      * can be created) does not stop the exit. */
     private def exitJvm(status: Int): Unit = {
-        startHaltGuard(status, HaltGuardDelayMs, s => Runtime.getRuntime.halt(s))
+        try startHaltGuard(status, HaltGuardDelayMs, s => Runtime.getRuntime.halt(s))
+        catch { case _: Throwable => () }
         System.exit(status)
     }
 

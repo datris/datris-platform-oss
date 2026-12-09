@@ -1202,15 +1202,18 @@ def doctor(pre_upgrade, probes, json_output, compose_file, project_dir):
     server_report, version_info, server_error = None, None, None
     if not pre_upgrade:
         server_report, version_info, server_error = doc.fetch_server(datris_url, api_key, CLI_VERSION, probes=probes)
-    # Unreachable server: name the datris container's state (a failed startup
-    # exits with status 1; a restart policy keeps restarting it).
-    container_state = doc.datris_container_state(runner) if server_error is not None else None
+    # Unreachable server on this machine: name the local datris container's
+    # state (a failed startup exits with status 1; a restart policy keeps
+    # restarting it). A remote DATRIS_URL is not that container.
+    container_state = None
+    if server_error is not None and doc.is_local_url(datris_url):
+        container_state = doc.datris_container_state(runner)
     host = doc.run_host_checks(runner, MCP_URL, version_info=version_info, pre_upgrade=pre_upgrade,
                                dotenv=dotenv, cli_version=CLI_VERSION)
     report = doc.merge_report(server_report, host, CLI_VERSION, mode="pre-upgrade" if pre_upgrade else "full",
                               server_error=server_error, datris_url=datris_url, version_info=version_info,
                               container_state=container_state)
-    code = doc.exit_code(report, server_unreachable=(server_error is not None))
+    code = doc.exit_code(report, server_unreachable=doc.server_checks_skipped(server_report, server_error))
     if json_output:
         click.echo(json.dumps(report, indent=2))
     else:
