@@ -886,14 +886,16 @@ def datris_container_state(runner):
     if len(parts) != 3:
         return None
     status, code, restarts = parts
+    restart_word = "restart" if restarts == "1" else "restarts"
+    times_word = "time" if restarts == "1" else "times"
     if status == "exited":
         return f"the datris container exited with code {code}"
     if status == "restarting":
-        return f"the datris container is restarting ({restarts} restarts, last exit code {code}): startup is failing"
+        return f"the datris container is restarting ({restarts} {restart_word}, last exit code {code}): startup is failing"
     # In a restart loop the container is `running` for most of each cycle.
     if status == "running" and restarts.isdigit() and int(restarts) > 0:
         last = f", last exit code {code}" if code != "0" else ""
-        return f"the datris container is running but has restarted {restarts} times{last}: startup may be failing"
+        return f"the datris container is running but has restarted {restarts} {times_word}{last}: startup may be failing"
     return None
 
 

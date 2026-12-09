@@ -60,6 +60,23 @@ describe('AgentMonitorComponent — a key check the server could not make', () =
     expect(header()).toBe('API key store unavailable');
   });
 
+  it('a proxy\'s HTML error page (nginx 502 while the server is down) reads "mcp-server unreachable"', () => {
+    answers.error(new HttpErrorResponse({
+      status: 502,
+      statusText: 'Bad Gateway',
+      error: '<html><head><title>502 Bad Gateway</title></head><body><center><h1>502 Bad Gateway</h1></center><hr><center>nginx</center></body></html>'
+    }));
+    fixture.detectChanges();
+    expect(component.connected).toBeFalse();
+    expect(header()).toBe('mcp-server unreachable');
+  });
+
+  it('a JSON error body sent as text still names its error', () => {
+    answers.error(new HttpErrorResponse({ status: 503, error: '{"error": "API key could not be checked"}' }));
+    fixture.detectChanges();
+    expect(header()).toBe('API key could not be checked');
+  });
+
   it('no answer at all still reads "mcp-server unreachable"', () => {
     answers.error(new HttpErrorResponse({ status: 0, statusText: 'Unknown Error', error: new ProgressEvent('error') }));
     fixture.detectChanges();

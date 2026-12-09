@@ -34,8 +34,14 @@ object DatrisServiceApplication {
       * plain last line are logged, and `exit` is called once with the status
       * (plans/stories/server-exits-nonzero-on-failed-startup.md). A start that
       * returns normally, or stalls, never calls `exit`. A failure to log
-      * still exits. */
-    private[datris] def runOrExit(start: () => Unit, exit: Int => Unit): Unit =
+      * still exits. When classifying the failure itself throws, the status
+      * is 1 and a fallback last line is logged. `classify` is
+      * [[startupExit]]; tests replace it. */
+    private[datris] def runOrExit(
+        start: () => Unit,
+        exit: Int => Unit,
+        classify: Throwable => (Int, String) = startupExit
+    ): Unit =
         try start()
         catch {
             case e: Throwable =>
@@ -48,7 +54,9 @@ object DatrisServiceApplication {
                     // the gate never opens on a failed startup.
                     try ServerReadiness.failed()
                     catch { case _: Throwable => () }
-                    val (s, lastLine) = startupExit(e)
+                    val (s, lastLine) =
+                        try classify(e)
+                        catch { case _: Throwable => (StartupFailedExitStatus, fallbackLastLine(e)) }
                     status = s
                     try {
                         if (MultiTenantRetired.refusal(e).isEmpty)
@@ -57,6 +65,15 @@ object DatrisServiceApplication {
                     logger.error(lastLine)
                 } catch { case _: Throwable => () }
                 finally exit(status)
+        }
+
+    /** The last line when classifying the failure threw: the plain line
+      * without the step, or a fixed line if even that throws. */
+    private[datris] def fallbackLastLine(e: Throwable): String =
+        try startupFailedLine(e, None)
+        catch {
+            case _: Throwable =>
+                "Startup failed. The server has stopped with exit status " + StartupFailedExitStatus + ". The error is above."
         }
 
     /** Exit status of every startup failure other than the multi-tenant

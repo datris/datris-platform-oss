@@ -257,17 +257,53 @@ class DatrisServiceApplicationExitSpec extends AnyFunSuite with BeforeAndAfterEa
     }
 
     test("runOrExit still exits with 1 when logging the failure throws") {
-        val root = LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME).asInstanceOf[LogbackLogger]
+        // The application's own logger, so no other thread's logging can
+        // reach the throwing appender.
+        val appLogger =
+            LoggerFactory.getLogger(DatrisServiceApplication.getClass.getSimpleName).asInstanceOf[LogbackLogger]
+        assert(appLogger.getName == "DatrisServiceApplication$")
         val throwing = new ch.qos.logback.core.AppenderBase[ILoggingEvent] {
             override def append(e: ILoggingEvent): Unit = throw new OutOfMemoryError("unable to create native thread")
         }
         throwing.start()
-        root.addAppender(throwing)
+        appLogger.addAppender(throwing)
         val exits = ArrayBuffer.empty[Int]
         try DatrisServiceApplication.runOrExit(failing(new DatrisException(MinioMessage)), (s: Int) => exits += s)
-        finally root.detachAppender(throwing)
+        finally appLogger.detachAppender(throwing)
         assert(exits.toList == List(1))
         assert(ServerReadiness.starting && ServerReadiness.startFailed)
+    }
+
+    test("runOrExit exits once with 1 and logs a fallback last line when classifying the failure throws") {
+        val root = LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME).asInstanceOf[LogbackLogger]
+        val appender = new ListAppender[ILoggingEvent]()
+        appender.start()
+        root.addAppender(appender)
+        val exits = ArrayBuffer.empty[Int]
+        val me = Thread.currentThread().getName
+        val errors =
+            try {
+                DatrisServiceApplication.runOrExit(
+                    failing(new DatrisException(MinioMessage), "Vault"),
+                    (s: Int) => exits += s,
+                    (_: Throwable) => throw new OutOfMemoryError("classify")
+                )
+                appender.list.asScala.toList.filter(e => e.getLevel == Level.ERROR && e.getThreadName == me)
+            } finally root.detachAppender(appender)
+        assert(exits.toList == List(1))
+        val last = errors.last.getFormattedMessage
+        assert(last.startsWith("Startup failed (ai.datris.model.DatrisException) during step: unknown."), last)
+        assert(last.contains("exit status 1"), last)
+        assert(!last.contains(MinioMessage), last)
+        assert(ServerReadiness.startFailed)
+    }
+
+    test("the fallback last line is fixed when even the plain line cannot be built") {
+        val broken = new RuntimeException() { override def getCause: Throwable = throw new IllegalStateException() }
+        // getRootCause failing is already handled inside startupFailedLine;
+        // the fixed line is the last resort and never names the message.
+        assert(DatrisServiceApplication.fallbackLastLine(broken).contains("exit status 1"))
+        assert(DatrisServiceApplication.fallbackLastLine(null).contains("exit status 1"))
     }
 
     test("the halt guard does not halt before its delay") {

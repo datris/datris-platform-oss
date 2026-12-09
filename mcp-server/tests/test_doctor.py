@@ -964,6 +964,13 @@ def test_unreachable_server_names_a_running_container_that_has_restarted(tmp_pat
         "the datris container is running but has restarted 4 times, last exit code 1: startup may be failing"
 
 
+def test_one_restart_is_singular():
+    assert doc.datris_container_state(ContainerStateRunner("running 1 1", ".")) == \
+        "the datris container is running but has restarted 1 time, last exit code 1: startup may be failing"
+    assert doc.datris_container_state(ContainerStateRunner("restarting 1 1", ".")) == \
+        "the datris container is restarting (1 restart, last exit code 1): startup is failing"
+
+
 def test_a_running_container_that_never_restarted_keeps_todays_message(tmp_path, monkeypatch):
     report = _full_doctor(tmp_path, monkeypatch, lambda d: ContainerStateRunner("running 0 0", d), _refused)
     assert _row(report, "server.reachable")["detail"] == _todays_detail()

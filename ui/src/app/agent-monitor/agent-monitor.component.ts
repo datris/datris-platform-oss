@@ -258,9 +258,11 @@ export class AgentMonitorComponent implements OnInit, OnDestroy, AfterViewChecke
         // The body's `error` (e.g. 503 "API key could not be checked" or
         // "API key store unavailable"), not Angular's transport text.
         this.error = httpErrorText(err, 'Failed to reach server');
-        // An answer from the server names its own problem in the header;
-        // no answer at all (status 0) is an unreachable server.
-        this.connProblem = err?.status ? this.error : '';
+        // An answer from the server names its own problem in the header, but
+        // only its JSON `error` text: a proxy's HTML error page (nginx 502/504
+        // while the server is down) and no answer at all (status 0) read as
+        // an unreachable server.
+        this.connProblem = err?.status ? jsonErrorOf(err) : '';
       }
     });
   }
@@ -410,4 +412,20 @@ export class AgentMonitorComponent implements OnInit, OnDestroy, AfterViewChecke
   trackLog(_: number, r: LogRow): string {
     return r.id;
   }
+}
+
+/** The string `error` of a JSON error body (parsed by Angular into an
+ *  object, or a JSON string), or '' for any other body. */
+export function jsonErrorOf(err: any): string {
+  const body = err?.error;
+  if (body && typeof body === 'object' && typeof body.error === 'string' && body.error.trim()) return body.error;
+  if (typeof body === 'string') {
+    try {
+      const parsed = JSON.parse(body);
+      if (parsed && typeof parsed === 'object' && typeof parsed.error === 'string' && parsed.error.trim()) return parsed.error;
+    } catch {
+      // not JSON
+    }
+  }
+  return '';
 }
