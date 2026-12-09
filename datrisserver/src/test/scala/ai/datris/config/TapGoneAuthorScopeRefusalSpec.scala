@@ -82,8 +82,8 @@ class TapGoneAuthorScopeRefusalSpec extends AnyFunSuite with BeforeAndAfterEach 
     }
 
     /** A vector search of `collection` refused by the controller's collection check, answered 403. */
-    private def searchRefused(token: String, collection: String = "b"): Unit = {
-        val (r, resp) = callback(token, "POST", SearchPath)
+    private def searchRefused(token: String, collection: String = "b", path: String = SearchPath): Unit = {
+        val (r, resp) = callback(token, "POST", path)
         intercept[CapabilityDeniedException](CapabilityCheck.assertCollectionScope(r, "search", "vector", Seq(Some(collection))))
         resp.status = 403
         TenantInterceptor.noteTapCallbackAnswer(r, resp.response)
@@ -184,14 +184,17 @@ class TapGoneAuthorScopeRefusalSpec extends AnyFunSuite with BeforeAndAfterEach 
 
     // ================================================================ C3: past the 20 kept refusals
 
-    test("C3: 25 scope-refused searches, then one refused pipeline read: the flag is set (past the 20 kept)") {
+    test("C3: 25 scope-refused searches on distinct routes fill the 20 kept, then one refused pipeline read: the flag is set (past the cap)") {
         withToken(goneHeld) { token =>
-            for (_ <- 1 to 25) searchRefused(token)
+            // identical refusals are kept once (noteAnswer), so distinct routes fill the kept list
+            for (i <- 1 to 25) searchRefused(token, path = SearchPath + "/" + i)
             assert(!tokenFlag(token), "scope-refused searches alone flag the run")
             gateRefused(token, "GET", "/api/v1/pipelines")
             assert(tokenFlag(token), "the gone-author read past the cap is not seen")
             val rs = refusals(token)
-            assert(rs.size <= TapRunTokens.MaxRefusals && rs.forall(r => !byGoneAuthor(r)), "a kept refusal is byGoneAuthor: " + rs)
+            assert(rs.size == TapRunTokens.MaxRefusals, "the kept list is not full: " + rs.size)
+            assert(!rs.exists(_.route == "/api/v1/pipelines"), "the pipeline refusal was kept, so it was not past the cap: " + rs)
+            assert(rs.forall(r => !byGoneAuthor(r)), "a kept refusal is byGoneAuthor: " + rs)
         }
     }
 
