@@ -175,6 +175,17 @@ def test_upgrade_note_finds_pre_upgrade_taps_through_metadata_not_the_approval_f
     assert re.search(r"`approvalId=` and `requester=` filters do not match", note), note
     assert "resource=" in note and "metadata.originalActor" in note, note
     assert "GET /api/v1/audit-log?approvalId=" not in note, "the approvalId filter finds no pre-upgrade tap"
+    # round 2: the criterion, and why the search can miss taps
+    assert "`metadata.approvedBy`" in note and re.search(r"`scriptAuthor` is `session:` followed by", note), note
+    assert re.search(r"not `ui`, `anonymous` or `recovery-agent`", note), note
+    assert re.search(r"`AUDIT_LOG_RETENTION_DAYS` \(default 90\) are gone", note), note
+    assert "can miss taps" in note, note
+
+
+def test_upgrade_note_remedy_covers_chat_requesters_and_platform_named_keys():
+    note = _upgrade_note()
+    assert "signed in as the requesting user" in note, note
+    assert re.search(r"labelled like a platform identity[^.]*keeps the tap's previous script author", note), note
 
 
 def test_upgrade_note_remedy_is_a_take_over_or_a_changed_script():

@@ -728,4 +728,38 @@ class ApprovalReplayVersionAuthorSpec extends AnyFunSuite with BeforeAndAfterEac
         assert(gson.toJsonTree(v).getAsJsonObject.keySet.asScala.toSet == V166VersionFields, showVersion(v))
         assert(!fake.doc("pa_other").get.containsKey("replayConsumedAt"), "the other approval's token was used")
     }
+
+    // ================================================================ review round 2: the real lane for the round-1 rulings
+
+    test(
+        "deliberate (owner ruling 2026-12-09): a chat of an unrestricted editor approved by a catalog-limited user stores the requester as author through the real lane"
+    ) {
+        val edU: User = ai.datris.config.ChatAuthorityFixtures.ed
+        stored(tap("t-s3-edit"))
+        approveRan(storeAction("pa_s3_edit", chatActor(edU), "t-s3-edit", Script2), approver = Some(olga))
+        assert(pairOf("t-s3-edit") == ("session:ed", "user"), pairOf("t-s3-edit").toString)
+        val v = last("t-s3-edit")
+        assert(v.createdBy == "session:ed", showVersion(v))
+        assert(approvedByOf(v).contains("olga"), showVersion(v))
+        assert(readLabels("t-s3-edit").toSet == Set("session:root", "session:ed"), readLabels("t-s3-edit").toString)
+    }
+
+    test(
+        "an approved recovery-agent proposal keeps the stored script author through the real lane; the version reads recovery-agent, approved by the approver"
+    ) {
+        val recovery = ResolvedKey(
+            None,
+            ai.datris.incident.RecoveryKey.Label,
+            Capability.parseList(ai.datris.incident.RecoveryKey.Capabilities),
+            isLegacyFullAccess = false,
+            keyId = Some("k_rec")
+        )
+        keys = keys + (recovery.label -> recovery)
+        stored(tap("t-rec", author = ("broad-key", "key")))
+        approveRan(storeAction("pa_rec_store", keyActor(recovery), "t-rec", Script2))
+        assert(pairOf("t-rec") == ("broad-key", "key"), "the stored author hold was released: " + pairOf("t-rec"))
+        val v = last("t-rec")
+        assert(v.createdBy == ai.datris.incident.RecoveryKey.Label, showVersion(v))
+        assert(approvedByOf(v).contains("root"), showVersion(v))
+    }
 }
