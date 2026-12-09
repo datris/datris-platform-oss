@@ -1357,8 +1357,12 @@ class ApprovalTokenBoundToRequestSpec extends AnyFunSuite with BeforeAndAfterAll
         assert(!matches(call("DELETE", P + "/pipeline", Some("deleteConfig=true&pipeline=orders&deleteData=false"))._1, storedDelete))
     }
 
-    test("unit Decision 1: a body on a bodiless approval does not match") {
+    test("unit (passes today and after): a body naming another target on a bodiless approval does not match") {
         assert(!matches(call("DELETE", P + "/pipeline", Some(DeleteQ), Some("{\"pipeline\":\"payroll\"}"))._1, storedDelete))
+    }
+
+    test("unit Decision 1: a body naming no target on a bodiless approval does not match") {
+        assert(!matches(call("DELETE", P + "/pipeline", Some(DeleteQ), Some("{\"deleteData\":true}"))._1, storedDelete))
     }
 
     test("unit Story Step 3: a non-empty body that was not cached does not match") {
