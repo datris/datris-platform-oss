@@ -683,8 +683,12 @@ describe('DataCatalogComponent — catalog rename and delete', () => {
     component.newCatalogName = 'uncataloged';
     component.createCatalog();
     settle();
-    expect(tapSvc.createOrUpdateTap).toHaveBeenCalledTimes(1);
-    expect(tapSvc.createOrUpdateTap.calls.mostRecent().args[0].catalog).toBe('uncataloged');
+    // plans/stories/tap-small-leftovers-v1-66.md (review follow-up 6):
+    // 'uncataloged' is a reserved name, refused before the save; the refusal
+    // is the reserved-name one, never the case-twin message about Uncataloged.
+    expect(tapSvc.createOrUpdateTap).not.toHaveBeenCalled();
+    expect(component.createCatalogError).toContain('is reserved and cannot be used as a catalog name');
+    expect(el.textContent || '').not.toContain('already exists with different capitalisation');
   }));
 
   it('rename guard is unchanged after moving to the shared helper', fa(() => {

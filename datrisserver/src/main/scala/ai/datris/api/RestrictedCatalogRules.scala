@@ -44,6 +44,18 @@ object RestrictedCatalogRules {
         else CatalogOps.assignRefusal(sentCatalog, if (storedPresent) storedCatalog else null).map(badRequest)
     }
 
+    /** The catalog a save resolved (`resolved`, filled in by the
+      * restricted-session rules when `sent` was blank) held to the
+      * reserved-word rule: a value filled in for a blank catalog answers
+      * [[CatalogOps.filledReservedMessage]] (the caller did leave it empty),
+      * any other changed value [[CatalogOps.assignRefusal]]'s message. */
+    def resolvedCatalogRefusal(sent: String, resolved: String, stored: String): Option[ResponseEntity[String]] =
+        if (resolved == sent) None
+        else
+            CatalogOps.assignRefusal(resolved, stored).map { m =>
+                if (sent == null || sent.trim.isEmpty) badRequest(CatalogOps.filledReservedMessage(resolved)) else badRequest(m)
+            }
+
     /** 404 for a catalog outside the caller's grants (same as a missing one). */
     def catalogNotFound(catalog: String): ResponseEntity[String] =
         ResponseEntity.status(HttpStatus.NOT_FOUND).body[String](QueryAPIController.errorBody(new DatrisException("Catalog '" + catalog + "' not found")))

@@ -2127,7 +2127,11 @@ paths:
             whitespace ignored), for every caller: `{"error": "'<value>' is
             reserved and cannot be used as a catalog name. Leave catalog empty
             for no catalog, or choose another name."}` (a save that keeps the
-            stored pipeline's catalog is accepted); it failed
+            stored pipeline's catalog is accepted; for a user limited to
+            catalogs whose only catalog is named `All`, a blank catalog that
+            would be filled in with it answers `Your only catalog 'All' has a
+            reserved name and cannot take new items; ask an administrator to
+            rename it.`); it failed
             validation (including a new or changed `destination.database`
             name that breaks the naming rule, on any pipeline type, and a
             MongoDB destination that is not a data collection or, when new or
@@ -2669,7 +2673,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/CatalogRestoreResult'
         '400':
-          description: Reserved or invalid catalog name (`Uncataloged` or `All` in any case is reserved), unknown mode, overwrite without a matching `confirm`, missing file, or an invalid archive (not a zip, unsafe entry path, too large, missing or unsupported `formatVersion`)
+          description: Reserved or invalid catalog name (`Uncataloged` or `All` in any case is reserved, in every mode, so an export of a catalog named `All` cannot be restored in place; rename it first or restore under another name), unknown mode, overwrite without a matching `confirm`, missing file, or an invalid archive (not a zip, unsafe entry path, too large, missing or unsupported `formatVersion`)
         '409':
           description: The catalog or an archived name already exists
           content:
@@ -5364,7 +5368,7 @@ paths:
             for every caller and for a catalog placeholder:
             `{"error": "'<value>' is reserved and cannot be used as a catalog name.
             Leave catalog empty for no catalog, or choose another name."}`
-            (a save that keeps the stored tap's catalog is accepted), a malformed `cronExpression` (body
+            (a save that keeps the stored tap's catalog is accepted; for a user limited to catalogs whose only catalog is named `All`, a blank catalog that would be filled in with it answers `Your only catalog 'All' has a reserved name and cannot take new items; ask an administrator to rename it.`), a malformed `cronExpression` (body
             `{"error": "<tap name + the 6-field Quartz form to resend>"}`), or a
             script reference (sent, or the stored one kept) outside the tap
             script area (`tap-scripts/` with no empty, `.` or `..` segment; in a

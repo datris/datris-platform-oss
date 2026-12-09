@@ -134,6 +134,12 @@ object CatalogOps {
         "'" + Option(name).map(_.trim).getOrElse("") + "' is reserved and cannot be used as a catalog name. " +
             "Leave catalog empty for no catalog, or choose another name."
 
+    /** The message for a save whose blank catalog the caller's one editable
+      * catalog would fill in, when that catalog carries a reserved name. */
+    def filledReservedMessage(name: String): String =
+        "Your only catalog '" + Option(name).map(_.trim).getOrElse("") +
+            "' has a reserved name and cannot take new items; ask an administrator to rename it."
+
     /** The refusal of assigning `sent` as an item's catalog when the item
       * stores `stored` (null: a new item): Some(message) when `sent`,
       * trimmed, is `Uncataloged` or `All` in any case; None when `sent` is

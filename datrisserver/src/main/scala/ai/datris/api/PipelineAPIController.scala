@@ -2780,8 +2780,8 @@ object PipelineAPIController {
         }
         saveGuardDecisionScoped(request, config, stored, readAll) match {
             case Right(c) if config != null && c != null && c.catalog != config.catalog =>
-                CatalogOps.assignRefusal(c.catalog, if (stored == null) null else stored.catalog) match {
-                    case Some(m) => Left(RestrictedCatalogRules.badRequest(m))
+                RestrictedCatalogRules.resolvedCatalogRefusal(config.catalog, c.catalog, if (stored == null) null else stored.catalog) match {
+                    case Some(r) => Left(r)
                     case None => Right(c)
                 }
             case other => other

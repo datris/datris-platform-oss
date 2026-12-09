@@ -379,7 +379,7 @@ object TapRunTokens {
             if (byGoneAuthor) t.goneAuthorRefusedRead = true
             if (t.refusals.size >= MaxRefusals) return
             val routeText = String.valueOf(method) + " " + Option(route).filter(_.nonEmpty).getOrElse("(route)")
-            val why = if (isRead) refusalWhy(t.heldTo, required, hidden, ownScope) else "the run token does not allow " + routeText
+            val why = if (isRead) refusalWhy(t.heldTo, required, hidden, ownScope, failedChecks) else "the run token does not allow " + routeText
             val r = Refusal(String.valueOf(method), Option(route).filter(_.nonEmpty).getOrElse("(route)"), status, why, byLimit, byGoneAuthor)
             if (!t.refusals.contains(r)) t.refusals.add(r)
         } catch { case e: Throwable if scala.util.control.NonFatal(e) => () }
@@ -387,11 +387,19 @@ object TapRunTokens {
     /** Which identity kinds refuse a read: those that lack the route's
       * capability; otherwise those limited to catalogs or to what they
       * created. Plain words, no names. */
-    private[auth] def refusalWhy(h: HeldTo, required: Option[(String, String)], hidden: Boolean, ownScope: Boolean = false): String = {
+    private[auth] def refusalWhy(
+        h: HeldTo,
+        required: Option[(String, String)],
+        hidden: Boolean,
+        ownScope: Boolean = false,
+        failedChecks: Seq[(String, String)] = Nil
+    ): String = {
         val lacking = lackingOf(h, required)
+        lazy val scoped = if (ownScope) ownScopeWhy(h, failedChecks) else None
         if (lacking.nonEmpty)
             lacking.map { case (rk, cap) => "the tap's " + h.kindOf(rk) + " does not hold " + cap }.distinct.mkString("; ")
         else if (heldByGoneAuthor(h) && !ownScope) (if (hidden) "not found: " else "") + GoneAuthorWhy
+        else if (heldByGoneAuthor(h) && scoped.isDefined) (if (hidden) "not found: " else "") + scoped.get
         else {
             // The NoReads hold is not among the kinds named: it did not refuse this read.
             val limited = (h.narrowingReads.filter(CallerVisibility.limited) ++ h.narrowingLimits)
@@ -415,6 +423,34 @@ object TapRunTokens {
             required.toSeq.flatMap { case (r, a) =>
                 h.narrowingReads.filterNot(rk => CallerVisibility.holdsAny(rk, r, a)).map(rk => (rk, r + ":" + a))
             }
+
+    /** On a gone-held run, the reason for a read refused only by recorded
+      * scope checks on capabilities other than pipeline or tap read: for each
+      * recorded (resource, action), the identities the run is held to whose
+      * grant of it is scoped, by kind, and what the scope did not cover, e.g.
+      * "the tap's owner's search:vector access does not cover this
+      * collection". Built from the recorded checks and the held identities,
+      * never from the request. None when no held identity's scoped grant
+      * explains a check. */
+    private[datris] def ownScopeWhy(h: HeldTo, failedChecks: Seq[(String, String)]): Option[String] = {
+        val sources = h.narrowingReads.filterNot(rk => rk == null || rk.label == NoReadsLabel || rk.isFullAccess)
+        val parts = failedChecks.distinct.flatMap { case (r, a) =>
+            sources.flatMap { rk =>
+                val caps = rk.effectiveCapabilities.filter(_.matchesResourceAction(r, a))
+                if (caps.isEmpty || caps.exists(_.scope.isEmpty)) None
+                else {
+                    val keys = caps.flatMap(_.scope.keys).toSet
+                    val what =
+                        if (keys == Set("collection")) "this collection"
+                        else if (keys == Set("catalog")) "this catalog"
+                        else if (keys == Set("owner")) "this item's owner"
+                        else "what this request reaches"
+                    Some("the tap's " + h.kindOf(rk) + "'s " + r + ":" + a + " access does not cover " + what)
+                }
+            }
+        }.distinct
+        if (parts.isEmpty) None else Some(parts.mkString("; "))
+    }
 
     /** True when at least one failed scope check was recorded and every one
       * is on a capability other than `pipeline:read` / `tap:read`: a refusal

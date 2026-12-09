@@ -412,11 +412,26 @@ export class DataCatalogComponent implements OnInit, OnDestroy {
     });
   }
 
+  /** Inline reason Create Catalog refused the typed name (a reserved name). */
+  createCatalogError = '';
+
+  /** The reserved-name message for the Restore-as name, or '' (shown under the input). */
+  get importNameReserved(): string {
+    return reservedCatalogName((this.importName || '').trim());
+  }
+
   createCatalog(): void {
     const name = sanitizeCatalogName(this.newCatalogName);
     if (!name) return;
-    // Uncataloged and All (any case) are reserved: the placeholder save below
-    // is refused by the server (400), and its message is shown as is.
+    // Uncataloged and All (any case) are reserved (the server refuses them):
+    // keep the typed value and say why, inline.
+    const reserved = reservedCatalogName(name);
+    if (reserved) {
+      this.newCatalogName = name;
+      this.createCatalogError = reserved;
+      return;
+    }
+    this.createCatalogError = '';
     // A name that differs from an existing catalog only by case would create
     // a second catalog next to it (names are case-sensitive). Refuse it and
     // keep the typed value so the user can fix it in place.
