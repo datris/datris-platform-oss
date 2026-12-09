@@ -65,3 +65,16 @@ export function sanitizeIdentifier(name: string): string {
     .replace(/[^a-z0-9_]/g, '')
     .replace(/_+/g, '_').replace(/^_|_$/g, '');
 }
+
+/** The server's reserved catalog words (CatalogOps.assignRefusal): `Uncataloged`
+ *  and `All` (the search chat's word for every catalog), in any case, after
+ *  trimming. Returns the message the server would answer for `name`, or ''
+ *  when it is not reserved (blank means no catalog and is never reserved).
+ *  Forms call it after `sanitizeCatalogName`. */
+export function reservedCatalogName(name: string | null | undefined): string {
+  const n = (name ?? '').trim();
+  if (!n) return '';
+  const lower = n.toLowerCase();
+  if (lower !== 'uncataloged' && lower !== 'all') return '';
+  return `'${n}' is reserved and cannot be used as a catalog name. Leave catalog empty for no catalog, or choose another name.`;
+}

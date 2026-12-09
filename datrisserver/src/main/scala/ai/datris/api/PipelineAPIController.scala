@@ -316,6 +316,15 @@ class PipelineAPIController {
         // they have already read (a restore: the live one).
         lazy val storedOfName: PipelineConfig =
             if (guarded) guardStored else PipelineConfigIO.read(table, withDefaults.name)
+        // A caller the guard above did not decide (administrators, full
+        // access, API keys off): the reserved-word rule of
+        // PipelineAPIController.saveGuardDecision, against the stored config
+        // of this name (read only when the sent catalog is a reserved word).
+        if (!guarded && config != null && CatalogOps.isReservedWord(config.catalog))
+            CatalogOps.assignRefusal(config.catalog, Option(storedOfName).map(_.catalog).orNull).foreach { m =>
+                logger.warn("POST /pipeline " + config.name + " rejected: HTTP 400 (reserved catalog name)")
+                return Left(RestrictedCatalogRules.badRequest(m))
+            }
         PipelineValidatorUtil.validate(withDefaults, () => storedOfName)
 
         // Postgres is install-time optional (POSTGRES_ENABLED=0 skips the
@@ -2748,6 +2757,38 @@ object PipelineAPIController {
       * rules ([[catalogForSave]] against the same `stored`). Right is the
       * config to save. Reads nothing itself besides `readAll`. */
     def saveGuardDecision(
+        request: HttpServletRequest,
+        config: PipelineConfig,
+        stored: PipelineConfig,
+        readAll: () => Seq[PipelineConfig]
+    ): Either[ResponseEntity[String], PipelineConfig] = {
+        // Every caller: a reserved catalog word is never newly assigned
+        // (after a restricted session's hidden-item 404); a save keeping the
+        // stored value is accepted. A catalog the restricted-session rules
+        // fill in is held to the same rule.
+        if (config != null) {
+            RestrictedCatalogRules
+                .reservedWordRefusal(
+                    request,
+                    "pipeline",
+                    config.catalog,
+                    stored != null,
+                    if (stored == null) null else stored.catalog,
+                    if (stored == null) null else stored.createdByKeyLabel
+                )
+                .foreach(r => return Left(r))
+        }
+        saveGuardDecisionScoped(request, config, stored, readAll) match {
+            case Right(c) if config != null && c != null && c.catalog != config.catalog =>
+                CatalogOps.assignRefusal(c.catalog, if (stored == null) null else stored.catalog) match {
+                    case Some(m) => Left(RestrictedCatalogRules.badRequest(m))
+                    case None => Right(c)
+                }
+            case other => other
+        }
+    }
+
+    private def saveGuardDecisionScoped(
         request: HttpServletRequest,
         config: PipelineConfig,
         stored: PipelineConfig,

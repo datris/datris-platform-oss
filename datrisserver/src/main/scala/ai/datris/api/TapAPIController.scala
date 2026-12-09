@@ -362,7 +362,34 @@ object TapAPIController {
       * `tap:create` or `tap:update` over a stored one (403 on `update`).
       * Right is the config to save; keys get no catalog defaulting. Reads
       * nothing. */
-    def saveGuardDecision(request: HttpServletRequest, config: TapConfig, stored: TapConfig): Either[ResponseEntity[String], TapConfig] =
+    def saveGuardDecision(request: HttpServletRequest, config: TapConfig, stored: TapConfig): Either[ResponseEntity[String], TapConfig] = {
+        // Every caller: a reserved catalog word is never newly assigned
+        // (after a restricted session's hidden-item 404); a save keeping the
+        // stored value is accepted. A catalog the rules below fill in is held
+        // to the same rule.
+        if (config != null) {
+            RestrictedCatalogRules
+                .reservedWordRefusal(
+                    request,
+                    "tap",
+                    config.catalog,
+                    stored != null,
+                    if (stored == null) null else stored.catalog,
+                    if (stored == null) null else stored.createdByKeyLabel
+                )
+                .foreach(r => return Left(r))
+        }
+        saveGuardDecisionScoped(request, config, stored) match {
+            case Right(c) if config != null && c != null && c.catalog != config.catalog =>
+                CatalogOps.assignRefusal(c.catalog, if (stored == null) null else stored.catalog) match {
+                    case Some(m) => Left(RestrictedCatalogRules.badRequest(m))
+                    case None => Right(c)
+                }
+            case other => other
+        }
+    }
+
+    private def saveGuardDecisionScoped(request: HttpServletRequest, config: TapConfig, stored: TapConfig): Either[ResponseEntity[String], TapConfig] =
         if (CapabilityCheck.isRestrictedSession(request)) catalogForSave(request, config, stored)
         else
             CapabilityCheck.resolvedKey(request) match {
@@ -2045,8 +2072,19 @@ class TapAPIController {
                     case Left(refused) => return Left(refused)
                     case Right(c) => c
                 }
-            else if (!TapAPIController.saveGuardNeeded(request)) tapConfig
-            else
+            else if (!TapAPIController.saveGuardNeeded(request)) {
+                // Callers the guard does not decide (administrators, full
+                // access, API keys off): the reserved-word rule of
+                // saveGuardDecision, against the stored tap of this name (read
+                // only when the sent catalog is a reserved word).
+                if (CatalogOps.isReservedWord(tapConfig.catalog)) {
+                    val stored = storedOnce()
+                    CatalogOps
+                        .assignRefusal(tapConfig.catalog, if (stored == null) null else stored.catalog)
+                        .foreach(m => return Left(RestrictedCatalogRules.badRequest(m)))
+                }
+                tapConfig
+            } else
                 TapAPIController.saveGuardDecision(request, tapConfig, storedOnce()) match {
                     case Left(refused) => return Left(refused)
                     case Right(c) => c

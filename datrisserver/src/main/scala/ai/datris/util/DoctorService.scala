@@ -193,6 +193,12 @@ object DoctorService {
           * nothing to report. */
         def tapReferenceScan(): TapReferenceScan.Result = TapReferenceScan.Result.empty
 
+        /** Every stored tap (placeholders included) and pipeline with a
+          * non-blank catalog: (kind "tap" | "pipeline", name, catalog as
+          * stored), for [[CatalogReservedNamesCheck]]. Throws when the configs
+          * cannot be read. LiveProbes reads the config collections. */
+        def catalogAssignments(): List[(String, String, String)] = Nil
+
         /** True when any source field in any pipeline carries `protect`.
           * Throws when the pipeline configs cannot be read. */
         def anyPipelineProtects(): Boolean
@@ -985,6 +991,77 @@ object DoctorService {
             items.take(Named).mkString(", ") + (if (items.size > Named) " and " + (items.size - Named) + " more" else "")
     }
 
+    /** Stored taps and pipelines whose catalog is a reserved word
+      * (`Uncataloged` or `All`, any case) or a misshaped name
+      * (plans/stories/tap-small-leftovers-v1-66.md, Part B, Step 8 and
+      * Decision 6). A save, version restore, rename or restore no longer
+      * newly assigns a reserved word; items that already carry one keep
+      * working and are listed here. `warn` when there is any, `ok`
+      * otherwise; never `error` (a store read that fails is a warn saying the
+      * check could not run). No stored document is rewritten. The detail
+      * gives each group's count and up to [[CatalogReservedNamesCheck.Named]]
+      * names; the counts-only detail names none. */
+    class CatalogReservedNamesCheck(probes: Probes) extends Check {
+        val id = "catalog.reserved_names"
+        val startupSafe = true
+
+        def run(): CheckResult = {
+            val rows =
+                try probes.catalogAssignments()
+                catch {
+                    case e: Exception =>
+                        return warn(
+                            "could not read the taps and pipelines to check their catalog names: " + e.getMessage,
+                            "Check that MongoDB is reachable and the server can read the tap and pipeline configs, then rerun doctor."
+                        )
+                }
+            val stored = Option(rows).getOrElse(Nil).filter { case (_, _, c) => c != null && c.trim.nonEmpty }
+            def group(c: String): Option[String] =
+                if (c.trim.equalsIgnoreCase(CatalogOps.Uncataloged)) Some(CatalogOps.Uncataloged)
+                else if (c.trim.equalsIgnoreCase(CatalogOps.AllScopes)) Some(CatalogOps.AllScopes)
+                else if (!CatalogOps.isValidLabel(c)) Some(CatalogReservedNamesCheck.Misshaped)
+                else None
+            val grouped = stored.flatMap { case (kind, name, c) => group(c).map(g => (g, kind, name)) }
+            if (grouped.isEmpty) return ok("no tap or pipeline has a reserved or misshaped catalog name")
+            def detail(names: Boolean): String = {
+                val parts = CatalogReservedNamesCheck.Groups.flatMap { case (g, what) =>
+                    val items = grouped.filter(_._1 == g).map { case (_, kind, name) => kind + " " + name }
+                    if (items.isEmpty) None
+                    else Some(what + " (" + items.size + ")" + (if (names) ": " + CatalogReservedNamesCheck.named(items) else ""))
+                }
+                grouped.size + " tap(s) and pipeline(s) keep working but carry a catalog name a save no longer assigns or that is not letters, digits, '_' and '-': " +
+                    parts.mkString("; ") + (if (names) "" else CatalogReservedNamesCheck.NamesHidden)
+            }
+            val fix =
+                "Clear or change the item's catalog (save it with another catalog or none), or rename the catalog All to another name " +
+                    "(Catalog, or PUT /api/v1/catalog/All with a newName). Uncataloged and All, in any case, are reserved and cannot be used as a catalog name; " +
+                    "a misshaped name is still accepted on save but cannot be renamed to or restored into."
+            warn(detail(names = true), fix).copy(namelessDetail = detail(names = false))
+        }
+    }
+
+    object CatalogReservedNamesCheck {
+
+        /** Items named per group before "and N more". */
+        val Named = 20
+
+        /** Group key for a non-reserved catalog name that breaks the shape rule. */
+        val Misshaped = "misshaped"
+
+        /** Ends the counts-only detail shown to a caller that does not see the whole installation. */
+        val NamesHidden = " (tap and pipeline names are shown only to a caller with access to the whole installation)"
+
+        /** Report order, with what each group means. */
+        val Groups: Seq[(String, String)] = Seq(
+            CatalogOps.Uncataloged -> "in a catalog named Uncataloged (any case), reserved for items with no catalog",
+            CatalogOps.AllScopes -> "in a catalog named All (any case), the search chat's word for every catalog",
+            Misshaped -> "in a catalog whose name is not letters, digits, '_' and '-'"
+        )
+
+        private[util] def named(items: List[String]): String =
+            items.take(Named).mkString(", ") + (if (items.size > Named) " and " + (items.size - Named) + " more" else "")
+    }
+
     /** DATRIS_AI_SAMPLE_VALUES (plans/stories/field-protection-9-ai-values-switch.md):
       * reports the effective value; warns when the install protects fields
       * while the helpers still send row values to the model. */
@@ -1476,6 +1553,7 @@ object DoctorService {
             new TapReferencesCheck(probes),
             new KeyInertScopesCheck(probes),
             new RestrictedApproverCheck(probes),
+            new CatalogReservedNamesCheck(probes),
             new CodeGenIsolationCheck(probes, startup),
             new RunnerConcurrencyCheck(probes),
             new PostgresQueryLoginCheck(probes),
@@ -1729,6 +1807,14 @@ object DoctorService {
                 case scala.util.Success(None) => Nil
                 case scala.util.Failure(e) => throw new RuntimeException("could not read " + name + ": " + e.getMessage, e)
             }
+        }
+
+        // A read failure propagates: the check says it could not run.
+        override def catalogAssignments(): List[(String, String, String)] = {
+            val env = DatrisEnvironment.values
+            val taps = TapConfigIO.readAll(env.tapTableName).filter(t => t != null && t.catalog != null && t.catalog.trim.nonEmpty)
+            val pipelines = PipelineConfigIO.readAll(env.pipelineTableName).filter(p => p != null && p.catalog != null && p.catalog.trim.nonEmpty)
+            taps.map(t => ("tap", t.name, t.catalog)) ++ pipelines.map(p => ("pipeline", p.name, p.catalog))
         }
 
         // A read failure propagates: the check reports "could not read pipeline configs".

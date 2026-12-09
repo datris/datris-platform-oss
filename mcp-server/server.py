@@ -2154,7 +2154,7 @@ def _base_tools():
                     },
                     "catalog": {
                         "type": "string",
-                        "description": "OMIT BY DEFAULT. Catalogs are a user-chosen organizational convention — do NOT set a catalog unless the user has explicitly asked to group this pipeline under a named catalog. Assigning one for them puts the pipeline into a taxonomy they didn't ask for. When unset, the platform shows the pipeline as Uncataloged, which is the correct default."
+                        "description": "OMIT BY DEFAULT. Catalogs are a user-chosen organizational convention — do NOT set a catalog unless the user has explicitly asked to group this pipeline under a named catalog. Assigning one for them puts the pipeline into a taxonomy they didn't ask for. When unset, the platform shows the pipeline as Uncataloged, which is the correct default. Uncataloged and All (any case) are reserved and cannot be used as a catalog name; the server refuses them with 400."
                     },
                     "authoritative": {
                         "type": "boolean",
@@ -2208,7 +2208,7 @@ def _base_tools():
                     },
                     "catalog": {
                         "type": "string",
-                        "description": "Catalog label. Omit or pass an empty string to clear the label."
+                        "description": "Catalog label. Omit or pass an empty string to clear the label. Uncataloged and All (any case) are reserved and cannot be used as a catalog name; the server refuses them with 400. An item that already carries such a name keeps it when saved, but no other item can be moved into it; relay the server's message to the user."
                     },
                 },
                 "required": []
@@ -2237,7 +2237,7 @@ def _base_tools():
                     },
                     "new_name": {
                         "type": "string",
-                        "description": "New catalog name (letters, digits, '_' and '-')."
+                        "description": "New catalog name (letters, digits, '_' and '-'). Uncataloged and All (any case) are reserved and cannot be used as a catalog name; the server refuses them with 400. A catalog named All can still be renamed to another name."
                     },
                 },
                 "required": ["catalog", "new_name"]
@@ -2327,7 +2327,7 @@ def _base_tools():
                 "properties": {
                     "catalog": {
                         "type": "string",
-                        "description": "Catalog name to restore into (letters, digits, '_' and '-')."
+                        "description": "Catalog name to restore into (letters, digits, '_' and '-'). Uncataloged and All (any case) are reserved and cannot be used as a catalog name; the server refuses them with 400."
                     },
                     "archive_base64": {
                         "type": "string",

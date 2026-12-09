@@ -500,6 +500,8 @@ class DoctorServiceSpec extends AnyFunSuite {
             "keys.inert_scopes",
             // plans/stories/approval-by-restricted-approver-holds-requester-scope.md: position pinned by the approvals.restricted_approver tests below.
             "approvals.restricted_approver",
+            // plans/stories/tap-small-leftovers-v1-66.md, Part B: right after approvals.restricted_approver.
+            "catalog.reserved_names",
             "ai.sample_values",
             "codegen.isolation",
             "runner.concurrency",

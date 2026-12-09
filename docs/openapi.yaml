@@ -2122,7 +2122,12 @@ paths:
             save was being checked. Nothing was saved; send the save again.
         '400':
           description: >-
-            The configuration was refused and nothing was saved: it failed
+            The configuration was refused and nothing was saved: its `catalog`
+            would newly be `Uncataloged` or `All` (any case, surrounding
+            whitespace ignored), for every caller: `{"error": "'<value>' is
+            reserved and cannot be used as a catalog name. Leave catalog empty
+            for no catalog, or choose another name."}` (a save that keeps the
+            stored pipeline's catalog is accepted); it failed
             validation (including a new or changed `destination.database`
             name that breaks the naming rule, on any pipeline type, and a
             MongoDB destination that is not a data collection or, when new or
@@ -2330,7 +2335,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/CatalogRenameResult'
         '400':
-          description: Reserved or blank catalog name, missing or invalid `newName`, or `newName` equal to `name`
+          description: Reserved or blank catalog name (`Uncataloged` cannot be renamed), missing or invalid `newName`, a `newName` of `Uncataloged` or `All` (any case; reserved, though a catalog named `All` can still be renamed to another name), or `newName` equal to `name`
         '403':
           description: 'A member or placeholder the caller may not move, or (API key) may not write under `newName`: nothing is renamed. Or a restricted user holds `view`/`edit` but not `own` on the catalog. Body: `{"error": "capability denied", "errorKind": "capability_denied", "message": ...}`'
         '404':
@@ -2664,7 +2669,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/CatalogRestoreResult'
         '400':
-          description: Reserved or invalid catalog name, unknown mode, overwrite without a matching `confirm`, missing file, or an invalid archive (not a zip, unsafe entry path, too large, missing or unsupported `formatVersion`)
+          description: Reserved or invalid catalog name (`Uncataloged` or `All` in any case is reserved), unknown mode, overwrite without a matching `confirm`, missing file, or an invalid archive (not a zip, unsafe entry path, too large, missing or unsupported `formatVersion`)
         '409':
           description: The catalog or an archived name already exists
           content:
@@ -5354,7 +5359,12 @@ paths:
                 $ref: '#/components/schemas/TapConfig'
         '400':
           description: >-
-            Validation error, including a malformed `cronExpression` (body
+            Validation error, including a `catalog` that would newly be
+            `Uncataloged` or `All` (any case, surrounding whitespace ignored),
+            for every caller and for a catalog placeholder:
+            `{"error": "'<value>' is reserved and cannot be used as a catalog name.
+            Leave catalog empty for no catalog, or choose another name."}`
+            (a save that keeps the stored tap's catalog is accepted), a malformed `cronExpression` (body
             `{"error": "<tap name + the 6-field Quartz form to resend>"}`), or a
             script reference (sent, or the stored one kept) outside the tap
             script area (`tap-scripts/` with no empty, `.` or `..` segment; in a
@@ -6864,7 +6874,11 @@ paths:
         A deleted tap is re-created as `POST /api/v1/tap` creates a tap: in the
         version's catalog, owned by the caller, with its test status cleared (so
         a schedule must pass a test run again before it can be set); its other
-        recorded run details are as they are in the version.
+        recorded run details are as they are in the version. When the
+        version's catalog is `Uncataloged` or `All` (any case), reserved
+        names a save no longer assigns, the deleted tap is restored with no
+        catalog and the answer carries `warnings` (one sentence naming the
+        cleared catalog) beside the tap's fields.
       parameters:
         - name: name
           in: query
@@ -6997,7 +7011,7 @@ paths:
     post:
       tags: [Versions]
       summary: Restore a pipeline version
-      description: Restores the pipeline's definition from the given version snapshot. The restore is checked like a save of that version (`POST /api/v1/pipeline`), for every caller, and is saved as a new version. With a live pipeline, the restored config keeps the pipeline's current name, catalog, owner and earlier names (`previousNames`); a deleted pipeline is restored under the requested name in the version's catalog.
+      description: Restores the pipeline's definition from the given version snapshot. The restore is checked like a save of that version (`POST /api/v1/pipeline`), for every caller, and is saved as a new version. With a live pipeline, the restored config keeps the pipeline's current name, catalog, owner and earlier names (`previousNames`); a deleted pipeline is restored under the requested name in the version's catalog. When that catalog is `Uncataloged` or `All` (any case), reserved names a save no longer assigns, the pipeline is restored with no catalog and the answer carries `warnings` (one sentence naming the cleared catalog) beside the config's fields.
       parameters:
         - name: name
           in: query

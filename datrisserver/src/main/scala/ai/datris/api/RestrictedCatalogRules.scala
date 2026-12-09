@@ -22,6 +22,28 @@ object RestrictedCatalogRules {
     def badRequest(msg: String): ResponseEntity[String] =
         ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String](QueryAPIController.errorBody(new DatrisException(msg)))
 
+    /** Every caller (plans/stories/tap-small-leftovers-v1-66.md, Part B): 400
+      * when `sentCatalog` would newly put the item in a reserved catalog
+      * (`Uncataloged` or `All`, any case; [[CatalogOps.assignRefusal]]
+      * against the stored item's catalog, so a save keeping it is accepted).
+      * None for a restricted session saving over a stored item it cannot
+      * read: its hidden-item 404 answers first, saying nothing of the item. */
+    def reservedWordRefusal(
+        request: HttpServletRequest,
+        resource: String,
+        sentCatalog: String,
+        storedPresent: Boolean,
+        storedCatalog: String,
+        storedOwner: String
+    ): Option[ResponseEntity[String]] = {
+        val hidden = storedPresent && (CapabilityCheck.resolvedKey(request) match {
+            case Some(rk) if rk.restrictedSession => !rk.grants(resource, "read", CatalogOps.scopeContext(storedCatalog, storedOwner))
+            case _ => false
+        })
+        if (hidden) None
+        else CatalogOps.assignRefusal(sentCatalog, if (storedPresent) storedCatalog else null).map(badRequest)
+    }
+
     /** 404 for a catalog outside the caller's grants (same as a missing one). */
     def catalogNotFound(catalog: String): ResponseEntity[String] =
         ResponseEntity.status(HttpStatus.NOT_FOUND).body[String](QueryAPIController.errorBody(new DatrisException("Catalog '" + catalog + "' not found")))

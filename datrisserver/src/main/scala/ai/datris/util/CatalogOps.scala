@@ -116,6 +116,36 @@ object CatalogOps {
     def isValidLabel(name: String): Boolean =
         name != null && LabelRule.pattern.matcher(name).matches()
 
+    /** The search chat's "no scope" word (any case): a catalog of this name
+      * could not be scoped there, so it is reserved for new assignments
+      * (plans/stories/tap-small-leftovers-v1-66.md, Part B). [[isReserved]]
+      * does not include it, so grants on an existing `All` keep working. */
+    val AllScopes: String = "All"
+
+    /** True when `name`, trimmed, is `Uncataloged` or `All` in any case. */
+    def isReservedWord(name: String): Boolean =
+        name != null && {
+            val t = name.trim
+            t.equalsIgnoreCase(Uncataloged) || t.equalsIgnoreCase(AllScopes)
+        }
+
+    /** The message refusing `name` (trimmed) as a catalog name. */
+    def reservedMessage(name: String): String =
+        "'" + Option(name).map(_.trim).getOrElse("") + "' is reserved and cannot be used as a catalog name. " +
+            "Leave catalog empty for no catalog, or choose another name."
+
+    /** The refusal of assigning `sent` as an item's catalog when the item
+      * stores `stored` (null: a new item): Some(message) when `sent`,
+      * trimmed, is `Uncataloged` or `All` in any case; None when `sent` is
+      * blank, when it keeps the stored value (equal after trimming, exact
+      * case: a differently-cased reserved form is a change), and for every
+      * other name. The shape rule ([[isValidLabel]]) is not applied here. */
+    def assignRefusal(sent: String, stored: String): Option[String] =
+        if (sent == null || sent.trim.isEmpty) None
+        else if (stored != null && sent.trim == stored.trim) None
+        else if (isReservedWord(sent)) Some(reservedMessage(sent))
+        else None
+
     case class Members(taps: Seq[TapConfig], pipelines: Seq[PipelineConfig]) {
         def names: Seq[String] = taps.map(_.name) ++ pipelines.map(_.name)
         def isEmpty: Boolean = taps.isEmpty && pipelines.isEmpty

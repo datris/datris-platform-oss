@@ -370,7 +370,7 @@ def pipeline_result(token, offset, limit, out, json_output):
 @click.option("--ai-validate", default=None, help="AI data quality rule (plain English, e.g. 'all prices must be positive')")
 @click.option("--ai-transform", default=None, help="AI transformation instruction (plain English, e.g. 'convert dates to YYYY/MM/DD')")
 @click.option("--ai-analyze", default=None, help="Ask a question about the data after ingestion (plain English)")
-@click.option("--catalog", default=None, help="Catalog label to group this pipeline with related pipelines (e.g. 'openclaw'). Only applied when creating a new pipeline.")
+@click.option("--catalog", default=None, help="Catalog label to group this pipeline with related pipelines (e.g. 'openclaw'). Only applied when creating a new pipeline. Uncataloged and All (any case) are reserved and refused.")
 @click.option("--json", "json_output", is_flag=True, default=False, help="Return raw JSON")
 def ingest(file, pipeline, dest, table, database, schema, warehouse, credentials_secret, ai_validate, ai_transform, ai_analyze, catalog, json_output):
     """Create a pipeline and ingest a data file."""
@@ -1089,7 +1089,7 @@ def catalog_export(name, out_path, json_output):
 
 @catalog.command("restore")
 @click.argument("file", type=click.Path(exists=True, dir_okay=False))
-@click.option("--as", "target", default=None, help="Catalog name to restore into (default: the name in the archive)")
+@click.option("--as", "target", default=None, help="Catalog name to restore into (default: the name in the archive). Uncataloged and All (any case) are reserved and refused.")
 @click.option("--overwrite", is_flag=True, default=False, help="Replace items already in the target catalog (asks for confirmation)")
 @click.option("--yes", is_flag=True, default=False, help="Skip the --overwrite confirmation prompt")
 @click.option("--no-state", "no_state", is_flag=True, default=False, help="Skip each tap's incremental state (for a clone)")

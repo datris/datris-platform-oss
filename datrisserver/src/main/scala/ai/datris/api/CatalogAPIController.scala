@@ -109,6 +109,10 @@ class CatalogAPIController {
                 return badRequest("Request body must include a non-empty \"newName\"")
             if (CatalogOps.isReserved(newName))
                 return badRequest("Cannot rename a catalog to '" + newName + "': Uncataloged is reserved")
+            // `All` (any case) is the search chat's "no scope" word: never a
+            // new catalog name (renaming FROM a stored `All` stays allowed).
+            if (CatalogOps.isReservedWord(newName))
+                return badRequest(CatalogOps.reservedMessage(newName))
             if (!CatalogOps.isValidLabel(newName))
                 return badRequest(
                     "Invalid catalog name '" + newName + "': use letters, digits, '_' and '-' only"
@@ -689,6 +693,9 @@ class CatalogAPIController {
 
             if (CatalogOps.isReserved(name))
                 return badRequest("Cannot restore into '" + Option(name).getOrElse("") + "': Uncataloged and blank names are reserved")
+            // `All` (any case): never a catalog new members are written into.
+            if (CatalogOps.isReservedWord(name))
+                return badRequest(CatalogOps.reservedMessage(name))
             if (!CatalogOps.isValidLabel(name))
                 return badRequest("Invalid catalog name '" + name + "': use letters, digits, '_' and '-' only")
             val m = Option(mode).map(_.trim.toLowerCase).filter(_.nonEmpty).getOrElse("new")

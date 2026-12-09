@@ -7,7 +7,7 @@ import { HealthService } from '../health.service';
 import { TapService } from '../tap.service';
 import { AuthService } from '../auth.service';
 import { editableCatalogsOf, isCatalogRefusal, isRestrictedUser } from '../shared/catalog-access';
-import { caseTwinMessage, findCaseTwin, sanitizeCatalogName, tapCatalogName, sanitizeIdentifier } from '../shared/sanitize';
+import { caseTwinMessage, findCaseTwin, reservedCatalogName, sanitizeCatalogName, tapCatalogName, sanitizeIdentifier } from '../shared/sanitize';
 import { httpErrorExplanation, httpErrorText } from '../shared/http-error';
 import { deleteWarnings } from '../delete-warnings';
 
@@ -807,6 +807,13 @@ export class PipelineCreateComponent implements OnInit {
   confirmNewCatalog(): void {
     const name = sanitizeCatalogName(this.newCatalogName);
     if (!name) return;
+    // Uncataloged and All (any case) are reserved: the server refuses them.
+    const reserved = reservedCatalogName(name);
+    if (reserved) {
+      this.newCatalogName = name;
+      this.newCatalogError = reserved;
+      return;
+    }
     // A case-only twin of an existing catalog would create a second catalog
     // (names are case-sensitive). An exact match just selects the existing one.
     const caseTwin = findCaseTwin(name, this.availableCatalogs);
