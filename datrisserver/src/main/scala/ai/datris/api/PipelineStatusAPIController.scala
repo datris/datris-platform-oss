@@ -453,6 +453,8 @@ class PipelineStatusAPIController {
                 case Right(shown) => new ResponseEntity[String](gson.toJson(shown), HttpStatus.OK)
             }
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))
@@ -509,6 +511,8 @@ class PipelineStatusAPIController {
             )
             new ResponseEntity[String](new Gson().toJson(page), HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: ScratchResultException =>
                 logger.warn("GET /pipeline/result " + e.status + ": " + e.getMessage)
                 ResponseEntity.status(e.status).body[String](QueryAPIController.errorBody(e))
@@ -543,6 +547,8 @@ class PipelineStatusAPIController {
             response.put("deleted", detailCount + summaryCount)
             new ResponseEntity[String](gson.toJson(response), HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))

@@ -73,6 +73,8 @@ class MCPActivityAPIController {
             val enriched = enrichWithTenantNames(formatted)
             new ResponseEntity[String](enriched, HttpStatus.OK)
         } catch {
+            // A key-store outage is a 503 (ApiErrors.classify), not an auth error
+            case e: DatrisException if APIKeyValidator.isStoreOutage(e.getMessage) => ApiErrors.internal(e)
             // Auth failure — surface honestly so the UI can differentiate
             // "your key is invalid" from "the MCP server is down." Both
             // previously returned the same "unreachable" payload, which made

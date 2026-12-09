@@ -265,6 +265,8 @@ class CatalogAPIController {
                 respond(out, failures)
             }
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))
@@ -418,6 +420,8 @@ class CatalogAPIController {
                 respond(out, failures)
             }
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))
@@ -459,6 +463,8 @@ class CatalogAPIController {
                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + name + "-" + stamp + ".zip\"")
                 .body[Array[Byte]](bytes)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => jsonBytes(ApiErrors.internal(e))
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 jsonBytes(ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e)))
@@ -510,6 +516,8 @@ class CatalogAPIController {
             )
             new ResponseEntity[String](new Gson().toJson(out), HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))
@@ -597,6 +605,8 @@ class CatalogAPIController {
                     ResponseEntity.status(HttpStatus.ACCEPTED).body[String](new Gson().toJson(out))
             }
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))
@@ -620,6 +630,8 @@ class CatalogAPIController {
             CatalogAPIController.enableJobScopeDenial(request, "read", name).foreach(r => return r)
             new ResponseEntity[String](CatalogEnableJob.statusBody(name).toString, HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))
@@ -652,6 +664,8 @@ class CatalogAPIController {
                 ResponseEntity.status(HttpStatus.NOT_FOUND).body[String](o.toString)
             }
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))
@@ -980,6 +994,8 @@ class CatalogAPIController {
                 respond(out, failures)
             }
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))

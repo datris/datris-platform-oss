@@ -239,6 +239,8 @@ class FileUploadAPIController {
                 }
             finally StagingArea.delete(uploadToken)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 try FileUploadAPIController.io.errorStatus(pipeline, e.getMessage)
@@ -316,6 +318,8 @@ class FileUploadAPIController {
             }
             new ResponseEntity[String](json, HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))
@@ -342,6 +346,8 @@ class FileUploadAPIController {
             val json = AIProfileUtil.profile(fileContent, filename, delimiter, header, sampleSize)
             new ResponseEntity[String](json, HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))

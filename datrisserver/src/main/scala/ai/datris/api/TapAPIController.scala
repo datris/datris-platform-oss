@@ -1488,6 +1488,12 @@ object TapAPIController {
     /** The `/tap/run` body for a `reuseLastTest` request answered from `held`:
       * the usual test response (records cut to `testPreviewSize(testLimit)`)
       * plus `reused: true` and `testedAt`. No logs, no tokens: nothing ran. */
+    /** The `targetPipeline` a run's answer reports: the pipeline its rows
+      * were loaded into ([[TapScriptResult.loadedInto]], the renamed pipeline
+      * when the run followed a rename of its target), else the tap's target. */
+    private[api] def reportedTarget(tap: TapConfig, result: TapScriptResult): String =
+        Option(result).flatMap(r => Option(r.loadedInto)).getOrElse(tap.targetPipeline)
+
     private[api] def reusedTestResponse(tap: TapConfig, held: TapTestPreviewCache.Held, testLimit: Int): java.util.Map[String, Any] = {
         val size = testPreviewSize(testLimit)
         val cut = held.records.size() > size
@@ -4127,7 +4133,9 @@ class TapAPIController {
                 response.put("description", tapConfig.description)
                 response.put("status", if (result.error == null) "success" else "failure")
                 response.put("mode", mode)
-                response.put("targetPipeline", tapConfig.targetPipeline)
+                // The pipeline the rows were loaded into (a rename of the
+                // target during the run is followed); else the tap's target.
+                response.put("targetPipeline", TapAPIController.reportedTarget(tapConfig, result))
                 response.put("persisted", java.lang.Boolean.valueOf(persisted))
                 if (persistedReason != null) response.put("persistedReason", persistedReason)
                 if (result.publisherToken != null) response.put("publisherToken", result.publisherToken)

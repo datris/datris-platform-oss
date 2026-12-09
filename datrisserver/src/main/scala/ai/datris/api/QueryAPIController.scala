@@ -56,6 +56,8 @@ class QueryAPIController {
             response.put("count", results.size())
             new ResponseEntity[String](gson.toJson(response), HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: QueryAPIController.InvalidLimitException =>
                 logger.warn("queryPostgres: " + e.getMessage)
                 ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String](QueryAPIController.jsonError(e.getMessage))
@@ -101,6 +103,8 @@ class QueryAPIController {
             response.put("count", parsedResults.size())
             new ResponseEntity[String](gson.toJson(response), HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: QueryAPIController.InvalidLimitException =>
                 logger.warn("queryMongoDB: " + e.getMessage)
                 ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String](QueryAPIController.jsonError(e.getMessage))
@@ -143,6 +147,8 @@ class QueryAPIController {
             val result = QueryAPIController.restrictedObjectStoreResult(request, ObjectStoreQueryUtil.query(pipelineName, limit))
             new ResponseEntity[String](QueryAPIController.objectStoreResponseJson(pipelineName, result), HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: QueryAPIController.InvalidLimitException =>
                 logger.warn("queryObjectStore: " + e.getMessage)
                 ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String](QueryAPIController.jsonError(e.getMessage))
@@ -186,6 +192,8 @@ class QueryAPIController {
             response.put("count", rows.size())
             new ResponseEntity[String](gson.toJson(response), HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: QueryAPIController.InvalidLimitException =>
                 logger.warn("querySnowflake: " + e.getMessage)
                 ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String](QueryAPIController.jsonError(e.getMessage))
@@ -235,6 +243,8 @@ class QueryAPIController {
             response.put("count", rows.size())
             new ResponseEntity[String](gson.toJson(response), HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: QueryAPIController.InvalidLimitException =>
                 logger.warn("querySqlServer: " + e.getMessage)
                 ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String](QueryAPIController.jsonError(e.getMessage))
@@ -282,6 +292,8 @@ class QueryAPIController {
             response.put("count", rows.size())
             new ResponseEntity[String](gson.toJson(response), HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: QueryAPIController.InvalidLimitException =>
                 logger.warn("queryDatabricks: " + e.getMessage)
                 ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String](QueryAPIController.jsonError(e.getMessage))
@@ -355,6 +367,8 @@ class QueryAPIController {
             response.put("count", results.size())
             new ResponseEntity[String](gson.toJson(response), HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))
@@ -391,6 +405,8 @@ class QueryAPIController {
             response.put("pipelineToken", pipelineToken)
             new ResponseEntity[String](gson.toJson(response), HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))
@@ -426,6 +442,8 @@ class QueryAPIController {
             Option(body.get("sources")).foreach(response.put("sources", _))
             new ResponseEntity[String](gson.toJson(response), HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))

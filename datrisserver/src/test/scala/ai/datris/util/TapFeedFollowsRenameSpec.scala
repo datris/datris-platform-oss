@@ -595,4 +595,32 @@ class TapFeedFollowsRenameSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(!src.contains("withTapLock"), "TapRunner never takes a tap lock (its status writes go through Effects)")
         assert(!src.contains("withPipelineLock"), "TapRunner never takes a pipeline lock")
     }
+
+    // ================================================================ the run's answer names where the rows went (E2E follow-up)
+
+    test("a followed rename: the run's result reports the pipeline the rows were loaded into (loadedInto = the new name)") {
+        val w = new World(Seq(pipeline("rn_p")))
+        val r = runWith(w, tapNamed("rn_answer"), stagedResult(3))(w.rename("rn_p", pipeline("rn_q", previous = Seq("rn_p"))))
+        assert(r.error == null, String.valueOf(r.error))
+        assert(w.submits.asScala.map(_._1).toList == List("rn_q"), w.submits.toString)
+        assert(r.loadedInto == "rn_q", "the result names the old target: " + r.loadedInto)
+    }
+
+    test("a rename chain: the result reports the last name") {
+        val w = new World(Seq(pipeline("rn_p")))
+        val r = runWith(w, tapNamed("rn_answer_chain"), stagedResult(3)) {
+            w.rename("rn_p", pipeline("rn_q", previous = Seq("rn_p")))
+            w.rename("rn_q", pipeline("rn_r", previous = Seq("rn_p", "rn_q")))
+        }
+        assert(r.error == null && r.loadedInto == "rn_r", r.error + " / " + r.loadedInto)
+    }
+
+    test("no rename: the result reports the tap's target; a run that fed nothing reports none") {
+        val w = new World(Seq(pipeline("rn_p")))
+        val r = runWith(w, tapNamed("rn_answer_plain"), stagedResult(3))(())
+        assert(r.error == null && r.loadedInto == "rn_p", r.error + " / " + r.loadedInto)
+        val w2 = new World(Seq(pipeline("rn_p")))
+        val gone = runWith(w2, tapNamed("rn_answer_gone"), stagedResult(3))(w2.pipelines.remove("rn_p"))
+        assert(gone.error != null && gone.loadedInto == null, gone.error + " / " + gone.loadedInto)
+    }
 }

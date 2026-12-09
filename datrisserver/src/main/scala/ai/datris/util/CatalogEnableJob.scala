@@ -68,7 +68,10 @@ object CatalogEnableJob {
         recordCount: Int,
         publisherToken: String,
         rollupStatus: String,
-        updatedAt: Long
+        updatedAt: Long,
+        // The pipeline the run loaded into (TapScriptResult.loadedInto): the
+        // renamed pipeline when the run followed a rename of its target.
+        loadedInto: String = null
     )
 
     case class Job(
@@ -196,6 +199,7 @@ object CatalogEnableJob {
                         t.addProperty("recordCount", o.recordCount)
                         if (o.publisherToken != null) t.addProperty("publisherToken", o.publisherToken)
                         if (o.rollupStatus != null) t.addProperty("rollupStatus", o.rollupStatus)
+                        if (o.loadedInto != null) t.addProperty("loadedInto", o.loadedInto)
                         t.addProperty("updatedAt", o.updatedAt)
                         taps.add(t)
                         counts(o.phase) = counts.getOrElse(o.phase, 0) + 1
@@ -336,7 +340,7 @@ object CatalogEnableJob {
             set(job, name, "landed", "no target pipeline to wait for")(_.copy(recordCount = res.recordCount))
             return
         }
-        set(job, name, "waiting")(_.copy(recordCount = res.recordCount, publisherToken = res.publisherToken))
+        set(job, name, "waiting")(_.copy(recordCount = res.recordCount, publisherToken = res.publisherToken, loadedInto = res.loadedInto))
         waitForLoad(job, name, res.publisherToken, deps)
     }
 

@@ -67,6 +67,8 @@ class CodeRepoAPIController {
             val saved = CodeRepoConfigIO.write(CodeRepoAPIController.withEarlierPrefixes(CodeRepoConfigIO.read(), config))
             new ResponseEntity[String](new Gson().toJson(saved), HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: DatrisException =>
                 ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String]("{\"error\": \"" + e.getMessage.replace("\"", "'") + "\"}")
             case e: Exception =>
@@ -106,6 +108,8 @@ class CodeRepoAPIController {
                 result.addProperty("error", "Branch '" + config.branch + "' does not exist in " + config.repo + ".")
             new ResponseEntity[String](new Gson().toJson(result), HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 val result = new JsonObject
                 result.addProperty("ok", false)
@@ -197,6 +201,8 @@ class CodeRepoAPIController {
             APIKeyValidator.validate(apiKey)
             migrateStorageWith(body, request, TapAPIController.ProductionUploadIO)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: DatrisException =>
                 ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String]("{\"error\": \"" + e.getMessage.replace("\"", "'") + "\"}")
             case e: Exception =>

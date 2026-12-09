@@ -403,6 +403,18 @@ class CatalogEnableJobSpec extends AnyFunSuite with BeforeAndAfterAll {
         assert(outcome(j, "b").phase == "skipped", j.taps)
     }
 
+    test("a run that followed a rename of its target: the outcome and statusBody name the pipeline it loaded into (loadedInto)") {
+        val cat = "cej-renamed"
+        val deps = new CatalogEnableJobSpec.FakeDeps(Seq(tap("a", cat)))
+        deps.runResult("a") = CatalogEnableJobSpec.result(recordCount = 5, token = "tok-a").copy(loadedInto = "orders_renamed")
+        deps.rollupFor("tok-a") = () => PipelineStatusRollup(allDone = true, status = "success", jobs = new java.util.ArrayList())
+        startOk(cat, deps)
+        val j = awaitFinished(cat)
+        assert(outcome(j, "a").phase == "landed" && outcome(j, "a").loadedInto == "orders_renamed", j.taps)
+        val row = CatalogEnableJob.statusBody(cat).getAsJsonArray("taps").asScala.map(_.getAsJsonObject).find(_.get("name").getAsString == "a").get
+        assert(row.get("loadedInto").getAsString == "orders_renamed", row.toString)
+    }
+
     test("statusBody is exactly {active:false} when the catalog has no job") {
         val body = CatalogEnableJob.statusBody("cej-never-started")
         assert(body.toString == """{"active":false}""", body.toString)

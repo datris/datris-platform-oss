@@ -37,6 +37,8 @@ class PipelineAPIController {
             val config = PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, pipeline)
             PipelineAPIController.pipelineResponse(config, pipeline, request)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))
@@ -161,6 +163,8 @@ class PipelineAPIController {
             // other null field (nested ones included) stays omitted, as before.
             new ResponseEntity[String](UnityCatalogStateJson.toJson(out), HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case _: ResourceHiddenException =>
                 ResponseEntity
                     .status(HttpStatus.NOT_FOUND)
@@ -192,6 +196,8 @@ class PipelineAPIController {
             val json = gson.toJson(filteredConfigs.asJava)
             new ResponseEntity[String](json, HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))
@@ -214,6 +220,8 @@ class PipelineAPIController {
                 case Right((_, out)) => ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).body(out)
             }
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case v: ValidationException =>
                 // An invalid config is the caller's to fix: 400, same body
                 // shape as the 500 below, no stack trace in the log.
@@ -586,6 +594,8 @@ class PipelineAPIController {
             CapabilityCheck.assertVisible(request, "pipeline", "read", CatalogOps.scopeContext(config.catalog, config.createdByKeyLabel))
             ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).body(PipelineAPIController.codegenScriptsBody(config, PipelineScripts).toString)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case _: ResourceHiddenException =>
                 ResponseEntity
                     .status(HttpStatus.NOT_FOUND)
@@ -667,6 +677,8 @@ class PipelineAPIController {
                         )
             }
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case _: ResourceHiddenException =>
                 ResponseEntity
                     .status(HttpStatus.NOT_FOUND)
@@ -707,6 +719,8 @@ class PipelineAPIController {
             else PipelineAPIController.auditCodegenScript(request, "pull", name, kind, "failure", Some(String.valueOf(response.getBody)))
             response
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case _: ResourceHiddenException =>
                 ResponseEntity
                     .status(HttpStatus.NOT_FOUND)
@@ -745,6 +759,8 @@ class PipelineAPIController {
             val (warnings, kept) = deletePipelineOutcome(config, request, deleteData, deleteConfig, checkScope = false)
             ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).body(PipelineAPIController.deleteResponseBody(warnings, kept))
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case _: ResourceHiddenException => PipelineAPIController.pipelineNotFound(pipeline)
             case e: CapabilityDeniedException => PipelineAPIController.capabilityDenied(e)
             case e: Exception =>
@@ -995,6 +1011,8 @@ class PipelineAPIController {
                 } finally PipelineIngestGate.endRename(name)
             }
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case _: ResourceHiddenException => PipelineAPIController.pipelineNotFound(name)
             case e: CapabilityDeniedException => PipelineAPIController.capabilityDenied(e)
             case e: Exception =>

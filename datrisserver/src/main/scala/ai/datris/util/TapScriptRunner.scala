@@ -81,7 +81,11 @@ case class TapScriptResult(
     // (plans/stories/pipeline-rename-during-tap-run.md, D3): nothing loaded,
     // stored not retry-safe, and the scheduler asks no AI fix suggestion and
     // opens no incident for it (only pointing the tap at a pipeline helps).
-    targetGone: Boolean = false
+    targetGone: Boolean = false,
+    // Set by TapRunner on a run that fed a pipeline: the pipeline the rows
+    // were loaded into (the renamed pipeline when the run followed a rename
+    // of its target); null when nothing was fed.
+    loadedInto: String = null
 )
 
 object TapScriptRunner {

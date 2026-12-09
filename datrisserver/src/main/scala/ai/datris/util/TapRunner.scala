@@ -776,6 +776,8 @@ object TapRunner {
             // is on the run thread, outside every lock; a read that throws is
             // a store failure (retry-safe, nothing fed).
             var followed: Option[String] = None
+            // The pipeline the run fed (before any follow during the feed).
+            var fedInto: String = null
             def resolveTarget(name: String): (String, PipelineConfig) = {
                 val original = tapConfig.targetPipeline
                 val gone = new UnfedFailure(targetGoneError(original), targetGone = true, afterLoaded = n => targetGonePartialError(original, n))
@@ -826,6 +828,7 @@ object TapRunner {
                     else
                         try {
                             val (name, targetConfig) = resolveTarget(tapConfig.targetPipeline)
+                            fedInto = name
                             // From here on a failure may follow a hand-off, or
                             // fails the same way on a retry (a CSV projection, a
                             // document target that is not compatible), so it
@@ -883,7 +886,10 @@ object TapRunner {
                 scriptCommitSha = tapConfig.scriptCommitSha,
                 queuedMs = result.queuedMs
             )
-            result.copy(publisherToken = pubOut, pipelineTokens = tokensOut)
+            // The answer names the pipeline the rows were loaded into: the
+            // renamed one when the run followed a rename of its target.
+            val loadedInto = if (fedInto == null) null else followed.getOrElse(fedInto)
+            result.copy(publisherToken = pubOut, pipelineTokens = tokensOut, loadedInto = loadedInto)
         } catch {
             case e: Exception =>
                 val durationMs = System.currentTimeMillis() - startMs

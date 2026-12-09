@@ -115,7 +115,9 @@ object APIKeyValidator {
     /** `oss/api-keys` read that fails closed: absent → "not found" (no key
       * can be valid), read failure → store outage. */
     private def readKeysMap(): Map[String, String] =
-        SecretsUtil.tryGetSecretMap(DatrisEnvironment.values.apiKeysSecretName) match {
+        // SecretMapStore.backend: the server's secret store (SecretsUtil),
+        // or a spec's stand-in.
+        SecretMapStore.backend.tryGetSecretMap(DatrisEnvironment.values.apiKeysSecretName) match {
             case Success(Some(m)) => m.asScala.toMap
             case Success(None) =>
                 throw new DatrisException(
@@ -125,7 +127,7 @@ object APIKeyValidator {
         }
 
     private def readMetadataMap(): Map[String, String] =
-        metadataFrom(SecretsUtil.tryGetSecretMap(apiKeyMetadataSecretName))
+        metadataFrom(SecretMapStore.backend.tryGetSecretMap(apiKeyMetadataSecretName))
 
     /** An ABSENT metadata secret (fresh install, legacy keys only) means no
       * key has metadata → legacy full access, as before. A read FAILURE must

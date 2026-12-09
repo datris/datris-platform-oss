@@ -49,6 +49,8 @@ class ModelCatalogAPIController {
             cache.set(Cached(body, now))
             new ResponseEntity[String](body, HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.warn("Model catalog fetch failed: " + e.getMessage)
                 // Serve the stale cache if we have one — better than forcing UIs to fall back.
@@ -91,6 +93,8 @@ class ModelCatalogAPIController {
                         .body[String]("{\"error\":\"model discovery is not supported for provider '" + other + "'\"}")
             }
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 // Expected failure modes: no AWS credentials saved yet, or an IAM
                 // policy missing bedrock:ListFoundationModels /
