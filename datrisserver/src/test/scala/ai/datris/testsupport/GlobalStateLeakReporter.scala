@@ -62,7 +62,8 @@ class GlobalStateLeakReporter(out: File) extends Reporter {
             if (AuditLog.acceptingWritesOverride != null) Some("AuditLog.acceptingWritesOverride is set") else None,
             if (AuditLog.retryDelayMsOverride != -1L) Some("AuditLog.retryDelayMsOverride is set") else None,
             if (AuditLog.strictOfferTimeoutMsOverride != -1L) Some("AuditLog.strictOfferTimeoutMsOverride is set") else None,
-            Some(AuditLog.queueDepth).filter(_ > 0).map(d => "AuditLog.queueDepth is " + d)
+            Some(AuditLog.queueDepth).filter(_ > 0).map(d => "AuditLog.queueDepth is " + d),
+            if (ai.datris.util.ServerReadiness.starting) Some("ServerReadiness is starting (the /api/ gate is shut)") else None
         ).flatten ++ changedProps.map(k => "system property " + k + " changed: " + baseline.get(k) + " -> " + props.get(k))
     }
 

@@ -5,6 +5,22 @@ info:
     REST API for the Datris AI Data Platform. Ingest, validate, transform, store, and retrieve data.
 
     For AI agent integration, use the [MCP Server](https://docs.datris.ai/mcp-server) instead.
+
+    Answers every `/api/` route can give, not repeated per operation:
+
+    - `503 {"error":"Server is starting"}` with the header `Retry-After: 1`
+      while the server has not finished starting (the first seconds after a
+      start or restart; `/api/v1/version` and `/api/v1/health` included).
+      Nothing was read or changed: retry after a second.
+    - `503 {"error":"Server failed to start"}` when startup stopped with an
+      error and the server is shutting down.
+    - `503 {"error":"API key could not be checked"}` when checking the
+      presented `x-api-key` failed for a reason inside the server, not
+      because of the key (earlier releases answered `401`). Retry.
+    - `401 {"error":"API key is revoked or invalid"}` for an unknown,
+      rotated-away or revoked key, and `503 {"error":"API key store
+      unavailable"}` / `503 {"error":"API key metadata unavailable"}` when the
+      key store cannot be read (unchanged).
   version: 1.57.1
   contact:
     name: Datris
@@ -33,6 +49,42 @@ components:
         Shared secret for the `POST /minio-events` callback only — the value of
         `MINIO_WEBHOOK_TOKEN`, which MinIO sends as its notify_webhook
         `auth_token`. Not an API key.
+
+  responses:
+    ServerStarting:
+      description: >-
+        503: the server has not finished starting. Every `/api/` route answers
+        this until startup is done; retry after the `Retry-After` seconds.
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying (always 1).
+          schema:
+            type: integer
+            example: 1
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: string
+                enum: [Server is starting]
+          example:
+            error: Server is starting
+    KeyCheckFailed:
+      description: >-
+        503: the presented `x-api-key` could not be checked for a reason inside
+        the server, not because of the key. Retry.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: string
+                enum: [API key could not be checked]
+          example:
+            error: API key could not be checked
 
   schemas:
     CodegenScript:

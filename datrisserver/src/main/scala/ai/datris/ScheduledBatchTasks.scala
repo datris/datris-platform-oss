@@ -221,13 +221,24 @@ class ScheduledBatchTasks {
         })
     }
 
-    private def isAppInitialized: Boolean = {
-        DatrisEnvironment != null && DatrisEnvironment.current != null && DatrisEnvironment.current.initialized
-    }
+    /** The environment is built AND StartupRunner.run has finished. Until
+      * then every /api/ request answers 503 Server is starting, so work that
+      * calls the platform's own API (tap scripts, the recovery agent) must
+      * not start yet. */
+    private def isAppInitialized: Boolean =
+        ScheduledBatchTasks.appInitialized(
+            DatrisEnvironment != null && DatrisEnvironment.current != null && DatrisEnvironment.current.initialized,
+            ai.datris.util.ServerReadiness.starting
+        )
 }
 
 object ScheduledBatchTasks {
     private val logger: Logger = LoggerFactory.getLogger(classOf[ScheduledBatchTasks])
+
+    /** Scheduled work runs only once the environment is initialized and the
+      * server is no longer starting (plans/stories/api-key-rejected-at-startup.md). */
+    private[datris] def appInitialized(environmentInitialized: Boolean, serverStarting: Boolean): Boolean =
+        environmentInitialized && !serverStarting
 
     /** Parse an object-store event message into (bucket, URL-decoded key) pairs, de-duplicated. Null-safe. */
     private[datris] def recordsOf(message: QueueMessage): Seq[(String, String)] = {

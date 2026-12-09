@@ -83,10 +83,17 @@ object APIKeyValidator {
       * read — a secret-store outage, not a bad key. Also mapped to 503. */
     val KeyStoreUnavailableMessage: String = "API key store unavailable"
 
-    /** True when the rejection reason is a secret-store outage rather than a
-      * bad key, i.e. the caller should see 503 instead of 401. */
+    /** Rejection reason recorded when the key check failed for a fault in
+      * the server rather than an answer about the key (any throwable that is
+      * not a DatrisException, e.g. the half-built environment of a starting
+      * server). Mapped to 503, never 401. */
+    val KeyCheckFailedMessage: String = "API key could not be checked"
+
+    /** True when the rejection reason is a secret-store outage or a server
+      * fault in the key check rather than a bad key, i.e. the caller should
+      * see 503 instead of 401. */
     def isStoreOutage(reason: String): Boolean =
-        reason == MetadataUnavailableMessage || reason == KeyStoreUnavailableMessage
+        reason == MetadataUnavailableMessage || reason == KeyStoreUnavailableMessage || reason == KeyCheckFailedMessage
 
     /** Thrown when a key is required and none was presented. */
     val MissingKeyMessage: String = "x-api-key does not exist or is invalid"

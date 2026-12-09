@@ -107,6 +107,18 @@ A revoked key is rejected with `401 {"error":"API key is revoked or invalid"}` o
 
 Revoked keys cannot be un-revoked. Issue a new key instead.
 
+## Answers while the server starts, and when a key cannot be checked
+
+| Answer | When | What to do |
+|---|---|---|
+| `401 {"error":"API key is revoked or invalid"}` | The key is unknown, was rotated away, or is revoked | Use a current key |
+| `503 {"error":"API key store unavailable"}` or `503 {"error":"API key metadata unavailable"}` | The secret store holding the keys could not be read | Retry once the secret store is reachable |
+| `503 {"error":"Server is starting"}` with the header `Retry-After: 1` | The request reached an `/api/` route before the server had finished starting (in the first seconds after a start or restart). Every `/api/` route answers this, `/api/v1/version` and `/api/v1/health` included, whatever key is sent; the UI page at `/` and the container healthcheck are not affected | Retry after a second. Nothing was read or changed |
+| `503 {"error":"Server failed to start"}` | Startup stopped with an error; the server is shutting down and soon refuses connections | Read the server log for the startup error |
+| `503 {"error":"API key could not be checked"}` | The key check failed for a reason inside the server, not because of the key. Earlier releases answered this `401` | Retry; if it persists, read the server log (the rejection line names the error's class) |
+
+Each rejected key is logged as one line naming the route and the client address, never the key: `Rejected presented x-api-key: Invalid x-api-key (route=GET /api/v1/version, from=172.20.0.1)`. See [a client with a stale key](/mcp-server#a-client-with-a-stale-key).
+
 ## When the key store cannot be read
 
 Every key change reads the stored keys first and writes them back whole, so a change only goes ahead when that read succeeds. Listing keys answers `503` below; issuing, rotating and revoking answer any of:

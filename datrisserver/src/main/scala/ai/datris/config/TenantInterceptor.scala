@@ -6,7 +6,7 @@ Copyright (C) 2026 Datris (https://datris.ai)
  */
 
 import ai.datris.audit.{AuditActor, AuditActorInfo, AuditApprovalInfo, AuditLog}
-import ai.datris.model.{DatrisEnvironment, ResolvedKey, TenantContext, User}
+import ai.datris.model.{DatrisEnvironment, DatrisException, ResolvedKey, TenantContext, User}
 import ai.datris.policy.{PendingAction, ReplayAuthority}
 import ai.datris.util.{APIKeyValidator, LogSafe, RevokedKeyException, UserStore}
 import jakarta.servlet.http.{HttpServletRequest, HttpServletResponse}
@@ -51,6 +51,42 @@ object TenantInterceptor {
       * rejected key was a known-but-revoked key. Unknown values leave it unset
       * so the audit log never echoes a presented value. */
     val ApiKeyRejectedLabelAttr: String = "datris.apiKeyRejectedLabel"
+
+    /** The reason recorded for a presented key that could not be resolved
+      * (plans/stories/api-key-rejected-at-startup.md, Decision 4). A
+      * [[DatrisException]] is the key check's own answer (unknown, missing,
+      * revoked, store outage, absent key secret, unparseable metadata) and
+      * keeps its message; any other throwable is a fault in the server
+      * (a half-built environment, an unreadable store) and becomes
+      * [[APIKeyValidator.KeyCheckFailedMessage]], answered 503, never 401. */
+    private[config] def rejectionReason(e: Throwable): String = e match {
+        case d: DatrisException => Option(d.getMessage).getOrElse(d.getClass.getSimpleName)
+        case _ => APIKeyValidator.KeyCheckFailedMessage
+    }
+
+    /** `Rejected presented x-api-key: <reason> (route=<METHOD> <path>, from=<address>)`,
+      * each part made log-safe. Never any part of the key; no query string. */
+    private[config] def rejectionLogLine(reason: String, request: HttpServletRequest): String =
+        "Rejected presented x-api-key: " + LogSafe.text(reason) +
+            " (route=" + LogSafe.text(request.getMethod + " " + request.getRequestURI) +
+            ", from=" + LogSafe.text(request.getRemoteAddr) + ")"
+
+    /** Logs the rejection of a presented key and returns its reason
+      * ([[rejectionReason]]). The key check's own answer (a DatrisException)
+      * is one INFO line; a fault in the server is one WARN line that also
+      * names the exception class (never its message, which could echo
+      * anything), with the stack trace at DEBUG. */
+    private[config] def logRejection(logger: org.slf4j.Logger, e: Throwable, request: HttpServletRequest): String = {
+        val reason = rejectionReason(e)
+        val line = rejectionLogLine(reason, request)
+        e match {
+            case _: DatrisException => logger.info(line)
+            case _ =>
+                logger.warn(line + " [" + e.getClass.getName + "]")
+                logger.debug("x-api-key check fault", e)
+        }
+        reason
+    }
 
     /** True when the header carries a non-blank value. A blank header is
       * treated exactly like no header (pre-existing behaviour). */
@@ -490,8 +526,7 @@ class TenantInterceptor extends AsyncHandlerInterceptor {
             } catch {
                 case e: Throwable =>
                     if (TenantInterceptor.presented(apiKey)) {
-                        val reason = Option(e.getMessage).getOrElse(e.getClass.getSimpleName)
-                        logger.info("Rejected presented x-api-key: {}", reason)
+                        val reason = TenantInterceptor.logRejection(logger, e, request)
                         request.setAttribute(TenantInterceptor.ApiKeyRejectedAttr, reason)
                         e match {
                             case r: RevokedKeyException => request.setAttribute(TenantInterceptor.ApiKeyRejectedLabelAttr, r.label)

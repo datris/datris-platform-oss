@@ -33,8 +33,14 @@ class WebMvcConfig extends WebMvcConfigurer {
     @Value("${cors.allowedOrigins:*}")
     var allowedOrigins: String = _
 
+    /** 503 for every `/api/` request until startup has finished. */
+    private val startupGate = new StartupGateInterceptor
+
     override def addInterceptors(registry: InterceptorRegistry): Unit = {
         // Order matters:
+        //   0. StartupGateInterceptor — MUST stay first: until StartupRunner
+        //      has finished it answers 503 Server is starting, before anything
+        //      reads the half-built environment.
         //   1. TenantInterceptor — attaches a key-derived ResolvedKey when
         //      x-api-key is present.
         //   2. SessionAuthenticator — reads the session cookie and populates
@@ -54,6 +60,9 @@ class WebMvcConfig extends WebMvcConfigurer {
         //      UserContext / TenantContext / the ResolvedKey before the
         //      earlier interceptors clear them. Denials upstream never reach
         //      it; those interceptors call AuditLog.denied themselves.
+        registry.addInterceptor(startupGate)
+            .addPathPatterns("/api/**")
+            .excludePathPatterns("/minio-events")
         registry.addInterceptor(tenantInterceptor)
             .addPathPatterns("/api/**")
             .excludePathPatterns("/minio-events")

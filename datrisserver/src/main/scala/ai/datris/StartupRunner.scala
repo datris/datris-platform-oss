@@ -376,6 +376,9 @@ class StartupRunner extends ApplicationRunner {
         if (kafkaConsumerEnabled)
             initKafkaConsumerRunner()
         auditServerStart()
+        // Last: open the /api/ gate (StartupGateInterceptor) and let the
+        // scheduler start background work. Not reached when run throws.
+        ai.datris.util.ServerReadiness.ready()
     }
 
     private def auditServerStart(): Unit = {

@@ -17,10 +17,17 @@ object DatrisServiceApplication {
 
     def main(args: Array[String]): Unit = {
         try {
+            // Gate every /api/ request (503 Server is starting) until
+            // StartupRunner.run has finished: Tomcat accepts connections
+            // before the environment is built.
+            ai.datris.util.ServerReadiness.begin()
             initializeApplication()
             SpringApplication.run(classOf[Application], args: _*)
         } catch {
             case e: Exception =>
+                // Spring has already closed the context (Tomcat stopped); the
+                // gate never opens on a failed startup.
+                ai.datris.util.ServerReadiness.failed()
                 startupExit(e) match {
                     case Some((status, message)) =>
                         logger.error(message)
