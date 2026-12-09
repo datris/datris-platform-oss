@@ -173,7 +173,7 @@ class VersionActorReplaySpec extends AnyFunSuite with BeforeAndAfterEach with Gl
                 case _: NoSuchMethodException =>
                     fail("seam missing: VersionActor.approvedBy(request: HttpServletRequest): Option[String] (story, Files)")
             }
-        m.invoke(VersionActor) match {
+        m.invoke(VersionActor, r) match {
             case null => None
             case o: Option[_] => o.map(String.valueOf)
             case s: String => Some(s)
