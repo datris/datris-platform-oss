@@ -803,6 +803,23 @@ def fetch_server(datris_url, api_key, cli_version, probes="", timeout=60):
             )]
         }
         return report, version_info, None
+    starting = _startup_503(resp)
+    if starting is not None:
+        if starting == "Server is starting":
+            row = result(
+                "server.reachable", "error",
+                f"Datris server at {datris_url} is still starting (HTTP 503 {starting}); server-side checks skipped",
+                "Wait a moment and run `datris doctor` again; if it stays starting, `docker compose logs datris` names the step in progress.",
+                surface="cli",
+            )
+        else:
+            row = result(
+                "server.reachable", "error",
+                f"Datris server at {datris_url} failed to start (HTTP 503 {starting}) and is stopping; server-side checks skipped",
+                "docker compose logs datris   # the last line names the failure and the step; fix it and start the server again",
+                surface="cli",
+            )
+        return {"checks": [row]}, version_info, None
     if resp.status_code != 200:
         report = {"checks": [result("server.doctor", "error", f"GET /api/v1/doctor returned HTTP {resp.status_code}: {resp.text[:200]}",
                                     "Upgrade the server — this check needs a release that ships the doctor endpoint.", surface="server")]}
@@ -813,17 +830,53 @@ def fetch_server(datris_url, api_key, cli_version, probes="", timeout=60):
         return None, version_info, "server returned a non-JSON doctor response"
 
 
+def _startup_503(resp):
+    """The server's startup-gate answer ("Server is starting" or "Server failed
+    to start") when `resp` is that 503; None for anything else."""
+    if resp.status_code != 503:
+        return None
+    try:
+        body = json.loads(resp.text or "")
+    except (ValueError, TypeError):
+        return None
+    err = body.get("error") if isinstance(body, dict) else None
+    return err if err in ("Server is starting", "Server failed to start") else None
+
+
+def datris_container_state(runner):
+    """A short phrase naming the datris container's state when it has exited or
+    is restarting (a failed startup exits with status 1); None when docker is
+    absent, the container is unknown, or it is in any other state."""
+    if not runner.has_docker():
+        return None
+    rc, out, _ = runner.run(
+        ["docker", "inspect", "-f", "{{.State.Status}} {{.State.ExitCode}} {{.RestartCount}}", "datris"], timeout=15
+    )
+    if rc != 0:
+        return None
+    parts = (out or "").split()
+    if len(parts) != 3:
+        return None
+    status, code, restarts = parts
+    if status == "exited":
+        return f"the datris container exited with code {code}"
+    if status == "restarting":
+        return f"the datris container is restarting ({restarts} restarts, last exit code {code}): startup is failing"
+    return None
+
+
 def merge_report(server_report, host_checks, cli_version, mode="full", server_error=None, datris_url="",
-                 version_info=None):
+                 version_info=None, container_state=None):
     checks = []
     surface = {"cli": cli_version}
     if server_report:
         surface.update(server_report.get("surface") or {})
         checks.extend(server_report.get("checks") or [])
     elif server_error is not None:
+        state = f"; {container_state}" if container_state else ""
         checks.append(result(
             "server.reachable", "error",
-            f"Datris server at {datris_url} unreachable ({server_error}); server-side checks skipped",
+            f"Datris server at {datris_url} unreachable ({server_error}){state}; server-side checks skipped",
             "docker compose ps datris   # then `docker compose logs datris`; set DATRIS_URL if the server is elsewhere",
             surface="cli",
         ))
