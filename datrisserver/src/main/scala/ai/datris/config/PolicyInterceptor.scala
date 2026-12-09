@@ -79,10 +79,13 @@ class PolicyInterceptor extends AsyncHandlerInterceptor {
 
         if (!PolicyRoutes.isGateable(actionKey)) return true
 
-        val resourceType = PolicyRoutes.resourceType(actionKey)
-        val resourceName = PolicyGate.resourceName(request)
+        // The target, read from the one place this route's handler reads it
+        // (PolicyTargets), once: the decision, the refusal, the approval and
+        // the audit row all name it.
+        val target = PolicyTargets.resolve(request)
+        request.setAttribute(PolicyTargets.ResolvedAttr, target)
         val policy = PolicyIO.current
-        val matrixMode = policy.decide(actionKey, Some(resourceType), resourceName)
+        val j = PolicyInterceptor.judge(policy, actionKey, method, path, target, request)
         // Recovery-agent calls (tagged with an incident id) additionally obey
         // the recovery mode: `propose` parks EVERY mutation for approval
         // regardless of the action matrix; `off` refuses them outright — the
@@ -90,22 +93,29 @@ class PolicyInterceptor extends AsyncHandlerInterceptor {
         // Only the platform's own callers can tag a call (AuditActor.incidentOf).
         val incidentTagged = AuditActor.incidentOf(request).isDefined
         val effectiveMode =
-            if (!incidentTagged) matrixMode
-            else policy.effectiveRecoveryMode(resourceType, resourceName.getOrElse("")) match {
+            if (!incidentTagged) j.mode
+            else j.recoveryMode match {
                 case ai.datris.policy.RecoverySettings.Off => PolicyMode.Deny
-                case ai.datris.policy.RecoverySettings.Propose => PolicyMode.stricter(matrixMode, PolicyMode.Approve)
-                case _ => matrixMode
+                case ai.datris.policy.RecoverySettings.Propose => PolicyMode.stricter(j.mode, PolicyMode.Approve)
+                case _ => j.mode
             }
         effectiveMode match {
             case PolicyMode.Auto => true
-            case PolicyMode.Deny => deny(request, response, actionKey, "denied by agent policy", hardRule = false)
-            case PolicyMode.Approve => queue(request, response, policy, actionKey, resourceType, resourceName)
+            case PolicyMode.Deny => deny(request, response, j.action, "denied by agent policy", hardRule = false, j.resourceName)
+            case PolicyMode.Approve => queue(request, response, policy, j.action, j.resourceType, j.resourceName, j.versioned)
         }
     }
 
     // ------------------------------------------------------------------
 
-    private def deny(request: HttpServletRequest, response: HttpServletResponse, actionKey: String, reason: String, hardRule: Boolean): Boolean = {
+    private def deny(
+        request: HttpServletRequest,
+        response: HttpServletResponse,
+        actionKey: String,
+        reason: String,
+        hardRule: Boolean,
+        resourceName: Option[String] = None
+    ): Boolean = {
         val actor = AuditActor.resolve(request)
         logger.info(
             "agent policy: {} {} action={} actor={} outcome=deny",
@@ -120,6 +130,7 @@ class PolicyInterceptor extends AsyncHandlerInterceptor {
         body.addProperty("error", reason)
         body.addProperty("errorKind", "policy_denied")
         body.addProperty("action", actionKey)
+        resourceName.foreach(body.addProperty("resource", _))
         body.addProperty(
             "message",
             "The agent policy on this Datris instance does not allow agents to perform '" + actionKey + "'. " +
@@ -128,7 +139,7 @@ class PolicyInterceptor extends AsyncHandlerInterceptor {
                 "Tell the user; do not retry."
         )
         PolicyGate.writeJson(response, HttpServletResponse.SC_FORBIDDEN, body)
-        AuditLog.denied(request, reason + " (" + actionKey + ")", HttpServletResponse.SC_FORBIDDEN, required = Some(actionKey))
+        AuditLog.denied(request, reason + " (" + actionKey + ")", HttpServletResponse.SC_FORBIDDEN, required = Some(actionKey), resourceName = resourceName)
         false
     }
 
@@ -138,13 +149,15 @@ class PolicyInterceptor extends AsyncHandlerInterceptor {
         policy: AgentPolicy,
         actionKey: String,
         resourceType: String,
-        resourceName: Option[String]
+        resourceName: Option[String],
+        versioned: Boolean
     ): Boolean = {
         val actor = AuditActor.resolve(request)
         if (!PolicyGate.isQueueable(request)) {
             val body = new JsonObject()
             body.addProperty("status", "not_queueable")
             body.addProperty("action", actionKey)
+            resourceName.foreach(body.addProperty("resource", _))
             body.addProperty(
                 "message",
                 "This action requires human approval under the agent policy, but its request body cannot be stored for later replay " +
@@ -187,9 +200,9 @@ class PolicyInterceptor extends AsyncHandlerInterceptor {
                     action = actionKey,
                     resourceType = Some(resourceType),
                     resourceName = resourceName,
-                    resourceVersion =
-                        if (PolicyRoutes.targetsCatalog(actionKey)) None
-                        else resourceName.flatMap(n => store.currentVersion(resourceType, n)),
+                    // Only a named pipeline or tap has a definition version
+                    // (a catalog, an unreadable target or another kind none).
+                    resourceVersion = if (versioned) resourceName.flatMap(n => store.currentVersion(resourceType, n)) else None,
                     actor = actor,
                     reason = reasonOf(request),
                     agentSession = Option(request.getHeader(AuditActor.HeaderAgentSession)).map(_.trim).filter(_.nonEmpty).map(_.take(64)),
@@ -410,6 +423,144 @@ object PolicyInterceptor {
     }
 
     @volatile private[datris] var store: Store = MongoStore
+
+    /** What the policy says about one agent request: the matrix `mode`, the
+      * `action` it is judged (and refused, queued and audited) as, the
+      * resource it names, whether that resource has a definition version
+      * (a named pipeline or tap), and the recovery mode for an
+      * incident-tagged call. */
+    final case class Judgement(
+        mode: PolicyMode,
+        action: String,
+        resourceType: String,
+        resourceName: Option[String],
+        versioned: Boolean,
+        recoveryMode: String
+    )
+
+    import PolicyTargets.{Catalog, KindCatalog, KindPipeline, KindTap, Named, NoTarget, Unreadable}
+
+    /** The policy's answer for `actionKey` on `target`
+      * (plans/stories/pipeline-delete-policy-override-applies.md):
+      *   - Named: the override on `<kind>:<name>`, by the route's target
+      *     kind; a re-save of an existing pipeline or tap (Ruling 4) takes the
+      *     stricter of create and update.
+      *   - Unreadable (Ruling 1): the strictest of the instance-wide mode and
+      *     every stored override of that kind that sets the action; recovery
+      *     the strictest recovery mode of that kind.
+      *   - Catalog (Ruling 2): the strictest of the instance-wide mode and
+      *     each member's override for what the request does to it.
+      *   - NoTarget: the instance-wide mode only. */
+    def judge(policy: AgentPolicy, actionKey: String, method: String, path: String, target: PolicyTargets.Target, request: HttpServletRequest): Judgement =
+        target match {
+            case Named(kind, name) =>
+                val asSent = policy.decide(actionKey, Some(kind), Some(name))
+                val (mode, action) = resaveUpdate(actionKey, method, path) match {
+                    case Some(update) =>
+                        val asUpdate = policy.decide(update, Some(kind), Some(name))
+                        // The existence read only when it can change the answer.
+                        if (asUpdate.rank > asSent.rank && existsOrUnknown(kind, name)) (asUpdate, update) else (asSent, actionKey)
+                    case None => (asSent, actionKey)
+                }
+                Judgement(mode, action, kind, Some(name), versioned = true, policy.effectiveRecoveryMode(kind, name))
+            case Unreadable(kind) if kind == KindPipeline || kind == KindTap =>
+                val asSent = policy.decideUnreadable(actionKey, kind)
+                // An unreadable re-save may be of any existing item.
+                val (mode, action) = resaveUpdate(actionKey, method, path) match {
+                    case Some(update) =>
+                        val asUpdate = policy.decideUnreadable(update, kind)
+                        if (asUpdate.rank > asSent.rank) (asUpdate, update) else (asSent, actionKey)
+                    case None => (asSent, actionKey)
+                }
+                Judgement(mode, action, kind, None, versioned = false, policy.strictestRecoveryMode(kind))
+            case Unreadable(KindCatalog) => catalogJudgement(policy, actionKey, method, path, None, request)
+            case Catalog(name) => catalogJudgement(policy, actionKey, method, path, Some(name), request)
+            case Unreadable(_) =>
+                Judgement(policy.instanceMode(actionKey), actionKey, PolicyRoutes.resourceType(actionKey), None, versioned = false, policy.recovery.mode)
+            case NoTarget =>
+                Judgement(
+                    policy.instanceMode(actionKey),
+                    actionKey,
+                    PolicyRoutes.resourceType(actionKey),
+                    PolicyTargets.displayName(request, PolicyGate.bodyString(request)),
+                    versioned = false,
+                    policy.recovery.mode
+                )
+        }
+
+    /** `POST /pipeline` and `POST /tap` save an item whether or not it
+      * exists: an existing one is also judged as an update (Ruling 4). */
+    private def resaveUpdate(actionKey: String, method: String, path: String): Option[String] =
+        if (method != "POST") None
+        else if (path == "/api/v1/pipeline" && actionKey == "pipeline:create") Some("pipeline:update")
+        else if (path == "/api/v1/tap" && actionKey == "tap:create") Some("tap:update")
+        else None
+
+    /** A failed existence read counts as existing. */
+    private def existsOrUnknown(kind: String, name: String): Boolean =
+        try PolicyTargets.lookups.exists(kind, name)
+        catch { case _: Exception => true }
+
+    /** What a catalog route does to each member, as (member kind, action);
+      * `restore` is answered by the unreadable rule for creates. */
+    private def memberActions(method: String, path: String, request: HttpServletRequest): (Boolean, Seq[(String, String)]) = {
+        val pattern = PolicyTargets.rowFor(method, path).map(_.pattern).getOrElse("")
+        val update = Seq(KindPipeline -> "pipeline:update", KindTap -> "tap:update")
+        val delete = Seq(KindPipeline -> "pipeline:delete", KindTap -> "tap:delete")
+        if (pattern.endsWith("/restore")) (true, Seq(KindPipeline -> "pipeline:create", KindTap -> "tap:create"))
+        else if (pattern.endsWith("/enable-ordered")) (false, Seq(KindTap -> "tap:run:enable-ordered"))
+        else if (method == "PUT") (false, update)
+        else if (method == "DELETE")
+            Option(request.getParameterValues("mode")).map(_.toSeq).getOrElse(Nil) match {
+                case Seq() => (false, update)
+                case Seq(m) if m.trim.equalsIgnoreCase("detach") => (false, update)
+                case Seq(m) if m.trim.equalsIgnoreCase("cascade") => (false, delete)
+                // The handler refuses anything else; judged as either.
+                case _ => (false, update ++ delete)
+            }
+        else (false, update ++ delete)
+    }
+
+    private def catalogJudgement(
+        policy: AgentPolicy,
+        actionKey: String,
+        method: String,
+        path: String,
+        name: Option[String],
+        request: HttpServletRequest
+    ): Judgement = {
+        val (restore, actions) = memberActions(method, path, request)
+        val kinds = actions.map(_._1).distinct
+        // The unreadable rule over the member actions: a restore (its
+        // members are in the upload), or members that cannot be loaded.
+        def unreadable: (PolicyMode, String) = {
+            val mode = actions.flatMap { case (k, a) => policy.strictestOverride(a, k) }.foldLeft(policy.instanceMode(actionKey))(PolicyMode.stricter)
+            val recovery = kinds.map(policy.strictestRecoveryMode).foldLeft(policy.recovery.mode)(AgentPolicy.stricterRecovery)
+            (mode, recovery)
+        }
+        val touchesOverrides = actions.exists { case (k, a) => policy.strictestOverride(a, k).isDefined } ||
+            policy.recoveryOverrides.keys.exists(k => kinds.exists(kind => k.startsWith(kind + ":")))
+        val (mode, recovery) =
+            if (restore) unreadable
+            // No stored override can change the answer: the members are not read.
+            else if (!touchesOverrides) (policy.instanceMode(actionKey), policy.recovery.mode)
+            else {
+                val members = name.flatMap { n =>
+                    try PolicyTargets.lookups.catalogMembers(n)
+                    catch { case _: Exception => None }
+                }
+                members match {
+                    case None => unreadable
+                    case Some(ms) =>
+                        val acted = ms.filter { case (k, _) => kinds.contains(k) }
+                        val perMember = acted.flatMap { case (k, n) => actions.collect { case (ak, a) if ak == k => (k, n, a) } }
+                        val recoveryMode =
+                            acted.map { case (k, n) => policy.effectiveRecoveryMode(k, n) }.foldLeft(policy.recovery.mode)(AgentPolicy.stricterRecovery)
+                        (policy.decideMembers(actionKey, perMember), recoveryMode)
+                }
+            }
+        Judgement(mode, actionKey, KindCatalog, name, versioned = false, recovery)
+    }
 
     /** Compared with the presented token's hash when there is no record or
       * the record holds no hash, so every presentation costs one hash and

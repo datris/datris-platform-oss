@@ -516,6 +516,8 @@ class DoctorServiceSpec extends AnyFunSuite {
             "ai.embedding_model",
             "disk.usage",
             "governance.controls",
+            // plans/stories/pipeline-delete-policy-override-applies.md: registered right after governance.controls
+            "policy.inert_overrides",
             "version.skew",
             "env.seen"
         ))

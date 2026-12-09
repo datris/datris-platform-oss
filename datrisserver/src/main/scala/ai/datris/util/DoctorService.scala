@@ -213,6 +213,9 @@ object DoctorService {
           * the shipped state (all off); LiveProbes reads DatrisEnvironment. */
         def governanceControls(): Map[String, Boolean] = GovernanceControlsCheck.Vars.map(_ -> false).toMap
 
+        /** The stored agent policy ([[ai.datris.policy.PolicyIO.current]]). */
+        def agentPolicy(): ai.datris.policy.AgentPolicy = ai.datris.policy.PolicyIO.current
+
         /** AUDIT_LOG_STRICT as configured (DatrisEnvironment.auditLogStrict). */
         def auditLogStrict(): Boolean = false
 
@@ -1259,6 +1262,37 @@ object DoctorService {
         }
     }
 
+    /** Agent policy override entries that can never apply
+      * (plans/stories/pipeline-delete-policy-override-applies.md, Ruling 3):
+      * an entry whose action no route of its target kind carries
+      * (`tap:X -> pipeline:delete`, `pipeline:X -> secret:write`). Such
+      * entries are accepted on save and change nothing; warn naming each, ok
+      * when there are none or the agent policy is off. Not startup-safe: it
+      * reads the stored policy. */
+    class PolicyInertOverridesCheck(probes: Probes) extends Check {
+        val id = "policy.inert_overrides"
+        val startupSafe = false
+        def run(): CheckResult = {
+            val on =
+                try probes.governanceControls().getOrElse("USE_AGENT_POLICY", false)
+                catch { case _: Exception => false }
+            if (!on) return ok("the agent policy is off (USE_AGENT_POLICY): no override entry applies")
+            val inert =
+                try probes.agentPolicy().inertOverrides
+                catch { case e: Exception => return skip("the stored agent policy could not be read: " + e.getClass.getSimpleName) }
+            if (inert.isEmpty) ok("every agent policy override entry applies to a route")
+            else
+                warn(
+                    inert.size + " agent policy override " + (if (inert.size == 1) "entry" else "entries") + " can never apply: " +
+                        inert.map { case (k, a) => k + " -> " + a }.mkString(", ") +
+                        " (no route of that pipeline or tap carries the action, so the entry holds or refuses nothing)",
+                    "Under Configuration -> Agent Policy, remove the entry, or move the rule to the instance-wide actions or to the " +
+                        "pipeline or tap the action acts on (a tap override cannot gate a pipeline action, and no override can gate secrets, " +
+                        "code-repository or configuration writes)."
+                )
+        }
+    }
+
     /** Strict evidence mode for the audit log (AUDIT_LOG_STRICT). ok with the
       * effective mode; warn when strict is set but the audit log is off (the
       * switch does nothing); error when strict and audited requests are being
@@ -1559,6 +1593,7 @@ object DoctorService {
             new PostgresQueryLoginCheck(probes),
             new AiSampleValuesCheck(probes),
             new GovernanceControlsCheck(probes),
+            new PolicyInertOverridesCheck(probes),
             new AuditStrictCheck(probes),
             new ProvenanceStrictCheck(probes),
             new VersionSkewCheck(serverVersion, clients),

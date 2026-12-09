@@ -166,6 +166,28 @@ object CatalogOps {
             pipelines = pipelines.filter(p => p != null && p.catalog == catalog)
         )
 
+    /** The members of `catalog` as (kind, name), read the way the catalog
+      * routes read them (every stored tap and pipeline, skipping a document
+      * that does not parse, which those routes skip too), for the agent
+      * policy gate (PolicyTargets.StoreLookups). None when the stored items
+      * cannot be listed. */
+    def memberNames(catalog: String): Option[Seq[(String, String)]] =
+        try {
+            val env = ai.datris.model.DatrisEnvironment.current
+            val taps = NoSQLDbUtil.getItemsKeysByKeyName(env.tapTableName, "name").flatMap { n =>
+                try Option(TapConfigIO.read(env.tapTableName, n))
+                catch { case _: Exception => None }
+            }
+            val pipelines = NoSQLDbUtil.getItemsKeysByKeyName(env.pipelineTableName, "name").flatMap { n =>
+                try Option(PipelineConfigIO.read(env.pipelineTableName, n))
+                catch { case _: Exception => None }
+            }
+            val m = members(taps, pipelines, catalog)
+            Some(m.taps.map(t => "tap" -> t.name) ++ m.pipelines.map(p => "pipeline" -> p.name))
+        } catch {
+            case _: Exception => None
+        }
+
     /** Does `catalog` exist: any member tap/pipeline with exactly this
       * `catalog` value, or any placeholder of it. Case-sensitive, like the
       * UI's grouping: a different-case name is a different catalog. */

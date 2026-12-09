@@ -464,6 +464,14 @@ object QueryAPIController {
       * the unknown-token one (same status and body for a key and a session,
       * so the route is no oracle). None: kill as today (an unknown token
       * included, and every other caller, for whom nothing is looked up). */
+    /** The pipeline of the run `pipelineToken` (the token-to-pipeline lookup
+      * of [[killRefusal]]), for the agent policy gate: None for a token of no
+      * known run. In memory, no store read. */
+    def pipelineOfRun(pipelineToken: String): Option[String] =
+        if (pipelineToken == null) None
+        else
+            Option(GlobalJobContext.findJobContext(pipelineToken)).flatMap(job => Option(job.config)).flatMap(c => Option(c.name))
+
     def killRefusal(
         request: jakarta.servlet.http.HttpServletRequest,
         pipelineToken: String,

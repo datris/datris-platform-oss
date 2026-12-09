@@ -8,15 +8,14 @@ Copyright (C) 2026 Datris (https://datris.ai)
 import ai.datris.audit.{AuditActor, AuditClassifier, AuditEntry, AuditLog}
 import ai.datris.auth.RequestPaths
 import ai.datris.model.DatrisEnvironment
-import com.google.gson.{JsonArray, JsonObject, JsonParser}
+import com.google.gson.{JsonArray, JsonObject}
 import jakarta.servlet.http.{HttpServletRequest, HttpServletResponse}
 import org.slf4j.LoggerFactory
 import org.springframework.stereotype.Component
-import org.springframework.web.servlet.{HandlerInterceptor, HandlerMapping}
+import org.springframework.web.servlet.HandlerInterceptor
 import org.springframework.web.util.{ContentCachingRequestWrapper, WebUtils}
 
 import java.time.Instant
-import scala.collection.JavaConverters._
 
 /** Records one audit entry per audited `/api/...` request.
   *
@@ -33,11 +32,6 @@ class AuditInterceptor extends HandlerInterceptor {
 
     private val logger = LoggerFactory.getLogger(getClass)
     private val StartAttr = AuditInterceptor.StartAttr
-
-    /** Body fields tried, in order, when the entity name is not in the path
-      * or query string. Only the name is extracted; the body is never stored. */
-    private val NameFields = Seq("name", "username", "label", "tapName", "pipelineName")
-    private val PathVarNames = Seq("name", "username", "label")
 
     override def preHandle(request: HttpServletRequest, response: HttpServletResponse, handler: Any): Boolean = {
         if (AuditLog.enabled) {
@@ -170,33 +164,21 @@ class AuditInterceptor extends HandlerInterceptor {
         }
     }
 
-    /** Path variable → `?name=` → JSON body field. Bodies are only visible
-      * when [[AuditBodyCacheFilter]] wrapped the request (JSON, small). */
-    private def resourceName(request: HttpServletRequest): Option[String] = {
-        val fromPath = Option(request.getAttribute(HandlerMapping.URI_TEMPLATE_VARIABLES_ATTRIBUTE))
-            .collect { case m: java.util.Map[_, _] => m.asInstanceOf[java.util.Map[String, String]].asScala }
-            .flatMap(vars => PathVarNames.flatMap(vars.get).headOption)
-        fromPath
-            .orElse(Option(request.getParameter("name")).map(_.trim).filter(_.nonEmpty))
-            .orElse(fromBody(request))
-            .map(_.take(256))
-    }
+    /** The row's resource name, read as the policy gate reads it
+      * ([[ai.datris.policy.PolicyTargets.auditName]]): the route's own
+      * pipeline, tap or catalog target, else the display name (path
+      * variable, `?name=`, body `name`). Bodies are visible when
+      * PolicyBodyCacheFilter cached them or [[AuditBodyCacheFilter]] wrapped
+      * the request (JSON, small). */
+    private def resourceName(request: HttpServletRequest): Option[String] =
+        ai.datris.policy.PolicyTargets.auditName(request, auditBody(request))
 
-    private def fromBody(request: HttpServletRequest): Option[String] = {
+    private def auditBody(request: HttpServletRequest): Option[String] = {
         val wrapper = WebUtils.getNativeRequest(request, classOf[ContentCachingRequestWrapper])
         if (wrapper == null) return None
         val bytes = wrapper.getContentAsByteArray
-        if (bytes == null || bytes.isEmpty) return None
-        try {
-            val el = JsonParser.parseString(new String(bytes, java.nio.charset.StandardCharsets.UTF_8))
-            if (!el.isJsonObject) return None
-            val obj = el.getAsJsonObject
-            NameFields.collectFirst {
-                case f if obj.has(f) && obj.get(f).isJsonPrimitive => obj.get(f).getAsString
-            }.map(_.trim).filter(_.nonEmpty)
-        } catch {
-            case _: Exception => None
-        }
+        if (bytes == null || bytes.isEmpty) None
+        else Some(new String(bytes, java.nio.charset.StandardCharsets.UTF_8))
     }
 }
 

@@ -5532,7 +5532,8 @@ def _dispatch(name: str, args: dict) -> str:
         return _call("get", "/api/v1/pipeline/result", params=params)
 
     elif name == "delete_tap":
-        return _call("delete", f"/api/v1/tap?name={args['name']}")
+        # One percent-encoded name: a raw `&` would split it and `#` cut it off.
+        return _call("delete", f"/api/v1/tap?name={urllib.parse.quote(str(args['name']), safe='')}")
 
     elif name == "get_tap":
         return _call("get", f"/api/v1/tap?name={args['name']}")
@@ -5548,7 +5549,7 @@ def _dispatch(name: str, args: dict) -> str:
             from urllib.parse import quote
             return _call("delete", f"/api/v1/tap/ledger?name={quote(tap_name)}&uri={quote(clear_uri)}")
         if clear_all:
-            return _call("delete", f"/api/v1/tap/ledger?name={tap_name}")
+            return _call("delete", f"/api/v1/tap/ledger?name={urllib.parse.quote(str(tap_name), safe='')}")
         return _call("get", f"/api/v1/tap/ledger?name={tap_name}")
 
     elif name == "get_tap_state":
@@ -5556,7 +5557,7 @@ def _dispatch(name: str, args: dict) -> str:
 
     elif name == "set_tap_state":
         if args.get("reset"):
-            return _call("delete", f"/api/v1/tap/state?name={args['name']}")
+            return _call("delete", f"/api/v1/tap/state?name={urllib.parse.quote(str(args['name']), safe='')}")
         state = args.get("state")
         if not isinstance(state, dict):
             return json.dumps({"error": "Pass a `state` object, or `reset: true` to clear the stored state."})

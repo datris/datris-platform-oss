@@ -375,6 +375,8 @@ class TapReferenceScanSpec extends AnyFunSuite with BeforeAndAfterEach {
             "runner.concurrency",
             "ai.sample_values",
             "governance.controls",
+            // plans/stories/pipeline-delete-policy-override-applies.md
+            "policy.inert_overrides",
             "audit.strict",
             "provenance.strict",
             "version.skew",

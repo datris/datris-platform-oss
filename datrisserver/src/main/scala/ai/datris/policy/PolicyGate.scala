@@ -7,12 +7,10 @@ Copyright (C) 2026 Datris (https://datris.ai)
 
 import ai.datris.model.DatrisEnvironment
 import ai.datris.util.{PipelineConfigIO, TapConfigIO}
-import com.google.gson.{JsonObject, JsonParser}
+import com.google.gson.JsonObject
 import jakarta.servlet.http.{HttpServletRequest, HttpServletResponse}
-import org.springframework.web.servlet.HandlerMapping
 
 import java.nio.charset.StandardCharsets
-import scala.collection.JavaConverters._
 
 /** Request-shape helpers shared by PolicyInterceptor and the approvals
   * controller: which resource a request targets, its current definition
@@ -25,9 +23,6 @@ object PolicyGate {
 
     /** Largest body that can be parked for replay. */
     val MaxBodyBytes: Int = 256 * 1024
-
-    private val NameFields = Seq("name", "pipeline", "pipelineName", "tapName", "tap", "label")
-    private val PathVarNames = Seq("name", "pipeline", "tapName", "label")
 
     def bodyBytes(request: HttpServletRequest): Option[Array[Byte]] =
         Option(request.getAttribute(BodyAttr)).collect { case b: Array[Byte] => b }
@@ -66,32 +61,16 @@ object PolicyGate {
         ct.contains("application/json") && len <= MaxBodyBytes && bodyBytes(request).isDefined
     }
 
-    /** Path variable → `?name=` → JSON body field. */
-    def resourceName(request: HttpServletRequest): Option[String] = {
-        val fromPath = Option(request.getAttribute(HandlerMapping.URI_TEMPLATE_VARIABLES_ATTRIBUTE))
-            .collect { case m: java.util.Map[_, _] => m.asInstanceOf[java.util.Map[String, String]].asScala }
-            .flatMap(vars => PathVarNames.flatMap(vars.get).headOption)
-        fromPath
-            .orElse(Option(request.getParameter("name")).map(_.trim).filter(_.nonEmpty))
-            .orElse(fromBody(request))
-            .map(_.take(256))
-    }
-
-    private def fromBody(request: HttpServletRequest): Option[String] =
-        bodyString(request).flatMap { s =>
-            try {
-                val el = JsonParser.parseString(s)
-                if (!el.isJsonObject) None
-                else {
-                    val obj = el.getAsJsonObject
-                    NameFields.collectFirst {
-                        case f if obj.has(f) && obj.get(f).isJsonPrimitive => obj.get(f).getAsString
-                    }.map(_.trim).filter(_.nonEmpty)
-                }
-            } catch {
-                case _: Exception => None
+    /** The name of the pipeline, tap or catalog a request targets, read as
+      * the policy gate reads it ([[PolicyTargets.resolve]]); for a route with
+      * no pipeline or tap target, its display name. None when unreadable. */
+    def resourceName(request: HttpServletRequest): Option[String] =
+        try
+            PolicyTargets.resolve(request) match {
+                case PolicyTargets.NoTarget => PolicyTargets.displayName(request, bodyString(request))
+                case t => PolicyTargets.nameOf(t)
             }
-        }
+        catch { case _: Exception => None }
 
     /** The live definition version of a pipeline or tap, for the
       * approve-what-was-proposed check. None when the resource does not
