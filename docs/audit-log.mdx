@@ -56,6 +56,20 @@ Actions the Assistant takes for you show up as `assistant` with your username �
 
 In the legacy no-auth mode (`USE_USER_AUTH=false`, `USE_API_KEYS=false`) there is no identity to record; entries are attributed to `anonymous`.
 
+### Approved requests
+
+When a person approves a request an agent or a chat made under the [agent policy](/agent-policy#approvals), the action that then runs is recorded with the approver as its actor (a `user`; with user sign-in off, the Datris UI's own key), as it is their decision being carried out. Every entry written for that request carries one `approval` object beside the actor, so each entry answers who asked, who approved and whose access the action ran with on its own:
+
+| Field | Meaning |
+|---|---|
+| `id` | The approval id. |
+| `requestedBy` | Who asked, as the approval stores it: `type` (`api-key`, or `assistant` for a chat), `label`, and where known `keyLabel`, `keyId` and `username`. Never a key value. |
+| `approvedBy` | The username of the person who approved it. Absent on the queued entry, on a reject or a refused approve, and when no person is named (user sign-in off). |
+| `ranAs` | The label of the identity the action ran with. |
+| `access` | Whose access that is: `requester` (an agent key's request runs with that key, a chat approved by a user not limited to catalogs with the requesting user's `session:<user>`), `approver-held-to-requester` (a chat approved by a user limited to some catalogs runs as that approver, held to what the requesting user may do), or `approver` (a request made under the Datris UI's own key, or any request with API keys off, runs with the approver's access; with no one named, the UI key's or the open API's). |
+
+The entries that carry it: the agent's `policy` / `queued` entry (`id` and `requestedBy`), the `approval` / `approve` entry (adding `approvedBy`), a refused approve and a reject (`id` and `requestedBy`), the executed action and any entry the action writes itself, such as a tap `owner-change` (all fields), and any `security` / `denied` entry the request met on the way. A replay refused before it ran because its requester no longer exists, its approver became limited to some catalogs, or a key or user store could not be read carries `id`, `requestedBy` and `approvedBy` but no `ranAs` or `access`, since nothing ran. Every refusal of an approved request names the approver as its actor (the UI's own key when no person is named). The metadata keys `approvalId`, `originalActor`, `originalActorType` and `approvedBy` are still written as before. Entries written before this field existed have only that metadata.
+
 ## What is recorded
 
 With the audit log on: writes, runs, deletes, logins, key and user management, and every denied request (best effort by default; see [Strict mode](#strict-mode) for the complete guarantee). Reads are not recorded by default — they are high-volume and rarely what an audit is about — with two exceptions: reading a **secret** is always logged, and so is a read refused because the item is outside the key's scope. A scoped key's refusal tells the caller only which capability it lacks; the entry (its error message, and `scopeDenied` in the metadata of a write or catalog operation) records the item's catalog and owner, which the refusal itself never names.
@@ -70,7 +84,7 @@ With the audit log on: writes, runs, deletes, logins, key and user management, a
 | `document` | upload (bursts are folded into one row with a count) |
 | `code-repo` | repository connection changes |
 | `policy` | `queued` when an agent's request is parked for approval under the [agent policy](/agent-policy), `not-queueable` when a gated request cannot be parked (file uploads, bodies over 256 KB), plus policy updates |
-| `approval` | approve, reject: a person's decision on a parked request (the executed request is recorded under its own category, attributed to the approver (with user sign-in off, to the Datris UI's own key), with the agent that asked for it as `originalActor`); approve with outcome `denied` and status `403` (metadata as an approve entry plus `errorKind` `approver_restricted`) when a user limited to specific catalogs approves a request made with an agent's API key: nothing runs and the approval stays pending |
+| `approval` | approve, reject: a person's decision on a parked request (the executed request is recorded under its own category, attributed to the approver (with user sign-in off, to the Datris UI's own key), with the agent that asked for it as `originalActor` and an `approval` object naming who asked, who approved and whose access it ran with; see [Approved requests](#approved-requests)); approve with outcome `denied` and status `403` (metadata as an approve entry plus `errorKind` `approver_restricted`) when a user limited to specific catalogs approves a request made with an agent's API key: nothing runs and the approval stays pending |
 | `incident` | open (system event when the [recovery agent](/incidents) opens an incident), proceed, abandon, revert, scratch-verify |
 | `auth` | login (success and failure), logout, password change |
 | `user` | create (including the first-boot `admin` seed, with reason `bootstrap`), update (role change), reset-password (an admin cleared the password), rotate-password (startup rotation of an account with no password, with reason `no-password-hash`; recorded just before that boot's `system` / `start` entry), delete, set-restricted (scoped access turned on or off), grant-catalog and revoke-catalog (one row per [catalog grant](/user-auth#catalog-access) added, changed or removed, with the catalog, level and previous level) |
@@ -100,7 +114,14 @@ curl "http://localhost:8080/api/v1/audit-log?category=pipeline&action=delete&sin
   -H "x-api-key: $DATRIS_API_KEY"
 ```
 
-Parameters: `since`, `until` (ISO-8601 or epoch millis), `category`, `action`, `actor` (label), `actorType`, `outcome`, `resource` (substring match), `limit` (default 100, max 1000), and `cursor` from the previous page's `nextCursor`. `/api/v1/audit-log/facets` lists the values seen in the last 30 days; `/api/v1/audit-log/export` returns CSV with the same filters.
+Parameters: `since`, `until` (ISO-8601 or epoch millis), `category`, `action`, `actor` (label), `actorType`, `outcome`, `resource` (substring match), `requester` (the `approval.requestedBy.label` of an approved request: every entry of what that key or user asked for that went to approval, the queued request, the decision, the action and any refusal), `approvalId` (every entry of one approval), `limit` (default 100, max 1000), and `cursor` from the previous page's `nextCursor`. `actor` still matches only the entries the identity made itself: an agent key's queued request, never the approved action the approver carried out. `/api/v1/audit-log/facets` lists the values seen in the last 30 days; `/api/v1/audit-log/export` returns CSV with the same filters.
+
+```bash
+# everything one approval wrote: queued, approve, the action
+curl "http://localhost:8080/api/v1/audit-log?approvalId=pa_7f3a9c1b" -H "x-api-key: $DATRIS_API_KEY"
+```
+
+The CSV columns are `ts`, `actorType`, `actor`, `keyLabel`, `keyId`, `username`, `category`, `action`, `resourceType`, `resource`, `outcome`, `httpStatus`, `durationMs`, `ip`, `method`, `path`, `errorMessage`, then seven columns for an approved request, empty on every other row: `approvalId`, `requestedBy` (the requester's label), `requestedByType`, `requestedByKeyId`, `approvedBy`, `ranAs` and `access`.
 
 Reading requires the `admin` role for a user session, or the `audit:read` capability for an API key. Full-access keys hold it implicitly; a scoped key must be issued with it. Entries cannot be edited or deleted through the API.
 

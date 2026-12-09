@@ -24,6 +24,27 @@ export interface AuditEntry {
   errorMessage?: string;
   request?: { method: string; path: string; query?: string; ip?: string; userAgent?: string };
   metadata?: Record<string, unknown>;
+  /** Present on the rows of an approved request (queued, decision, the
+   *  action and any refusal): who asked, who approved, whose access ran. */
+  approval?: AuditApproval;
+}
+
+/** `approval` on an audit entry. `approvedBy` is absent on the queued,
+ *  reject and denied-approve rows and when no person is named; `ranAs` and
+ *  `access` only where the action ran (or was refused after its identity
+ *  was decided). */
+export interface AuditApproval {
+  id: string;
+  requestedBy: {
+    type: string;
+    label: string;
+    keyLabel?: string;
+    keyId?: string;
+    username?: string;
+  };
+  approvedBy?: string;
+  ranAs?: string;
+  access?: 'requester' | 'approver-held-to-requester' | 'approver';
 }
 
 export interface AuditPage {

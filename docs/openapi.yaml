@@ -7723,6 +7723,22 @@ paths:
           schema:
             type: string
           description: Resource name (substring match)
+        - name: requester
+          in: query
+          required: false
+          schema:
+            type: string
+          description: >-
+            `approval.requestedBy.label`: every entry of what this key label
+            (or `session:<user>` for a chat) asked for that went to approval
+            (the queued request, the decision, the action and any refusal).
+            Entries written before the `approval` field existed are not found.
+        - name: approvalId
+          in: query
+          required: false
+          schema:
+            type: string
+          description: '`approval.id`: every entry of one approval'
         - name: limit
           in: query
           required: false
@@ -7751,7 +7767,51 @@ paths:
                     type: array
                     items:
                       type: object
-                      description: An audit entry (`id`, `ts`, `actor`, `category`, `action`, `resource`, `outcome`, `httpStatus`, `durationMs`, `request`, `errorMessage`, ...)
+                      description: An audit entry (`id`, `ts`, `actor`, `category`, `action`, `resource`, `outcome`, `httpStatus`, `durationMs`, `request`, `errorMessage`, `metadata`, and `approval` on the entries of an approved request)
+                      properties:
+                        approval:
+                          type: object
+                          description: >-
+                            Present only on the entries of a request that went to
+                            approval under the agent policy (the queued request, the
+                            decision, the executed action and any refusal on the way).
+                            `actor` on the executed action is still the approver.
+                          required: [id, requestedBy]
+                          properties:
+                            id:
+                              type: string
+                              description: The approval id
+                            requestedBy:
+                              type: object
+                              description: Who asked, as the approval stores it (never a key value)
+                              required: [type, label]
+                              properties:
+                                type:
+                                  type: string
+                                  description: '`api-key`, or `assistant` for a chat'
+                                label:
+                                  type: string
+                                keyLabel:
+                                  type: string
+                                keyId:
+                                  type: string
+                                username:
+                                  type: string
+                            approvedBy:
+                              type: string
+                              description: >-
+                                Username of the person who approved. Absent on the queued
+                                entry, a reject or refused approve, and when no person is
+                                named (user sign-in off)
+                            ranAs:
+                              type: string
+                              description: >-
+                                Label of the identity the action ran with. Absent where
+                                nothing ran (queued, decisions, a replay refused before it ran)
+                            access:
+                              type: string
+                              enum: [requester, approver-held-to-requester, approver]
+                              description: Whose access `ranAs` is
                   nextCursor:
                     type: string
                     description: Present when more entries match
@@ -7904,9 +7964,21 @@ paths:
           required: false
           schema:
             type: string
+        - name: requester
+          in: query
+          required: false
+          schema:
+            type: string
+          description: '`approval.requestedBy.label`, as on `GET /api/v1/audit-log`'
+        - name: approvalId
+          in: query
+          required: false
+          schema:
+            type: string
+          description: '`approval.id`, as on `GET /api/v1/audit-log`'
       responses:
         '200':
-          description: 'CSV with header `ts,actorType,actor,keyLabel,keyId,username,category,action,resourceType,resource,outcome,httpStatus,durationMs,ip,method,path,errorMessage`'
+          description: 'CSV with header `ts,actorType,actor,keyLabel,keyId,username,category,action,resourceType,resource,outcome,httpStatus,durationMs,ip,method,path,errorMessage,approvalId,requestedBy,requestedByType,requestedByKeyId,approvedBy,ranAs,access`. The last seven columns are filled on the entries of an approved request (`requestedBy` is the requester''s label) and empty on every other entry.'
           content:
             text/csv:
               schema:

@@ -5,7 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
-import ai.datris.audit.{AuditActor, AuditLog}
+import ai.datris.audit.{AuditActor, AuditApprovalInfo, AuditLog}
 import ai.datris.policy._
 import ai.datris.util.TokenHash
 import com.google.gson.JsonObject
@@ -218,7 +218,10 @@ class PolicyInterceptor extends HandlerInterceptor {
                     resourceType,
                     resourceName.orNull,
                     httpStatus = HttpServletResponse.SC_ACCEPTED,
-                    metadata = md(actionKey, Some(created.id), request)
+                    metadata = md(actionKey, Some(created.id), request),
+                    // The approval's chain starts here: its id and the
+                    // requester as stored (no approver, nothing ran yet).
+                    approval = Some(AuditApprovalInfo(created.id, created.actor))
                 )
                 created
             }
@@ -279,6 +282,7 @@ class PolicyInterceptor extends HandlerInterceptor {
         // identity on the request was not decided for this approval.
         if (TenantInterceptor.replayNeedsVerification(request) && !TenantInterceptor.verifiedReplay(request).exists(_.approvalId == id)) {
             logger.info("agent policy: approval {} presented without the matching verification; refused, token not used", ai.datris.util.LogSafe.text(id))
+            noteRefusedReplay(request, stored)
             return Some(rejectReplay(request, response, id))
         }
         val ok =
@@ -298,6 +302,27 @@ class PolicyInterceptor extends HandlerInterceptor {
             case None => Some(rejectReplay(request, response, id))
         }
     }
+
+    /** The platform's own carrier presented an approval token on the very
+      * request that approval stores, but it is not a replay
+      * TenantInterceptor verified (its token was already used, or the
+      * approval is no longer approved): the refusal row names that
+      * approval, from its record, and the approver as actor
+      * ([[TenantInterceptor.RefusedReplay]]). Nothing is recorded for a
+      * token any other key presents, or for a request the approval does not
+      * store: the block comes from the server's record, never the header. */
+    private def noteRefusedReplay(request: HttpServletRequest, stored: Option[PendingAction]): Unit =
+        stored.filter(pa => pa.decidedAt.isDefined && pa.state != PendingAction.Rejected && PolicyInterceptor.replayMatches(request, pa)).foreach { pa =>
+            val approver = Option(request.getAttribute(AuditActor.OnBehalfOfAttr)).collect { case u: ai.datris.model.User => u }
+            val carrier = Option(request.getAttribute(TenantInterceptor.OnBehalfOfCarrierAttr)).collect { case k: ai.datris.model.ResolvedKey => k }
+                .orElse(ai.datris.auth.ResolvedKeyAccess.fromRequest(request))
+            carrier.foreach { c =>
+                request.setAttribute(
+                    TenantInterceptor.ReplayRefusedAttr,
+                    TenantInterceptor.RefusedReplay(pa.id, c, approver, pa.actor, TenantInterceptor.approvedByOf(pa, approver))
+                )
+            }
+        }
 
     private def rejectReplay(request: HttpServletRequest, response: HttpServletResponse, id: String): Boolean = {
         val body = new JsonObject()

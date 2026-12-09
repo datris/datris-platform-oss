@@ -158,7 +158,10 @@ class AuditInterceptor extends HandlerInterceptor {
                     durationMs = durationMs,
                     errorMessage = errorMessage,
                     request = Some(AuditLog.requestInfo(request)),
-                    metadata = withVia
+                    metadata = withVia,
+                    // An approved request's replay: who asked, who approved,
+                    // whose access ran (None on any other request).
+                    approval = AuditActor.approvalOf(request)
                 ))
             }
         } catch {

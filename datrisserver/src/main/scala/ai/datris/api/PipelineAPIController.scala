@@ -1236,7 +1236,8 @@ class PipelineAPIController {
                         resourceName = Some(pipeline),
                         outcome = "warning",
                         errorMessage = Some(advice),
-                        request = Some(ai.datris.audit.AuditLog.requestInfo(request))
+                        request = Some(ai.datris.audit.AuditLog.requestInfo(request)),
+                        approval = ai.datris.audit.AuditActor.approvalOf(request)
                     )
                 )
         } catch {
@@ -1588,7 +1589,8 @@ object PipelineAPIController {
                         resourceName = Some(pipeline),
                         outcome = outcome,
                         errorMessage = error,
-                        request = Some(ai.datris.audit.AuditLog.requestInfo(request))
+                        request = Some(ai.datris.audit.AuditLog.requestInfo(request)),
+                        approval = ai.datris.audit.AuditActor.approvalOf(request)
                     )
                 )
         } catch {

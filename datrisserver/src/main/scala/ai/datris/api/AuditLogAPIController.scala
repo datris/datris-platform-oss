@@ -44,11 +44,13 @@ class AuditLogAPIController {
         @RequestParam(name = "outcome", required = false) outcome: String,
         @RequestParam(name = "resource", required = false) resource: String,
         @RequestParam(name = "limit", required = false) limit: Integer,
-        @RequestParam(name = "cursor", required = false) cursor: String
+        @RequestParam(name = "cursor", required = false) cursor: String,
+        @RequestParam(name = "requester", required = false) requester: String,
+        @RequestParam(name = "approvalId", required = false) approvalId: String
     ): ResponseEntity[String] = {
         try {
             if (!AuditLog.enabled) return disabled()
-            val q = buildQuery(since, until, category, action, actor, actorType, outcome, resource, limit, cursor)
+            val q = buildQuery(since, until, category, action, actor, actorType, outcome, resource, limit, cursor, requester, approvalId)
             val page = AuditLogIO.query(q)
             val entries = new JsonArray()
             page.entries.foreach(d => entries.add(AuditLogIO.toPublicJson(d)))
@@ -116,6 +118,8 @@ class AuditLogAPIController {
         @RequestParam(name = "actorType", required = false) actorType: String,
         @RequestParam(name = "outcome", required = false) outcome: String,
         @RequestParam(name = "resource", required = false) resource: String,
+        @RequestParam(name = "requester", required = false) requester: String,
+        @RequestParam(name = "approvalId", required = false) approvalId: String,
         request: HttpServletRequest,
         response: HttpServletResponse
     ): Unit = {
@@ -125,12 +129,12 @@ class AuditLogAPIController {
             response.getWriter.write(disabledBody)
             return
         }
-        val q = buildQuery(since, until, category, action, actor, actorType, outcome, resource, null, null)
+        val q = buildQuery(since, until, category, action, actor, actorType, outcome, resource, null, null, requester, approvalId)
         response.setStatus(HttpStatus.OK.value())
         response.setContentType("text/csv; charset=utf-8")
         response.setHeader("Content-Disposition", "attachment; filename=\"datris-audit-log.csv\"")
         val w = response.getWriter
-        w.write("ts,actorType,actor,keyLabel,keyId,username,category,action,resourceType,resource,outcome,httpStatus,durationMs,ip,method,path,errorMessage\n")
+        w.write(AuditLogAPIController.CsvHeader + "\n")
         val n = AuditLogIO.foreachMatching(q, AuditLogIO.ExportMaxRows) { d =>
             w.write(csvRow(d))
             w.write("\n")
@@ -147,7 +151,9 @@ class AuditLogAPIController {
             "actor" -> actor,
             "actorType" -> actorType,
             "outcome" -> outcome,
-            "resource" -> resource
+            "resource" -> resource,
+            "requester" -> requester,
+            "approvalId" -> approvalId
         )
             .foreach { case (k, v) => if (v != null && v.nonEmpty) md.addProperty(k, v) }
         AuditLog.record(request, "audit", "export", "audit-log", DatrisEnvironment.current.auditLogTableName, metadata = md)
@@ -165,7 +171,9 @@ class AuditLogAPIController {
         outcome: String,
         resource: String,
         limit: Integer,
-        cursor: String
+        cursor: String,
+        requester: String,
+        approvalId: String
     ): AuditLogIO.Query = {
         AuditLogIO.Query(
             since = parseInstant("since", since),
@@ -177,7 +185,9 @@ class AuditLogAPIController {
             outcome = opt(outcome),
             resource = opt(resource),
             limit = if (limit == null) AuditLogIO.DefaultLimit else math.max(1, math.min(limit.intValue(), AuditLogIO.MaxLimit)),
-            cursor = opt(cursor)
+            cursor = opt(cursor),
+            requester = opt(requester),
+            approvalId = opt(approvalId)
         )
     }
 
@@ -198,6 +208,8 @@ class AuditLogAPIController {
         val actor = Option(d.get("actor", classOf[Document])).getOrElse(new Document())
         val res = Option(d.get("resource", classOf[Document])).getOrElse(new Document())
         val req = Option(d.get("request", classOf[Document])).getOrElse(new Document())
+        val appr = Option(d.get("approval", classOf[Document])).getOrElse(new Document())
+        val by = Option(appr.get("requestedBy", classOf[Document])).getOrElse(new Document())
         def s(doc: Document, k: String): String = Option(doc.get(k)).map(_.toString).getOrElse("")
         Seq(
             s(d, "ts"),
@@ -216,7 +228,15 @@ class AuditLogAPIController {
             s(req, "ip"),
             s(req, "method"),
             s(req, "path"),
-            s(d, "errorMessage")
+            s(d, "errorMessage"),
+            // the approved request (empty on every other row)
+            s(appr, "id"),
+            s(by, "label"),
+            s(by, "type"),
+            s(by, "keyId"),
+            s(appr, "approvedBy"),
+            s(appr, "ranAs"),
+            s(appr, "access")
         ).map(csvEscape).mkString(",")
     }
 
@@ -235,4 +255,13 @@ class AuditLogAPIController {
 
     private def errorJson(msg: String): String =
         "{\"error\":\"" + (if (msg == null) "" else msg.replace("\\", "\\\\").replace("\"", "\\\"")) + "\"}"
+}
+
+object AuditLogAPIController {
+
+    /** The export's header: the v1.66.0 columns in order, then the seven
+      * columns of an approved request (plans/stories/approval-replay-audit-actor.md). */
+    val CsvHeader: String =
+        "ts,actorType,actor,keyLabel,keyId,username,category,action,resourceType,resource,outcome,httpStatus,durationMs,ip,method,path,errorMessage," +
+            "approvalId,requestedBy,requestedByType,requestedByKeyId,approvedBy,ranAs,access"
 }

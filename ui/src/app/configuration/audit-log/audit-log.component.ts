@@ -184,7 +184,41 @@ export class AuditLogComponent implements OnInit, OnDestroy {
     if (a.keyLabel) parts.push(`key: ${a.keyLabel}`);
     if (a.keyId) parts.push(`keyId: ${a.keyId}`);
     if (a.role) parts.push(`role: ${a.role}`);
+    const ap = e.approval;
+    if (ap) {
+      parts.push(`Requested by: ${this.requestedByDisplay(e)}`);
+      if (ap.approvedBy) parts.push(`Approved by: ${ap.approvedBy}`);
+      if (ap.ranAs) parts.push(`Ran with the access of: ${this.ranAsDisplay(e)}`);
+    }
     return parts.join('\n');
+  }
+
+  /** Who asked for an approved request, as the approval stores it. */
+  requestedByDisplay(e: AuditEntry): string {
+    const r = e.approval?.requestedBy;
+    if (!r) return '';
+    if (r.type === 'assistant') return `${r.username || r.label} via Assistant`;
+    if (r.type === 'user') return r.username || r.label;
+    return r.label;
+  }
+
+  /** The identity an approved request ran with, and whose access that is. */
+  ranAsDisplay(e: AuditEntry): string {
+    const ap = e.approval;
+    if (!ap?.ranAs) return '';
+    const whose: Record<string, string> = {
+      'requester': 'the requester',
+      'approver-held-to-requester': 'the approver, held to the requester',
+      'approver': 'the approver'
+    };
+    const w = ap.access ? whose[ap.access] : undefined;
+    return w ? `${ap.ranAs} (${w})` : ap.ranAs;
+  }
+
+  approvalMarkerTitle(e: AuditEntry): string {
+    const ap = e.approval;
+    if (!ap) return '';
+    return `Part of approval ${ap.id}, requested by ${this.requestedByDisplay(e)}`;
   }
 
   resourceDisplay(e: AuditEntry): string {

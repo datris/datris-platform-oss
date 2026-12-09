@@ -38,16 +38,25 @@ object AuditLogIO {
         outcome: Option[String] = None,
         resource: Option[String] = None, // substring, case-insensitive, on resource.name
         limit: Int = DefaultLimit,
-        cursor: Option[String] = None // last _id from the previous page
+        cursor: Option[String] = None, // last _id from the previous page
+        requester: Option[String] = None, // approval.requestedBy.label: what that key or user asked for that went to approval
+        approvalId: Option[String] = None // approval.id: every row of one approval
     )
 
     case class Page(entries: List[Document], nextCursor: Option[String])
 
-    private def collection(): Option[com.mongodb.client.MongoCollection[Document]] =
-        NoSQLDbUtil match {
-            case m: MongoDBUtil => Some(m.collection(DatrisEnvironment.current.auditLogTableName))
-            case _ => None
-        }
+    /** null = the package NoSQLDbUtil (Mongo); specs set an in-memory one. */
+    @volatile private[datris] var dbOverride: MongoDBUtil = null
+
+    private def collection(): Option[com.mongodb.client.MongoCollection[Document]] = {
+        val o = dbOverride
+        if (o != null) Some(o.collection(DatrisEnvironment.current.auditLogTableName))
+        else
+            NoSQLDbUtil match {
+                case m: MongoDBUtil => Some(m.collection(DatrisEnvironment.current.auditLogTableName))
+                case _ => None
+            }
+    }
 
     private def filterFor(q: Query): Bson = {
         val parts = List.newBuilder[Bson]
@@ -59,6 +68,8 @@ object AuditLogIO {
         q.actorType.foreach(t => parts += Filters.eq("actor.type", t))
         q.outcome.foreach(o => parts += Filters.eq("outcome", o))
         q.resource.foreach(r => parts += Filters.regex("resource.name", java.util.regex.Pattern.quote(r), "i"))
+        q.requester.foreach(r => parts += Filters.eq("approval.requestedBy.label", r))
+        q.approvalId.foreach(a => parts += Filters.eq("approval.id", a))
         q.cursor.filter(ObjectId.isValid).foreach(c => parts += Filters.lt("_id", new ObjectId(c)))
         val all = parts.result()
         if (all.isEmpty) new Document() else Filters.and(all.asJava)

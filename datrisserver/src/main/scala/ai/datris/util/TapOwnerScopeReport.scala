@@ -234,7 +234,8 @@ object TapOwnerScopeReport {
                     resourceName = Option(tap.name),
                     outcome = "denied",
                     request = Option(request).map(AuditLog.requestInfo),
-                    metadata = Some(metadata(action, tap.targetPipeline, "caller" -> label, enforced = true))
+                    metadata = Some(metadata(action, tap.targetPipeline, "caller" -> label, enforced = true)),
+                    approval = AuditActor.approvalOf(request)
                 )
             )
     }
@@ -370,7 +371,8 @@ object TapOwnerScopeReport {
                     resourceName = Option(tapName),
                     outcome = if (enforced) "denied" else "warning",
                     request = Option(request).map(AuditLog.requestInfo),
-                    metadata = Some(md)
+                    metadata = Some(md),
+                    approval = AuditActor.approvalOf(request)
                 )
             )
         }
