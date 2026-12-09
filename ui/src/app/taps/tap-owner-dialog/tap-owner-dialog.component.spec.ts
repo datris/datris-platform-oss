@@ -584,4 +584,33 @@ describe('TapOwnerDialogComponent', () => {
     click('.owner-takeover');
     expect(text()).toContain('Script author: admin (user)');
   });
+
+
+  // plans/stories/tap-small-leftovers-v1-66.md, Part A, Step 4: a repeated
+  // take-over by the recorded author answers 200 with `changed: false`; the
+  // dialog says nothing was changed instead of announcing a new editor.
+  it('a take-over answered changed:false says "You already hold this script. Nothing was changed."', () => {
+    tapSvc.takeOverScript = jasmine.createSpy('takeOverScript').and.returnValue(of({
+      scriptPath: 'p1', storage: 'minio', scriptEditor: 'admin', scriptAuthor: 'session:admin', scriptAuthorKind: 'user', changed: false
+    }));
+    openHeldWithAuthor('session:admin', 'user');
+    pickSide('key');
+    changeTo('ci-bot');
+    click('.owner-takeover');
+    expect(text()).toContain('You already hold this script. Nothing was changed.');
+    expect(text()).not.toContain('The last script editor is now');
+    expect(text()).toContain('Script author: admin (user)');
+  });
+
+  it('passes today and after: a take-over answered changed:true still names the new last script editor', () => {
+    tapSvc.takeOverScript = jasmine.createSpy('takeOverScript').and.returnValue(of({
+      scriptPath: 'p1', storage: 'minio', scriptEditor: 'session:admin', scriptAuthor: 'session:admin', scriptAuthorKind: 'user', changed: true
+    }));
+    openHeldWithAuthor('rag-k', 'key');
+    pickSide('key');
+    changeTo('ci-bot');
+    click('.owner-takeover');
+    expect(text()).toContain('The last script editor is now admin (user).');
+    expect(text()).not.toContain('You already hold this script.');
+  });
 });

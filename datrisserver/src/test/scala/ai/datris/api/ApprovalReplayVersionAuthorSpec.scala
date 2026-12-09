@@ -762,4 +762,33 @@ class ApprovalReplayVersionAuthorSpec extends AnyFunSuite with BeforeAndAfterEac
         assert(v.createdBy == ai.datris.incident.RecoveryKey.Label, showVersion(v))
         assert(approvedByOf(v).contains("root"), showVersion(v))
     }
+
+    // ================================================================ plans/stories/tap-small-leftovers-v1-66.md, Part A
+    // A repeated take-over compares the caller with the recorded author using
+    // the pair the versioned writer would record: on a verified replay, the
+    // REQUESTER (VersionActor.author), never the approver.
+
+    test("Part A: an approved take-over by the key already recorded as author writes no version and keeps the pair") {
+        stored(tap("t-again", author = ("k1", "key")))
+        approveRan(storeAction("pa_again", keyActor(k1), "t-again", null, takeOver = true))
+        assert(world.versionsOf("t-again").size == 1, "the repeat wrote a version: " + world.versionsOf("t-again").map(_.changeNote))
+        assert(pairOf("t-again") == ("k1", "key"), pairOf("t-again").toString)
+        assert(stores == 0)
+    }
+
+    test("Part A: sign-in off, an approved take-over by the key already recorded as author writes no version") {
+        signIn = false
+        stored(tap("t-again-off", author = ("k1", "key")))
+        approveRan(storeAction("pa_again_off", keyActor(k1), "t-again-off", null, takeOver = true), approver = None)
+        assert(world.versionsOf("t-again-off").size == 1, "the repeat wrote a version: " + world.versionsOf("t-again-off").map(_.changeNote))
+        assert(pairOf("t-again-off") == ("k1", "key"), pairOf("t-again-off").toString)
+    }
+
+    test("passes today and after (Part A): an approved take-over by a key over a script the APPROVER authored still records the key") {
+        stored(tap("t-approver-authored", author = ("session:root", "user")))
+        approveRan(storeAction("pa_approver_authored", keyActor(k1), "t-approver-authored", null, takeOver = true))
+        assert(world.versionsOf("t-approver-authored").size == 2, "compared with the approver, not the requester")
+        assert(pairOf("t-approver-authored") == ("k1", "key"), pairOf("t-approver-authored").toString)
+        assert(last("t-approver-authored").changeNote == TapLastEditor.TakeOverNote, showVersion(last("t-approver-authored")))
+    }
 }
