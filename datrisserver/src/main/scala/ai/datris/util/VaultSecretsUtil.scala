@@ -180,18 +180,35 @@ object VaultSecretsUtilBuilder {
       * `lookup-self` probe, which the KV-v2 client can't express). */
     def vaultAddress: String = sys.env.getOrElse("VAULT_ADDR", "http://127.0.0.1:8200")
 
-    def build(): SecretsManagerUtility = {
-        val address = vaultAddress
-        val token = resolveToken()
+    private val logger: Logger = LoggerFactory.getLogger(getClass)
 
-        val config = new VaultConfig()
+    /** The timeouts every Vault call of this server uses, read from the
+      * environment once ([[VaultTimeouts.fromEnvironment]]), so a bad value
+      * is warned about once. */
+    lazy val timeouts: VaultTimeouts = VaultTimeouts.fromEnvironment()
+
+    def build(): SecretsManagerUtility = {
+        val t = timeouts
+        logger.info(
+            "Vault client: connect timeout " + t.openSeconds + " s (" + VaultTimeouts.OpenEnv + "), read timeout " + t.readSeconds +
+                " s (" + VaultTimeouts.ReadEnv + ")"
+        )
+        clientFor(vaultAddress, resolveToken(), t)
+    }
+
+    /** The driver configuration for `address`: KV v2, and the connect and
+      * read timeouts applied to every call (read, list, write, delete). */
+    private[datris] def config(address: String, token: String, t: VaultTimeouts): VaultConfig =
+        new VaultConfig()
             .address(address)
             .token(token)
             .engineVersion(2)
+            .openTimeout(Integer.valueOf(t.openSeconds))
+            .readTimeout(Integer.valueOf(t.readSeconds))
             .build()
 
-        new VaultSecretsUtil(Vault.create(config))
-    }
+    private[datris] def clientFor(address: String, token: String, t: VaultTimeouts): VaultSecretsUtil =
+        new VaultSecretsUtil(Vault.create(config(address, token, t)))
 
     /** Resolve the Vault token. Prefer VAULT_TOKEN_FILE (a path to a file
       * holding the token) so the bootstrap can hand the server a RANDOM,
@@ -226,5 +243,49 @@ object VaultSecretsUtilBuilder {
                 "No Vault token available: neither VAULT_TOKEN_FILE nor VAULT_TOKEN provided one." + hint
             )
         }
+    }
+}
+
+/** Connect and read timeouts, in seconds, for every call this server makes
+  * to Vault. A Vault that accepts a connection and never answers fails the
+  * call after the read timeout, as an unreachable Vault fails it. */
+final case class VaultTimeouts(openSeconds: Int, readSeconds: Int)
+
+object VaultTimeouts {
+    private val logger: Logger = LoggerFactory.getLogger(getClass)
+
+    /** The names the Vault driver itself reads (seconds), beside VAULT_ADDR. */
+    val OpenEnv = "VAULT_OPEN_TIMEOUT"
+    val ReadEnv = "VAULT_READ_TIMEOUT"
+
+    val DefaultOpenSeconds = 5
+    val DefaultReadSeconds = 30
+
+    val Defaults: VaultTimeouts = VaultTimeouts(DefaultOpenSeconds, DefaultReadSeconds)
+
+    /** Pure: the timeouts from `lookup` (an environment), and one warning per
+      * value that is set but not a positive whole number of seconds (that
+      * value falls back to its default). Unset or blank: the default. */
+    def parse(lookup: String => Option[String]): (VaultTimeouts, List[String]) = {
+        def one(name: String, default: Int): (Int, Option[String]) =
+            lookup(name).map(_.trim).filter(_.nonEmpty) match {
+                case None => (default, None)
+                case Some(raw) =>
+                    scala.util.Try(raw.toInt).toOption.filter(_ > 0) match {
+                        case Some(v) => (v, None)
+                        case None =>
+                            (default, Some(name + "='" + raw.take(32) + "' is not a positive whole number of seconds; using the default of " + default + " s"))
+                    }
+            }
+        val (open, w1) = one(OpenEnv, DefaultOpenSeconds)
+        val (read, w2) = one(ReadEnv, DefaultReadSeconds)
+        (VaultTimeouts(open, read), w1.toList ++ w2.toList)
+    }
+
+    /** [[parse]] over the process environment; each warning logged once at WARN. */
+    def fromEnvironment(): VaultTimeouts = {
+        val (t, warnings) = parse(sys.env.get)
+        warnings.foreach(w => logger.warn(w))
+        t
     }
 }

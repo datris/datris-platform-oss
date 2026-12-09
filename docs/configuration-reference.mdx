@@ -222,6 +222,17 @@ Vault connection is configured via environment variables:
 - `VAULT_ADDR` - Vault server URL (e.g., `http://vault:8200`)
 - `VAULT_TOKEN_FILE` - Path to a file holding the auth token (preferred; the bundled Compose writes a random per-install token here). Takes precedence over `VAULT_TOKEN`.
 - `VAULT_TOKEN` - Authentication token, used when `VAULT_TOKEN_FILE` is unset (local dev, custom setups)
+- `VAULT_OPEN_TIMEOUT` - Seconds to wait for a connection to Vault (default `5`)
+- `VAULT_READ_TIMEOUT` - Seconds to wait for Vault to answer once connected (default `30`)
+
+The two timeouts apply to every call the server makes to Vault: reads, lists, writes, deletes, and the doctor's token check. A value that is not a positive whole number of seconds is ignored with one `WARN` line naming it, and the default is used. The values in effect are logged once at startup (`Vault client: connect timeout 5 s (VAULT_OPEN_TIMEOUT), read timeout 30 s (VAULT_READ_TIMEOUT)`). A call that runs past a timeout fails exactly as a call to an unreachable Vault fails:
+
+- the key and secret routes answer `503 {"error":"Could not read the key store; nothing was changed"}` (or `... the secret store ...`) and write nothing;
+- API key validation answers the secret-store outage `503`, never `401`;
+- at startup, the step that needed the secret is skipped or fails as on a Vault error (the `recovery-agent` key is not issued and an `ERROR` is logged; a missing MinIO or ActiveMQ secret stops startup; OIDC single sign-on stays off);
+- an AI provider key, a destination or tap secret, and the doctor's checks read as not found, as they do while Vault is down.
+
+A Vault call that takes longer than the read timeout (or a connection that takes longer than the connect timeout) and would eventually have succeeded now fails. If your Vault is slow to answer, raise the limits by setting the variables on the `datris` service, for example in a `docker-compose.override.yml`. These are the names the Vault Java driver itself reads, so a value you already set under them keeps its effect.
 
 ### ActiveMQ (Queue & Notifications)
 
@@ -468,6 +479,7 @@ These environment variables are read by `docker-compose.yml` and passed into the
 | `AZURE_TENANT_ID` / `AZURE_CLIENT_ID` / `AZURE_CLIENT_SECRET` | _(empty)_ | Entra ID service principal for keyless Azure OpenAI auth. Blank falls through to managed identity on Azure compute. |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` / `AWS_REGION` | _(empty)_ | AWS credentials and region for the Bedrock provider (env-var tier). `AWS_SESSION_TOKEN` carries the session token of temporary (STS) credentials. Blank falls through to the IAM role / default credential chain, which reads the same standard names. |
 | `VAULT_ADDR` / `VAULT_TOKEN_FILE` | `http://vault:8200` / `/vault-token/token` | Vault address and the file holding the random per-install token `vault-bootstrap.sh` mints for the server. Fixed in `docker-compose.yml`; pin a token instead with `DATRIS_VAULT_TOKEN` (passed to `vault-init`). See [Secrets (HashiCorp Vault)](#secrets-hashicorp-vault). |
+| `VAULT_OPEN_TIMEOUT` / `VAULT_READ_TIMEOUT` | `5` / `30` | Seconds to connect to Vault and to wait for its answer, on every Vault call the server makes. Not listed in `docker-compose.yml`: set them on the `datris` service (for example in a `docker-compose.override.yml`) to raise them for a slow Vault. See [Secrets (HashiCorp Vault)](#secrets-hashicorp-vault). |
 | `DATRIS_UI_API_KEY` | `default-ui-key` | Passed to `vault-init`, not to `datris`: the API key the bundled UI uses, seeded on first boot into `oss/api-keys` (key `ui`, what the validator checks) and `oss/ui-api-key` (the operator-facing record, rotatable under Configuration → Secrets; a save mirrors the new value back into `oss/api-keys`). The fallback is a well-known value, so give it your own before switching on `USE_API_KEYS`. |
 | `OLLAMA_MODEL` | `qwen2.5:14b-instruct` | Passed to `vault-init`, not read by the server: the model the optional bundled `ollama` service pulls on first start. The service is commented out in `docker-compose.yml`, so this has no effect until you uncomment it and point a slot at it from the Configuration tab. |
 | `TEI_ENABLED` | `1` | `deploy.replicas` gate for the bundled TEI embedding server. `0` skips the container (recommended with OpenAI embeddings). The server connects lazily, so turning it off never blocks startup. |

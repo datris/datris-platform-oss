@@ -1669,8 +1669,10 @@ object DoctorService {
                 val token = VaultSecretsUtilBuilder.resolveToken()
                 val conn = new java.net.URL(VaultSecretsUtilBuilder.vaultAddress + "/v1/auth/token/lookup-self")
                     .openConnection().asInstanceOf[java.net.HttpURLConnection]
-                conn.setConnectTimeout(5000)
-                conn.setReadTimeout(5000)
+                // The same timeouts as every other Vault call (VaultTimeouts).
+                val t = VaultSecretsUtilBuilder.timeouts
+                conn.setConnectTimeout(t.openSeconds * 1000)
+                conn.setReadTimeout(t.readSeconds * 1000)
                 conn.setRequestProperty("X-Vault-Token", token)
                 val (status, body) =
                     try { (conn.getResponseCode, readAll(conn)) }

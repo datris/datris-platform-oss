@@ -116,7 +116,7 @@ Stated so you can plan around it rather than discover it:
 
 ## Operator checklist for production
 
-1. Run Vault in non-dev mode with sealed root tokens.
+1. Run Vault in non-dev mode with sealed root tokens. The server waits at most 5 seconds to connect to Vault and 30 seconds for an answer (`VAULT_OPEN_TIMEOUT`, `VAULT_READ_TIMEOUT`); raise them if your Vault is slow to answer. See [Configuration reference](/configuration-reference#secrets-hashicorp-vault).
 2. Put a TLS-terminating reverse proxy in front of the server; do not expose 8080.
 3. Switch on the governance controls: `DATRIS_GOVERNED=1` on a new install, or `USE_USER_AUTH=true` and `USE_API_KEYS=true` (with the agent policy and audit log in step 5) in `.env`; change the admin bootstrap password immediately; issue one scoped key per agent.
 4. Turn on SSO (`OIDC_ENABLED=true` with your identity provider's issuer and client) so people sign in with their company account and its MFA; keep the `admin` password for recovery. See [Single sign-on (OIDC)](/user-auth#single-sign-on-oidc).
