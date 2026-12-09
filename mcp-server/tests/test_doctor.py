@@ -800,3 +800,114 @@ def test_render_human_shows_environment_label():
     plain = doc.merge_report(server, [], "1.50.0", version_info={"version": "1.50.0"})
     assert plain["surface"] == {"cli": "1.50.0", "server": "1.50.0"}
     assert "env " not in doc.render_human(plain).splitlines()[-1]
+
+
+# plans/stories/server-exits-nonzero-on-failed-startup.md: when the server is
+# unreachable, doctor names the datris container's state (exited with its
+# code, or restarting); a startup 503 is a server.reachable error, not
+# "Upgrade the server".
+
+DOCTOR_URL = "http://localhost:8080"
+TODAY_REMEDIATION = "docker compose ps datris   # then `docker compose logs datris`; set DATRIS_URL if the server is elsewhere"
+
+
+class ContainerStateRunner(FakeRunner):
+    """FakeRunner that answers `docker inspect -f '{{.State.Status}} ...' datris`
+    with `state` (e.g. "exited 1 0"); every other command as FakeRunner."""
+
+    def __init__(self, state, project_dir, docker=True):
+        super().__init__({}, project_dir, docker=docker)
+        self.state = state
+
+    def run(self, args, timeout=60, input_text=None):
+        key = " ".join(args)
+        if self.docker and args[:2] == ["docker", "inspect"] and "State.Status" in key and args[-1] == "datris":
+            self.calls.append(key)
+            return 0, self.state + "\n", ""
+        return super().run(args, timeout=timeout, input_text=input_text)
+
+
+class _Resp:
+    def __init__(self, status_code, text):
+        self.status_code = status_code
+        self.text = text
+
+    def json(self):
+        return json.loads(self.text)
+
+
+def _full_doctor(tmp_path, monkeypatch, runner_factory, get):
+    """`datris doctor --json` with no network: requests.get is `get`, the host
+    runner comes from `runner_factory(project_dir)`. Returns the report."""
+    from click.testing import CliRunner
+    import requests
+    import cli
+    monkeypatch.setenv("DATRIS_UPDATE_CHECK", "0")
+    monkeypatch.setenv("DATRIS_URL", DOCTOR_URL)
+    monkeypatch.setattr(doc, "check_mcp_reachable", lambda *a, **k: doc.result("mcp.reachable", "ok", ""))
+    monkeypatch.setattr(doc, "check_version_update", lambda *a, **k: doc.result("version.update", "skip", "off"))
+    monkeypatch.setattr(doc, "Runner", lambda compose_file=None, project_dir=None: runner_factory(project_dir))
+    monkeypatch.setattr(requests, "get", get)
+    (tmp_path / ".env").write_text("USE_API_KEYS=true\n")
+    res = CliRunner().invoke(cli.cli, ["doctor", "--json", "--project-dir", str(tmp_path)])
+    start = res.output.index("{")
+    return json.loads(res.output[start:])
+
+
+def _refused(*a, **k):
+    import requests
+    raise requests.ConnectionError("connection refused")
+
+
+def _row(report, check_id):
+    rows = [c for c in report["checks"] if c["id"] == check_id]
+    assert len(rows) == 1, [c["id"] for c in report["checks"]]
+    return rows[0]
+
+
+def test_unreachable_server_names_the_exited_container_and_its_exit_code(tmp_path, monkeypatch):
+    report = _full_doctor(tmp_path, monkeypatch, lambda d: ContainerStateRunner("exited 1 0", d), _refused)
+    row = _row(report, "server.reachable")
+    assert row["status"] == "error"
+    assert "exited with code 1" in row["detail"], row
+    assert "docker compose logs datris" in row["remediation"], row
+
+
+def test_unreachable_server_names_a_restarting_container_and_its_restart_count(tmp_path, monkeypatch):
+    report = _full_doctor(tmp_path, monkeypatch, lambda d: ContainerStateRunner("restarting 1 7", d), _refused)
+    row = _row(report, "server.reachable")
+    assert row["status"] == "error"
+    assert "restarting" in row["detail"], row
+    assert "7" in row["detail"], row
+    assert "docker compose logs datris" in row["remediation"], row
+
+
+def test_unreachable_server_without_docker_keeps_todays_message(tmp_path, monkeypatch):
+    runners = []
+
+    def factory(d):
+        r = ContainerStateRunner("exited 1 0", d, docker=False)
+        runners.append(r)
+        return r
+
+    report = _full_doctor(tmp_path, monkeypatch, factory, _refused)
+    row = _row(report, "server.reachable")
+    assert row["status"] == "error"
+    assert row["detail"] == f"Datris server at {DOCTOR_URL} unreachable (ConnectionError: connection refused); server-side checks skipped", row
+    assert row["remediation"] == TODAY_REMEDIATION
+    assert not any(c.startswith("docker") for r in runners for c in r.calls)
+
+
+def test_a_startup_503_from_the_doctor_endpoint_is_server_reachable_not_server_doctor(tmp_path, monkeypatch):
+    for body in ('{"error":"Server is starting"}', '{"error":"Server failed to start"}'):
+        def get(url, *a, **k):
+            return _Resp(503, body)
+
+        report = _full_doctor(tmp_path, monkeypatch, lambda d: ContainerStateRunner("running 0 0", d), get)
+        ids = [c["id"] for c in report["checks"]]
+        assert "server.doctor" not in ids, report["checks"]
+        row = _row(report, "server.reachable")
+        assert row["status"] == "error", row
+        assert "Upgrade the server" not in row["remediation"], row
+        word = "starting" if "starting" in body else "failed to start"
+        assert word in (row["detail"] + " " + row["remediation"]).lower(), row
