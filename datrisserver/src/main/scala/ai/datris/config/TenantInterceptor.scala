@@ -64,12 +64,21 @@ object TenantInterceptor {
         case _ => APIKeyValidator.KeyCheckFailedMessage
     }
 
+    /** Longest request path written into the rejection line; a longer one
+      * is cut there and ends in `...`. */
+    private[config] val LoggedPathMax: Int = 200
+
     /** `Rejected presented x-api-key: <reason> (route=<METHOD> <path>, from=<address>)`,
-      * each part made log-safe. Never any part of the key; no query string. */
-    private[config] def rejectionLogLine(reason: String, request: HttpServletRequest): String =
+      * each part made log-safe, the path cut at [[LoggedPathMax]] characters.
+      * `from=` is the address the connection came from (a proxy's, when there
+      * is one). Never any part of the key; no query string. */
+    private[config] def rejectionLogLine(reason: String, request: HttpServletRequest): String = {
+        val uri = String.valueOf(request.getRequestURI)
+        val path = if (uri.length > LoggedPathMax) uri.take(LoggedPathMax) + "..." else uri
         "Rejected presented x-api-key: " + LogSafe.text(reason) +
-            " (route=" + LogSafe.text(request.getMethod + " " + request.getRequestURI) +
+            " (route=" + LogSafe.text(request.getMethod + " " + path) +
             ", from=" + LogSafe.text(request.getRemoteAddr) + ")"
+    }
 
     /** Logs the rejection of a presented key and returns its reason
       * ([[rejectionReason]]). The key check's own answer (a DatrisException)

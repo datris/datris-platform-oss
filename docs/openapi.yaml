@@ -71,6 +71,20 @@ components:
                 enum: [Server is starting]
           example:
             error: Server is starting
+    ServerFailedToStart:
+      description: >-
+        503: startup stopped with an error and the server is shutting down.
+        Read the server log for the startup error.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: string
+                enum: [Server failed to start]
+          example:
+            error: Server failed to start
     KeyCheckFailed:
       description: >-
         503: the presented `x-api-key` could not be checked for a reason inside

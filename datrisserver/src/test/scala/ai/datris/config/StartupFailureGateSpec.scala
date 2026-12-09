@@ -152,4 +152,137 @@ class StartupFailureGateSpec extends AnyFunSuite with BeforeAndAfterEach with Gl
             assert(lines.head.getFormattedMessage == "Rejected presented x-api-key: " + e.getMessage + " (route=POST /api/v1/pipeline, from=10.0.0.7)")
         }
     }
+
+    // ------------------------------------------------------------ review follow-ups: startup is visible in the log
+
+    private def capture[A](name: String)(body: => A): (A, List[ILoggingEvent]) = {
+        val logger = org.slf4j.LoggerFactory.getLogger(name).asInstanceOf[LogbackLogger]
+        val appender = new ListAppender[ILoggingEvent]()
+        appender.start()
+        logger.addAppender(appender)
+        val saved = logger.getLevel
+        logger.setLevel(Level.DEBUG)
+        try {
+            val r = body
+            (r, appender.list.asScala.toList)
+        } finally {
+            logger.detachAppender(appender)
+            logger.setLevel(saved)
+        }
+    }
+
+    test("begin() logs that the gate is shut; ready() logs once that /api/ is open, only on the transition") {
+        val (_, began) = capture("ai.datris.util.ServerReadiness")(ServerReadiness.begin())
+        assert(began.map(e => (e.getLevel, e.getFormattedMessage)) == List((Level.INFO, ServerReadiness.StartedLine)))
+        assert(ServerReadiness.StartedLine.contains("Server is starting"))
+        val (_, opened) = capture("ai.datris.util.ServerReadiness")(ServerReadiness.ready())
+        assert(opened.map(e => (e.getLevel, e.getFormattedMessage)) == List((Level.INFO, "Startup finished: /api/ is open, scheduled work may start")))
+        val (_, again) = capture("ai.datris.util.ServerReadiness")(ServerReadiness.ready())
+        assert(again.isEmpty, "ready() when already open must log nothing: " + again)
+    }
+
+    test("a failed startup logs one ERROR naming the root cause class and the step in progress, never the message") {
+        ServerReadiness.begin()
+        ServerReadiness.step("version history backfill")
+        val cause = new IllegalStateException("Failed to execute ApplicationRunner", new DatrisException("mongo-detail-q"))
+        val event = new ApplicationFailedEvent(new SpringApplication(), Array.empty[String], null, cause)
+        val (_, events) = capture(classOf[StartupFailureListener].getName)(new StartupFailureListener().onApplicationEvent(event))
+        assert(events.size == 1, events)
+        val l = events.head
+        assert(l.getLevel == Level.ERROR)
+        assert(
+            l.getFormattedMessage.startsWith("Startup failed (ai.datris.model.DatrisException) during step: version history backfill"),
+            l.getFormattedMessage
+        )
+        assert(l.getFormattedMessage.contains("503 Server failed to start"))
+        assert(!l.getFormattedMessage.contains("mongo-detail-q"))
+        assert(
+            StartupFailureListener.failureLine(new RuntimeException("x"), None) ==
+                "Startup failed (java.lang.RuntimeException): every /api/ request answers 503 Server failed to start until the server stops; the startup error follows"
+        )
+    }
+
+    test("stallWarning: nothing before 60 s after the environment was built, then a WARN naming the step") {
+        val built = 1000000L
+        val S = ServerReadiness.StallWarnMs
+        assert(S == 60000L)
+        assert(ServerReadiness.stallWarning(starting = true, failed = false, built, built + S - 1, "version history backfill").isEmpty)
+        val w = ServerReadiness.stallWarning(starting = true, failed = false, built, built + S, "version history backfill")
+        assert(
+            w.contains(
+                "Startup has not finished 60 s after the environment was built: every /api/ request still answers 503 Server is starting and no scheduled work runs. Step in progress: version history backfill"
+            ),
+            w
+        )
+        assert(ServerReadiness.stallWarning(starting = true, failed = false, built, built + 3 * S, null).exists(_.endsWith("Step in progress: unknown")))
+        assert(ServerReadiness.stallWarning(starting = true, failed = false, built, built + S, "a\nb").exists(!_.contains("\n")))
+        // Open, failed, or the environment not built yet: no warning.
+        assert(ServerReadiness.stallWarning(starting = false, failed = false, built, built + 10 * S, "x").isEmpty)
+        assert(ServerReadiness.stallWarning(starting = true, failed = true, built, built + 10 * S, "x").isEmpty)
+        assert(ServerReadiness.stallWarning(starting = true, failed = false, 0L, built + 10 * S, "x").isEmpty)
+    }
+
+    test("step labels are read back; ready() clears the label; environmentBuilt starts no watcher when not starting") {
+        ServerReadiness.begin()
+        assert(ServerReadiness.currentStep.isEmpty)
+        ServerReadiness.step("OIDC setup")
+        assert(ServerReadiness.currentStep.contains("OIDC setup"))
+        ServerReadiness.ready()
+        assert(ServerReadiness.currentStep.isEmpty)
+        def watchers = Thread.getAllStackTraces.keySet.asScala.count(t => t.getName == ServerReadiness.WatcherThreadName && t.isAlive)
+        val before = watchers
+        ServerReadiness.environmentBuilt()
+        assert(watchers == before, "a watcher was started while not starting")
+    }
+
+    test("the stall watcher is a daemon thread that ends when startup finishes") {
+        ServerReadiness.begin()
+        def live = Thread.getAllStackTraces.keySet.asScala.filter(t => t.getName == ServerReadiness.WatcherThreadName && t.isAlive)
+        ServerReadiness.environmentBuilt()
+        val started = live
+        assert(started.nonEmpty && started.forall(_.isDaemon))
+        ServerReadiness.ready()
+        started.foreach(_.join(5000))
+        assert(started.forall(!_.isAlive), "the watcher outlived startup")
+    }
+
+    test("StartupRunner.run starts the watcher after the environment is built, names each tail step, and ends with ready()") {
+        val runner = read(mainRoot.resolve("ai/datris/StartupRunner.scala"))
+        val start = runner.indexOf("def run(args: ApplicationArguments)")
+        val body = runner.substring(start, runner.indexOf("private def auditServerStart", start))
+        val built = body.indexOf("ServerReadiness.environmentBuilt()")
+        assert(built > body.indexOf("initDatrisEnvironment()") && body.indexOf("initDatrisEnvironment()") > 0)
+        for (
+            call <- Seq(
+                "TapSecretScopeScan.logAtStartup()",
+                "removeClearReplayTokens()",
+                "initUserAuth()",
+                "initOidc()",
+                "VersionBackfill.run()",
+                "TapRunningReset.atStartup()",
+                "TapScriptAuthor.backfill()",
+                "UnityCatalogStaleState.cleanupOrphans()",
+                "initKafkaConsumerRunner()",
+                "auditServerStart()"
+            )
+        ) {
+            val at = body.indexOf(call)
+            assert(at > built, call)
+            val stepAt = body.lastIndexOf("ServerReadiness.step(", at)
+            assert(stepAt > built, "no step label before " + call)
+        }
+        val statements = body.linesIterator.map(_.trim).filter(l => l.nonEmpty && !l.startsWith("//")).toVector
+        assert(statements(statements.length - 2) == "ai.datris.util.ServerReadiness.ready()", "ready() is not the last statement: " + statements.takeRight(3))
+    }
+
+    // ------------------------------------------------------------ review follow-up: the logged route is capped
+
+    test("the route in the rejection line is cut at 200 characters of path") {
+        val long = "/api/v1/" + ("p" * 5000)
+        val (req, _) = request("GET", long, "10.0.0.7", "x-api-key" -> "k")
+        val line = TenantInterceptor.rejectionLogLine(APIKeyValidator.InvalidKeyMessage, req)
+        assert(line == "Rejected presented x-api-key: Invalid x-api-key (route=GET " + long.take(200) + "..., from=10.0.0.7)", line.take(400))
+        val (short, _) = request("GET", "/api/v1/" + ("p" * 192), "10.0.0.7")
+        assert(!TenantInterceptor.rejectionLogLine("r", short).contains("..."))
+    }
 }

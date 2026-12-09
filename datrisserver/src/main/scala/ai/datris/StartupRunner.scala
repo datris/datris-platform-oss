@@ -310,6 +310,8 @@ class StartupRunner extends ApplicationRunner {
         if (!ai.datris.util.CodeGenRunner.enabled)
             ai.datris.util.CodeGenRunner.warnInProcess("startup")
         initDatrisEnvironment()
+        ai.datris.util.ServerReadiness.environmentBuilt()
+        ai.datris.util.ServerReadiness.step("startup settings")
         ai.datris.policy.PolicyReplay.port = serverPort
         val enableWaitMs = scala.util.Try(Option(catalogEnableWaitMsRaw).getOrElse("").trim.toLong).toOption.filter(_ > 0)
         if (enableWaitMs.isEmpty && Option(catalogEnableWaitMsRaw).exists(_.trim.nonEmpty))
@@ -322,17 +324,20 @@ class StartupRunner extends ApplicationRunner {
                     "RECOVERY_AGENT_ENABLED is true but USE_AGENT_POLICY is false — the recovery agent needs the approval queue and will stay dormant until the agent policy is enabled"
                 )
             else {
+                ai.datris.util.ServerReadiness.step("recovery agent key")
                 ai.datris.incident.RecoveryKey.ensure()
                 logger.info("Recovery agent enabled: collection=" + environment + "-incident; mode comes from the agent policy's recovery.mode (off until set)")
             }
         }
         // Field protection 8: name every tap on a platform secret (fails to run
         // when enforced). Never blocks boot.
+        ai.datris.util.ServerReadiness.step("tap secret scope scan")
         try ai.datris.util.TapSecretScopeScan.logAtStartup()
         catch { case scala.util.control.NonFatal(e) => logger.warn("Tap secret scope scan failed (continuing): " + e.getMessage) }
         // Approval records keep only a hash of their one-time replay token;
         // remove the clear token field earlier versions stored. Idempotent,
         // runs whether or not the agent policy is on, never blocks boot.
+        ai.datris.util.ServerReadiness.step("approval token cleanup")
         try ai.datris.policy.PendingActionIO.removeClearReplayTokens()
         catch {
             case scala.util.control.NonFatal(e) =>
@@ -350,10 +355,13 @@ class StartupRunner extends ApplicationRunner {
                 (if (auditLogStrict && !useAuditLog) " (AUDIT_LOG_STRICT is set but has no effect while USE_AUDIT_LOG is off)" else "") +
                 ", provenance " + (if (provenanceStrict) "strict (PROVENANCE_STRICT; XML sources exempt)" else "best effort")
         )
+        ai.datris.util.ServerReadiness.step("user sign-in setup")
         initUserAuth()
+        ai.datris.util.ServerReadiness.step("OIDC setup")
         initOidc()
         // Index for GET /pipeline/status?pipelinename=: built on a background
         // thread (a large collection takes a while); a failure is logged only.
+        ai.datris.util.ServerReadiness.step("index scheduling")
         try ai.datris.util.PipelineStatusUtil.ensureSummaryPipelineIndex(DatrisEnvironment.values.pipelineStatusSummaryTableName)
         catch { case e: Exception => logger.warn("Pipeline-name index not scheduled (continuing): " + e.getMessage) }
         // Index the tap last-script-editor lookup reads by (entityName, version desc).
@@ -362,19 +370,25 @@ class StartupRunner extends ApplicationRunner {
         // Seed v1 definition snapshots for any pre-versioning taps/pipelines so
         // their version history isn't empty. Idempotent — skips entities that
         // already have version records.
+        ai.datris.util.ServerReadiness.step("version history backfill")
         ai.datris.util.VersionBackfill.run()
         // A tap left marked running by an earlier server process (stopped
         // mid-run) is stored as failed with a restart message, so the
         // scheduler runs it again at its next slot (TapRunningReset).
+        ai.datris.util.ServerReadiness.step("running tap reset")
         ai.datris.util.TapRunningReset.atStartup()
         // Record each tap's script author from its version history, once, on a
         // background thread (plans/stories/tap-script-author-field.md); never
         // blocks or fails startup.
+        ai.datris.util.ServerReadiness.step("tap script author backfill")
         ai.datris.util.TapScriptAuthor.backfill()
         // Unity Catalog sync state of pipelines that no longer exist.
+        ai.datris.util.ServerReadiness.step("Unity Catalog state cleanup")
         ai.datris.util.UnityCatalogStaleState.cleanupOrphans()
+        ai.datris.util.ServerReadiness.step("Kafka consumer start")
         if (kafkaConsumerEnabled)
             initKafkaConsumerRunner()
+        ai.datris.util.ServerReadiness.step("server start audit")
         auditServerStart()
         // Last: open the /api/ gate (StartupGateInterceptor) and let the
         // scheduler start background work. Not reached when run throws.
