@@ -35,6 +35,27 @@ object PolicyGate {
     def bodyString(request: HttpServletRequest): Option[String] =
         bodyBytes(request).filter(_.nonEmpty).map(b => new String(b, StandardCharsets.UTF_8))
 
+    /** Request attribute PolicyBodyCacheFilter sets when it read a body
+      * (sent without a length) that turned out larger than [[MaxBodyBytes]]:
+      * a body was sent, and it was not cached. */
+    val BodyUncachedAttr = "ai.datris.policy.bodyUncached"
+
+    /** The body a request presents, for comparison with an approval's stored
+      * body: Some(None) when it sent none, Some(Some(text)) for the cached
+      * bytes (decoded as [[bodyString]] decodes them), and None when a body
+      * was sent but not cached (over the cap, or not read), which no stored
+      * body can equal. */
+    def presentedBody(request: HttpServletRequest): Option[Option[String]] =
+        bodyBytes(request) match {
+            case Some(_) => Some(bodyString(request))
+            case None =>
+                val len = request.getContentLengthLong
+                val chunked = Option(request.getHeader("Transfer-Encoding")).exists(_.trim.nonEmpty)
+                val ct = Option(request.getContentType).exists(_.trim.nonEmpty)
+                if (request.getAttribute(BodyUncachedAttr) != null || len > 0 || (len < 0 && (chunked || ct))) None
+                else Some(None)
+        }
+
     /** Can this request be stored and replayed verbatim? JSON (or empty)
       * bodies under the size cap only — multipart uploads are not. */
     def isQueueable(request: HttpServletRequest): Boolean = {

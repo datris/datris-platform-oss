@@ -30,7 +30,9 @@ import java.nio.charset.StandardCharsets
   * refused); an approval never widens what the requester may do. The
   * audit log records the approver as the actor, with the requester as
   * `originalActor`. PolicyInterceptor then uses the single-use token
-  * instead of gating the request again. */
+  * instead of gating the request again. The token covers exactly the
+  * request sent here (stored path, raw query and body, byte for byte);
+  * presented on anything else, or by anyone else, it is refused unused. */
 object PolicyReplay {
 
     private val logger = LoggerFactory.getLogger(getClass)

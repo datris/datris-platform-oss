@@ -722,9 +722,12 @@ class ApprovalReplayVersionAuthorSpec extends AnyFunSuite with BeforeAndAfterEac
             storeBody("t-forged", Script2),
             Seq(PolicyReplay.HeaderApproval -> "pa_other.tok-other", AuditActor.HeaderOnBehalfOf -> "root")
         )
-        assert(status == 200, body)
+        // approval-token-bound-to-request, Decision 2: refused (was: 200, run
+        // as K with no approver recorded); nothing is written
+        assert(status == 403 && body.contains("policy_replay_rejected"), status + " " + body)
+        assert(world.versionsOf("t-forged").size == 1, world.versionsOf("t-forged").map(showVersion).toString)
         val v = last("t-forged")
-        assert(v.createdBy == "k1" && pairOf("t-forged") == ("k1", "key"), showVersion(v))
+        assert(v.version == 1 && v.createdBy == "root", showVersion(v))
         assert(gson.toJsonTree(v).getAsJsonObject.keySet.asScala.toSet == V166VersionFields, showVersion(v))
         assert(!fake.doc("pa_other").get.containsKey("replayConsumedAt"), "the other approval's token was used")
     }

@@ -376,12 +376,36 @@ class VersionActorReplaySpec extends AnyFunSuite with BeforeAndAfterEach with Gl
         pa
     }
 
+    /** `pa`'s request with `headers` from a caller other than the platform's
+      * carrier: TenantInterceptor lets it through, PolicyInterceptor refuses
+      * it 403 `policy_replay_rejected` (approval-token-bound-to-request,
+      * Decision 2/3; before it, the policy check passed and the request ran as
+      * the caller), and no approver is stamped on the thread; `use` then reads
+      * the refused request. */
+    private def refusedPresentation[A](pa: PendingAction, headers: Seq[(String, String)])(use: HttpServletRequest => A): A = {
+        val (r, _) = call(pa.method, pa.path, pa.query, pa.body, headers)
+        val resp = new Resp
+        val tenant = new TenantInterceptor()
+        val policy = new PolicyInterceptor()
+        val t = tenant.preHandle(r, resp.response, handler)
+        assert(t, "tenant check: " + resp.status + " " + resp.body)
+        val p = policy.preHandle(r, resp.response, handler)
+        try {
+            assert(!p && resp.status == 403 && resp.body.contains("policy_replay_rejected"), "policy check: " + p + " " + resp.status + " " + resp.body)
+            assert(VersionApproval.stamp.isEmpty, "a refused presentation stamps no approver")
+            use(r)
+        } finally {
+            policy.afterCompletion(r, resp.response, handler, null)
+            tenant.afterCompletion(r, resp.response, handler, null)
+        }
+    }
+
     test("passes today and after: a forged X-Datris-Approval from another key changes nothing: the caller's own label and pair") {
         val other = otherApproval()
         seedKey(TapperValue, salesTapper)
         val mine = approval("pa_mine_unused", keyActor(salesTapper))
         val headers = Seq("x-api-key" -> TapperValue, PolicyReplay.HeaderApproval -> (other.id + "." + Token), AuditActor.HeaderOnBehalfOf -> "root")
-        presented(mine, headers) { r =>
+        refusedPresentation(mine, headers) { r =>
             assert(TenantInterceptor.verifiedReplay(r).isEmpty)
             assert(VersionActor.resolve(r) == "sales-tapper", VersionActor.resolve(r))
             assert(VersionActor.author(r) == ("sales-tapper", "key"), VersionActor.author(r).toString)
@@ -393,7 +417,7 @@ class VersionActorReplaySpec extends AnyFunSuite with BeforeAndAfterEach with Gl
         val other = otherApproval()
         seedKey(TapperValue, salesTapper)
         val headers = Seq("x-api-key" -> TapperValue, PolicyReplay.HeaderApproval -> (other.id + "." + Token), AuditActor.HeaderOnBehalfOf -> "root")
-        presented(approval("pa_mine_unused2", keyActor(salesTapper)), headers)(r => assert(approvedBy(r).isEmpty, approvedBy(r).toString))
+        refusedPresentation(approval("pa_mine_unused2", keyActor(salesTapper)), headers)(r => assert(approvedBy(r).isEmpty, approvedBy(r).toString))
     }
 
     /** K's approved delete, its valid token presented directly by another key
@@ -402,7 +426,7 @@ class VersionActorReplaySpec extends AnyFunSuite with BeforeAndAfterEach with Gl
         val pa = approval(id, keyActor(salesTapper))
         store.put(pa)
         seedKey("ops-agent-value", opsAgent)
-        presented(pa, Seq("x-api-key" -> "ops-agent-value", PolicyReplay.HeaderApproval -> (pa.id + "." + Token)))(use)
+        refusedPresentation(pa, Seq("x-api-key" -> "ops-agent-value", PolicyReplay.HeaderApproval -> (pa.id + "." + Token)))(use)
     }
 
     test("passes today and after: an approval's valid token presented directly by another key: that key's own label and pair, never the requester's") {

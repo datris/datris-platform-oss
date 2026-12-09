@@ -795,7 +795,10 @@ class AuditApprovalRowSpec extends AnyFunSuite with BeforeAndAfterEach with ai.d
         direct(keyHeaders ++ Seq(PolicyReplay.HeaderApproval -> "pa_forged.tok-1"), "sales_orders")
         assert(rows.nonEmpty)
         rows.foreach(e => assert(approvalOf(e).isEmpty, show(e)))
-        val row = oneActionRow(DeletePath)
+        // approval-token-bound-to-request, Decision 2: the presentation is
+        // refused (was: one action row, run as the key), still no block
+        assert(actionRows(DeletePath).isEmpty, rows.map(show).toString)
+        val row = oneDenied()
         assert(row.actor.label == "sales-deleter", row.actor.toString)
     }
 

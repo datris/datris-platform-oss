@@ -14,12 +14,13 @@ import org.slf4j.LoggerFactory
   * Answers [[ReplayAuthority.Replay]] only when the agent policy is on, the
   * request carries `X-Datris-Approval: <id>.<token>`, the stored action is
   * approved and holds the hash of that unused token
-  * ([[PolicyInterceptor.replayable]]), and the request is that action
-  * ([[PolicyInterceptor.replayMatches]]: method, path and resource name).
-  * A store read that fails is [[ReplayAuthority.Unchecked]]: whether the
-  * request is an approved action cannot be told, so nothing may run on it.
-  * Anything else is [[ReplayAuthority.NotReplay]]: the request is then
-  * treated as if it carried no approval header.
+  * ([[PolicyInterceptor.replayable]]), and the request is exactly that
+  * action ([[PolicyInterceptor.replayMatches]]: method, path, raw query and
+  * body). A store read that fails is [[ReplayAuthority.Unchecked]]: whether
+  * the request is an approved action cannot be told, so nothing may run on
+  * it. Anything else is [[ReplayAuthority.NotReplay]]: the request gets no
+  * replay identity, and PolicyInterceptor refuses it (403
+  * `policy_replay_rejected`) without using the token.
   *
   * Never consumes the token: PolicyInterceptor uses it, once, further down
   * the chain. TenantInterceptor asks this before deciding the identity a

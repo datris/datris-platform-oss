@@ -55,9 +55,10 @@ class PolicyInterceptor extends AsyncHandlerInterceptor {
         if (!handler.isInstanceOf[HandlerMethod]) return true
 
         val approvalHeader = Option(request.getHeader(PolicyReplay.HeaderApproval)).map(_.trim).filter(_.nonEmpty)
-        if (approvalHeader.isDefined) handleReplay(request, response, approvalHeader.get).foreach(answer => return answer)
-        // A valid approval for a different request falls through: it is gated
-        // as if it carried no approval.
+        // A request presenting an approval is either the approved request
+        // itself, presented by the platform's replay, or refused: it is never
+        // gated as if it carried none.
+        if (approvalHeader.isDefined) return handleReplay(request, response, approvalHeader.get)
 
         if (!PolicyActor.isAgent(request)) return true
 
@@ -258,35 +259,34 @@ class PolicyInterceptor extends AsyncHandlerInterceptor {
     }
 
     /** `X-Datris-Approval: <id>.<token>` on a replay of an approved action.
-      * Some(true): the approved request itself, its single-use token consumed;
-      * the policy gate is skipped and the audit row carries the approval.
-      * Some(false): an invalid, used or unapproved token (403, as before),
-      * or a token the platform's own carrier presents on a request that
-      * TenantInterceptor did not verify as that approval (403, the token is
-      * not used).
-      * None: a valid token presented on a request other than the approved
-      * one ([[PolicyInterceptor.replayMatches]]): nothing is consumed or
-      * stamped, and the request is gated as if it carried no token. */
-    private def handleReplay(request: HttpServletRequest, response: HttpServletResponse, header: String): Option[Boolean] = {
+      * true: the approved request itself ([[PolicyInterceptor.replayMatches]]:
+      * method, path, query and body), presented on a request TenantInterceptor
+      * verified as THIS approval ([[TenantInterceptor.VerifiedReplay]]), its
+      * single-use token consumed; the policy gate is skipped and the audit
+      * row carries the approval.
+      * false: anything else (no such approval, pending, rejected, expired or
+      * used, a wrong token, another request, another presenter, another
+      * approver): 403 `policy_replay_rejected`, one body for every reason,
+      * nothing consumed or stamped, so the approval stays usable for the
+      * request it was given for. */
+    private def handleReplay(request: HttpServletRequest, response: HttpServletResponse, header: String): Boolean = {
         val (id, token) = ReplayAuthority.split(header)
         val store = PolicyInterceptor.store
         val stored =
             try store.get(id)
             catch { case e: Exception => logger.warn("approval replay lookup failed: " + e.getMessage); None }
-        stored match {
-            case Some(pa) if PolicyInterceptor.replayable(pa, token) && !PolicyInterceptor.replayMatches(request, pa) =>
-                logger.info("agent policy: approval {} presented on a request other than the approved one; gated as usual", pa.id)
-                return None
-            case _ =>
-        }
-        // A replay the platform's own carrier presents runs with the identity
-        // TenantInterceptor gave it for THIS approval. Without that record
-        // (or with one for another approval) the token is not used: the
-        // identity on the request was not decided for this approval.
-        if (TenantInterceptor.replayNeedsVerification(request) && !TenantInterceptor.verifiedReplay(request).exists(_.approvalId == id)) {
-            logger.info("agent policy: approval {} presented without the matching verification; refused, token not used", ai.datris.util.LogSafe.text(id))
+        // Every check runs whatever the outcome of the others, so the refusal
+        // does not tell which one failed (not by its body, nor its timing class).
+        val usable = stored.exists(pa => pa.id == id & PolicyInterceptor.replayable(pa, token))
+        val same = stored.exists(pa => PolicyInterceptor.replayMatches(request, pa))
+        val verified = TenantInterceptor.verifiedReplay(request).exists(_.approvalId == id)
+        if (!(usable & same & verified)) {
+            logger.info(
+                "agent policy: approval {} presented on a request it does not cover; refused, not used",
+                ai.datris.util.LogSafe.text(id)
+            )
             noteRefusedReplay(request, stored)
-            return Some(rejectReplay(request, response, id))
+            return rejectReplay(request, response, id)
         }
         val ok =
             try store.consumeReplay(id, token)
@@ -306,8 +306,8 @@ class PolicyInterceptor extends AsyncHandlerInterceptor {
                 // Decision 2): from the verified approval record only; cleared
                 // in afterCompletion / afterConcurrentHandlingStarted.
                 ai.datris.auth.VersionApproval.begin(ai.datris.auth.VersionActor.approvalStamp(request))
-                Some(true)
-            case None => Some(rejectReplay(request, response, id))
+                true
+            case None => rejectReplay(request, response, id)
         }
     }
 
@@ -416,16 +416,25 @@ object PolicyInterceptor {
                 MessageDigest.isEqual(presented.getBytes(StandardCharsets.UTF_8), stored.getBytes(StandardCharsets.UTF_8))
             }
 
-    /** Is `request` the approved action `pa`: the same canonical method and
-      * path ([[ai.datris.auth.RequestPaths]], the stored raw path read the
-      * same way) and the same resource name? The replay re-sends the stored
-      * raw path, so every spelling that could have been queued matches. */
+    /** Is `request` exactly the approved action `pa`?
+      *   - the same canonical method and path ([[ai.datris.auth.RequestPaths]],
+      *     the stored raw path read the same way): the replay re-sends the
+      *     stored raw path, so every spelling that could have been queued
+      *     matches;
+      *   - the same raw query string, byte for byte (absent equals empty): no
+      *     decoding, reordering or case folding;
+      *   - the same body as stored (the cached bytes decoded as the stored
+      *     body was, absent equals empty); a body that was sent but not
+      *     cached ([[PolicyGate.presentedBody]]) never matches.
+      * The content type is not compared. The resource name is not compared
+      * on its own: it is part of the path, query or body compared here. */
     def replayMatches(request: HttpServletRequest, pa: PendingAction): Boolean = {
         val path = ai.datris.auth.RequestPaths.path(request)
         path != null &&
         ai.datris.auth.RequestPaths.method(request) == ai.datris.auth.RequestPaths.method(pa.method) &&
         path == ai.datris.auth.RequestPaths.canonicalOf(pa.path) &&
-        PolicyGate.resourceName(request) == pa.resourceName
+        Option(request.getQueryString).filter(_.nonEmpty) == pa.query.filter(_.nonEmpty) &&
+        PolicyGate.presentedBody(request).contains(pa.body.filter(_.nonEmpty))
     }
 
     /** The dedup hash of a request, stored on new actions: over its

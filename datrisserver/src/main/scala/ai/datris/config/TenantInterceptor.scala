@@ -460,22 +460,6 @@ object TenantInterceptor {
         )
     }
 
-    /** Must PolicyInterceptor find a [[VerifiedReplay]] before it uses an
-      * approval token on this request? Yes for a request the platform's own
-      * carrier presented: the `ui` key with API keys on, or, with keys off, a
-      * request naming a user to act for. Those are the requests whose
-      * identity depends on the verification. (With keys off and no user
-      * named, the request already has the open API's full access.) */
-    def replayNeedsVerification(request: HttpServletRequest): Boolean = {
-        val env = DatrisEnvironment.values
-        val keysOn = env != null && env.useApiKeys
-        val presenting = verifiedReplay(request).map(_.carrier.label)
-            .orElse(Option(request.getAttribute(AuditActor.CarrierKeyLabelAttr)).collect { case l: String => l })
-            .orElse(ai.datris.auth.ResolvedKeyAccess.fromRequest(request).map(_.label))
-        if (keysOn) presenting.contains(AuditActor.UiKeyLabel)
-        else Option(request.getHeader(AuditActor.HeaderOnBehalfOf)).exists(_.trim.nonEmpty)
-    }
-
     /** What applyOnBehalfOf decided: the identity to attach, or a refusal
       * (status, body, audit reason) answered before any handler runs. */
     private[config] sealed trait OnBehalf
@@ -595,8 +579,9 @@ class TenantInterceptor extends AsyncHandlerInterceptor {
       *     store 503 before anything runs or the token is used. The same
       *     holds for a replay that names no approver (user sign-in off, or
       *     no person behind the approve call), whether or not the header is
-      *     sent. An approval header that does not verify grants nothing: the
-      *     request is handled as if it carried none;
+      *     sent. An approval header that does not verify (another request,
+      *     or a named user other than the approver) grants nothing here, and
+      *     PolicyInterceptor refuses the request without using the token;
       *   - otherwise the identity is [[TenantInterceptor.onBehalfOfIdentity]]:
       *     an admin keeps the carrier's bundle relabelled `session:<user>`;
       *     every other user is narrowed to their own session bundle (role
@@ -678,7 +663,9 @@ class TenantInterceptor extends AsyncHandlerInterceptor {
       * `approver` (None: no person named): Some(identity or refusal) when it
       * is the verified replay of an approved action, or when the approval
       * store could not be read to tell (503, nothing runs); None when it is
-      * not a replay (the request is handled as if it carried no approval).
+      * not a verified replay, including one naming a user other than the
+      * approval's `decidedBy` (PolicyInterceptor refuses a request that
+      * presents an approval without this record).
       * A verified replay is recorded on the request
       * ([[TenantInterceptor.ReplayVerifiedAttr]]). */
     private def replayOf(
@@ -690,6 +677,12 @@ class TenantInterceptor extends AsyncHandlerInterceptor {
         val names = Seq("carrierKey" -> resolved.label) ++ approver.map(u => "claimedUser" -> u.username.take(64))
         ReplayAuthority.verify(request, PolicyInterceptor.store) match {
             case ReplayAuthority.NotReplay => None
+            // A replay naming a person names the one who approved it; naming
+            // anyone else it is not this approval's replay (PolicyInterceptor
+            // then refuses it, the token unused). Naming nobody stays accepted.
+            case ReplayAuthority.Replay(pa) if approver.exists(u => !pa.decidedBy.contains(u.username)) =>
+                logger.info("Approval " + LogSafe.text(pa.id) + " presented naming a user other than its approver; not verified")
+                None
             case ReplayAuthority.Unchecked =>
                 Some(TenantInterceptor.RefuseOnBehalf(
                     HttpServletResponse.SC_SERVICE_UNAVAILABLE,
