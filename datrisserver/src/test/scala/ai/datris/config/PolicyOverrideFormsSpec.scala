@@ -78,7 +78,11 @@ class PolicyOverrideFormsSpec extends AnyFunSuite with BeforeAndAfterAll with Be
         tomcat.setPort(0)
         tomcat.getConnector.setProperty("address", "127.0.0.1")
         val ctx = tomcat.addContext("", base.getAbsolutePath)
-        Seq("policyBody" -> new PolicyBodyCacheFilter, "auditBody" -> new AuditBodyCacheFilter).foreach { case (name, f) =>
+        // Boot's HttpEncodingAutoConfiguration registers this filter first
+        // (UTF-8, request encoding forced): the converter then reads a body
+        // with no declared charset as UTF-8, as in the application.
+        val encoding = new org.springframework.web.filter.CharacterEncodingFilter("UTF-8", true, false)
+        Seq("encoding" -> encoding, "policyBody" -> new PolicyBodyCacheFilter, "auditBody" -> new AuditBodyCacheFilter).foreach { case (name, f) =>
             val fd = new FilterDef()
             fd.setFilterName(name)
             fd.setFilter(f)
@@ -288,9 +292,7 @@ class PolicyOverrideFormsSpec extends AnyFunSuite with BeforeAndAfterAll with Be
                 assert(s1 == 403 && str(b1, "resource").contains("X"), s"$route $what [deny on $kind:X]: $s1 $b1")
                 PolicyIO.currentOverride = AgentPolicy(overrides = Map(s"$kind:other" -> Map(action -> Deny)))
                 val (s2, b2) = sendBytes("POST", route, body, ct)
-                // The converter refuses a body with a BOM (400) or binds X: never another name.
-                val refused = what == "BOM" && s2 == 400
-                assert(refused || (s2 == 200 && b2 == "bound " + v), s"$route $what [override on another item]: $s2 $b2")
+                assert(s2 == 200 && b2 == "bound " + v, s"$route $what [override on another item]: $s2 $b2")
             }
         }
     }

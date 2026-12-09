@@ -298,12 +298,13 @@ class DatrisServiceApplicationExitSpec extends AnyFunSuite with BeforeAndAfterEa
         assert(ServerReadiness.startFailed)
     }
 
-    test("the fallback last line is fixed when even the plain line cannot be built") {
-        val broken = new RuntimeException() { override def getCause: Throwable = throw new IllegalStateException() }
-        // getRootCause failing is already handled inside startupFailedLine;
-        // the fixed line is the last resort and never names the message.
-        assert(DatrisServiceApplication.fallbackLastLine(broken).contains("exit status 1"))
-        assert(DatrisServiceApplication.fallbackLastLine(null).contains("exit status 1"))
+    test("the fallback last line is the plain line without the step: the failure's own class when its cause cannot be read, unknown for null") {
+        val broken = new RuntimeException("secret") { override def getCause: Throwable = throw new IllegalStateException() }
+        val line = DatrisServiceApplication.fallbackLastLine(broken)
+        assert(line.startsWith("Startup failed (" + broken.getClass.getName + ") during step: unknown."), line)
+        assert(!line.contains("secret"), line)
+        val nul = DatrisServiceApplication.fallbackLastLine(null)
+        assert(nul.startsWith("Startup failed (unknown) during step: unknown."), nul)
     }
 
     test("the halt guard does not halt before its delay") {

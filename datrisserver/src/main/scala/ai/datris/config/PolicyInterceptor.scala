@@ -507,25 +507,22 @@ object PolicyInterceptor {
         val pattern = PolicyTargets.rowFor(method, path).map(_.pattern).getOrElse("")
         val update = Seq(KindPipeline -> "pipeline:update", KindTap -> "tap:update")
         val delete = Seq(KindPipeline -> "pipeline:delete", KindTap -> "tap:delete")
+        // `mode` is read as the handler's @RequestParam reads it
+        // (PolicyTargets.requestMode: `mode`, else `mode[]`); a mode that
+        // cannot be read with certainty is judged as every mode.
         if (pattern.endsWith("/restore")) {
-            // mode=new (the default; blank counts as new) creates; any other
-            // mode (overwrite, or one the handler refuses) may re-save
-            // existing members, so it is also judged as their update.
+            // mode=new (the default; blank counts as new) creates; overwrite,
+            // or a mode not read with certainty, may re-save existing
+            // members, so it is also judged as their update.
             val creates = Seq(KindPipeline -> "pipeline:create", KindTap -> "tap:create")
-            val isNew = Option(request.getParameterValues("mode")).map(_.toSeq).getOrElse(Nil) match {
-                case Seq() => true
-                case Seq(m) => m == null || m.trim.isEmpty || m.trim.equalsIgnoreCase("new")
-                case _ => false
-            }
-            (true, if (isNew) creates else creates ++ Seq(KindPipeline -> "pipeline:update", KindTap -> "tap:update"))
+            val mode = PolicyTargets.requestMode(request, "new", blankIsDefault = true, Set("new", "overwrite"))
+            (true, if (mode.contains("new")) creates else creates ++ update)
         } else if (pattern.endsWith("/enable-ordered")) (false, Seq(KindTap -> "tap:run:enable-ordered"))
         else if (method == "PUT") (false, update)
         else if (method == "DELETE")
-            Option(request.getParameterValues("mode")).map(_.toSeq).getOrElse(Nil) match {
-                case Seq() => (false, update)
-                case Seq(m) if m.trim.equalsIgnoreCase("detach") => (false, update)
-                case Seq(m) if m.trim.equalsIgnoreCase("cascade") => (false, delete)
-                // The handler refuses anything else; judged as either.
+            PolicyTargets.requestMode(request, "detach", blankIsDefault = false, Set("detach", "cascade")) match {
+                case Some("detach") => (false, update)
+                case Some("cascade") => (false, delete)
                 case _ => (false, update ++ delete)
             }
         else (false, update ++ delete)

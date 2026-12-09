@@ -345,4 +345,58 @@ class PolicyTargetsSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalS
         assert(PolicyTargets.resolve(req("DELETE", V1 + "/pipeline/status", Seq("pipelinetoken" -> "tok-x", "name" -> "orders_x"))) == NoTarget)
         assert(PolicyTargets.resolve(req("PUT", V1 + "/code-repo", Seq("name" -> "orders_x"), Some("""{"name":"orders_x"}"""))) == NoTarget)
     }
+
+    // ================================================================ review 2
+
+    test("review 2: a body with no declared charset is read only when the request encoding reads it as the converter will") {
+        def withEncoding(enc: String, body: String): HttpServletRequest = {
+            val r = req("POST", V1 + "/tap/run", body = Some(body))
+            when(r.getCharacterEncoding).thenReturn(enc)
+            r
+        }
+        val nonAscii = "{\"name\":\"tap_\u00e9\"}"
+        assert(PolicyTargets.resolve(withEncoding(null, nonAscii)) == Named("tap", "tap_\u00e9"))
+        assert(PolicyTargets.resolve(withEncoding("UTF-8", nonAscii)) == Named("tap", "tap_\u00e9"))
+        assert(PolicyTargets.resolve(withEncoding("utf8", nonAscii)) == Named("tap", "tap_\u00e9"))
+        // ContentCachingRequestWrapper reports ISO-8859-1 when nothing set one:
+        // the converter decodes the bytes as that, so non-ASCII is unreadable
+        assert(PolicyTargets.resolve(withEncoding("ISO-8859-1", nonAscii)) == Unreadable("tap"))
+        assert(PolicyTargets.resolve(withEncoding("ISO-8859-1", """{"name":"tap_x"}""")) == Named("tap", "tap_x"))
+        assert(PolicyTargets.resolve(withEncoding("US-ASCII", """{"name":"tap_x"}""")) == Named("tap", "tap_x"))
+        assert(PolicyTargets.resolve(withEncoding("Shift_JIS", """{"name":"tap_x"}""")) == Unreadable("tap"))
+        assert(PolicyTargets.resolve(withEncoding("no-such-charset", """{"name":"tap_x"}""")) == Unreadable("tap"))
+    }
+
+    test("review 2: requestParam reads a parameter in the @RequestParam resolver's order: `name`, else `name[]`") {
+        import PolicyTargets.Param
+        assert(PolicyTargets.requestParam(req("DELETE", V1 + "/pipeline"), "pipeline") == Param.Absent)
+        assert(PolicyTargets.requestParam(req("DELETE", V1 + "/pipeline", Seq("pipeline" -> "a")), "pipeline") ==
+            Param.Values(Seq("a"), bracket = false, bothForms = false))
+        assert(PolicyTargets.requestParam(req("DELETE", V1 + "/pipeline", Seq("pipeline[]" -> "a")), "pipeline") ==
+            Param.Values(Seq("a"), bracket = true, bothForms = false))
+        assert(PolicyTargets.requestParam(req("DELETE", V1 + "/pipeline", Seq("pipeline" -> "a", "pipeline[]" -> "b")), "pipeline") ==
+            Param.Values(Seq("a"), bracket = false, bothForms = true))
+        // a target only in the `[]` form is unreadable, never no target
+        assert(PolicyTargets.resolve(req("DELETE", V1 + "/pipeline", Seq("pipeline[]" -> "orders_x"))) == Unreadable("pipeline"))
+        assert(PolicyTargets.resolve(req("DELETE", V1 + "/pipeline", Seq("pipeline" -> "orders_y", "pipeline[]" -> "orders_x"))) ==
+            Named("pipeline", "orders_y"))
+    }
+
+    test("review 2: requestMode parses as the catalog handlers do, and is None whenever it is not certain") {
+        def mode(q: Seq[(String, String)], default: String, blank: Boolean, known: Set[String]) =
+            PolicyTargets.requestMode(req("DELETE", V1 + "/catalog/c", q), default, blank, known)
+        val del = Set("detach", "cascade")
+        assert(mode(Nil, "detach", blank = false, del).contains("detach"))
+        assert(mode(Seq("mode" -> ""), "detach", blank = false, del).contains("detach"))
+        assert(mode(Seq("mode" -> " Cascade "), "detach", blank = false, del).contains("cascade"))
+        assert(mode(Seq("mode[]" -> "cascade"), "detach", blank = false, del).contains("cascade"))
+        assert(mode(Seq("mode" -> " "), "detach", blank = false, del).isEmpty)
+        assert(mode(Seq("mode" -> "detach", "mode[]" -> "cascade"), "detach", blank = false, del).isEmpty)
+        assert(mode(Seq("mode" -> "detach", "mode" -> "cascade"), "detach", blank = false, del).isEmpty)
+        assert(mode(Seq("mode[]" -> "detach", "mode[]" -> "detach"), "detach", blank = false, del).isEmpty)
+        assert(mode(Seq("mode" -> "bogus"), "detach", blank = false, del).isEmpty)
+        val res = Set("new", "overwrite")
+        assert(mode(Seq("mode" -> " "), "new", blank = true, res).contains("new"))
+        assert(mode(Seq("mode[]" -> "OVERWRITE"), "new", blank = true, res).contains("overwrite"))
+    }
 }

@@ -13,7 +13,9 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import jakarta.servlet.http.HttpServletRequest
 import org.springframework.http.converter.json.Jackson2ObjectMapperBuilder
 import org.springframework.util.AntPathMatcher
+import org.springframework.web.multipart.MultipartRequest
 import org.springframework.web.servlet.HandlerMapping
+import org.springframework.web.util.WebUtils
 
 import java.nio.ByteBuffer
 import java.nio.charset.{CharacterCodingException, CodingErrorAction, StandardCharsets}
@@ -30,9 +32,10 @@ import scala.collection.JavaConverters._
   * never by the action key's first word, so `pipeline:X -> job:kill` applies
   * to a kill of a run of X.
   *
-  * Query and form values are read as every value of the parameter
-  * (`getParameterValues`: multipart form fields included, as the dispatcher
-  * has already parsed the request); more than one value is unreadable. Body
+  * Query and form values are read through [[requestParam]], in the order
+  * Spring's `@RequestParam` resolver reads them (multipart form fields
+  * included, as the dispatcher has already parsed the request); more than
+  * one value, only the `name[]` form, or a file part is unreadable. Body
   * fields come only from the bytes PolicyBodyCacheFilter cached
   * ([[PolicyGate.bodyBytes]]), read with the handlers' own Jackson mapper
   * ([[bodyMapper]]), only the route's own top-level field, as the value the
@@ -246,12 +249,80 @@ object PolicyTargets {
         }
     }
 
-    /** The one value of query or form parameter `p`; None when absent or sent more than once. */
+    // ------------------------------------------------------------------
+    // Request parameters, read as the handlers' @RequestParam reads them
+
+    /** What a handler's `@RequestParam String` would be given for a
+      * parameter ([[requestParam]]). */
+    sealed trait Param
+    object Param {
+
+        /** Neither form was sent: the handler gets its default (or null). */
+        case object Absent extends Param
+
+        /** A multipart file part of that name was sent: the handler binds
+          * the file, not any text field of the same name. */
+        case object File extends Param
+
+        /** The values of `name`, or (only when `name` was not sent at all)
+          * of `name[]`. `bracket`: they came from `name[]`. `bothForms`:
+          * `name` and `name[]` were both sent (the handler takes `name`). */
+        final case class Values(values: Seq[String], bracket: Boolean, bothForms: Boolean) extends Param
+    }
+
+    /** Parameter `name` read in the order Spring's `@RequestParam` resolver
+      * reads it (`RequestParamMethodArgumentResolver.resolveName`,
+      * spring-web 7.0.9): for a `String` handler parameter the multipart
+      * argument step does not apply; then, when the request is a
+      * `MultipartRequest`, any file parts named `name` (bound in place of
+      * text); then `getParameterValues(name)` (query, form and multipart text
+      * fields); and only when that is null, `getParameterValues(name + "[]")`.
+      * The one place the gate, the audit name and the approval record read a
+      * request parameter. A file check that fails counts as a file. */
+    def requestParam(request: HttpServletRequest, name: String): Param = {
+        val file =
+            try
+                Option(WebUtils.getNativeRequest(request, classOf[MultipartRequest])).exists { mr =>
+                    val fs = mr.getFiles(name)
+                    fs != null && !fs.isEmpty
+                }
+            catch { case _: Exception => true }
+        if (file) Param.File
+        else {
+            val bracket = Option(request.getParameterValues(name + "[]"))
+            Option(request.getParameterValues(name)) match {
+                case Some(vs) => Param.Values(vs.toSeq, bracket = false, bothForms = bracket.isDefined)
+                case None => bracket.map(vs => Param.Values(vs.toSeq, bracket = true, bothForms = false)).getOrElse(Param.Absent)
+            }
+        }
+    }
+
+    /** The one value of target parameter `p`, sent as `p` exactly once;
+      * None (unreadable) when absent, sent more than once (the handler would
+      * bind the values joined by commas), sent only as `p[]`, or sent as a
+      * file part. */
     private def single(request: HttpServletRequest, p: String): Option[String] =
-        Option(request.getParameterValues(p)) match {
-            case Some(Array(v)) => Option(v)
+        requestParam(request, p) match {
+            case Param.Values(Seq(v), false, _) => Option(v)
             case _ => None
         }
+
+    /** The mode a handler's `@RequestParam(name = "mode", defaultValue =
+      * default) mode: String` parses to, as the catalog handlers parse it
+      * (`mode.trim.toLowerCase`; a blank parsed value is `default` only when
+      * `blankIsDefault`), when that is one of `known`. None when it cannot
+      * be read with certainty: both `mode` and `mode[]`, more than one
+      * value, a file part named `mode`, or a value the handler refuses. A
+      * sent empty value is the default, as Spring applies `defaultValue` to
+      * an empty string. */
+    def requestMode(request: HttpServletRequest, default: String, blankIsDefault: Boolean, known: Set[String]): Option[String] = {
+        val bound = requestParam(request, "mode") match {
+            case Param.Absent => Some(default)
+            case Param.Values(Seq(v), _, false) => Some(if (v == null || v.isEmpty) default else v)
+            case _ => None
+        }
+        bound.map(_.trim.toLowerCase).map(m => if (m.isEmpty && blankIsDefault) default else m).filter(known.contains)
+    }
 
     private def pathVar(request: HttpServletRequest, row: Row, path: String, v: String): Option[String] = {
         val fromDispatcher = Option(request.getAttribute(HandlerMapping.URI_TEMPLATE_VARIABLES_ATTRIBUTE))
@@ -274,7 +345,24 @@ object PolicyTargets {
       * would auto-detect), and they are well-formed UTF-8 (no overlong or
       * otherwise malformed sequence a lenient decoder reads differently). */
     private[datris] def readableBytes(request: HttpServletRequest, bytes: Array[Byte]): Boolean =
-        ai.datris.config.PolicyInterceptor.charsetAbsentOrUtf8(request) && !bytes.contains(0.toByte) && strictUtf8(bytes)
+        ai.datris.config.PolicyInterceptor.charsetAbsentOrUtf8(request) && requestEncodingReadsAlike(request, bytes) &&
+            !bytes.contains(0.toByte) && strictUtf8(bytes)
+
+    /** Spring's ServletServerHttpRequest gives the converter the request's
+      * character encoding as the charset when the Content-Type declares none
+      * (Boot's CharacterEncodingFilter forces UTF-8; without it,
+      * ContentCachingRequestWrapper reports ISO-8859-1 and the converter
+      * decodes the bytes as that). Readable when it is unset or UTF-8, or
+      * when it is ISO-8859-1 or US-ASCII and every byte is ASCII (the same
+      * text in either). */
+    private def requestEncodingReadsAlike(request: HttpServletRequest, bytes: Array[Byte]): Boolean =
+        try
+            Option(request.getCharacterEncoding).map(_.trim).filter(_.nonEmpty).forall { enc =>
+                val cs = java.nio.charset.Charset.forName(enc)
+                cs == StandardCharsets.UTF_8 ||
+                ((cs == StandardCharsets.ISO_8859_1 || cs == StandardCharsets.US_ASCII) && bytes.forall(_ >= 0))
+            }
+        catch { case _: Exception => false }
 
     private def strictUtf8(bytes: Array[Byte]): Boolean =
         try {
@@ -342,7 +430,7 @@ object PolicyTargets {
             .collect { case m: java.util.Map[_, _] => m.asInstanceOf[java.util.Map[String, String]].asScala }
             .flatMap(vars => DisplayPathVars.flatMap(vars.get).headOption)
         fromPath
-            .orElse(Option(request.getParameter("name")))
+            .orElse(single(request, "name"))
             .orElse(body.flatMap { s =>
                 try {
                     val el = com.google.gson.JsonParser.parseString(s)

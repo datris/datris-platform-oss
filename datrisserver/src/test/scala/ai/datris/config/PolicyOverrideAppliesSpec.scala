@@ -668,6 +668,92 @@ class PolicyOverrideAppliesSpec extends AnyFunSuite with BeforeAndAfterAll with 
         assertDenied("restore, form mode=overwrite", form, Some("cat_one"))
     }
 
+    /** A multipart body of raw parts: (name, Some(filename)) is a file part. */
+    private def rawMultipart(parts: Seq[(String, Option[String], String)]): String =
+        parts.map { case (n, file, v) =>
+            "--" + Boundary + "\r\nContent-Disposition: form-data; name=\"" + n + "\"" + file.map(f => "; filename=\"" + f + "\"").getOrElse("") +
+                "\r\n" + file.map(_ => "Content-Type: application/octet-stream\r\n").getOrElse("") + "\r\n" + v + "\r\n"
+        }.mkString + "--" + Boundary + "--\r\n"
+
+    private def restoreWith(query: String, parts: Seq[(String, Option[String], String)]): Resp =
+        send(
+            Some(agent),
+            "POST",
+            P + "/catalog/cat_one/restore" + query,
+            Some(rawMultipart(parts :+ (("file", Some("backup.zip"), "PK")))),
+            Some("multipart/form-data; boundary=" + Boundary)
+        )
+
+    test("R7 (review 2): cascade sent as `mode[]` (Spring's fallback when `mode` is absent) is judged as a delete of the members") {
+        catalogs()
+        setPolicy(overrides("pipeline:orders_x" -> Map("pipeline:delete" -> Deny)))
+        for (
+            q <- Seq(
+                "?mode%5B%5D=cascade&confirm=cat_one",
+                "?mode%5B%5D=CASCADE&confirm=cat_one",
+                // both forms, or repeated: not read with certainty, judged as every mode
+                "?mode=detach&mode%5B%5D=cascade&confirm=cat_one",
+                "?mode%5B%5D=detach&mode%5B%5D=cascade&confirm=cat_one",
+                "?mode=%20&confirm=cat_one"
+            )
+        ) {
+            reset()
+            assertDenied("cascade " + q, asAgent("DELETE", P + "/catalog/cat_one" + q), Some("cat_one"))
+        }
+        // `mode[]=detach` alone is read with certainty: a detach
+        reset()
+        assertRan("detach via mode[]", asAgent("DELETE", P + "/catalog/cat_one?mode%5B%5D=detach"))
+    }
+
+    test("R7 (review 2): overwrite sent as `mode[]`, in the query or as a multipart field, or a mode file part, is judged as an update") {
+        catalogs()
+        setPolicy(overrides("pipeline:orders_x" -> Map("pipeline:update" -> Deny)))
+        val denied = Seq(
+            "?mode[]=overwrite query" -> (() => restoreWith("?mode%5B%5D=overwrite&confirm=cat_one", Nil)),
+            "multipart mode[]=overwrite" -> (() => restoreWith("", Seq(("mode[]", None, "overwrite"), ("confirm", None, "cat_one")))),
+            "?mode=new&mode[]=overwrite" -> (() => restoreWith("?mode=new&mode%5B%5D=overwrite&confirm=cat_one", Nil)),
+            "a file part named mode" -> (() => restoreWith("", Seq(("mode", Some("m.txt"), "overwrite"), ("confirm", None, "cat_one")))),
+            "a file part named mode beside a text mode=new" ->
+                (() => restoreWith("?mode=new", Seq(("mode", Some("m.txt"), "overwrite"))))
+        )
+        for ((what, call) <- denied) {
+            reset()
+            assertDenied("restore " + what, call(), Some("cat_one"))
+        }
+        reset()
+        assertRan("restore mode[]=new", restoreWith("?mode%5B%5D=new", Nil))
+        reset()
+        assertRan("restore multipart mode[]=new", restoreWith("", Seq(("mode[]", None, "new"))))
+    }
+
+    test("Ruling 1 (review 2): a target sent only as `name[]`, or as a file part, is unreadable; never no target") {
+        setPolicy(overrides("pipeline:some_pipe" -> Map("pipeline:delete" -> Deny)))
+        reset()
+        assertDenied("DELETE ?pipeline[]=X", asAgent("DELETE", P + "/pipeline?pipeline%5B%5D=orders_x"), None)
+        reset()
+        setPolicy(overrides("tap:some_tap" -> Map("tap:delete" -> Deny)))
+        assertDenied("DELETE /tap?name[]=T", asAgent("DELETE", P + "/tap?name%5B%5D=tap_t"), None)
+        // `pipeline` beside `pipeline[]`: the handler binds `pipeline`, as the gate does
+        reset()
+        setPolicy(overrides("pipeline:orders_y" -> Map("pipeline:delete" -> Deny)))
+        assertDenied(
+            "DELETE ?pipeline=Y&pipeline[]=X",
+            asAgent("DELETE", P + "/pipeline?pipeline=orders_y&pipeline%5B%5D=orders_x"),
+            Some("orders_y")
+        )
+        // a multipart file part named `pipeline` is bound in place of the text field
+        reset()
+        setPolicy(overrides("pipeline:some_pipe" -> Map("document:upload" -> Deny)))
+        val upload = send(
+            Some(agent),
+            "POST",
+            P + "/pipeline/upload",
+            Some(rawMultipart(Seq(("pipeline", None, "orders_y"), ("pipeline", Some("p.txt"), "x"), ("file", Some("orders.csv"), "a,b\n1,2")))),
+            Some("multipart/form-data; boundary=" + Boundary)
+        )
+        assertDenied("upload with a file part named pipeline", upload, None)
+    }
+
     test("R7 (review): the catalog name is taken exactly as the handler matches it, never trimmed") {
         world.members(" cat_sp") = Some(Seq("pipeline" -> "orders_x"))
         world.members("cat_sp") = Some(Seq("pipeline" -> "orders_y"))
