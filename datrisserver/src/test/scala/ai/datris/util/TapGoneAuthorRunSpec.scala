@@ -148,7 +148,8 @@ class TapGoneAuthorRunSpec extends AnyFunSuite with BeforeAndAfterEach {
             "a " + trigger + " run held by the gone-author rule whose read was refused and whose script failed is not retry-safe and names the remedy"
         ) {
             val t = tapNamed("gone-author-" + trigger)
-            val (fx, r, held) = run(t, List(Unresolved), failed(Refused), trigger)
+            // A real gone-author refused read also sets goneAuthorRefusedReads (story tap-small-leftovers-v1-66, Part C).
+            val (fx, r, held) = run(t, List(Unresolved), failed(Refused).copy(goneAuthorRefusedReads = true), trigger)
             assert(holdsNoReads(held), "the run is held by NoReads: " + held)
             val stamped = fx.tapWrites.last
             assert(stamped.lastRunStatus == "failure", stamped.toString)
@@ -176,7 +177,12 @@ class TapGoneAuthorRunSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     test("the decision reads the run's held identities and refused reads, never the error text") {
         val goneHeld = TapRunTokens.HeldTo(reads = Seq(admin), limits = Seq(TapRunTokens.NoReads))
-        assert(TapRunner.readsHeldByGoneAuthor(goneHeld, TapScriptResult(null, 0, "anything", callbackRefusals = Refused, limitRefusedReads = true)))
+        assert(
+            TapRunner.readsHeldByGoneAuthor(
+                goneHeld,
+                TapScriptResult(null, 0, "anything", callbackRefusals = Refused, limitRefusedReads = true, goneAuthorRefusedReads = true)
+            )
+        )
         assert(!TapRunner.readsHeldByGoneAuthor(goneHeld, TapScriptResult(null, 0, "403 Forbidden")), "no refused read")
         assert(
             !TapRunner.readsHeldByGoneAuthor(goneHeld, TapScriptResult(null, 0, "x", callbackRefusals = Refused)),

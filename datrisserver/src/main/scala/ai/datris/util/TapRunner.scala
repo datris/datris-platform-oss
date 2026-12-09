@@ -945,13 +945,14 @@ object TapRunner {
 
     /** True when the run was held by the gone-script-author rule (its token
       * carries [[ai.datris.auth.TapRunTokens.NoReads]]) and the callback
-      * refused at least one of its reads by a limit
-      * ([[TapScriptResult.limitRefusedReads]]: not a write, a chat route, or
-      * a read an identity behind the run lacks the capability for). Decided
-      * from the run's own held identities and refusals, never from the
-      * script's error text. */
+      * refused at least one of its reads by that hold
+      * ([[TapScriptResult.goneAuthorRefusedReads]]: a read no identity behind
+      * the run lacks the capability for, and not one refused only by the
+      * owner's own scope on a capability other than pipeline or tap read).
+      * Decided from the run's own held identities and refusals, never from
+      * the script's error text. */
     private[util] def readsHeldByGoneAuthor(held: ai.datris.auth.TapRunTokens.HeldTo, result: TapScriptResult): Boolean =
-        held != null && result != null && result.limitRefusedReads &&
+        held != null && result != null && result.goneAuthorRefusedReads &&
             Option(held.limits).getOrElse(Nil).exists(rk => rk != null && rk.label == ai.datris.auth.TapRunTokens.NoReadsLabel)
 
     /** The run error of a failed run held by the gone-script-author rule whose

@@ -32,7 +32,7 @@ object TenantInterceptor {
                         case any: ai.datris.auth.RouteCheck.RequireAny => Some(any.primary)
                         case _ => None
                     }
-                ai.datris.auth.TapRunTokens.noteAnswer(token, request.getMethod, route, status, required)
+                ai.datris.auth.TapRunTokens.noteAnswer(token, request.getMethod, route, status, required, ai.datris.auth.CapabilityCheck.failedChecks(request))
             }
         } catch { case e: Throwable if scala.util.control.NonFatal(e) => () }
 
