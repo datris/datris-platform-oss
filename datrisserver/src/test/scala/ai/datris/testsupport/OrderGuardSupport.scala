@@ -1,0 +1,170 @@
+package ai.datris.testsupport
+
+/*
+Datris
+Copyright (C) 2026 Datris (https://datris.ai)
+ */
+
+import ai.datris.audit.{AuditActorInfo, AuditEntry, AuditLog}
+import ai.datris.auth.ScopeDenialFixtures
+import ai.datris.model.{DatrisEnvironment, TenantContext}
+import org.scalatest.{Args, Reporter, Suite}
+import org.scalatest.events.{Event, TestCanceled, TestFailed, TestSucceeded}
+
+import java.time.Instant
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
+import scala.collection.JavaConverters._
+
+/** The process-wide state one suite can leave for the next in the single
+  * forked test JVM (plans/stories/server-tests-order-dependent.md): the
+  * environment, the tenant thread-local of the calling thread, the five
+  * AuditLog test seams and the `datris.*` system properties. Compared by
+  * reference, so "restored" means the very object that was there before. */
+final case class GlobalStateSnapshot(
+    values: DatrisEnvironment,
+    tenant: Option[DatrisEnvironment],
+    sink: AnyRef,
+    persist: AnyRef,
+    acceptingWrites: java.lang.Boolean,
+    retryDelayMs: Long,
+    strictOfferTimeoutMs: Long,
+    datrisProperties: Map[String, String]
+) {
+
+    /** Human-readable differences from `other`, empty when none. */
+    def differencesFrom(other: GlobalStateSnapshot): Seq[String] = {
+        def same(a: AnyRef, b: AnyRef): Boolean = a eq b
+        Seq(
+            if (!same(values, other.values)) Some("DatrisEnvironment.values") else None,
+            if (tenant.orNull ne other.tenant.orNull) Some("TenantContext") else None,
+            if (!same(sink, other.sink)) Some("AuditLog.sinkOverride") else None,
+            if (!same(persist, other.persist)) Some("AuditLog.persistOverride") else None,
+            if (acceptingWrites != other.acceptingWrites) Some("AuditLog.acceptingWritesOverride") else None,
+            if (retryDelayMs != other.retryDelayMs) Some("AuditLog.retryDelayMsOverride") else None,
+            if (strictOfferTimeoutMs != other.strictOfferTimeoutMs) Some("AuditLog.strictOfferTimeoutMsOverride") else None,
+            if (datrisProperties != other.datrisProperties) Some("datris.* system properties " + datrisProperties + " vs " + other.datrisProperties) else None
+        ).flatten
+    }
+}
+
+object GlobalStateSnapshot {
+    def take(): GlobalStateSnapshot = GlobalStateSnapshot(
+        DatrisEnvironment.values,
+        TenantContext.get(),
+        AuditLog.sinkOverride,
+        AuditLog.persistOverride,
+        AuditLog.acceptingWritesOverride,
+        AuditLog.retryDelayMsOverride,
+        AuditLog.strictOfferTimeoutMsOverride,
+        datrisProperties()
+    )
+
+    def datrisProperties(): Map[String, String] =
+        System.getProperties.stringPropertyNames().asScala.filter(_.startsWith("datris.")).map(k => k -> System.getProperty(k)).toMap
+
+    /** Puts `s` back (the guard specs' own cleanup; not the fixture under test). */
+    def restore(s: GlobalStateSnapshot): Unit = {
+        DatrisEnvironment.values = s.values
+        s.tenant match {
+            case Some(t) => TenantContext.set(t)
+            case None => TenantContext.clear()
+        }
+        AuditLog.sinkOverride = s.sink.asInstanceOf[AuditEntry => Unit]
+        AuditLog.persistOverride = s.persist.asInstanceOf[AuditEntry => Unit]
+        AuditLog.acceptingWritesOverride = s.acceptingWrites
+        AuditLog.retryDelayMsOverride = s.retryDelayMs
+        AuditLog.strictOfferTimeoutMsOverride = s.strictOfferTimeoutMs
+        val now = datrisProperties()
+        (now.keySet -- s.datrisProperties.keySet).foreach(System.clearProperty)
+        s.datrisProperties.foreach { case (k, v) => System.setProperty(k, v) }
+    }
+}
+
+/** Runs one named test of `suite` in this thread and collects its outcome. */
+object NestedRun {
+    final case class Outcome(succeeded: Seq[String], failed: Seq[String], canceled: Seq[String], elapsedMs: Long) {
+        def summary: String = "succeeded=" + succeeded + " failed=" + failed + " canceled=" + canceled + " in " + elapsedMs + " ms"
+    }
+
+    def apply(suite: Suite, testName: Option[String]): Outcome = {
+        val events = new ConcurrentLinkedQueue[Event]()
+        val reporter = new Reporter { def apply(e: Event): Unit = events.add(e) }
+        val t0 = System.nanoTime()
+        suite.run(testName, Args(reporter))
+        val ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0)
+        val all = events.asScala.toList
+        Outcome(
+            all.collect { case e: TestSucceeded => e.testName },
+            all.collect { case e: TestFailed => e.testName + ": " + e.message },
+            all.collect { case e: TestCanceled => e.testName + ": " + e.message },
+            ms
+        )
+    }
+}
+
+/** Holds the process-wide audit writer thread inside one persist call, the
+  * way a sink-less entry leaked by an earlier suite holds it for 30-60 s on
+  * the fixtures' dead Mongo URL, and leaves one more entry queued behind it.
+  * While held, `AuditLog.queueDepth` moves only when something submits.
+  * [[release]] lets the writer go, drains the queue and puts back every piece
+  * of global state it found. */
+final class HeldAuditWriter private () {
+    private val before = GlobalStateSnapshot.take()
+    private val entered = new CountDownLatch(1)
+    private val released = new CountDownLatch(1)
+
+    /** Audit on, not strict: a failed persist is dropped, never retried. */
+    val env: DatrisEnvironment = ScopeDenialFixtures.auditEnv().copy(useApiKeys = false)
+
+    private val hold: AuditEntry => Unit = (e: AuditEntry) =>
+        if (e.action == HeldAuditWriter.HoldAction) {
+            entered.countDown()
+            released.await(120, TimeUnit.SECONDS)
+            ()
+        }
+
+    private def submit(action: String): Boolean =
+        AuditLog.submit(AuditEntry(Instant.now(), AuditActorInfo.System, "test", action, None, None, "success", tableName = "test-audit-log"))
+
+    private def start(): Unit = {
+        DatrisEnvironment.values = env
+        TenantContext.clear()
+        AuditLog.sinkOverride = null
+        AuditLog.acceptingWritesOverride = null
+        AuditLog.persistOverride = hold
+        if (!submit(HeldAuditWriter.HoldAction)) throw new AssertionError("the audit log refused the hold entry (shutdown flush already ran in this JVM?)")
+        if (!entered.await(10, TimeUnit.SECONDS))
+            throw new AssertionError(
+                "the audit writer did not reach the hold entry within 10 s (queue depth " + AuditLog.queueDepth + "): entries leaked by an earlier suite are ahead of it"
+            )
+        if (!submit(HeldAuditWriter.QueuedAction)) throw new AssertionError("the audit log refused the queued entry")
+        assert(AuditLog.queueDepth >= 1, "an entry is queued behind the held one")
+    }
+
+    /** Lets the writer go, drains what is queued (persisted nowhere) and
+      * restores the state found at [[HeldAuditWriter.hold]]. */
+    def release(): Unit = {
+        try {
+            AuditLog.persistOverride = (_: AuditEntry) => ()
+            AuditLog.retryDelayMsOverride = 1L
+            DatrisEnvironment.values = env
+            released.countDown()
+            val deadline = System.currentTimeMillis() + 10000L
+            while (AuditLog.queueDepth > 0 && System.currentTimeMillis() < deadline) Thread.sleep(10)
+            Thread.sleep(50) // the writer finishes the entry it took last
+        } finally GlobalStateSnapshot.restore(before)
+    }
+}
+
+object HeldAuditWriter {
+    val HoldAction = "order-guard-hold"
+    val QueuedAction = "order-guard-queued"
+
+    /** Installs an audit-on environment, holds the writer, queues one entry. */
+    def hold(): HeldAuditWriter = {
+        val h = new HeldAuditWriter()
+        try h.start()
+        catch { case t: Throwable => h.release(); throw t }
+        h
+    }
+}
