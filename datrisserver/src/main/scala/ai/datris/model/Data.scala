@@ -188,7 +188,7 @@ object Data {
         delimiter: String = ","
     ): Data = {
         val staged =
-            if (rows != null) PayloadStager.stageRows("data", rows, delimiter)
+            if (rows != null) PayloadStager.stageRows("data", rows, delimiter, oneColumn = PayloadStager.isOneColumn(header))
             else if (rawData != null) PayloadStager.stageRawString("data", rawData)
             else if (rawBytes != null) PayloadStager.stageBytes("data", rawBytes)
             else StagedPayload.empty

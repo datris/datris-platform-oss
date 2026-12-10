@@ -125,7 +125,9 @@ object CodeGenTransformationEvaluator {
       * [[splitHeader]] applies to an in-memory list. Pass 2 stages the records
       * (skipping the header when there is one). Records are read quote-aware,
       * so a value holding an embedded newline stays one record; empty records
-      * are dropped as the line filter always did. */
+      * are dropped as the line filter always did, except in a one-column
+      * output, where an empty record is a row of no value and a lone `""` is
+      * staged as an empty value. */
     private[util] def stageCsvOutput(output: Path, inputHeader: List[String], inputRowCount: Long, delimiter: String): CsvStagedResult = {
         def records(): CloseableIterator[String] = {
             val it = StagedRows.delimited(output.toString, delimiter)
@@ -145,9 +147,22 @@ object CodeGenTransformationEvaluator {
         if (first == null) return CsvStagedResult(inputHeader, PayloadStager.stageRowIterator("transform", Iterator.empty, delimiter), headerFromScript = false)
         val headerFromScript = decideHeader(first, inputHeader, inputRowCount, count, firstRecurs, delimiter)
         val header = if (headerFromScript) splitLine(first, delimiter).map(_.trim) else inputHeader
-        val staged = CloseableIterator.using(records()) { it =>
-            PayloadStager.stageRowIterator("transform", if (headerFromScript) it.drop(1) else it, delimiter, oneColumn = PayloadStager.isOneColumn(header))
-        }
+        val oneColumn = PayloadStager.isOneColumn(header)
+        val staged =
+            if (!oneColumn)
+                CloseableIterator.using(records()) { it =>
+                    PayloadStager.stageRowIterator("transform", if (headerFromScript) it.drop(1) else it, delimiter)
+                }
+            else {
+                // A one-column output keeps its empty records (a blank line is
+                // a row of no value), and a lone quoted empty value (Python's
+                // csv writer for "") is staged as empty, so it loads as NULL.
+                // Blank lines before the script's header are not rows.
+                CloseableIterator.using(StagedRows.delimited(output.toString, delimiter)) { it =>
+                    val rows = if (headerFromScript) it.dropWhile(_.isEmpty).drop(1) else it
+                    PayloadStager.stageRowIterator("transform", rows.map(r => if (r == "\"\"") "" else r), delimiter, oneColumn = true)
+                }
+            }
         CsvStagedResult(header, staged, headerFromScript)
     }
 

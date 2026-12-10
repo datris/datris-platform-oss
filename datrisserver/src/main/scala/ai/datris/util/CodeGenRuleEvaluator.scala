@@ -300,7 +300,22 @@ object CodeGenRuleEvaluator {
                     if (data.header != null) writer.write(data.header.mkString(delimiter))
                     if (!staged.isEmpty && staged.rowCount > 0) {
                         if (data.header != null) writer.write("\n")
-                        copyText(data.openStream(), writer)
+                        if (staged.emptyRecordsAreRows) {
+                            // A one-column payload: an empty record is a row
+                            // of no value, handed to the script as a quoted
+                            // empty value (what Python's csv writer writes),
+                            // never as a blank line, and with no terminator.
+                            val it = data.rowIterator()
+                            try {
+                                var first = true
+                                while (it.hasNext) {
+                                    val r = it.next()
+                                    if (!first) writer.write("\n")
+                                    writer.write(if (r.isEmpty) "\"\"" else r)
+                                    first = false
+                                }
+                            } finally it.close()
+                        } else copyText(data.openStream(), writer)
                     }
                 } finally writer.close()
                 path

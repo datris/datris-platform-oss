@@ -233,12 +233,14 @@ class RestEndpointRunner(jobContext: JobContext, restEndpointConfig: RestEndpoin
                     Option(dataMap.get("rows")).map(_.asInstanceOf[java.util.List[String]].asScala.toList).getOrElse(batchRows)
                 }
                 // The header (the endpoint's, from the first batch, else the
-                // original) is known once the first batch has been read, so
-                // the one-column mark is set after staging.
-                PayloadStager.stageRowIterator("preprocessor", rows, delimiter)
+                // original) is known once the first batch has been read: read
+                // it before staging, so a one-column output is staged as one.
+                val buffered = rows.buffered
+                buffered.hasNext
+                val outHeader = if (header != null) header else original.header
+                (PayloadStager.stageRowIterator("preprocessor", buffered, delimiter, oneColumn = PayloadStager.isOneColumn(outHeader)), outHeader)
             } finally bodies.close()
-        val outHeader = if (header != null) header else original.header
-        val marked = staged.copy(emptyRecordsAreRows = PayloadStager.isOneColumn(outHeader))
+        val (marked, outHeader) = staged
         statusUtil.info("processing", "Sent " + sent + " batch(es) of up to " + config.batchSize + " rows to " + config.endpoint)
         jobContext.copy(data =
             original.withStaged(marked).copy(header = outHeader)

@@ -23,23 +23,23 @@ object PayloadStager {
     // Shared with ProvenanceStamper so a stamped record keeps exactly these bytes.
     val gson: Gson = new GsonBuilder().serializeNulls().disableHtmlEscaping().create()
 
-    /** Delimited rows, one per line (the exact bytes `CSVReader.readFromStream`
-      * produced before staging existed), plus one "\n" after the last row
-      * when that row is empty (see [[stageRowIterator]]). */
-    def stageRows(stage: String, rows: List[String], delimiter: String): StagedPayload =
-        stageRowIterator(stage, rows.iterator, delimiter)
+    /** Delimited rows, one per line, no trailing newline (the exact bytes
+      * `CSVReader.readFromStream` produced before staging existed). See
+      * [[stageRowIterator]] for one-column payloads. */
+    def stageRows(stage: String, rows: List[String], delimiter: String, oneColumn: Boolean = false): StagedPayload =
+        stageRowIterator(stage, rows.iterator, delimiter, oneColumn)
 
     /** Same layout as [[stageRows]], fed from an iterator: rows are written and
       * counted as they are produced, so a stage that maps `Data.rowIterator()`
       * never holds the payload in heap. The iterator is consumed, not closed.
       *
-      * Rows are joined by "\n"; the file ends with "\n" exactly when its last
-      * row is empty (a one-column row with no value), since otherwise the
-      * staged reader would see no last record and the row would be lost. Any
-      * other file has no trailing newline, byte for byte as before.
-      * `oneColumn` marks the payload `emptyRecordsAreRows`: the stage writes
-      * exactly one column, so an empty record in it is a row of no value
-      * (plans/stories/csv-empty-cells-row-loss.md). */
+      * Rows are joined by "\n", no trailing newline. `oneColumn` says the
+      * stage writes exactly one column: the payload is marked
+      * `emptyRecordsAreRows` (an empty record in it is a row of no value), and
+      * when its last row is empty the file ends with "\n", since otherwise
+      * the staged reader would see no last record and the row would be lost
+      * (plans/stories/csv-empty-cells-row-loss.md). Any other payload is
+      * written byte for byte as before, whatever its rows hold. */
     def stageRowIterator(stage: String, rows: Iterator[String], delimiter: String, oneColumn: Boolean = false): StagedPayload = {
         val format = StagedFormat.Delimited(delimiter)
         val (path, writer) = StagingArea.newWriter(stage, format)
@@ -53,7 +53,7 @@ object PayloadStager {
                 lastEmpty = row.isEmpty
                 count += 1
             }
-            if (lastEmpty) writer.write("\n")
+            if (lastEmpty && oneColumn) writer.write("\n")
         } finally writer.close()
         StagedPayload(path.toString, format, count, Files.size(path), emptyRecordsAreRows = oneColumn)
     }

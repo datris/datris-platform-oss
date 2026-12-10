@@ -704,7 +704,8 @@ class IntermediateStageStreamingSpec extends AnyFunSuite with BeforeAndAfterAll 
             val r1 = CodeGenTransformationEvaluator.stageCsvOutput(one, List("id", "v"), 3L, ",")
             assert(r1.headerFromScript && r1.header == List("v"), r1.header)
             assert(r1.staged.emptyRecordsAreRows, "a one-column output is marked")
-            assert(r1.staged.rowCount == 3 && rowsOf(new Data(0L, r1.header, null, r1.staged, null)) == List("A", "\"\"", "B"))
+            // The lone quoted empty value is staged as empty (review round 1).
+            assert(r1.staged.rowCount == 3 && rowsOf(new Data(0L, r1.header, null, r1.staged, null)) == List("A", "", "B"))
             val two = Files.createTempFile("tx_output_", ".csv")
             Files.write(two, "id,v\n1,\n2,b\n".getBytes(StandardCharsets.UTF_8))
             val r2 = CodeGenTransformationEvaluator.stageCsvOutput(two, List("id", "v"), 2L, ",")
