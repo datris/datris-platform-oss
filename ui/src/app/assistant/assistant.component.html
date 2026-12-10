@@ -229,9 +229,9 @@
                         <span class="ask-text">{{ q.question }}</span>
                         <span class="ask-multi" *ngIf="q.multiSelect">pick any</span>
                       </div>
-                      <div class="ask-options" *ngIf="q.options?.length" [attr.role]="q.multiSelect ? 'group' : 'radiogroup'">
+                      <div class="ask-options" *ngIf="askOptions(seg, qi).length" [attr.role]="q.multiSelect ? 'group' : 'radiogroup'">
                         <button type="button" class="ask-option"
-                                *ngFor="let o of q.options; trackBy: trackByIndex"
+                                *ngFor="let o of askOptions(seg, qi); trackBy: trackByIndex"
                                 [attr.role]="q.multiSelect ? 'checkbox' : 'radio'"
                                 [attr.aria-checked]="isAskUserSelected(seg, qi, o.label)"
                                 [class.ask-option-selected]="isAskUserSelected(seg, qi, o.label)"
@@ -249,6 +249,25 @@
                              [disabled]="state.streaming"
                              [placeholder]="q.options?.length ? 'Other (type your own answer)' : 'Type your answer'"
                              autocomplete="off">
+                      <!-- Destinations the platform supports but this install
+                           cannot use yet: shown, never selectable (not options,
+                           no radio/checkbox role). Hover or click says what is
+                           missing. -->
+                      <div class="ask-notsetup" *ngIf="askChips(seg, qi).length">
+                        <span class="ask-notsetup-text">Also supported, not set up here:</span>
+                        <span class="ask-chip"
+                              *ngFor="let c of askChips(seg, qi); trackBy: trackByIndex"
+                              tabindex="0"
+                              [attr.title]="askChipReason(c)"
+                              [attr.aria-label]="c.label + '. ' + askChipReason(c)"
+                              (click)="showAskChip(seg, qi, c)"
+                              (keydown.enter)="showAskChip(seg, qi, c)"
+                              (keydown.space)="$event.preventDefault(); showAskChip(seg, qi, c)">{{ c.label }}</span>
+                        <button type="button" class="ask-chip-link"
+                                *ngIf="showAskChipLink(seg, qi)"
+                                (click)="openDestinationSetup(seg, qi)">Set up a destination</button>
+                      </div>
+                      <div class="ask-chip-line" aria-live="polite" *ngIf="askChips(seg, qi).length && askChipLineFor(seg, qi)">{{ askChipLineFor(seg, qi) }}</div>
                     </div>
                     </ng-container>
                     <div class="ask-actions">

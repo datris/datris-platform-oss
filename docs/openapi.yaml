@@ -8628,7 +8628,16 @@ paths:
                       description: Handles of files staged via /assistant/attachment for this turn
       responses:
         '200':
-          description: Server-Sent Events stream of agent-loop events
+          description: >-
+            Server-Sent Events stream of agent-loop events. An `ask_user` event
+            (`{type, id, questions}`) carries each question's `header`,
+            `question`, `options` and `multiSelect`; on this route the question
+            that asks where data should land may also carry `kind:
+            "destination"` and, when some supported destinations are not set
+            up on this install, `notSetUp`: an array of `{name, label, needs}`
+            (`needs` is `secret` or `service`). `notSetUp` entries are not
+            options and are dropped when the questions come back in the
+            history.
           content:
             text/event-stream:
               schema:

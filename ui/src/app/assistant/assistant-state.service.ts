@@ -1,6 +1,6 @@
 import { Injectable } from '@angular/core';
 import { Subscription } from 'rxjs';
-import { AssistantService, AssistantEvent, AssistantInit, AskUserQuestion, ChatMessage, HistoryToolCall, RuleProposalItem, SchemaProposalField, StagedAttachment } from '../assistant.service';
+import { AssistantService, AssistantEvent, AssistantInit, AskUserQuestion, NotSetUpDestination, ChatMessage, HistoryToolCall, RuleProposalItem, SchemaProposalField, StagedAttachment } from '../assistant.service';
 import { loadChatState, saveChatState, clearChatState } from '../shared/chat-persistence';
 import { handleRetryEvent, AttemptMark } from '../shared/chat-retry';
 import { settleUnrunToolCards } from '../shared/chat-stream-end';
@@ -194,6 +194,60 @@ export interface AskUserState {
   /** Which question tab is showing. Optional so cards persisted before tabs
    *  existed still load; undefined means the first. */
   active?: number;
+  /** Options the card added after the model's, per question index: a
+   *  not-set-up destination that became available while the card was open.
+   *  Held here, never written into `questions`, so the replayed tool call is
+   *  exactly what the model wrote. */
+  added?: Record<number, AskUserAddedOption[]>;
+}
+
+/** A destination option the card added (see `AskUserState.added`). */
+export interface AskUserAddedOption {
+  name: string;
+  label: string;
+  description: string;
+}
+
+/** Description of an option the card added on return. */
+export const ASK_ADDED_DESCRIPTION = 'Set up just now';
+
+/** Options the card added for one question (tolerates older cards). */
+export function askUserAdded(au: AskUserState, index: number): AskUserAddedOption[] {
+  const v = au && au.added ? au.added[index] : undefined;
+  return Array.isArray(v) ? v : [];
+}
+
+/** The model's options followed by the ones the card added. */
+export function askUserOptions(au: AskUserState, index: number): { label: string; description: string; exclusive?: boolean }[] {
+  const q = au?.questions?.[index];
+  return [...(q?.options || []), ...askUserAdded(au, index)];
+}
+
+/** The "Also supported, not set up here" chips for one question: only on a
+ *  question the server kept `kind: "destination"` on, minus any that became
+ *  an option since. Empty for every other question and older cards. */
+export function askUserNotSetUp(au: AskUserState, index: number): NotSetUpDestination[] {
+  const q = au?.questions?.[index];
+  if (!q || q.kind !== 'destination' || !Array.isArray(q.notSetUp)) return [];
+  const added = new Set(askUserAdded(au, index).map(a => a.name));
+  return q.notSetUp.filter(c => !!c && typeof c.name === 'string' && typeof c.label === 'string' && !added.has(c.name));
+}
+
+/** Turn every chip whose destination is in `available` into an added option
+ *  after the model's. Returns whether anything changed. An empty list
+ *  changes nothing. */
+export function askUserApplyAvailable(au: AskUserState, available: string[]): boolean {
+  if (!au || au.submitted || au.skipped || !Array.isArray(available) || available.length === 0) return false;
+  const now = new Set(available);
+  let changed = false;
+  au.questions.forEach((_, i) => {
+    const turnedOn = askUserNotSetUp(au, i).filter(c => now.has(c.name));
+    if (turnedOn.length === 0) return;
+    if (!au.added) au.added = {};
+    au.added[i] = [...askUserAdded(au, i), ...turnedOn.map(c => ({ name: c.name, label: c.label, description: ASK_ADDED_DESCRIPTION }))];
+    changed = true;
+  });
+  return changed;
 }
 
 /** Selected labels for one question, tolerating the shape a reload leaves
@@ -224,7 +278,7 @@ export function askUserAnswer(au: AskUserState, index: number): string {
   const q = au.questions[index];
   const selected = askUserSelected(au, index);
   const parts: string[] = [];
-  for (const o of q?.options || []) if (selected.has(o.label)) parts.push(o.label);
+  for (const o of askUserOptions(au, index)) if (selected.has(o.label)) parts.push(o.label);
   for (const l of selected) if (!parts.includes(l)) parts.push(l);
   const other = ((au.other || {})[index] || '').trim();
   if (other) parts.push(other);

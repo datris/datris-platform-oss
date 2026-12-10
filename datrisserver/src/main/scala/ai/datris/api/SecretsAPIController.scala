@@ -11,7 +11,16 @@ import ai.datris.audit.AuditLog
 import ai.datris.auth.{CapabilityCheck, CapabilityDeniedException, ResolvedKeyAccess}
 import ai.datris.config.RequiresRole
 import ai.datris.model.DatrisEnvironment
-import ai.datris.util.{APIKeyValidator, FieldProtectionKey, SecretMapStore, SecretNames, SecretsRetrieverUtil, SecretsUtil, StoreWriteException}
+import ai.datris.util.{
+    APIKeyValidator,
+    DestinationAvailabilityUtil,
+    FieldProtectionKey,
+    SecretMapStore,
+    SecretNames,
+    SecretsRetrieverUtil,
+    SecretsUtil,
+    StoreWriteException
+}
 import jakarta.servlet.http.HttpServletRequest
 import org.slf4j.{Logger, LoggerFactory}
 import org.springframework.http.{HttpStatus, MediaType, ResponseEntity}
@@ -347,6 +356,11 @@ class SecretsAPIController {
                         // (see docker/vault.hcl + vault-bootstrap.sh), so UI saves stick
                         // across restarts directly. `.env` is first-boot seed only.
 
+                        // A new or changed Platform secret can make a destination
+                        // available: the next Assistant prompt must not read the
+                        // 60 s availability cache from before this write.
+                        DestinationAvailabilityUtil.invalidate()
+
                         new ResponseEntity[String]("{\"status\": \"ok\"}", HttpStatus.OK)
                 }
             }
@@ -399,6 +413,7 @@ class SecretsAPIController {
                                 .body[String]("{\"error\": " + new Gson().toJson(message) + "}")
                         case _ =>
                             SecretMapStore.backend.deleteSecret(secretPath)
+                            DestinationAvailabilityUtil.invalidate()
                             new ResponseEntity[String]("{\"status\": \"ok\"}", HttpStatus.OK)
                     }
                 }

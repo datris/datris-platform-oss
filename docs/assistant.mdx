@@ -149,7 +149,17 @@ card** instead of a numbered list. The card has one tab per question. A
 question with choices shows up to eight of them, each with a one-line
 description, plus an **Other** box for your own answer; an open-ended question
 shows a text box. When the agent asks where the data should land, every
-destination available on your install is its own choice.
+destination available on your install is its own choice. Under the choices, a
+muted row **Also supported, not set up here** lists the destinations Datris
+supports that this install cannot use yet. They cannot be picked: hover over
+or click one to see what is missing (a connection secret under
+**Configuration → Secrets**, or a service that is not running on this
+install). If you can open Configuration and one of them needs a connection
+secret, a **Set up a destination** link takes you to the Secrets tab and
+leaves a draft in the Configuration chat; nothing is sent until you press
+send. When you come back to the Assistant with the card still open, a
+destination you set up in the meantime becomes a normal choice on the same
+card. The row is absent when every supported destination is already set up.
 Picking a single choice moves to the next tab. On a pick-any question, an
 option that means none or no change cannot be combined with the others:
 ticking it clears them, and ticking another clears it. Click **Submit** on the last

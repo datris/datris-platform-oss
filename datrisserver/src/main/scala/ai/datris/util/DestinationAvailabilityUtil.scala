@@ -60,6 +60,20 @@ object DestinationAvailabilityUtil {
         names
     }
 
+    /** Drop the cached answer so the next call recomputes. Called after every
+      * successful secret write and delete: a new Platform secret can make an
+      * external destination available (or a deleted one take it away). */
+    def invalidate(): Unit = cached = (0L, null)
+
+    /** The external destinations: available when some Platform secret holds
+      * complete credentials. The rest are self-hosted services. */
+    private val SecretDestinations: Set[String] = Set("snowflake", "databricks", "sqlserver")
+
+    /** What an unavailable structured destination is missing: `secret` (a
+      * Platform secret with its credentials) or `service` (the bundled
+      * service is not running on this install). */
+    def needsOf(name: String): String = if (SecretDestinations.contains(name)) "secret" else "service"
+
     private def compute(): Seq[String] = {
         try {
             val builder = Seq.newBuilder[String]
