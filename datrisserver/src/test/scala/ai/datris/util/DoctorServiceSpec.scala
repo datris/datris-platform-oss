@@ -502,6 +502,8 @@ class DoctorServiceSpec extends AnyFunSuite {
             "approvals.restricted_approver",
             // plans/stories/tap-small-leftovers-v1-66.md, Part B: right after approvals.restricted_approver.
             "catalog.reserved_names",
+            // plans/stories/mongo-database-name-delete-vs-load.md: registered (MongoDestinationDatabaseDoctorSpec); position not pinned.
+            "mongo.destination_database",
             "ai.sample_values",
             "codegen.isolation",
             "runner.concurrency",

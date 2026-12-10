@@ -78,12 +78,21 @@ class SingleTenantPathsPinSpec extends AnyFunSuite with BeforeAndAfterEach with 
         assert(MongoReservedNames.dataDatabase(null) == null)
     }
 
-    test("MongoReservedNames.deleteDatabase is the pipeline's dbName, else datris, never the environment name") {
-        val e = env()
-        assert(MongoReservedNames.deleteDatabase(Database(dbName = "crm", table = "orders", useMongoDB = true), e) == "crm")
-        assert(MongoReservedNames.deleteDatabase(Database(dbName = null, table = "orders", useMongoDB = true), e) == "datris")
-        assert(MongoReservedNames.deleteDatabase(Database(dbName = "crm", table = "orders", useMongoDB = true), null) == "crm")
-        assert(MongoReservedNames.deleteDatabase(Database(dbName = null, table = "orders", useMongoDB = true), null) == "datris")
+    // plans/stories/mongo-database-name-delete-vs-load.md moved this pin:
+    // deleteDatabase is gone, and a null dbName is no database (no drop, no
+    // shared key) instead of the literal "datris". The delete database is
+    // the shared key's database (SharedDatasets.keysOf), checked here.
+    test("a MongoDB pipeline's delete database is its dbName, none when null, never the environment name") {
+        install(env())
+        val keepEnv = PipelineAPIController.keepDatasetEnv()
+        def mongoKeys(dbName: String): Seq[SharedDatasets.Key] =
+            SharedDatasets.keysOf(
+                PipelineConfig(name = "p", destination = Destination(database = Database(dbName = dbName, table = "orders", useMongoDB = true))),
+                keepEnv
+            )
+        assert(mongoKeys("crm") == Seq(SharedDatasets.Key("mongodb", "mongodb", Seq("crm", "orders"))))
+        assert(mongoKeys(null).isEmpty)
+        assert(!mongoKeys("crm").exists(_.parts.contains("acme")))
     }
 
     // ------------------------------------- dataset identity on pipeline delete
@@ -101,10 +110,8 @@ class SingleTenantPathsPinSpec extends AnyFunSuite with BeforeAndAfterEach with 
             keys(Destination(database = Database(dbName = "crm", table = "orders", useMongoDB = true))) ==
                 Seq(SharedDatasets.Key("mongodb", "mongodb", Seq("crm", "orders")))
         )
-        assert(
-            keys(Destination(database = Database(dbName = null, table = "orders", useMongoDB = true))) ==
-                Seq(SharedDatasets.Key("mongodb", "mongodb", Seq("datris", "orders")))
-        )
+        // a null dbName is no database (plans/stories/mongo-database-name-delete-vs-load.md moved this pin from "datris")
+        assert(keys(Destination(database = Database(dbName = null, table = "orders", useMongoDB = true))).isEmpty)
         val obj = keys(Destination(objectStore = ObjectStore(prefixKey = "landing/orders")))
         assert(obj.size == 1 && obj.head.family == "objectstore" && obj.head.parts.head == "acme-data", obj)
         assert(keepEnv.defaultBucket == "acme-data")

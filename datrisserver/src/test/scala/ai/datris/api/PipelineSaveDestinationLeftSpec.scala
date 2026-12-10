@@ -147,7 +147,13 @@ class PipelineSaveDestinationLeftSpec extends AnyFunSuite {
 
         // MongoDB collection.
         assert(left(mongo(coll = "orders_new"), mongo()) == Seq(line("mongodb collection datris.orders_old")))
-        assert(left(mongo(db = null), mongo(db = "datris")) == Nil, "a null dbName is datris")
+        // plans/stories/mongo-database-name-delete-vs-load.md moved this pin: a
+        // null dbName is no database (no shared key; the save gives a blank
+        // name mongodb.database first), no longer the literal "datris". So a
+        // candidate with none has left the stored collection, and a stored
+        // config with none has nothing to leave.
+        assert(left(mongo(db = null), mongo(db = "datris")) == Seq(line("mongodb collection datris.orders_old")), "a null dbName is no database")
+        assert(left(mongo(db = "datris"), mongo(db = null)) == Nil, "a stored null dbName names no collection")
 
         // Kafka topic, ActiveMQ queue.
         assert(left(kafka("orders_new"), kafka()) == Seq(line("kafka topic orders_old")))

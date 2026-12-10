@@ -315,7 +315,13 @@ class HiddenDatasetWriterRuleSpec extends AnyFunSuite {
         val other = pg("mkt_p", "Marketing", mktTbl)
 
         assert(PipelineAPIController.othersForDelete(pg("a", "Sales", mktTbl), deleteData = true, env, () => Seq(other, null)) == Seq(other))
-        val mongo = PipelineConfig(name = "m", catalog = "Sales", destination = Destination(database = Database(table = "events", useMongoDB = true)))
+        val mongo = PipelineConfig(
+            name = "m",
+            catalog = "Sales",
+            destination = Destination(database = Database(dbName = "datris", table = "events", useMongoDB = true))
+        )
+        // a named database (plans/stories/mongo-database-name-delete-vs-load.md:
+        // a MongoDB block with no dbName has no shared-dataset key any more)
         assert(PipelineAPIController.othersForDelete(mongo, deleteData = true, env, () => Seq(other)) == Seq(other))
         // a vector destination still reads (one read serves both rules)
         val qd = PipelineConfig(name = "q", catalog = "Sales", destination = Destination(qdrant = QdrantConfig("docs", ChunkingConfig(), null, null, null)))
