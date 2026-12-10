@@ -148,7 +148,10 @@ def test_no_next_release_sentence_for_this_rule_remains_in_any_mdx():
 def test_pin_released_v1_66_0_entries_stay():
     """D6, passes today and after: the released entries are the record of v1.66.0."""
     assert "The next release stops them" in _read("changelog.mdx")
-    with open(os.path.join(REPO_ROOT, "release-notes.md"), encoding="utf-8") as f:
+    # The v1.66.0 notes sit at the root until the next release archives them.
+    archived = os.path.join(REPO_ROOT, "release-notes", "v1.66.0.md")
+    path = archived if os.path.exists(archived) else os.path.join(REPO_ROOT, "release-notes.md")
+    with open(path, encoding="utf-8") as f:
         assert "The next release stops them" in f.read()
 
 
