@@ -27,28 +27,10 @@ import scala.collection.mutable.ListBuffer
   * The loader is built with the four test collaborators of the story's
   * Decision 1 (this spec's Spark session, a `file:` output location under a
   * temp root, a recording catalog prepare returning
-  * `IcebergRestSession.Inactive`, a recording notification publish), through
-  * the seam
-  *
-  * {{{
-  * object SparkObjectStoreLoader {
-  *     private[util] case class Collaborators(
-  *         spark: () => SparkSession,                                         // default SparkSessionManager.getOrCreate()
-  *         outputLocation: (String, String) => String,                        // default defaultOutputLocation
-  *         prepare: (JobContext, String, Boolean) => IcebergRestSession.Plan, // default IcebergRestSession.prepare
-  *         publish: (String, Map[String, String]) => Unit                     // (json, attributes); default
-  *                                                                            // NotificationUtil.add(DatrisEnvironment.current.pipelineTopic, json, attributes)
-  *     )
-  *     private[util] def defaultOutputLocation(bucket: String, prefixKey: String): String // "s3a://" + bucket + "/" + prefixKey
-  * }
-  * class SparkObjectStoreLoader(jobContext: JobContext, collaborators: SparkObjectStoreLoader.Collaborators) {
-  *     def this(jobContext: JobContext) = this(jobContext, <the defaults>)
-  * }
-  * }}}
-  *
-  * reached by reflection ([[Seam]]) until it exists, so this spec compiles on
-  * a tree without it and every row fails with "seam missing". Once the seam
-  * lands, [[Seam]] may be replaced by direct calls. */
+  * `IcebergRestSession.Inactive`, a recording notification publish), passed
+  * directly as `SparkObjectStoreLoader.Collaborators(...)` to
+  * `new SparkObjectStoreLoader(ctx, collaborators)`, so a change to the
+  * seam's shape is a compile error here. */
 class SparkObjectStoreLoaderProcessSpec extends AnyFunSuite with BeforeAndAfterAll with BeforeAndAfterEach with GlobalStateFixture {
 
     private val root: Path = Files.createTempDirectory("os-loader-process-spec")
@@ -98,66 +80,11 @@ class SparkObjectStoreLoaderProcessSpec extends AnyFunSuite with BeforeAndAfterA
             .config("spark.sql.catalog.datris.warehouse", root.resolve("warehouse").toUri.toString)
             .getOrCreate()
 
-    override def afterAll(): Unit = {
-        if (spark != null) spark.stop()
-        deleteTree(root)
-    }
+    override def afterAll(): Unit =
+        try { if (spark != null) spark.stop() }
+        finally deleteTree(root)
 
     override def beforeEach(): Unit = GlobalStateFixture.installEnv(env)
-
-    // ---- the seam, by reflection ---------------------------------------------
-
-    private object Seam {
-        private val CollaboratorsClass = "ai.datris.util.SparkObjectStoreLoader$Collaborators"
-
-        def collaborators(
-            sparkFn: () => SparkSession,
-            outputLocation: (String, String) => String,
-            prepare: (JobContext, String, Boolean) => IcebergRestSession.Plan,
-            publish: (String, Map[String, String]) => Unit
-        ): AnyRef = {
-            val cls =
-                try Class.forName(CollaboratorsClass)
-                catch {
-                    case _: ClassNotFoundException =>
-                        fail(
-                            "seam missing: SparkObjectStoreLoader.Collaborators(spark: () => SparkSession, outputLocation: (String, String) => String, " +
-                                "prepare: (JobContext, String, Boolean) => IcebergRestSession.Plan, publish: (String, Map[String, String]) => Unit)"
-                        )
-                }
-            val ctor = cls.getConstructors.find(_.getParameterCount == 4).getOrElse(
-                fail("seam shape: Collaborators must have a 4-argument constructor (spark, outputLocation, prepare, publish); has " +
-                    cls.getConstructors.map(_.getParameterTypes.map(_.getSimpleName).mkString("(", ", ", ")")).mkString(" "))
-            )
-            val expected =
-                Seq(classOf[scala.Function0[_]], classOf[scala.Function2[_, _, _]], classOf[scala.Function3[_, _, _, _]], classOf[scala.Function2[_, _, _]])
-            assert(ctor.getParameterTypes.toSeq == expected, "seam shape: Collaborators(Function0, Function2, Function3, Function2)")
-            construct(ctor, sparkFn, outputLocation, prepare, publish)
-        }
-
-        def loader(ctx: JobContext, collaborators: AnyRef): SparkObjectStoreLoader = {
-            val ctor = classOf[SparkObjectStoreLoader].getConstructors
-                .find(c => c.getParameterCount == 2 && c.getParameterTypes()(0) == classOf[JobContext] && c.getParameterTypes()(1) == collaborators.getClass)
-                .getOrElse(fail("seam missing: new SparkObjectStoreLoader(jobContext: JobContext, collaborators: SparkObjectStoreLoader.Collaborators)"))
-            construct(ctor, ctx, collaborators).asInstanceOf[SparkObjectStoreLoader]
-        }
-
-        def defaultOutputLocation(bucket: String, prefixKey: String): String = {
-            val module = Class.forName("ai.datris.util.SparkObjectStoreLoader$").getField("MODULE$").get(null)
-            val m =
-                try module.getClass.getMethod("defaultOutputLocation", classOf[String], classOf[String])
-                catch {
-                    case _: NoSuchMethodException =>
-                        fail("seam missing: SparkObjectStoreLoader.defaultOutputLocation(bucket: String, prefixKey: String): String")
-                }
-            try m.invoke(module, bucket, prefixKey).asInstanceOf[String]
-            catch { case e: java.lang.reflect.InvocationTargetException => throw e.getCause }
-        }
-
-        private def construct(ctor: java.lang.reflect.Constructor[_], args: AnyRef*): AnyRef =
-            try ctor.newInstance(args: _*).asInstanceOf[AnyRef]
-            catch { case e: java.lang.reflect.InvocationTargetException => throw e.getCause }
-    }
 
     // ---- fixtures ------------------------------------------------------------
 
@@ -267,7 +194,7 @@ class SparkObjectStoreLoaderProcessSpec extends AnyFunSuite with BeforeAndAfterA
     ): Outcome = {
         val notifications = ListBuffer[(String, Map[String, String])]()
         val prepares = ListBuffer[PrepareCall]()
-        val collaborators = Seam.collaborators(
+        val collaborators = SparkObjectStoreLoader.Collaborators(
             () => spark,
             (b, p) => dest.locationFor(b, p),
             (c, loc, del) => {
@@ -277,7 +204,7 @@ class SparkObjectStoreLoaderProcessSpec extends AnyFunSuite with BeforeAndAfterA
             },
             (json, attrs) => notifications += ((json, attrs))
         )
-        val loader = Seam.loader(ctx(cfg, data, status), collaborators)
+        val loader = new SparkObjectStoreLoader(ctx(cfg, data, status), collaborators)
         val failure =
             try { loader.process(); None }
             catch { case e: Exception => Some(e) }
@@ -360,8 +287,8 @@ class SparkObjectStoreLoaderProcessSpec extends AnyFunSuite with BeforeAndAfterA
     // ==========================================================================
 
     test("the default output location is s3a://<bucket>/<prefix>") {
-        assert(Seam.defaultOutputLocation("test-data", "os_process") == "s3a://test-data/os_process")
-        assert(Seam.defaultOutputLocation("my-bucket", "a/b/c") == "s3a://my-bucket/a/b/c")
+        assert(SparkObjectStoreLoader.defaultOutputLocation("test-data", "os_process") == "s3a://test-data/os_process")
+        assert(SparkObjectStoreLoader.defaultOutputLocation("my-bucket", "a/b/c") == "s3a://my-bucket/a/b/c")
     }
 
     // ==========================================================================
@@ -383,6 +310,9 @@ class SparkObjectStoreLoaderProcessSpec extends AnyFunSuite with BeforeAndAfterA
             val attrs = second.notifications.head._2
             assert(attrs.get("destination").contains("objectStore"), what + ": " + attrs)
             assert(!attrs.contains("snapshotId"), what + ": " + attrs)
+            val json = second.notifications.head._1
+            assert(json.contains(dest.location), what + ": the notification names the output location: " + json)
+            assert(json.contains("\"pub-1\""), what + ": the notification carries the publisher token: " + json)
             assert(
                 readBack(fmt, dest) == List(List(1, "alice", "paris"), List(2, "bob", "rome"), List(3, "carol", null), List(4, "dave", null)),
                 what
