@@ -52,18 +52,33 @@ object DestinationAvailabilityUtil {
 
     /** Structured destinations available in this deployment, in canonical
      *  order. Never empty and never throws — fails open to the full set. */
-    def availableStructuredDestinations(): Seq[String] = {
+    def availableStructuredDestinations(): Seq[String] = resolve(() => compute())
+
+    /** The cache around `computeFn` (the seam a spec drives). The answer is
+      * stored only if the cache entry is still the one read before computing:
+      * an [[invalidate]] that lands while a compute is in flight (a secret
+      * written during the probes) replaces the entry, so the pre-write answer
+      * is returned to its caller but never cached with a fresh timestamp. */
+    private[datris] def resolve(computeFn: () => Seq[String]): Seq[String] = {
         val snapshot = cached
         if (snapshot._2 != null && (System.currentTimeMillis() - snapshot._1) < CacheTtlMillis) return snapshot._2
-        val names = compute()
-        cached = (System.currentTimeMillis(), names)
+        val names = computeFn()
+        CacheLock.synchronized {
+            if (cached eq snapshot) cached = new Tuple2[Long, Seq[String]](System.currentTimeMillis(), names)
+        }
         names
     }
 
+    private object CacheLock
+
     /** Drop the cached answer so the next call recomputes. Called after every
       * successful secret write and delete: a new Platform secret can make an
-      * external destination available (or a deleted one take it away). */
-    def invalidate(): Unit = cached = (0L, null)
+      * external destination available (or a deleted one take it away). A
+      * fresh entry object each time, so a compute already in flight sees the
+      * change and does not store its older answer. */
+    def invalidate(): Unit = CacheLock.synchronized {
+        cached = new Tuple2[Long, Seq[String]](0L, null)
+    }
 
     /** The external destinations: available when some Platform secret holds
       * complete credentials. The rest are self-hosted services. */

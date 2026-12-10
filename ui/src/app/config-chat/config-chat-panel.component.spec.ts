@@ -129,3 +129,66 @@ describe('ConfigChatPanelComponent — secret form submit', () => {
     expect(card.secretRequest!.errorMessage).toContain('Save failed');
   });
 });
+
+/**
+ * Story: The Assistant's destination question also shows the supported
+ * destinations that are not set up on this install
+ * (plans/stories/assistant-destination-card-not-set-up.md), D5 review
+ * follow-up: a draft seeded while the panel is not mounted (the Assistant's
+ * "Set up a destination" link) must still open the panel when it mounts.
+ */
+describe('ConfigChatPanelComponent — draft seeded before the panel mounts', () => {
+  const KEY = 'config.chatPanel.expanded';
+  let state: ConfigAssistantStateService;
+
+  beforeEach(() => {
+    localStorage.removeItem(KEY);
+    TestBed.configureTestingModule({ providers: [provideHttpClient(), provideHttpClientTesting()] });
+    state = TestBed.inject(ConfigAssistantStateService);
+  });
+
+  afterEach(() => localStorage.removeItem(KEY));
+
+  function mountPanel(): ConfigChatPanelComponent {
+    const p = new ConfigChatPanelComponent(state, TestBed.inject(HttpClient), {} as SecretsService);
+    p.ngOnInit();
+    return p;
+  }
+
+  it('a collapsed panel (key unset) opens on mount when a draft was seeded before it existed', () => {
+    state.seedDraft('Help me add a connection secret');
+    const p = mountPanel();
+    expect(p.expanded).toBeTrue();
+    expect(state.draft).toBe('Help me add a connection secret');
+    p.ngOnDestroy();
+  });
+
+  it('the seeded open is used once: a later mount stays as the user left it', () => {
+    state.seedDraft('x');
+    const first = mountPanel();
+    expect(first.expanded).toBeTrue();
+    first.ngOnDestroy();
+    localStorage.setItem(KEY, 'false');
+    const second = mountPanel();
+    expect(second.expanded).toBeFalse();
+    second.ngOnDestroy();
+  });
+
+  it('without a seeded draft the panel mounts collapsed', () => {
+    const p = mountPanel();
+    expect(p.expanded).toBeFalse();
+    p.ngOnDestroy();
+  });
+
+  it('a draft seeded while mounted opens the panel and does not reopen a later mount', () => {
+    const p = mountPanel();
+    expect(p.expanded).toBeFalse();
+    state.seedDraft('y');
+    expect(p.expanded).toBeTrue();
+    p.ngOnDestroy();
+    localStorage.setItem(KEY, 'false');
+    const again = mountPanel();
+    expect(again.expanded).toBeFalse();
+    again.ngOnDestroy();
+  });
+});

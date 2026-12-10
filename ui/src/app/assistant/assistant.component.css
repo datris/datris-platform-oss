@@ -1202,6 +1202,11 @@
 
 /* --- Destination question: supported but not set up (chips are not options) --- */
 
+.ask-notsetup-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
 .ask-notsetup {
   display: flex;
   flex-wrap: wrap;
@@ -1219,10 +1224,14 @@
   color: #8a8e96;
   font-size: 11.5px;
   cursor: help;
-  outline: none;
 }
-.ask-chip:hover,
-.ask-chip:focus-visible { border-color: #4a505c; color: #c0c4cc; }
+.ask-chip:hover { border-color: #4a505c; color: #c0c4cc; }
+.ask-chip:focus-visible {
+  border-color: var(--accent-cyan);
+  color: #f0f1f5;
+  outline: 2px solid var(--accent-cyan);
+  outline-offset: 2px;
+}
 .ask-chip-link {
   background: none;
   border: none;

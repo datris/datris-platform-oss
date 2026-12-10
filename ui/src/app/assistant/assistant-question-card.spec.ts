@@ -32,6 +32,7 @@ import { ApprovalsService } from '../approvals.service';
 import { AuthService } from '../auth.service';
 import { PipelineService } from '../pipeline.service';
 import { ConfigAssistantStateService } from '../config-chat/config-assistant-state.service';
+import { saveChatState } from '../shared/chat-persistence';
 
 const QUESTIONS = [
   {
@@ -944,5 +945,168 @@ describe('Assistant destination card: supported but not set up', () => {
     fixture.componentInstance.submitAskUser(c);
     expect(sendSpy.calls.mostRecent()?.args[0]).toBe('Destination: PostgreSQL');
     expect(askUserForHistory(c.askUser)).toEqual({ questions: legacyQuestions as any, submitted: true });
+  });
+
+  // ------------------------------------------- review follow-ups (guards) ---
+
+  it('no availability request when no pending card has chips (init or focus)', () => {
+    configure({ userAuthEnabled: false, role: null });
+    mount();
+    askWith('toolu_plain', [QUESTIONS[0]]);
+    window.dispatchEvent(new Event('focus'));
+    expect(availableRequests().length).toBe(0);
+    stream = new Subject<any>();
+    const c = askWith('toolu_dest_submitted', [destQuestion()]);
+    availableRequests().forEach(r => r.flush([]));
+    c.askUser.skipped = true;
+    fixture.componentInstance.refreshDestinationChips();
+    expect(availableRequests().length).withContext('a skipped card is not pending').toBe(0);
+  });
+
+  it('only one availability request while one is in flight', () => {
+    jasmine.clock().install();
+    try {
+      jasmine.clock().mockDate(new Date(2026, 0, 1, 12, 0, 0));
+      configure({ userAuthEnabled: false, role: null });
+      mount();
+      askWith('toolu_dest_inflight', [destQuestion()]);
+      fixture.componentInstance.refreshDestinationChips();
+      jasmine.clock().tick(60000);
+      window.dispatchEvent(new Event('focus'));
+      fixture.componentInstance.refreshDestinationChips();
+      const reqs = availableRequests();
+      expect(reqs.length).withContext('one request in flight').toBe(1);
+      reqs.forEach(r => r.flush([]));
+      fixture.componentInstance.refreshDestinationChips();
+      expect(availableRequests().length).withContext('a new read once the first settled').toBe(1);
+    } finally {
+      jasmine.clock().uninstall();
+    }
+  });
+
+  it('window focus refreshes at most once per interval; an empty answer changes nothing', () => {
+    jasmine.clock().install();
+    try {
+      jasmine.clock().mockDate(new Date(2026, 0, 1, 12, 0, 0));
+      configure({ userAuthEnabled: false, role: null });
+      mount();
+      const c = askWith('toolu_dest_throttle', [destQuestion()]);
+      const snapshot = JSON.stringify(c.askUser.questions);
+      window.dispatchEvent(new Event('focus'));
+      let reqs = availableRequests();
+      expect(reqs.length).toBe(1);
+      reqs.forEach(r => r.flush([]));
+      fixture.detectChanges();
+      expect(optionLabels()).toEqual(['MongoDB', 'PostgreSQL']);
+      expect(JSON.stringify(c.askUser.questions)).toBe(snapshot);
+
+      jasmine.clock().tick(3000);
+      window.dispatchEvent(new Event('focus'));
+      expect(availableRequests().length).withContext('a quick second focus is throttled').toBe(0);
+
+      jasmine.clock().tick(AssistantComponent.CHIP_FOCUS_REFRESH_MS);
+      window.dispatchEvent(new Event('focus'));
+      reqs = availableRequests();
+      expect(reqs.length).withContext('after the interval focus refreshes again').toBe(1);
+      reqs.forEach(r => r.flush(['snowflake']));
+      fixture.detectChanges();
+      expect(optionLabels()).toEqual(['MongoDB', 'PostgreSQL', 'Snowflake']);
+    } finally {
+      jasmine.clock().uninstall();
+    }
+  });
+
+  it('the throttle never delays the return from setup: the link resets it and a remount refreshes at once', () => {
+    jasmine.clock().install();
+    try {
+      jasmine.clock().mockDate(new Date(2026, 0, 1, 12, 0, 0));
+      configure({ userAuthEnabled: false, role: null });
+      mount();
+      const router = TestBed.inject(Router);
+      spyOn(router, 'navigate').and.returnValue(Promise.resolve(true));
+      askWith('toolu_dest_return', [destQuestion()]);
+      window.dispatchEvent(new Event('focus'));
+      availableRequests().forEach(r => r.flush([]));
+
+      link()?.click();
+      jasmine.clock().tick(1000);
+      window.dispatchEvent(new Event('focus'));
+      const reqs = availableRequests();
+      expect(reqs.length).withContext('first focus after the link refreshes').toBe(1);
+      reqs.forEach(r => r.flush([]));
+
+      // In-app return: the Assistant view mounts again and refreshes at once.
+      fixture.destroy();
+      jasmine.clock().tick(1000);
+      mount();
+      expect(availableRequests().length).withContext('init refresh on return').toBe(1);
+    } finally {
+      jasmine.clock().uninstall();
+    }
+  });
+
+  it('with a Configuration chat draft already typed, the link navigates but does not overwrite it', () => {
+    configure({ userAuthEnabled: false, role: null });
+    (TestBed.inject(ConfigAssistantStateService) as any).draft = 'something I was typing';
+    mount();
+    const router = TestBed.inject(Router);
+    const nav = spyOn(router, 'navigate').and.returnValue(Promise.resolve(true));
+    askWith('toolu_dest_draft', [destQuestion()]);
+    link()?.click();
+    expect(seedDraftSpy).not.toHaveBeenCalled();
+    expect(nav).toHaveBeenCalledTimes(1);
+    const args = nav.calls.mostRecent().args;
+    expect(router.serializeUrl(router.createUrlTree(args[0] as any[], args[1] as any))).toBe('/configuration?tab=secrets');
+  });
+
+  it('an added option survives a sessionStorage reload and still posts its line', () => {
+    configure({ userAuthEnabled: false, role: null });
+    mount();
+    askWith('toolu_dest_reload', [destQuestion()]);
+    availableRequests().forEach(r => r.flush([]));
+    fixture.componentInstance.refreshDestinationChips();
+    availableRequests().forEach(r => r.flush(['snowflake']));
+    fixture.detectChanges();
+    expect(optionLabels()).toEqual(['MongoDB', 'PostgreSQL', 'Snowflake']);
+    saveChatState('assistant.chat.transcript', state.turns, state.draft);
+
+    fixture.destroy();
+    TestBed.resetTestingModule();
+    configure({ userAuthEnabled: false, role: null });
+    mount();
+    availableRequests().forEach(r => r.flush([]));
+    const c = card('toolu_dest_reload');
+    c.expanded = true;
+    fixture.detectChanges();
+    expect(optionLabels()).withContext('restored card keeps the added option').toEqual(['MongoDB', 'PostgreSQL', 'Snowflake']);
+    expect(chips('Snowflake').length).toBe(0);
+    fixture.componentInstance.toggleAskUserOption(c, 0, 'Snowflake');
+    const sendSpy = spyOn(state, 'send');
+    fixture.componentInstance.submitAskUser(c);
+    expect(sendSpy.calls.mostRecent()?.args[0]).toBe('Destination: Snowflake');
+    expect(askUserForHistory(c.askUser).questions[0].options!.map(o => o.label)).toEqual(['MongoDB', 'PostgreSQL']);
+  });
+
+  it('Enter and Space on a chip show its line and select nothing', () => {
+    configure({ userAuthEnabled: false, role: null });
+    mount();
+    const c = askWith('toolu_dest_keys', [destQuestion({ notSetUp: [SECRET_CHIPS[0], SERVICE_CHIPS[0]], options: [{ label: 'PostgreSQL', description: 'T' }, { label: 'Live Read', description: 'N' }] })]);
+    const lineRegion = () => askCard()?.querySelector('[aria-live]') as HTMLElement | null;
+    expect(lineRegion()).withContext('the live region is mounted before any click').toBeTruthy();
+    expect(norm(lineRegion()?.textContent)).toBe('');
+
+    chip('Snowflake').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    fixture.detectChanges();
+    expect(norm(lineRegion()?.textContent)).toBe(SECRET_LINE);
+
+    const space = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
+    chip('MongoDB').dispatchEvent(space);
+    fixture.detectChanges();
+    expect(norm(lineRegion()?.textContent)).toBe(SERVICE_LINE);
+    expect(space.defaultPrevented).withContext('Space does not scroll the page').toBeTrue();
+
+    expect(Array.from(stateModule.askUserSelected(c.askUser, 0))).toEqual([]);
+    expect(fixture.componentInstance.askUserComplete(c)).toBeFalse();
+    expect(chip('Snowflake').getAttribute('tabindex')).toBe('0');
   });
 });

@@ -688,6 +688,12 @@ export class AssistantComponent implements OnInit, OnDestroy, AfterViewInit, Aft
   /** The clicked chip's line per card and question (`id:index`). */
   askChipLine: Record<string, string> = {};
   private chipRefreshInFlight = false;
+  /** When the last availability read was issued (0: none yet, or the
+   *  "Set up a destination" link was used since). */
+  private chipRefreshAt = 0;
+  /** Least time between two window-focus refreshes: each read runs live
+   *  probes server-side. Mount always refreshes. */
+  static readonly CHIP_FOCUS_REFRESH_MS = 12000;
 
   /** The model's options plus any the card added on return. */
   askOptions(card: ToolCard, index: number): { label: string; description: string; exclusive?: boolean }[] {
@@ -723,6 +729,9 @@ export class AssistantComponent implements OnInit, OnDestroy, AfterViewInit, Aft
   openDestinationSetup(card: ToolCard, index: number): void {
     const labels = this.askChips(card, index).filter(c => c.needs === 'secret').map(c => c.label);
     if (labels.length === 0) return;
+    // Coming back from setting it up must refresh at once, whatever the
+    // focus throttle says.
+    this.chipRefreshAt = 0;
     const configChat = this.injector.get(ConfigAssistantStateService, null);
     if (configChat && !(configChat.draft || '').trim()) {
       configChat.seedDraft('Help me add a connection secret so I can load data into ' + AssistantComponent.orJoin(labels) + '.');
@@ -740,6 +749,11 @@ export class AssistantComponent implements OnInit, OnDestroy, AfterViewInit, Aft
    *  re-read which destinations are available and turn any now listed into
    *  options on the same card (D6). A failed or empty read changes nothing. */
   @HostListener('window:focus')
+  onWindowFocus(): void {
+    if (Date.now() - this.chipRefreshAt < AssistantComponent.CHIP_FOCUS_REFRESH_MS) return;
+    this.refreshDestinationChips();
+  }
+
   refreshDestinationChips(): void {
     if (this.chipRefreshInFlight) return;
     const pending = this.pendingChipCards();
@@ -747,6 +761,7 @@ export class AssistantComponent implements OnInit, OnDestroy, AfterViewInit, Aft
     const svc: any = this.pipelineService;
     if (!svc || typeof svc.getAvailableDestinations !== 'function') return;
     this.chipRefreshInFlight = true;
+    this.chipRefreshAt = Date.now();
     svc.getAvailableDestinations().subscribe({
       next: (available: string[]) => {
         this.chipRefreshInFlight = false;

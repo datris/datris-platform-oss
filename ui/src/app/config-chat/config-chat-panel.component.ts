@@ -56,27 +56,36 @@ export class ConfigChatPanelComponent implements OnInit, OnDestroy, AfterViewChe
     this.expanded = raw === 'true';
     this.scrollPending = true;
     this.publishWidth();
-    // Anything that seeds the draft on the state service emits here so we
-    // can expand + focus.
+    // A draft seeded before this panel mounted (e.g. from the Assistant's
+    // "Set up a destination" link) opens it now.
+    if (this.state.consumePendingOpen?.()) this.openForSeededDraft();
+    // Anything that seeds the draft on the state service while we are
+    // mounted emits here so we can expand + focus.
     this.openSub = this.state.openRequested$.subscribe(() => {
-      if (!this.expanded) {
-        this.expanded = true;
-        localStorage.setItem(ConfigChatPanelComponent.STORAGE_KEY, 'true');
-        this.publishWidth();
-      }
-      this.scrollPending = true;
-      // Double-rAF: see fillFromStarter for the rationale. The composer's
-      // value needs Angular's CD pass to land before scrollHeight is right.
-      requestAnimationFrame(() => requestAnimationFrame(() => {
-        const el = this.composerEl?.nativeElement;
-        if (el) {
-          el.focus();
-          const len = (this.state.draft || '').length;
-          el.setSelectionRange(len, len);
-          this.autoGrowComposer();
-        }
-      }));
+      this.state.consumePendingOpen?.();
+      this.openForSeededDraft();
     });
+  }
+
+  /** Expand (remembered) and focus the composer with the seeded draft. */
+  private openForSeededDraft(): void {
+    if (!this.expanded) {
+      this.expanded = true;
+      localStorage.setItem(ConfigChatPanelComponent.STORAGE_KEY, 'true');
+      this.publishWidth();
+    }
+    this.scrollPending = true;
+    // Double-rAF: see fillFromStarter for the rationale. The composer's
+    // value needs Angular's CD pass to land before scrollHeight is right.
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      const el = this.composerEl?.nativeElement;
+      if (el) {
+        el.focus();
+        const len = (this.state.draft || '').length;
+        el.setSelectionRange(len, len);
+        this.autoGrowComposer();
+      }
+    }));
   }
 
   ngOnDestroy(): void {

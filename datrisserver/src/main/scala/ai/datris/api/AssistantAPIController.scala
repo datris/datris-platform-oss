@@ -560,6 +560,15 @@ object AssistantAPIController {
         destinationLabelKeys.collect { case (name, ks) if ks.exists(keys.contains) => name }.toSet
     }
 
+    /** What the Assistant chat sink emits for `evt`: an `AskUser` with its
+      * questions run through [[destinationQuestionExtras]] against
+      * `available` (the availability the request's prompt was built from);
+      * every other event is returned as is (the same reference). */
+    private[datris] def assistantSinkEvent(evt: AgentLoop.LoopEvent, available: Seq[String]): AgentLoop.LoopEvent = evt match {
+        case AgentLoop.LoopEvent.AskUser(id, questions) => AgentLoop.LoopEvent.AskUser(id, destinationQuestionExtras(questions, available))
+        case other => other
+    }
+
     /** Pure: the normalised `ask_user` questions for the Assistant's live SSE
       * event (plans/stories/assistant-destination-card-not-set-up.md, D1-D3).
       * `kind: "destination"` is kept only on the first question that carries
@@ -864,11 +873,7 @@ class AssistantAPIController {
                     // The Assistant's destination question also lists the
                     // supported destinations that are not set up here. Only
                     // this sink enriches; the shared emitter never does.
-                    val out = evt match {
-                        case AgentLoop.LoopEvent.AskUser(id, questions) =>
-                            AgentLoop.LoopEvent.AskUser(id, AssistantAPIController.destinationQuestionExtras(questions, structuredDests))
-                        case other => other
-                    }
+                    val out = AssistantAPIController.assistantSinkEvent(evt, structuredDests)
                     if (!cancelled.get() && !AssistantSseSupport.emitLoopEvent(emitter, out)) cancelled.set(true)
                 },
                 attachments = attachmentMap,
