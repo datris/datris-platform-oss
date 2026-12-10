@@ -23,7 +23,7 @@ object MongoDBLoader {
     /** The run failure for a stored config whose `dbName` is not a usable
       * MongoDB database name ([[MongoReservedNames.storedDatabase]]). */
     val NoDatabaseMessage: String =
-        "The MongoDB destination has no usable database name (it is blank or has leading or trailing spaces). " +
+        "The MongoDB destination has no usable database name (it is blank, has leading or trailing spaces, or contains a space or one of . / \\ \" or NUL). " +
             "Save the pipeline with a database name; a blank name on save becomes mongodb.database."
 
     /** Test seam: when set, the loader takes its client from here instead of

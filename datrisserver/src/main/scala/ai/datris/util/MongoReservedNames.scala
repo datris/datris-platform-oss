@@ -95,27 +95,61 @@ object MongoReservedNames {
       * ([[saveDatabase]]); a stored one is an ordinary MongoDB database name. */
     val Placeholder: String = "DATABASE_NAME"
 
+    /** The characters the MongoDB driver refuses in a database name
+      * (`MongoNamespace.checkDatabaseNameValidity`). */
+    val ProhibitedDatabaseChars: Seq[Char] = Seq('\u0000', '/', '\\', ' ', '"', '.')
+
     /** Whether `name` is usable as a MongoDB database name as stored: not
-      * null, not blank, no surrounding whitespace (the driver refuses those). */
-    def usableName(name: String): Boolean = name != null && name.nonEmpty && name.trim == name
+      * null, not blank, no surrounding whitespace and none of
+      * [[ProhibitedDatabaseChars]] (the driver refuses those). */
+    def usableName(name: String): Boolean =
+        name != null && name.nonEmpty && name.trim == name && !name.exists(ProhibitedDatabaseChars.contains)
 
     /** The database the MongoDB loader writes `db` to, the delete drops its
       * collection from, the shared-dataset key and lineage name: its `dbName`
-      * exactly as stored. None when null, blank, whitespace-only or padded:
-      * such a config loads nothing (the run fails) and a delete drops
-      * nothing. Never defaulted after the save. */
+      * exactly as stored. None when null, blank, whitespace-only, padded or
+      * with a character the driver refuses ([[usableName]]): such a config
+      * loads nothing (the run fails) and a delete drops nothing. Never
+      * defaulted after the save. */
     def storedDatabase(db: Database): Option[String] =
         Option(db).map(_.dbName).filter(usableName)
 
-    /** The `dbName` a save stores for a MongoDB block: null, `""` or the
-      * placeholder become `mongodb.database` (the install's data database,
-      * which the default read-back query uses); any other value is kept as
-      * given (the save's naming rule refuses whitespace and padding). */
-    def saveDatabase(db: Database, env: DatrisEnvironment): String = {
+    /** Whether `name` passes the save's naming rule for a database name
+      * (letters, digits and `_`; [[DatabaseDestinationNames.problem]]). */
+    private def saveableName(name: String): Boolean = name != null && name.matches("[A-Za-z0-9_]+")
+
+    /** Whether `mongodb.database` is set but cannot be the save default (it
+      * fails the save's naming rule), so a blank save falls back to
+      * `postgres.database`. False when it is unset. */
+    def dataDatabaseUnusableAsDefault(env: DatrisEnvironment): Boolean = {
+        val d = dataDatabase(env)
+        d != null && d.nonEmpty && !saveableName(d)
+    }
+
+    /** The database a blank or placeholder MongoDB name becomes on save:
+      * `mongodb.database` (the install's data database, which the default
+      * read-back query uses) when it passes the save's naming rule, else
+      * `postgres.database` (the default before this rule). */
+    def defaultSaveDatabase(env: DatrisEnvironment): String = {
+        val d = dataDatabase(env)
+        if (saveableName(d)) d else Option(env).map(_.postgresDatabase).orNull
+    }
+
+    /** Whether `name` is what a save replaces: null, `""` or [[Placeholder]]. */
+    def needsDefault(name: String): Boolean = name == null || name.isEmpty || name == Placeholder
+
+    /** The `dbName` a save stores for a MongoDB block. Null, `""` or the
+      * placeholder become the stored config's database when `stored` (the
+      * stored config of this name) is a MongoDB destination with a usable
+      * name, so a re-save never moves a pipeline; otherwise
+      * [[defaultSaveDatabase]]. Any other value is kept as given (the save's
+      * naming rule refuses whitespace, padding and other characters).
+      * `stored` is evaluated only for a name that needs replacing. */
+    def saveDatabase(db: Database, env: DatrisEnvironment, stored: => Database = null): String = {
         val n = Option(db).map(_.dbName).orNull
-        if (n == null || n.isEmpty || n == Placeholder)
-            Option(dataDatabase(env)).filter(_.nonEmpty).getOrElse(Option(env).map(_.postgresDatabase).orNull)
-        else n
+        if (!needsDefault(n)) n
+        else
+            Option(stored).filter(_.useMongoDB).flatMap(storedDatabase).getOrElse(defaultSaveDatabase(env))
     }
 
     /** [[DestinationRefusal]] when `db` is a MongoDB destination whose

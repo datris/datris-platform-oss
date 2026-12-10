@@ -133,6 +133,27 @@ class MongoDestinationDatabaseDoctorSpec extends AnyFunSuite with BeforeAndAfter
         assert(r.status == "ok" && !r.detail.contains("p_lake") && !r.detail.contains("p_crm"), r.toString)
     }
 
+    test("review round 1, finding 1: mongodb.database set but failing the naming rule is a warning saying blank saves use postgres.database") {
+        for (data <- Seq("data-lake", "my.lake", " lake ")) {
+            GlobalStateFixture.installEnv(env(data = data))
+            val r = run(ordinary: _*)
+            assert(r.status == "warn", data + ": " + r)
+            assert(r.detail.contains("mongodb.database") && r.detail.contains("pgdb"), r.detail)
+            assert(r.remediation.contains("mongodb.database"), r.remediation)
+            assert(r.namelessDetail != null && r.namelessDetail.contains("mongodb.database"), r.toString)
+        }
+        // unset: nothing to say about the setting
+        for (data <- Seq(null, "")) {
+            GlobalStateFixture.installEnv(env(data = data))
+            assert(run(ordinary: _*).status == "ok", "'" + data + "'")
+        }
+    }
+
+    test("a name with a character MongoDB refuses inside it is unusable (review round 1, finding 3)") {
+        val r = run("p_space" -> "my db", "p_dot" -> "a.b", "p_crm" -> "crm")
+        assert(r.status == "warn" && r.detail.contains("p_space") && r.detail.contains("p_dot") && !r.detail.contains("p_crm"), r.toString)
+    }
+
     test("ok when none") {
         val r = run(ordinary: _*)
         assert(r.status == "ok", r.toString)

@@ -316,14 +316,18 @@ class PipelineAPIController {
                         return Left(refused)
                     case Right(c) => c
                 }
-        val withDefaults = PipelineValidatorUtil.applyDefaults(scoped)
-        // The stored config of this name, read at most once: by the validator
-        // only when a rule needs it (an object store's existing-pipeline
-        // rules, a field name that is not plain), and again below as
-        // `existing`. A guarded save and a version restore use the config
-        // they have already read (a restore: the live one).
+        // The stored config of this name, read at most once: by the defaults
+        // only for a MongoDB block with a blank or placeholder name, by the
+        // validator only when a rule needs it (an object store's
+        // existing-pipeline rules, a field name that is not plain), and again
+        // below as `existing`. A guarded save and a version restore use the
+        // config they have already read (a restore: the live one), which the
+        // guard has just allowed this caller to overwrite.
         lazy val storedOfName: PipelineConfig =
-            if (guarded) guardStored else PipelineConfigIO.read(table, withDefaults.name)
+            if (guarded) guardStored else PipelineConfigIO.read(table, scoped.name)
+        // A MongoDB block with a blank or placeholder name keeps the stored
+        // pipeline's database (a re-save never moves it); otherwise the default.
+        val withDefaults = PipelineValidatorUtil.applyDefaults(scoped, storedOfName)
         // A caller the guard above did not decide (administrators, full
         // access, API keys off): the reserved-word rule of
         // PipelineAPIController.saveGuardDecision, against the stored config

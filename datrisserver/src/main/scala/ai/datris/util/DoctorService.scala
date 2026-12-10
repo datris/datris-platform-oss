@@ -1578,9 +1578,12 @@ object DoctorService {
     /** Stored MongoDB pipelines whose database name the loader cannot use
       * as is, or that a save would no longer give them
       * (plans/stories/mongo-database-name-delete-vs-load.md, Decision 4).
-      * `warn` for a name that is null, blank, whitespace-only or padded
-      * (every run fails; a delete drops nothing) and for the placeholder
-      * `DATABASE_NAME` (it loads into a database literally named that).
+      * `warn` for a name that is null, blank, whitespace-only, padded or
+      * holds a character the driver refuses ([[MongoReservedNames.usableName]];
+      * every run fails; a delete drops nothing), for the placeholder
+      * `DATABASE_NAME` (it loads into a database literally named that), and
+      * when `mongodb.database` is set but fails the save's naming rule (a
+      * blank save then falls back to `postgres.database`).
       * Informational (`ok`, named) on an install whose `postgres.database`
       * differs from `mongodb.database`, for pipelines stored under the
       * Postgres name (a blank name used to be saved as it; it may be
@@ -1604,36 +1607,59 @@ object DoctorService {
             val env = DatrisEnvironment.current
             val pg = Option(env).map(_.postgresDatabase).orNull
             val data = MongoReservedNames.dataDatabase(env)
+            val defaultUnusable = MongoReservedNames.dataDatabaseUnusableAsDefault(env)
             val split = pg != null && pg.nonEmpty && !MongoReservedNames.sameDatabase(pg, data)
             val unusable = rows.filter { case (_, d) => !MongoReservedNames.usableName(d) }.map(_._1).sorted
             val placeholder = rows.filter { case (_, d) => d == MongoReservedNames.Placeholder }.map(_._1).sorted
             val underPg =
                 if (!split) Nil
                 else rows.filter { case (_, d) => MongoReservedNames.usableName(d) && MongoReservedNames.sameDatabase(d, pg) }.map(_._1).sorted
-            if (unusable.isEmpty && placeholder.isEmpty && underPg.isEmpty)
+            if (!defaultUnusable && unusable.isEmpty && placeholder.isEmpty && underPg.isEmpty)
                 return ok("every MongoDB pipeline names a usable database")
             def group(items: List[String], what: String, names: Boolean): Option[String] =
                 if (items.isEmpty) None
                 else Some(items.size + " " + what + (if (names) ": " + MongoDestinationDatabaseCheck.named(items) else ""))
+            val defaultLine =
+                if (!defaultUnusable) None
+                else
+                    Some(
+                        "mongodb.database (" + data + ") is not letters, digits and _ only, so a blank or " + MongoReservedNames.Placeholder +
+                            " MongoDB database name on save becomes postgres.database (" + pg + ") instead"
+                    )
             def detail(names: Boolean): String =
-                Seq(
-                    group(unusable, "MongoDB pipeline(s) have no usable database name (blank or padded; runs fail and a delete drops nothing)", names),
+                (defaultLine.toSeq ++ Seq(
+                    group(
+                        unusable,
+                        "MongoDB pipeline(s) have no usable database name (blank, padded or with a character MongoDB refuses; runs fail and a delete drops nothing)",
+                        names
+                    ),
                     group(placeholder, "MongoDB pipeline(s) load into a database literally named " + MongoReservedNames.Placeholder, names),
                     group(
                         underPg,
                         "MongoDB pipeline(s) are stored under postgres.database (" + pg + "), not mongodb.database (" + data +
-                            "); a blank name on save now becomes mongodb.database",
+                            "); a new blank name on save becomes " + MongoReservedNames.defaultSaveDatabase(env),
                         names
                     )
-                ).flatten.mkString("; ") + (if (names) "" else MongoDestinationDatabaseCheck.NamesHidden)
-            if (unusable.isEmpty && placeholder.isEmpty) ok(detail(names = true)).copy(namelessDetail = detail(names = false))
-            else
-                warn(
-                    detail(names = true),
-                    "Save each listed pipeline with a database name (a blank name on save becomes mongodb.database). " +
-                        "Doctor moves no data: a pipeline that loaded into " + MongoReservedNames.Placeholder +
-                        " keeps its data there until you move it."
-                ).copy(namelessDetail = detail(names = false))
+                ).flatten).mkString("; ") + (if (names) "" else MongoDestinationDatabaseCheck.NamesHidden)
+            if (!defaultUnusable && unusable.isEmpty && placeholder.isEmpty) ok(detail(names = true)).copy(namelessDetail = detail(names = false))
+            else {
+                val fixes = Seq(
+                    if (defaultUnusable)
+                        Some(
+                            "Set mongodb.database to a name of letters, digits and _ only (migrating the data it holds), " +
+                                "or give each MongoDB pipeline an explicit database name."
+                        )
+                    else None,
+                    if (unusable.nonEmpty || placeholder.nonEmpty)
+                        Some(
+                            "Save each listed pipeline with a database name (a blank name on save becomes " + MongoReservedNames.defaultSaveDatabase(env) +
+                                "). Doctor moves no data: a pipeline that loaded into " + MongoReservedNames.Placeholder +
+                                " keeps its data there until you move it."
+                        )
+                    else None
+                ).flatten
+                warn(detail(names = true), fixes.mkString(" ")).copy(namelessDetail = detail(names = false))
+            }
         }
     }
 

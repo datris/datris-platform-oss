@@ -18,27 +18,35 @@ object PipelineValidatorUtil {
       * (DATABASE_NAME, SCHEMA_NAME) with sensible runtime defaults from DatrisEnvironment.
       * Runs before validate so configs that came from auto-generation are immediately usable.
       *
-      * - dbName: null/empty/"DATABASE_NAME" → `mongodb.database` for a MongoDB
-      *   block ([[MongoReservedNames.saveDatabase]]), else
+      * - dbName: null/empty/"DATABASE_NAME" → for a MongoDB block
+      *   [[MongoReservedNames.saveDatabase]] (the stored config's database
+      *   when `stored`, the stored config of this name, is MongoDB with a
+      *   usable name; else `mongodb.database`, or `postgres.database` when
+      *   `mongodb.database` fails the naming rule); for any other engine
       *   DatrisEnvironment.current.postgresDatabase
       * - schema: "SCHEMA_NAME" → "public"
       *
       * Table name is intentionally left alone — if it's still "TABLE_NAME" the user
       * forgot to fill it in and validation should reject it.
       */
-    def applyDefaults(config: PipelineConfig): PipelineConfig = {
+    def applyDefaults(config: PipelineConfig, stored: => PipelineConfig = null): PipelineConfig = {
         if (config == null || config.destination == null || config.destination.database == null)
             return config
 
         val db = config.destination.database
-        val needsDbName = db.dbName == null || db.dbName.isEmpty || db.dbName == "DATABASE_NAME"
+        val needsDbName = MongoReservedNames.needsDefault(db.dbName)
         val needsSchema = db.schema == "SCHEMA_NAME"
         if (!needsDbName && !needsSchema) return config
 
         val newDb = db.copy(
             dbName =
                 if (!needsDbName) db.dbName
-                else if (db.useMongoDB) MongoReservedNames.saveDatabase(db, DatrisEnvironment.current)
+                else if (db.useMongoDB)
+                    MongoReservedNames.saveDatabase(
+                        db,
+                        DatrisEnvironment.current,
+                        Option(stored).flatMap(s => Option(s.destination)).map(_.database).orNull
+                    )
                 else DatrisEnvironment.current.postgresDatabase,
             schema = if (needsSchema) "public" else db.schema
         )

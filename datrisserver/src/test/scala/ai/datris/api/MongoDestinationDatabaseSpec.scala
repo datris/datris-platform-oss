@@ -169,6 +169,9 @@ class MongoDestinationDatabaseSpec extends AnyFunSuite with BeforeAndAfterEach w
         Row("empty", "", "orders", usable = false, opens = None, saved = DataDefault, refusal = None),
         Row("whitespace", "  ", "orders", usable = false, opens = None, saved = "  ", refusal = Some(false)),
         Row("padded", " crm ", "orders", usable = false, opens = None, saved = " crm ", refusal = Some(false)),
+        // review round 1, finding 3: characters the driver refuses inside a name
+        Row("inner space", "my db", "orders", usable = false, opens = None, saved = "my db", refusal = Some(false)),
+        Row("dotted", "a.b", "orders", usable = false, opens = None, saved = "a.b", refusal = Some(false)),
         Row("placeholder", "DATABASE_NAME", "orders", usable = true, opens = Some("DATABASE_NAME"), saved = DataDefault, refusal = None),
         Row("admin", "admin", "orders", usable = true, opens = None, saved = "admin", refusal = Some(true)),
         Row("Local", "Local", "orders", usable = true, opens = None, saved = "Local", refusal = Some(true)),
@@ -233,10 +236,14 @@ class MongoDestinationDatabaseSpec extends AnyFunSuite with BeforeAndAfterEach w
     test("driver pin (Step 1): getDatabase refuses null, empty, whitespace-only and padded names without a server") {
         val client = com.mongodb.client.MongoClients.create("mongodb://unused/?serverSelectionTimeoutMS=200&connectTimeoutMS=200")
         try {
-            for (n <- Seq(null, "", " ", " crm ")) {
+            for (n <- Seq(null, "", " ", " crm ", "my db", "a.b", "a/b", "a\\b", "a\"b", "a\u0000b")) {
                 val t = scala.util.Try(client.getDatabase(n))
                 assert(t.isFailure && t.failed.get.isInstanceOf[IllegalArgumentException], s"'$n': $t")
             }
+            for (n <- Seq(null, "", " ", " crm ", "my db", "a.b", "a/b", "a\\b", "a\"b", "a\u0000b"))
+                assert(!MongoReservedNames.usableName(n), "usableName agrees with the driver: '" + n + "'")
+            for (n <- Seq("DATABASE_NAME", "crm", "data-lake", "a$b"))
+                assert(MongoReservedNames.usableName(n) && scala.util.Try(client.getDatabase(n)).isSuccess, n)
             assert(client.getDatabase("DATABASE_NAME").getName == "DATABASE_NAME")
             assert(client.getDatabase("crm").getName == "crm")
         } finally client.close()
@@ -264,6 +271,45 @@ class MongoDestinationDatabaseSpec extends AnyFunSuite with BeforeAndAfterEach w
         assert(PipelineValidatorUtil.applyDefaults(pg).destination.database.dbName == PgDefault)
         val ph = pg.copy(destination = pg.destination.copy(database = pg.destination.database.copy(dbName = "DATABASE_NAME")))
         assert(PipelineValidatorUtil.applyDefaults(ph).destination.database.dbName == PgDefault)
+    }
+
+    test("save (review round 1, finding 1): mongodb.database that fails the naming rule is not the default; postgres.database is") {
+        for (data <- Seq("data-lake", "my.lake", " lake ", " ", "", null)) {
+            GlobalStateFixture.installEnv(env().copy(mongoDbConfig = MongoDBConfig("mongodb://unused/", data, Internal)))
+            assert(MongoReservedNames.defaultSaveDatabase(DatrisEnvironment.current) == PgDefault, "'" + data + "'")
+            for (blank <- Seq(null, "", "DATABASE_NAME")) {
+                val after = PipelineValidatorUtil.applyDefaults(structured(mongoDb(blank, "orders")))
+                assert(after.destination.database.dbName == PgDefault, s"'$data' / '$blank'")
+                assert(PipelineAPIController.databaseNameRefusal(after, null).isEmpty, s"'$data' / '$blank': refused")
+            }
+        }
+        GlobalStateFixture.installEnv(env())
+        assert(MongoReservedNames.defaultSaveDatabase(DatrisEnvironment.current) == DataDefault)
+    }
+
+    test("save (review round 1, finding 2): a blank or placeholder re-save keeps the stored MongoDB database; nothing is left behind") {
+        val stored = structured(mongoDb(PgDefault, "orders"))
+        for (blank <- Seq(null, "", "DATABASE_NAME")) {
+            val after = PipelineValidatorUtil.applyDefaults(structured(mongoDb(blank, "orders")), stored)
+            assert(after.destination.database.dbName == PgDefault, "'" + blank + "'")
+            assert(PipelineAPIController.destinationsLeft(after, stored, Nil, PipelineAPIController.keepDatasetEnv()).isEmpty, "'" + blank + "'")
+            assert(PipelineAPIController.databaseNameRefusal(after, stored).isEmpty)
+        }
+        // an explicit name is kept as sent (a real move, reported as before)
+        assert(PipelineValidatorUtil.applyDefaults(structured(mongoDb("crm", "orders")), stored).destination.database.dbName == "crm")
+        // the stored config is not MongoDB, has no usable name, or there is none: the default
+        val notMongo = structured(Database(dbName = PgDefault, schema = "public", table = "orders", usePostgres = true))
+        for (other <- Seq(notMongo, structured(mongoDb(null, "orders")), structured(mongoDb(" crm ", "orders")), null))
+            assert(
+                PipelineValidatorUtil.applyDefaults(structured(mongoDb("", "orders")), other).destination.database.dbName == DataDefault,
+                String.valueOf(other)
+            )
+        // the stored config is read only for a name that needs replacing
+        PipelineValidatorUtil.applyDefaults(structured(mongoDb("crm", "orders")), fail("stored config read for an explicit name"))
+        // every save path (POST, version restore, catalog restore) passes the stored config of this name
+        val pc = source("ai/datris/api/PipelineAPIController.scala")
+        assert(pc.contains("PipelineValidatorUtil.applyDefaults(scoped, storedOfName)"))
+        assert("PipelineValidatorUtil\\.applyDefaults\\(".r.findAllMatchIn(pc).size == 1)
     }
 
     // ------------------------------------------------------------ load
