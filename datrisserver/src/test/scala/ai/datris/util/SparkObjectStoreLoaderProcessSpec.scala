@@ -291,7 +291,8 @@ class SparkObjectStoreLoaderProcessSpec extends AnyFunSuite with BeforeAndAfterA
         cfg: PipelineConfig,
         csv: String,
         dest: Dest,
-        prepareHook: (JobContext, String, Boolean) => Unit = (_, _, _) => ()
+        prepareHook: (JobContext, String, Boolean) => Unit = (_, _, _) => (),
+        afterLoad: Data => Unit = _ => ()
     ): Outcome =
         inRun {
             val status = new Status
@@ -300,7 +301,11 @@ class SparkObjectStoreLoaderProcessSpec extends AnyFunSuite with BeforeAndAfterA
                 catch { case e: DatrisException => Left(e) }
             ingested match {
                 case Left(e) => Outcome(Nil, status.lines, Nil, Nil, Some(e), loaderBuilt = false)
-                case Right((data, evolved)) => runLoader(evolved, data, dest, status, prepareHook)
+                case Right((data, evolved)) =>
+                    val outcome = runLoader(evolved, data, dest, status, prepareHook)
+                    // Still inside the run: the staged file's directory is there to inspect.
+                    afterLoad(data)
+                    outcome
             }
         }
 
@@ -631,5 +636,48 @@ class SparkObjectStoreLoaderProcessSpec extends AnyFunSuite with BeforeAndAfterA
         val failing = runLoader(cfg, data, dest)
         assert(failing.failure.isDefined, "errorifexists on an existing path must fail")
         assert(copies.isEmpty, "a read copy was left after a failing write: " + copies)
+    }
+
+    // ==========================================================================
+    // M13, M14: one-column files with empty values, from ingest
+    // (plans/stories/csv-empty-cells-row-loss.md; added with that story)
+    // ==========================================================================
+
+    private val oneColumn = List(SchemaField("v", "string"))
+
+    /** The one column's values on disk, nulls first. */
+    private def oneColumnBack(fmt: String, dest: Dest): List[Option[String]] =
+        spark.read.format(fmt).load(dest.location).select("v").collect().map(r => Option(r.getString(0))).toList.sortBy(_.getOrElse(""))
+
+    /** The read copies (`<staged>-nonblank-*`) next to `data`'s staged file. */
+    private def readCopies(data: Data): List[String] = {
+        val staged = java.nio.file.Paths.get(data.staged.path)
+        val s = Files.list(staged.getParent)
+        try s.iterator().asScala.map(_.getFileName.toString).filter(_.startsWith(staged.getFileName.toString + "-nonblank-")).toList
+        finally s.close()
+    }
+
+    test("M13: both lanes, parquet and iceberg: a one-column file A, \"\", B loads 3 rows, null where empty; no read copy is left") {
+        for (lane <- bothLanes; fmt <- Seq("parquet", "iceberg")) {
+            val what = s"$lane $fmt"
+            val dest = new Dest("m13-" + what)
+            val cfg = config(os(fmt, "append"), dest = oneColumn)
+            var left: List[String] = Nil
+            ok(runThroughLoader(lane, cfg, "v\nA\n\"\"\nB\n", dest, afterLoad = d => left = readCopies(d)), what)
+            val rows = oneColumnBack(fmt, dest)
+            assert(rows == List(None, Some("A"), Some("B")), what + ": " + rows)
+            assert(left.isEmpty, what + ": read copies left: " + left)
+        }
+    }
+
+    test("M14: both lanes, parquet: a one-column file of three \"\" loads 3 rows, all null; the end line says wrote 3 rows") {
+        for (lane <- bothLanes) {
+            val dest = new Dest("m14-" + lane)
+            val cfg = config(os("parquet", "append"), dest = oneColumn)
+            val o = ok(runThroughLoader(lane, cfg, "v\n\"\"\n\"\"\n\"\"\n", dest), lane.toString)
+            val rows = oneColumnBack("parquet", dest)
+            assert(rows == List(None, None, None), lane + ": " + rows)
+            assert(o.endLine.contains("Process completed, wrote 3 rows to " + dest.location), lane + ": " + o.events)
+        }
     }
 }

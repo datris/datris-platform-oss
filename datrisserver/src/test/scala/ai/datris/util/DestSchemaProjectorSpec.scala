@@ -317,4 +317,63 @@ class DestSchemaProjectorSpec extends AnyFunSuite with BeforeAndAfterAll {
         val jc2 = ctx(same, List("id", " ", "name"), List("1,z,alice"), ",", new RecordingStatusUtil)
         assert(DestSchemaProjector.project(jc2, Iterator("1,z,alice")).toList == List("1,alice"))
     }
+
+    // ---- plans/stories/csv-empty-cells-row-loss.md: an empty projected row is a row ----
+    // One predicate: a projected row that is empty is a row when the payload is
+    // marked emptyRecordsAreRows OR the projection loads exactly one column.
+    // `csvBody` then writes it as `emptyRow` and, when the last row is empty
+    // (with the default emptyRow ""), ends the body with a line break.
+
+    /** A JobContext over a staged file holding exactly `text` (this story's
+      * staged shape), `rowCount` rows, unmarked unless `marked`. */
+    private def stagedCtx(source: Seq[String], dest: Seq[String], header: List[String], text: String, rowCount: Long, marked: Boolean = false): JobContext = {
+        val cfg = config(source, dest, ",")
+        val f = Files.createTempFile(root, "empty-cells-", ".csv")
+        Files.write(f, text.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+        val staged = StagedPayload(f.toString, StagedFormat.Delimited(","), rowCount, Files.size(f), emptyRecordsAreRows = marked)
+        JobContext(
+            pipelineToken = "job-token-1",
+            metadata = PipelineMetadata("proj", "rows.csv", "/tmp/rows.csv", "pub-1", bulkUpload = false),
+            data = Data(text.length.toLong, header, cfg.source.schemaProperties.fields.asScala.toList, staged, null),
+            config = cfg,
+            pipelineProperties = null,
+            state = null,
+            thread = null,
+            statusUtil = new RecordingStatusUtil
+        )
+    }
+
+    private def body(jc: JobContext, emptyRow: String = ""): String = {
+        val it = DestSchemaProjector.csvBody(jc, emptyRow)
+        try it.mkString
+        finally it.close()
+    }
+
+    test("csv-empty-cells: a one-column payload of three empty values (unmarked) gives the body \\n\\n\\n") {
+        val jc = stagedCtx(Seq("c1"), Seq("c1"), List("c1"), "\n\n\n", 3L)
+        assert(body(jc) == "\n\n\n", "body: " + body(jc).replace("\n", "\\n"))
+    }
+
+    test("csv-empty-cells: a one-column payload of three empty values (marked) gives the body \\n\\n\\n") {
+        val jc = stagedCtx(Seq("c1"), Seq("c1"), List("c1"), "\n\n\n", 3L, marked = true)
+        assert(body(jc) == "\n\n\n", "body: " + body(jc).replace("\n", "\\n"))
+    }
+
+    test("csv-empty-cells: two columns projected to one, the kept cell empty x3, gives the body \\n\\n\\n") {
+        val jc = stagedCtx(Seq("a", "b"), Seq("b"), List("a", "b"), "x,\ny,\nz,", 3L)
+        assert(body(jc) == "\n\n\n", "body: " + body(jc).replace("\n", "\\n"))
+    }
+
+    test("csv-empty-cells: with emptyRow \"\" (Databricks) each empty projected row is written as \"\": \"\"\\n\"\"\\n\"\"") {
+        val twoToOne = stagedCtx(Seq("a", "b"), Seq("b"), List("a", "b"), "x,\ny,\nz,", 3L)
+        assert(body(twoToOne, "\"\"") == "\"\"\n\"\"\n\"\"", "two to one: " + body(twoToOne, "\"\"").replace("\n", "\\n"))
+        val oneColumn = stagedCtx(Seq("c1"), Seq("c1"), List("c1"), "\n\n\n", 3L)
+        assert(body(oneColumn, "\"\"") == "\"\"\n\"\"\n\"\"", "one column: " + body(oneColumn, "\"\"").replace("\n", "\\n"))
+    }
+
+    test("csv-empty-cells: a two-column body is unchanged (rows joined by \\n, no terminator)") {
+        val jc = stagedCtx(Seq("a", "b"), Seq("a", "b"), List("a", "b"), "1,\n2,\n,", 3L)
+        assert(body(jc) == "1,\n2,\n,", "body: " + body(jc).replace("\n", "\\n"))
+        assert(body(jc, "\"\"") == "1,\n2,\n,")
+    }
 }
