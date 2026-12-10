@@ -258,9 +258,9 @@ class StreamNotifier private[controller] (
             // Budgeted: the upload lane honours PIPELINE_MAX_PAYLOAD_MB on the
             // bytes written (plans/stories/streaming-pipeline-phase5.md, Step 3).
             val (path, writer) = StagingArea.newBudgetedWriter("notifier", format)
-            val rowCount =
-                try
-                    new CSVReader().readToWriter(
+            val written =
+                try {
+                    val w = new CSVReader().readToWriterReporting(
                         csvStream,
                         csvAttributes.header,
                         delimiter,
@@ -270,7 +270,11 @@ class StreamNotifier private[controller] (
                         removeHeader = true,
                         out = writer
                     )
-                finally writer.close()
+                    // One "\n" after an empty last row, so it is read back as a row.
+                    if (w.lastRowEmpty) writer.write("\n")
+                    w
+                } finally writer.close()
+            val rowCount = written.rows
 
             // Return only present columns when some are missing — PostgresLoader
             // will COPY only these, and Postgres will default missing columns to NULL
@@ -281,7 +285,7 @@ class StreamNotifier private[controller] (
                     "No data rows found in uploaded file for pipeline: " + config.name + ". The file may be empty or contain only a header row."
                 )
 
-            val staged = StagedPayload(path.toString, format, rowCount, Files.size(path))
+            val staged = StagedPayload(path.toString, format, rowCount, Files.size(path), emptyRecordsAreRows = PayloadStager.isOneColumn(header))
             (new Data(size, header, config.source.schemaProperties.fields.asScala.toList, staged, null), config)
         } else if (config.source.fileAttributes.jsonAttributes != null) {
             val reader = new java.io.InputStreamReader(source, StandardCharsets.UTF_8)

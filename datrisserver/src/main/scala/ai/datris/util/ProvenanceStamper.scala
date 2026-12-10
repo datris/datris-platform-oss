@@ -217,9 +217,13 @@ object ProvenanceStamper {
         val rows = data.rowIterator()
         val newStaged =
             try
-                PayloadStager
-                    .stageRowIterator("stamp", rows.map(row => row + delimiter + suffix), delimiter)
-                    .copy(emptyRecordsAreRows = data.staged != null && data.staged.emptyRecordsAreRows)
+                // Unlike other restaging sites, the stamp carries the source's marker (stamped rows are never empty, so it changes no output; v1.65 contract).
+                PayloadStager.stageRowIterator(
+                    "stamp",
+                    rows.map(row => row + delimiter + suffix),
+                    delimiter,
+                    oneColumn = PayloadStager.isOneColumn(newHeader) || (data.staged != null && data.staged.emptyRecordsAreRows)
+                )
             finally rows.close()
         val newHeaderWithSchema =
             if (data.headerWithSchema != null) data.headerWithSchema ++ names.map(n => SchemaField(n, "string"))

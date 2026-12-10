@@ -694,6 +694,26 @@ class IntermediateStageStreamingSpec extends AnyFunSuite with BeforeAndAfterAll 
         }
     }
 
+    // plans/stories/csv-empty-cells-row-loss.md: the CodeGen transformation's
+    // output is marked one-column from the header it ends with.
+    test("csv-empty-cells: stageCsvOutput marks a one-column output emptyRecordsAreRows and leaves a two-column output unmarked") {
+        withCap(256) {
+            val one = Files.createTempFile("tx_output_", ".csv")
+            // Python's csv writer quotes a lone empty value.
+            Files.write(one, "v\nA\n\"\"\nB\n".getBytes(StandardCharsets.UTF_8))
+            val r1 = CodeGenTransformationEvaluator.stageCsvOutput(one, List("id", "v"), 3L, ",")
+            assert(r1.headerFromScript && r1.header == List("v"), r1.header)
+            assert(r1.staged.emptyRecordsAreRows, "a one-column output is marked")
+            assert(r1.staged.rowCount == 3 && rowsOf(new Data(0L, r1.header, null, r1.staged, null)) == List("A", "\"\"", "B"))
+            val two = Files.createTempFile("tx_output_", ".csv")
+            Files.write(two, "id,v\n1,\n2,b\n".getBytes(StandardCharsets.UTF_8))
+            val r2 = CodeGenTransformationEvaluator.stageCsvOutput(two, List("id", "v"), 2L, ",")
+            assert(r2.header == List("id", "v") && !r2.staged.emptyRecordsAreRows, "a two-column output is not marked")
+            Files.deleteIfExists(one)
+            Files.deleteIfExists(two)
+        }
+    }
+
     test("stageCsvOutput on an empty output file stages zero rows and keeps the input header") {
         withCap(256) {
             val out = Files.createTempFile("tx_output_", ".csv")

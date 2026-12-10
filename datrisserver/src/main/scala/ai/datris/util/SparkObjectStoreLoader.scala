@@ -92,8 +92,8 @@ object SparkObjectStoreLoader {
             .csv(uri)
     }
 
-    /** Spark's CSV reader skips blank lines, so in a row function's
-      * one-column output (`StagedPayload.emptyRecordsAreRows`) an empty value
+    /** Spark's CSV reader skips blank lines, so in a one-column payload
+      * (`StagedPayload.emptyRecordsAreRows`) an empty value
       * would be lost. When the file has such a record, a copy next to it
       * (`<file>-nonblank-<uuid>.csv`) with each empty record written as a
       * quoted empty value is read instead: `""` reads as null here, as an
@@ -129,8 +129,8 @@ object SparkObjectStoreLoader {
 
     /** Runs `load` (the loader's write), then deletes the read copies
       * [[withoutBlankRecords]] made of `data`'s staged file, whether the load
-      * succeeded or failed. Nothing to delete unless the payload is a row
-      * function's one-column output. */
+      * succeeded or failed. Nothing to delete unless the payload is a
+      * one-column payload. */
     private[util] def deletingReadCopies[T](data: ai.datris.model.Data)(load: => T): T =
         try load
         finally {

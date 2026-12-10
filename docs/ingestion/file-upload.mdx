@@ -60,6 +60,8 @@ When the uploaded file has a compressed extension, the archive is unpacked into 
 Compressed archives may contain multiple data files. Handling depends on the pipeline type:
 
 - **CSV pipelines** — when an archive contains multiple inner files, they are concatenated into a single job. The header is kept from the first file and stripped from the 2nd and later files. The response is the single pipeline token.
+
+In a CSV file, an unquoted blank line is not a row and is skipped. An empty value is loaded as no value, including in a one-column file, where a row holding only `""` is a row.
 - **Non-CSV pipelines, or single-file archives** — each inner file is submitted as its own job. The response is always the `"N file(s) submitted"` string on this path, even for a single file (`1 file(s) submitted`) — the pipeline token is not returned.
 
 ## Uncompressed Files

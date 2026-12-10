@@ -130,7 +130,7 @@ case class Data(
       * previous one on disk (the run directory is removed as a whole when the
       * job ends, never mid-run). */
     def withRows(newRows: List[String]): Data =
-        copy(staged = PayloadStager.stageRows("rows", newRows, delimiter))
+        copy(staged = PayloadStager.stageRowIterator("rows", newRows.iterator, delimiter, oneColumn = PayloadStager.isOneColumn(header)))
 
     /** Replace the raw JSON / XML / text payload: writes a NEW staged file. */
     def withRawData(newRawData: String): Data = {

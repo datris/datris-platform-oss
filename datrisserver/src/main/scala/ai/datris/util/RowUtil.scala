@@ -14,7 +14,11 @@ object RowUtil {
     def getRowAsMap(row: String, config: PipelineConfig, header: List[String]): mutable.ListMap[String, Any] = {
         // Build a header name -> column position map (case-insensitive)
         val headerIndex: Map[String, Int] = header.zipWithIndex.map { case (name, idx) => name.toLowerCase -> idx }.toMap
-        val columns = row.split(CsvAttributes.delimiterOf(config)).toList
+        // Split on the delimiter literally (`|`, `.` and the other regex
+        // characters are delimiters, not patterns) and keep trailing empty
+        // cells: `a,b,` is three cells, the last "". Quotes are not parsed
+        // here (plans/stories/csv-empty-cells-row-loss.md, Decision 5).
+        val columns = row.split(java.util.regex.Pattern.quote(CsvAttributes.delimiterOf(config)), -1).toList
 
         val columnMap = mutable.ListMap[String, Any]()
         config.source.schemaProperties.fields.asScala.foreach(column => {

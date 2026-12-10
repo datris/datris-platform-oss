@@ -339,8 +339,9 @@ class Transformation(
                 )
             } else if (!result.headerFromScript)
                 statusUtil.info("processing", "CodeGen transformation output carried no header; keeping the source columns")
-            // A row function's one-column output keeps its empty rows through here.
-            val newStaged = result.staged.copy(emptyRecordsAreRows = data.staged != null && data.staged.emptyRecordsAreRows)
+            // The transformation's output is marked by the columns it writes:
+            // a one-column output's empty records are rows.
+            val newStaged = result.staged.copy(emptyRecordsAreRows = PayloadStager.isOneColumn(newHeader))
             val newData = data.withStaged(newStaged).copy(
                 header = newHeader,
                 headerWithSchema = rebuildHeaderSchema(newHeader, data.headerWithSchema)
@@ -497,7 +498,7 @@ private[util] final class RowFunctionColumns private (
         val lines = StagedRows.lines(results.path)
         val staged =
             try
-                RowFunctionColumns.stageRows(
+                PayloadStager.stageRowIterator(
                     stage,
                     lines.map { line =>
                         val cells = gson.fromJson(line, classOf[Array[String]])
@@ -544,29 +545,6 @@ private[util] object RowFunctionColumns {
                     keys ++ partitions
                 }
         all.filter(_ != null).map(_.trim.toLowerCase).filter(_.nonEmpty).toSet
-    }
-
-    /** [[PayloadStager.stageRowIterator]]'s layout (rows joined by "\n"), plus
-      * one "\n" after the last row when that row is empty. A row is empty only
-      * when one column is kept and its value is empty; without the newline the
-      * staged reader would see no last record and the row would be lost. A
-      * one-column output is marked `emptyRecordsAreRows`. */
-    private[util] def stageRows(stage: String, rows: Iterator[String], delimiter: String, oneColumn: Boolean): ai.datris.model.StagedPayload = {
-        val format = ai.datris.model.StagedFormat.Delimited(delimiter)
-        val (path, writer) = StagingArea.newWriter(stage, format)
-        var count = 0L
-        var lastEmpty = false
-        try {
-            while (rows.hasNext) {
-                val row = rows.next()
-                if (count > 0) writer.write("\n")
-                writer.write(row)
-                lastEmpty = row.isEmpty
-                count += 1
-            }
-            if (lastEmpty) writer.write("\n")
-        } finally writer.close()
-        ai.datris.model.StagedPayload(path.toString, format, count, java.nio.file.Files.size(path), emptyRecordsAreRows = oneColumn)
     }
 
     private def lookup(m: java.util.Map[String, Any], name: String): Option[Any] =

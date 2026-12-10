@@ -144,10 +144,10 @@ object CodeGenTransformationEvaluator {
         }
         if (first == null) return CsvStagedResult(inputHeader, PayloadStager.stageRowIterator("transform", Iterator.empty, delimiter), headerFromScript = false)
         val headerFromScript = decideHeader(first, inputHeader, inputRowCount, count, firstRecurs, delimiter)
-        val staged = CloseableIterator.using(records()) { it =>
-            PayloadStager.stageRowIterator("transform", if (headerFromScript) it.drop(1) else it, delimiter)
-        }
         val header = if (headerFromScript) splitLine(first, delimiter).map(_.trim) else inputHeader
+        val staged = CloseableIterator.using(records()) { it =>
+            PayloadStager.stageRowIterator("transform", if (headerFromScript) it.drop(1) else it, delimiter, oneColumn = PayloadStager.isOneColumn(header))
+        }
         CsvStagedResult(header, staged, headerFromScript)
     }
 
