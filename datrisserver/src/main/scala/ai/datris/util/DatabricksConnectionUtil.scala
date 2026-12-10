@@ -150,9 +150,15 @@ object DatabricksConnectionUtil {
         t.setDaemon(true)
         t.start()
         val addresses =
-            try lookup.get(math.max(0L, (deadline - nanoTime()) / 1000000L), java.util.concurrent.TimeUnit.MILLISECONDS)
+            try lookup.get(math.max(0L, deadline - nanoTime()), java.util.concurrent.TimeUnit.NANOSECONDS)
             catch {
                 case e: java.util.concurrent.ExecutionException if e.getCause != null => throw e.getCause
+                case e: InterruptedException =>
+                    // The deleting thread was interrupted: stop the lookup, keep
+                    // the flag, and let the caller classify it as an interrupt.
+                    lookup.cancel(true)
+                    Thread.currentThread().interrupt()
+                    throw e
                 case _: java.util.concurrent.TimeoutException =>
                     lookup.cancel(true)
                     throw new java.net.SocketTimeoutException("name lookup timed out")
@@ -204,6 +210,7 @@ object DatabricksConnectionUtil {
     private[util] def workspaceReachable(host: String, port: Int, jdbcUrl: String): Unit =
         try tcpConnect(host, port, WorkspaceConnectSeconds * 1000)
         catch {
+            case e: InterruptedException => throw e
             case e: Exception =>
                 logger.warn("Databricks workspace pre-check failed for " + LogRedactUtil.redactJdbcUrl(jdbcUrl) + ": " + e)
                 val out = new DatrisException(

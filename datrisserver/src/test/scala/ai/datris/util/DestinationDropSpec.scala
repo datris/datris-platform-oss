@@ -753,9 +753,14 @@ class DestinationDropSpec extends AnyFunSuite with GlobalStateFixture {
     test("a lookup that takes part of the time leaves only the rest for the connects") {
         val clock = new FakeClock
         val budgets = scala.collection.mutable.ArrayBuffer[Int]()
-        val slow: String => Seq[java.net.InetAddress] = _ => { clock.nowMs.addAndGet(240L); threeAddrs }
-        intercept[SocketTimeoutException](connectHost("dbc-x.cloud.databricks.com", 443, 600, slow, recordingSockets(clock, budgets, t => t), clock.nanoTime))
-        assert(budgets == Seq(120, 120, 120), budgets)
+        // Scaled by 1000 (600 s, 240 s): connectHost waits for the lookup in
+        // real time for what the fake clock says is left, so a small budget
+        // could run out on a stalled build machine. The ratios are the same.
+        val slow: String => Seq[java.net.InetAddress] = _ => { clock.nowMs.addAndGet(240000L); threeAddrs }
+        intercept[SocketTimeoutException](
+            connectHost("dbc-x.cloud.databricks.com", 443, 600000, slow, recordingSockets(clock, budgets, t => t), clock.nanoTime)
+        )
+        assert(budgets == Seq(120000, 120000, 120000), budgets)
     }
 
     test("a lookup failure is thrown as itself") {
@@ -767,7 +772,7 @@ class DestinationDropSpec extends AnyFunSuite with GlobalStateFixture {
             connectHost(
                 "dbc-x.cloud.databricks.com",
                 443,
-                600,
+                600000,
                 failing,
                 recordingSockets(clock, scala.collection.mutable.ArrayBuffer[Int](), t => t, made),
                 clock.nanoTime
@@ -776,6 +781,42 @@ class DestinationDropSpec extends AnyFunSuite with GlobalStateFixture {
         assert(e.getClass == classOf[UnknownHostException], e)
         assert(e eq cause, e)
         assert(made.get == 0, made.get)
+    }
+
+    test("an interrupt during the name lookup is rethrown as an interrupt, keeps the flag and makes no socket") {
+        val clock = new FakeClock
+        val release = new java.util.concurrent.CountDownLatch(1)
+        val made = new AtomicInteger()
+        val stuck: String => Seq[java.net.InetAddress] = _ => { release.await(); threeAddrs }
+        try {
+            Thread.currentThread().interrupt()
+            intercept[InterruptedException](connectHost(
+                "dbc-x.cloud.databricks.com",
+                443,
+                600000,
+                stuck,
+                recordingSockets(clock, scala.collection.mutable.ArrayBuffer[Int](), t => t, made),
+                clock.nanoTime
+            ))
+            assert(Thread.currentThread().isInterrupted, "the interrupt flag is restored")
+            assert(made.get == 0, made.get)
+
+            // Through workspaceReachable it stays an interrupt, not "No Databricks workspace answers".
+            val saved = DatabricksConnectionUtil.tcpConnect
+            try {
+                DatabricksConnectionUtil.tcpConnect =
+                    (h, p, _) =>
+                        connectHost(h, p, 600000, stuck, recordingSockets(clock, scala.collection.mutable.ArrayBuffer[Int](), t => t, made), clock.nanoTime)
+                intercept[InterruptedException](
+                    DatabricksConnectionUtil.workspaceReachable("dbc-x.cloud.databricks.com", 443, "jdbc:databricks://dbc-x.cloud.databricks.com:443")
+                )
+                assert(Thread.currentThread().isInterrupted, "the interrupt flag is restored")
+                assert(made.get == 0, made.get)
+            } finally DatabricksConnectionUtil.tcpConnect = saved
+        } finally {
+            Thread.interrupted() // never leak the flag into later tests
+            release.countDown()
+        }
     }
 
     test("a non-positive timeout is an argument error") {
