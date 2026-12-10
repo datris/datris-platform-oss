@@ -7,12 +7,12 @@
     "url": "https://github.com/datris/datris-platform-oss",
     "source": "github"
   },
-  "version": "1.66.0",
+  "version": "1.67.0",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "datris-mcp-server",
-      "version": "1.66.0",
+      "version": "1.67.0",
       "transport": {
         "type": "stdio"
       },
@@ -35,7 +35,7 @@
     },
     {
       "registryType": "oci",
-      "identifier": "docker.io/datrisai/datris-mcp-server:1.66.0",
+      "identifier": "docker.io/datrisai/datris-mcp-server:1.67.0",
       "runtimeHint": "docker",
       "transport": {
         "type": "sse",
