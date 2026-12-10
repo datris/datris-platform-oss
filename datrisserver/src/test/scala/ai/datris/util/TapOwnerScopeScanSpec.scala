@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.api.TapAPIController
 import ai.datris.auth.{ScopeDenialFixtures, TapPrincipal}
 import ai.datris.auth.TapPrincipal.{Full, Resolution, Resolved, Unresolved}
@@ -66,7 +67,7 @@ import scala.collection.mutable
   * // model/TapConfig.scala: lastRunUsedCallback: Boolean = false (additive; absent reads false)
   * }}}
   */
-class TapOwnerScopeScanSpec extends AnyFunSuite {
+class TapOwnerScopeScanSpec extends AnyFunSuite with GlobalStateFixture {
 
     import TapOwnerScopeScan._
 
@@ -74,9 +75,9 @@ class TapOwnerScopeScanSpec extends AnyFunSuite {
       * reads no version history, so these cases are about keys on). */
     private def scanWith(stores: TapOwnerScopeScan.Stores): Result = {
         val saved = ai.datris.model.DatrisEnvironment.values
-        ScopeDenialFixtures.install(ScopeDenialFixtures.auditEnv())
+        GlobalStateFixture.installEnv(ScopeDenialFixtures.auditEnv())
         try TapOwnerScopeScan.scanWith(stores)
-        finally ScopeDenialFixtures.install(saved)
+        finally GlobalStateFixture.installEnv(saved)
     }
 
     // ---------------------------------------------------------------- identities

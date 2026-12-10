@@ -141,6 +141,18 @@ since the inline `KEY=value command` syntax is bash-only.
 curl http://localhost:8080/api/v1/version
 ```
 
+### When the server fails to start
+
+If the server cannot start (the secret store cannot be reached or a secret it needs is missing, a setting is invalid, the port is taken), the `datris` process exits with status 1 and the last line of its log says so in plain words:
+
+```
+Startup failed (<error class>) during step: <step>. The server has stopped with exit status 1. The error is above. Fix it and start the server again; a container restart policy will keep restarting it until then.
+```
+
+The error itself is logged just above that line. Read it with `docker compose logs datris`, fix the cause, and start the server again (`docker compose up -d datris`). `docker compose ps -a` shows the container as `Exited (1)`, and `datris doctor` reports it under `server.reachable` (see [Doctor](/doctor)).
+
+What happens next depends on the container's restart policy. The shipped compose files set none for `datris`, so the container stays stopped until you start it. With `restart: on-failure`, Docker starts it again after each failure, with its own growing delay between attempts, until the cause is fixed; each attempt ends with the same last line, and `datris doctor` reports the container as restarting with its restart count and last exit code. With `restart: always` or `unless-stopped`, Docker restarts it in the same way. A startup that is slow rather than failed (a long backfill on a large install) does not exit: the server keeps answering `503 Server is starting` and logs the step in progress once a minute (see [Answers while the server starts](/api-keys#answers-while-the-server-starts-and-when-a-key-cannot-be-checked)). An unreachable MongoDB at startup is logged as a warning and the server still starts.
+
 ## Alternative: install from a git clone
 
 If you'd rather work from a checked-out repository — for example to track the

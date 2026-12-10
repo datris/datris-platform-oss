@@ -22,7 +22,13 @@ Copyright (C) 2026 Datris (https://datris.ai)
   * @param scriptPath taps only — the script object this version pinned; null for pipelines
   * @param changeNote optional human/agent note ("created", "restored from version 3", ...)
   * @param createdAt  ISO-ish timestamp in the env's configured format
-  * @param createdBy  actor — username (useUserAuth), API key label (useApiKeys/MCP), or "system"
+  * @param createdBy  actor — username (useUserAuth), API key label (useApiKeys/MCP), or "system";
+  *                   on an approved request, its requester (key label or `session:<user>`)
+  * @param approvedBy who approved the request that wrote this version, when
+  *                   `createdBy` names that request's requester
+  *                   (plans/stories/approved-request-version-author.md);
+  *                   null otherwise and on every version written before it
+  *                   (Gson omits null, so such a row keeps its earlier fields)
   */
 case class EntityVersion(
     key: String,
@@ -32,5 +38,6 @@ case class EntityVersion(
     scriptPath: String = null,
     changeNote: String = null,
     createdAt: String = null,
-    createdBy: String = null
+    createdBy: String = null,
+    approvedBy: String = null
 )

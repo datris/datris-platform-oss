@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.{CallerVisibility, ScopeDenialFixtures, TapRunTokens}
 import ai.datris.auth.TapPrincipal.{Full, Resolution, Resolved}
 import ai.datris.model._
@@ -23,14 +24,14 @@ import org.scalatest.funsuite.AnyFunSuite
   * `TapRunner.heldTo(tap, mode, actingAs, fx)` (private[datris] or wider)
   * with `Effects.resolveLastEditor`; see util.TapRunHeldToSpec.
   */
-class TapOwnerKeyTemplatesEnforcedSpec extends AnyFunSuite with BeforeAndAfterEach {
+class TapOwnerKeyTemplatesEnforcedSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private var saved: DatrisEnvironment = _
     override def beforeEach(): Unit = {
         saved = DatrisEnvironment.values
-        ScopeDenialFixtures.install(ScopeDenialFixtures.auditEnv())
+        GlobalStateFixture.installEnv(ScopeDenialFixtures.auditEnv())
     }
-    override def afterEach(): Unit = ScopeDenialFixtures.install(saved)
+    override def afterEach(): Unit = GlobalStateFixture.installEnv(saved)
 
     private class Fx(owner: ResolvedKey) extends TapRunner.Effects {
         override def writeTap(tap: TapConfig): Unit = ()

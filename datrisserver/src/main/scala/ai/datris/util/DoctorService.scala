@@ -193,6 +193,12 @@ object DoctorService {
           * nothing to report. */
         def tapReferenceScan(): TapReferenceScan.Result = TapReferenceScan.Result.empty
 
+        /** Every stored tap (placeholders included) and pipeline with a
+          * non-blank catalog: (kind "tap" | "pipeline", name, catalog as
+          * stored), for [[CatalogReservedNamesCheck]]. Throws when the configs
+          * cannot be read. LiveProbes reads the config collections. */
+        def catalogAssignments(): List[(String, String, String)] = Nil
+
         /** True when any source field in any pipeline carries `protect`.
           * Throws when the pipeline configs cannot be read. */
         def anyPipelineProtects(): Boolean
@@ -206,6 +212,9 @@ object DoctorService {
           * ([[GovernanceControlsCheck.Vars]]) -> on/off. The default reports
           * the shipped state (all off); LiveProbes reads DatrisEnvironment. */
         def governanceControls(): Map[String, Boolean] = GovernanceControlsCheck.Vars.map(_ -> false).toMap
+
+        /** The stored agent policy ([[ai.datris.policy.PolicyIO.current]]). */
+        def agentPolicy(): ai.datris.policy.AgentPolicy = ai.datris.policy.PolicyIO.current
 
         /** AUDIT_LOG_STRICT as configured (DatrisEnvironment.auditLogStrict). */
         def auditLogStrict(): Boolean = false
@@ -817,7 +826,9 @@ object DoctorService {
             val fix =
                 "Script outside the tap script area: on built-in storage, store the script again from the tap editor or through the script upload, " +
                     "which writes it under tap-scripts/, then save the tap; in a code repository, move the tap's script to built-in storage and back, " +
-                    "which stores it at the tap's own path under the current path prefix. Script file not the tap's own: if the tap was stored under a " +
+                    "which stores it at the tap's own path under the current path prefix, or, if the script sits under a path prefix the code repository " +
+                    "used before and not in a pipelines/ folder (a script in a pipelines/ folder is never inside the area, so only the move helps), " +
+                    "record that prefix on the code repository settings (earlierPathPrefixes). Script file not the tap's own: if the tap was stored under a " +
                     "path prefix the code repository used before, record that earlier prefix on the code repository settings (earlierPathPrefixes); " +
                     "otherwise move the tap's script to built-in storage and back. Script shared across catalogs or owners: give each tap its own copy, " +
                     "on built-in storage by storing the script again under that tap's name, in a code repository by moving the tap's script to built-in " +
@@ -846,7 +857,7 @@ object DoctorService {
         /** Report order, with what each group means. */
         val Groups: Seq[(String, String)] = Seq(
             TapReferenceScan.OutsideArea ->
-                "taps whose script sits outside the tap script area (in a code repository: under neither the current nor a recorded earlier path prefix, or in its pipelines/ folder); their next save, test, version restore and manual run are refused; on built-in storage the script store no longer reads such a script, so a scheduled run fails too until the script is stored again; from the next release a scheduled run of such a tap in a code repository stops as well (this release still runs it and logs a warning each day)",
+                "taps whose script sits outside the tap script area (in a code repository: under neither the current nor a recorded earlier path prefix, or in its pipelines/ folder); their next save, test, version restore and manual run are refused, and a scheduled run of such a tap fails, on built-in storage and in a code repository alike, until the script is stored again inside the area",
             TapReferenceScan.NotOwnScript ->
                 "taps stored in a code repository whose script file is not their own (<path prefix><tap name>.py under the current or a recorded earlier path prefix); deleting such a tap now leaves the file in place, a script upload for it by a user or key limited to a catalog or to what it created is now refused, and in a later release the tap's next script upload is stored at its own path and the earlier file is left",
             TapReferenceScan.SharedScript ->
@@ -978,6 +989,77 @@ object DoctorService {
 
         /** Ends the counts-only detail shown to a caller that does not see the whole installation. */
         val NamesHidden = " (user names are shown only to a caller with access to the whole installation)"
+
+        private[util] def named(items: List[String]): String =
+            items.take(Named).mkString(", ") + (if (items.size > Named) " and " + (items.size - Named) + " more" else "")
+    }
+
+    /** Stored taps and pipelines whose catalog is a reserved word
+      * (`Uncataloged` or `All`, any case) or a misshaped name
+      * (plans/stories/tap-small-leftovers-v1-66.md, Part B, Step 8 and
+      * Decision 6). A save, version restore, rename or restore no longer
+      * newly assigns a reserved word; items that already carry one keep
+      * working and are listed here. `warn` when there is any, `ok`
+      * otherwise; never `error` (a store read that fails is a warn saying the
+      * check could not run). No stored document is rewritten. The detail
+      * gives each group's count and up to [[CatalogReservedNamesCheck.Named]]
+      * names; the counts-only detail names none. */
+    class CatalogReservedNamesCheck(probes: Probes) extends Check {
+        val id = "catalog.reserved_names"
+        val startupSafe = true
+
+        def run(): CheckResult = {
+            val rows =
+                try probes.catalogAssignments()
+                catch {
+                    case e: Exception =>
+                        return warn(
+                            "could not read the taps and pipelines to check their catalog names: " + e.getMessage,
+                            "Check that MongoDB is reachable and the server can read the tap and pipeline configs, then rerun doctor."
+                        )
+                }
+            val stored = Option(rows).getOrElse(Nil).filter { case (_, _, c) => c != null && c.trim.nonEmpty }
+            def group(c: String): Option[String] =
+                if (c.trim.equalsIgnoreCase(CatalogOps.Uncataloged)) Some(CatalogOps.Uncataloged)
+                else if (c.trim.equalsIgnoreCase(CatalogOps.AllScopes)) Some(CatalogOps.AllScopes)
+                else if (!CatalogOps.isValidLabel(c)) Some(CatalogReservedNamesCheck.Misshaped)
+                else None
+            val grouped = stored.flatMap { case (kind, name, c) => group(c).map(g => (g, kind, name)) }
+            if (grouped.isEmpty) return ok("no tap or pipeline has a reserved or misshaped catalog name")
+            def detail(names: Boolean): String = {
+                val parts = CatalogReservedNamesCheck.Groups.flatMap { case (g, what) =>
+                    val items = grouped.filter(_._1 == g).map { case (_, kind, name) => kind + " " + name }
+                    if (items.isEmpty) None
+                    else Some(what + " (" + items.size + ")" + (if (names) ": " + CatalogReservedNamesCheck.named(items) else ""))
+                }
+                grouped.size + " tap(s) and pipeline(s) keep working but carry a catalog name a save no longer assigns or that is not letters, digits, '_' and '-': " +
+                    parts.mkString("; ") + (if (names) "" else CatalogReservedNamesCheck.NamesHidden)
+            }
+            val fix =
+                "Clear or change the item's catalog (save it with another catalog or none), or rename the catalog All to another name " +
+                    "(Catalog, or PUT /api/v1/catalog/All with a newName). Uncataloged and All, in any case, are reserved and cannot be used as a catalog name; " +
+                    "a misshaped name is still accepted on save but cannot be renamed to or restored into."
+            warn(detail(names = true), fix).copy(namelessDetail = detail(names = false))
+        }
+    }
+
+    object CatalogReservedNamesCheck {
+
+        /** Items named per group before "and N more". */
+        val Named = 20
+
+        /** Group key for a non-reserved catalog name that breaks the shape rule. */
+        val Misshaped = "misshaped"
+
+        /** Ends the counts-only detail shown to a caller that does not see the whole installation. */
+        val NamesHidden = " (tap and pipeline names are shown only to a caller with access to the whole installation)"
+
+        /** Report order, with what each group means. */
+        val Groups: Seq[(String, String)] = Seq(
+            CatalogOps.Uncataloged -> "in a catalog named Uncataloged (any case), reserved for items with no catalog",
+            CatalogOps.AllScopes -> "in a catalog named All (any case), the search chat's word for every catalog",
+            Misshaped -> "in a catalog whose name is not letters, digits, '_' and '-'"
+        )
 
         private[util] def named(items: List[String]): String =
             items.take(Named).mkString(", ") + (if (items.size > Named) " and " + (items.size - Named) + " more" else "")
@@ -1180,6 +1262,37 @@ object DoctorService {
         }
     }
 
+    /** Agent policy override entries that can never apply
+      * (plans/stories/pipeline-delete-policy-override-applies.md, Ruling 3):
+      * an entry whose action no route of its target kind carries
+      * (`tap:X -> pipeline:delete`, `pipeline:X -> secret:write`). Such
+      * entries are accepted on save and change nothing; warn naming each, ok
+      * when there are none or the agent policy is off. Not startup-safe: it
+      * reads the stored policy. */
+    class PolicyInertOverridesCheck(probes: Probes) extends Check {
+        val id = "policy.inert_overrides"
+        val startupSafe = false
+        def run(): CheckResult = {
+            val on =
+                try probes.governanceControls().getOrElse("USE_AGENT_POLICY", false)
+                catch { case _: Exception => false }
+            if (!on) return ok("the agent policy is off (USE_AGENT_POLICY): no override entry applies")
+            val inert =
+                try probes.agentPolicy().inertOverrides
+                catch { case e: Exception => return skip("the stored agent policy could not be read: " + e.getClass.getSimpleName) }
+            if (inert.isEmpty) ok("every agent policy override entry applies to a route")
+            else
+                warn(
+                    inert.size + " agent policy override " + (if (inert.size == 1) "entry" else "entries") + " can never apply: " +
+                        inert.map { case (k, a) => k + " -> " + a }.mkString(", ") +
+                        " (no route of that pipeline or tap carries the action, so the entry holds or refuses nothing)",
+                    "Under Configuration -> Agent Policy, remove the entry, or move the rule to the instance-wide actions or to the " +
+                        "pipeline or tap the action acts on (a tap override cannot gate a pipeline action, and no override can gate secrets, " +
+                        "code-repository or configuration writes)."
+                )
+        }
+    }
+
     /** Strict evidence mode for the audit log (AUDIT_LOG_STRICT). ok with the
       * effective mode; warn when strict is set but the audit log is off (the
       * switch does nothing); error when strict and audited requests are being
@@ -1371,29 +1484,41 @@ object DoctorService {
       * `threadName`, shared by every caller that asks while it runs: each
       * caller waits at most `timeoutMs` (from its own call) for the shared
       * result, then gets an IllegalStateException saying the run did not
-      * finish in time (the run itself goes on, and a call after it ends
-      * starts a new one). A failure of `body` is rethrown to every waiting
-      * caller as an IllegalStateException carrying its message. `onWait` is
-      * called just before a caller starts waiting (a spec seam). */
-    final class SharedRun[T](threadName: String, timeoutMs: Long, onWait: () => Unit = () => ()) {
+      * finish in time (the run itself goes on, and callers that arrive while
+      * it still runs join it). A failure of `body` is rethrown to every
+      * waiting caller as an IllegalStateException carrying its message.
+      *
+      * A call never receives the outcome, failure or success, of a run that
+      * had ended when the call was made: an ended run still waiting to be
+      * forgotten is dropped and the call starts a new run. Once any caller
+      * has an answer from a run, no later call joins that run.
+      *
+      * Spec seams: `onWait` is called just before a caller starts waiting;
+      * `beforeForget` is called on the run's thread after the run has ended
+      * and before its entry is removed. Production callers pass neither. */
+    final class SharedRun[T](threadName: String, timeoutMs: Long, onWait: () => Unit = () => (), beforeForget: () => Unit = () => ()) {
         private val inflight = new java.util.concurrent.ConcurrentHashMap[String, java.util.concurrent.FutureTask[T]]()
 
         private final class Run(key: String, body: () => T) extends java.util.concurrent.FutureTask[T](() => body()) {
-            override protected def done(): Unit = { inflight.remove(key, this); () }
+            override protected def done(): Unit = { beforeForget(); inflight.remove(key, this); () }
         }
 
         def get(key: String, body: () => T): T = {
             val mine = new Run(key, body)
-            val running = inflight.putIfAbsent(key, mine)
-            val task: java.util.concurrent.FutureTask[T] =
-                if (running != null) running
-                else {
+            var task: java.util.concurrent.FutureTask[T] = null
+            while (task == null) {
+                val running = inflight.putIfAbsent(key, mine)
+                if (running == null) {
                     val thread = new Thread(mine, threadName)
                     thread.setDaemon(true)
                     try thread.start()
                     catch { case e: Throwable => inflight.remove(key, mine); throw e }
-                    mine
-                }
+                    task = mine
+                } else if (running.isDone) {
+                    // ended before this call: never hand out its outcome
+                    inflight.remove(key, running)
+                } else task = running
+            }
             onWait()
             try task.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
             catch {
@@ -1462,11 +1587,13 @@ object DoctorService {
             new TapReferencesCheck(probes),
             new KeyInertScopesCheck(probes),
             new RestrictedApproverCheck(probes),
+            new CatalogReservedNamesCheck(probes),
             new CodeGenIsolationCheck(probes, startup),
             new RunnerConcurrencyCheck(probes),
             new PostgresQueryLoginCheck(probes),
             new AiSampleValuesCheck(probes),
             new GovernanceControlsCheck(probes),
+            new PolicyInertOverridesCheck(probes),
             new AuditStrictCheck(probes),
             new ProvenanceStrictCheck(probes),
             new VersionSkewCheck(serverVersion, clients),
@@ -1577,8 +1704,12 @@ object DoctorService {
                 val token = VaultSecretsUtilBuilder.resolveToken()
                 val conn = new java.net.URL(VaultSecretsUtilBuilder.vaultAddress + "/v1/auth/token/lookup-self")
                     .openConnection().asInstanceOf[java.net.HttpURLConnection]
-                conn.setConnectTimeout(5000)
-                conn.setReadTimeout(5000)
+                // The Vault timeouts (VaultTimeouts), but never more than the
+                // probe's own 5 s: it runs in the startup doctor, on
+                // GET /api/v1/doctor and on every monitor tick.
+                val t = VaultSecretsUtilBuilder.timeouts
+                conn.setConnectTimeout(math.min(t.openSeconds, 5) * 1000)
+                conn.setReadTimeout(math.min(t.readSeconds, 5) * 1000)
                 conn.setRequestProperty("X-Vault-Token", token)
                 val (status, body) =
                     try { (conn.getResponseCode, readAll(conn)) }
@@ -1715,6 +1846,14 @@ object DoctorService {
                 case scala.util.Success(None) => Nil
                 case scala.util.Failure(e) => throw new RuntimeException("could not read " + name + ": " + e.getMessage, e)
             }
+        }
+
+        // A read failure propagates: the check says it could not run.
+        override def catalogAssignments(): List[(String, String, String)] = {
+            val env = DatrisEnvironment.values
+            val taps = TapConfigIO.readAll(env.tapTableName).filter(t => t != null && t.catalog != null && t.catalog.trim.nonEmpty)
+            val pipelines = PipelineConfigIO.readAll(env.pipelineTableName).filter(p => p != null && p.catalog != null && p.catalog.trim.nonEmpty)
+            taps.map(t => ("tap", t.name, t.catalog)) ++ pipelines.map(p => ("pipeline", p.name, p.catalog))
         }
 
         // A read failure propagates: the check reports "could not read pipeline configs".

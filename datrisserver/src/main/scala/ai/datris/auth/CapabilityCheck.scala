@@ -79,10 +79,31 @@ object CapabilityCheck {
                 val detail = scopeDenialDetail(rk, resource, action, context)
                 logger.info("capability scope denial: " + detail)
                 AuditLog.noteScopeDenial(request, resource + ":" + action, detail)
+                noteFailedCheck(request, rk, resource, action)
                 throw new CapabilityDeniedException(scopeDenialMessage(rk, resource, action), detail)
             }
         }
     }
+
+    /** Request attribute holding the (resource, action) of every scope check
+      * [[assertScope]] refused for a tap run token, in order
+      * (plans/stories/tap-small-leftovers-v1-66.md, Part C). */
+    val FailedChecksAttr: String = "ai.datris.tapRunFailedChecks"
+
+    private def noteFailedCheck(request: HttpServletRequest, rk: ResolvedKey, resource: String, action: String): Unit =
+        if (request != null && rk != null && TapRunTokens.isTapLabel(rk.label))
+            try request.setAttribute(FailedChecksAttr, failedChecks(request) :+ ((resource, action)))
+            catch { case e: Throwable if scala.util.control.NonFatal(e) => () }
+
+    /** The failed checks [[assertScope]] recorded on `request` for a tap run
+      * token; empty when none (or for any other caller). */
+    def failedChecks(request: HttpServletRequest): List[(String, String)] =
+        if (request == null) Nil
+        else
+            request.getAttribute(FailedChecksAttr) match {
+                case l: List[_] => l.collect { case (r: String, a: String) => (r, a) }
+                case _ => Nil
+            }
 
     /** The `collection=` check on `search:vector` and `document:upload`
       * (plans/stories/api-key-inert-scopes.md, Fix 2). Each entry of

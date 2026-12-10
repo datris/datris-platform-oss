@@ -80,8 +80,8 @@ class ReplayRequesterRulingsSpec extends AnyFunSuite with BeforeAndAfterEach {
         Outcome(t, p, resp, r, resolved(attrs))
     }
 
-    private def deleteAction(id: String, actor: ai.datris.audit.AuditActorInfo) =
-        approved(id, actor, Token, query = Some(deleteQuery("sales_orders")))
+    private def deleteAction(id: String, actor: ai.datris.audit.AuditActorInfo, approver: String = "ed") =
+        approved(id, actor, Token, query = Some(deleteQuery("sales_orders")), approver = approver)
 
     private def assertNotRun(o: Outcome, status: Int, body: String): Unit = {
         assert(!o.tenant, "the replay must not reach a handler")
@@ -126,7 +126,7 @@ class ReplayRequesterRulingsSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     test("a deleted chat user: 401 with a body that says the user no longer exists") {
         db.rows.remove("olga")
-        assertNotRun(replay(deleteAction("pa_gone", chatActor(olga)), approver = "root"), 401, TenantInterceptor.RequesterUserGoneBody)
+        assertNotRun(replay(deleteAction("pa_gone", chatActor(olga), approver = "root"), approver = "root"), 401, TenantInterceptor.RequesterUserGoneBody)
     }
 
     test("a key store that cannot be read: 503, the requester could not be checked, nothing runs and the token is not used") {
@@ -141,7 +141,11 @@ class ReplayRequesterRulingsSpec extends AnyFunSuite with BeforeAndAfterEach {
         }
         users.foreach(failing.put)
         UserStore.dbOverride = failing
-        assertNotRun(replay(deleteAction("pa_users_down", chatActor(olga)), approver = "root"), 503, TenantInterceptor.RequesterUncheckedBody)
+        assertNotRun(
+            replay(deleteAction("pa_users_down", chatActor(olga), approver = "root"), approver = "root"),
+            503,
+            TenantInterceptor.RequesterUncheckedBody
+        )
     }
 
     test("the refusal is recorded with the approval id and the requester") {
@@ -155,10 +159,10 @@ class ReplayRequesterRulingsSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     // ================================================================ attribution
 
-    test("a version written by a replay names the approver, while the owner label is the requester's") {
+    test("a version written by a replay names the requester, as does the owner label (approved-request-version-author, Decision 1)") {
         val o = replay(deleteAction("pa_ver", keyActor(salesDeleter)))
         assert(o.tenant && o.policy)
-        assert(VersionActor.resolve(o.r) == "session:ed")
+        assert(VersionActor.resolve(o.r) == "sales-deleter")
         assert(ai.datris.auth.ResolvedKeyAccess.keyLabel(o.r).contains("sales-deleter"))
     }
 
@@ -248,7 +252,7 @@ class ReplayRequesterRulingsSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     test("keys off: a chat's approved action keeps the earlier access and label (the API is open)") {
         DatrisEnvironment.values = DatrisEnvironment.values.copy(useApiKeys = false)
-        val o = replay(deleteAction("pa_off_chat", chatActor(ed)), approver = "root")
+        val o = replay(deleteAction("pa_off_chat", chatActor(ed), approver = "root"), approver = "root")
         assert(o.tenant && o.policy, o.resp.body)
         assert(o.identity.contains(anonymous.copy(label = "session:root")), String.valueOf(o.identity))
     }
@@ -267,10 +271,10 @@ class ReplayRequesterRulingsSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(o.identity.contains(TenantInterceptor.onBehalfOfIdentity(uiLegacy, bob)), String.valueOf(o.identity))
     }
 
-    test("a key requester's replay keeps the requester's label for what it creates, while the version names the approver") {
+    test("a key requester's replay keeps the requester's label for what it creates, and the version names the requester too") {
         val o = replay(deleteAction("pa_key_label", keyActor(salesDeleter)))
         assert(o.tenant && o.policy, o.resp.body)
         assert(ai.datris.auth.ResolvedKeyAccess.keyLabel(o.r).contains("sales-deleter"))
-        assert(VersionActor.resolve(o.r) == "session:ed")
+        assert(VersionActor.resolve(o.r) == "sales-deleter")
     }
 }

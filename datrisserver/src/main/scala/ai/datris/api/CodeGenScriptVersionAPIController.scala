@@ -175,6 +175,8 @@ class CodeGenScriptVersionAPIController {
                 body(config)
             }
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case _: ResourceHiddenException =>
                 ResponseEntity
                     .status(HttpStatus.NOT_FOUND)

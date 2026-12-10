@@ -116,6 +116,42 @@ object CatalogOps {
     def isValidLabel(name: String): Boolean =
         name != null && LabelRule.pattern.matcher(name).matches()
 
+    /** The search chat's "no scope" word (any case): a catalog of this name
+      * could not be scoped there, so it is reserved for new assignments
+      * (plans/stories/tap-small-leftovers-v1-66.md, Part B). [[isReserved]]
+      * does not include it, so grants on an existing `All` keep working. */
+    val AllScopes: String = "All"
+
+    /** True when `name`, trimmed, is `Uncataloged` or `All` in any case. */
+    def isReservedWord(name: String): Boolean =
+        name != null && {
+            val t = name.trim
+            t.equalsIgnoreCase(Uncataloged) || t.equalsIgnoreCase(AllScopes)
+        }
+
+    /** The message refusing `name` (trimmed) as a catalog name. */
+    def reservedMessage(name: String): String =
+        "'" + Option(name).map(_.trim).getOrElse("") + "' is reserved and cannot be used as a catalog name. " +
+            "Leave catalog empty for no catalog, or choose another name."
+
+    /** The message for a save whose blank catalog the caller's one editable
+      * catalog would fill in, when that catalog carries a reserved name. */
+    def filledReservedMessage(name: String): String =
+        "Your only catalog '" + Option(name).map(_.trim).getOrElse("") +
+            "' has a reserved name and cannot take new items; ask an administrator to rename it."
+
+    /** The refusal of assigning `sent` as an item's catalog when the item
+      * stores `stored` (null: a new item): Some(message) when `sent`,
+      * trimmed, is `Uncataloged` or `All` in any case; None when `sent` is
+      * blank, when it keeps the stored value (equal after trimming, exact
+      * case: a differently-cased reserved form is a change), and for every
+      * other name. The shape rule ([[isValidLabel]]) is not applied here. */
+    def assignRefusal(sent: String, stored: String): Option[String] =
+        if (sent == null || sent.trim.isEmpty) None
+        else if (stored != null && sent.trim == stored.trim) None
+        else if (isReservedWord(sent)) Some(reservedMessage(sent))
+        else None
+
     case class Members(taps: Seq[TapConfig], pipelines: Seq[PipelineConfig]) {
         def names: Seq[String] = taps.map(_.name) ++ pipelines.map(_.name)
         def isEmpty: Boolean = taps.isEmpty && pipelines.isEmpty
@@ -129,6 +165,44 @@ object CatalogOps {
             taps = taps.filter(t => t != null && t.catalog == catalog && !Placeholder.genuine(t)),
             pipelines = pipelines.filter(p => p != null && p.catalog == catalog)
         )
+
+    /** The members of `catalog` as (kind, name), for the agent policy gate
+      * (PolicyTargets.StoreLookups): every stored tap and pipeline read from
+      * the store, matched as [[members]] matches. */
+    def memberNames(catalog: String): Option[Seq[(String, String)]] =
+        try {
+            val env = ai.datris.model.DatrisEnvironment.current
+            memberNamesFrom(
+                catalog,
+                () => NoSQLDbUtil.getItemsKeysByKeyName(env.tapTableName, "name"),
+                n => TapConfigIO.read(env.tapTableName, n),
+                () => NoSQLDbUtil.getItemsKeysByKeyName(env.pipelineTableName, "name"),
+                n => PipelineConfigIO.read(env.pipelineTableName, n)
+            )
+        } catch { case _: Exception => None }
+
+    /** [[memberNames]] over the given listing and read functions. None when
+      * the items cannot be listed or ANY item's read throws: the gate cannot
+      * tell a document that never parses (which the catalog routes skip)
+      * from a transient read failure (after which the route's own read may
+      * succeed and act on the item), so a member that cannot be read gives
+      * the unreadable rule. An item gone between listing and read (null) is
+      * no member. */
+    private[datris] def memberNamesFrom(
+        catalog: String,
+        tapNames: () => Seq[String],
+        readTap: String => TapConfig,
+        pipelineNames: () => Seq[String],
+        readPipeline: String => PipelineConfig
+    ): Option[Seq[(String, String)]] =
+        try {
+            val taps = tapNames().flatMap(n => Option(readTap(n)))
+            val pipelines = pipelineNames().flatMap(n => Option(readPipeline(n)))
+            val m = members(taps, pipelines, catalog)
+            Some(m.taps.map(t => "tap" -> t.name) ++ m.pipelines.map(p => "pipeline" -> p.name))
+        } catch {
+            case _: Exception => None
+        }
 
     /** Does `catalog` exist: any member tap/pipeline with exactly this
       * `catalog` value, or any placeholder of it. Case-sensitive, like the

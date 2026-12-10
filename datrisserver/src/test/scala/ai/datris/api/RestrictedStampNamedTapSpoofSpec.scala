@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.HiddenTapScrub
 import ai.datris.config.TenantInterceptor
 import ai.datris.model._
@@ -30,7 +31,7 @@ import scala.collection.JavaConverters._
   * vouches only when all of them are readable. bob: restricted, grants
   * `{Sales: edit}`; taps `t_sales` (Sales), `t_hr_feed` (HR), `t_sales|x`
   * (HR), `a|b` (Sales). */
-class RestrictedStampNamedTapSpoofSpec extends AnyFunSuite with BeforeAndAfterEach {
+class RestrictedStampNamedTapSpoofSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private type Hit = java.util.Map[String, Any]
     private type Hits = java.util.List[java.util.Map[String, Any]]
@@ -72,9 +73,7 @@ class RestrictedStampNamedTapSpoofSpec extends AnyFunSuite with BeforeAndAfterEa
 
     override def beforeEach(): Unit = {
         savedEnv = DatrisEnvironment.values
-        val e = InMemoryUserDb.env(useAuditLog = true)
-        DatrisEnvironment.init(e)
-        TenantContext.set(e)
+        GlobalStateFixture.installEnv(InMemoryUserDb.env(useAuditLog = true))
     }
 
     override def afterEach(): Unit = {

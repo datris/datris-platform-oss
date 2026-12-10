@@ -58,7 +58,12 @@ class UnityCatalogAPIController {
         try {
             logger.info("API endpoint GET /unity-catalog/browse called, secret=" + secretName)
             try APIKeyValidator.validate(apiKey)
-            catch { case e: DatrisException => return fail(HttpStatus.UNAUTHORIZED, e.getMessage) }
+            catch {
+                // The key check's own answer (bad key 401, store outage 503): ApiErrors.classify
+                case e: Exception if APIKeyValidator.isKeyRejection(e) =>
+                    val (status, body) = ApiErrors.classify(e)
+                    return respond(HttpStatus.valueOf(status), body, e.getMessage)
+            }
 
             if (secretName == null || secretName.isEmpty)
                 return fail(HttpStatus.BAD_REQUEST, "secret is required — the name of a Databricks Platform secret (see list_platform_secrets)")

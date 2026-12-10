@@ -534,3 +534,33 @@ def test_a_tool_that_is_not_listed_is_still_dispatched(env, monkeypatch):
     res = asyncio.run(server.validated_call_tool(None, CallToolRequestParams(name="list_pipelines", arguments={})))
     assert calls == ["list_pipelines"]
     assert res.is_error is False
+
+
+# --- plans/stories/api-key-rejected-at-startup.md, Acceptance 6 (pin) ----------
+# A server still starting answers 503 {"error":"Server is starting"} (with
+# Retry-After: 1), and a key check that failed for a server fault answers 503
+# {"error":"API key could not be checked"}. Both are "could not ask", never a
+# refusal: the key keeps its last list and is not stripped of its tools. This
+# passes before the story (any 5xx is "unreachable") and must pass after it.
+
+STARTUP_503 = [
+    pytest.param((503, '{"error":"Server is starting"}'), id="503-server-is-starting"),
+    pytest.param((503, '{"error":"API key could not be checked"}'), id="503-key-could-not-be-checked"),
+]
+
+
+@pytest.mark.parametrize("failure", STARTUP_503)
+def test_a_starting_server_or_a_key_check_fault_is_could_not_ask_not_refused(env, failure, capsys):
+    kind, detail = server._classify_allowed_tools(*failure)
+    assert kind == "unreachable", (kind, detail)
+    assert json.loads(failure[1])["error"] in detail
+    platform, clock = env
+    platform.answer = _filtered("get_pipeline")
+    assert _listed() == {"get_pipeline"}
+    clock.now += 61
+    capsys.readouterr()
+    platform.answer = failure
+    assert _listed() == {"get_pipeline"}
+    err = capsys.readouterr().err.lower()
+    assert "could not ask" in err, err
+    assert "refused" not in err, err

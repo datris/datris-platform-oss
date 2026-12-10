@@ -73,30 +73,51 @@ object FieldProtectionKey {
     private[datris] def ensure(env: String, read: Read, write: Write, audit: () => Unit): Array[Byte] =
         ensure(env, read, write, audit, (_, _) => ())
 
-    private def ensure(env: String, read: Read, write: Write, audit: () => Unit, encAudit: (String, String) => Unit): Array[Byte] = {
+    private def ensure(env: String, read: Read, write: Write, audit0: () => Unit, encAudit0: (String, String) => Unit): Array[Byte] = {
         val cached = cache.get(env)
         if (cached != null) return cached
-        this.synchronized {
-            val again = cache.get(env)
-            if (again != null) return again
-            val name = secretName(env)
-            val hex = read(name) match {
-                case Failure(_) =>
-                    throw new DatrisException("Field protection: could not read the hmac key secret")
-                case Success(Some(m)) =>
-                    m.get(Field).map(_.trim).filter(_.nonEmpty).getOrElse(
-                        throw new DatrisException("Field protection: the hmac key secret has no '" + Field + "' value")
-                    )
-                case Success(None) =>
-                    val (_, h, e) = issueAll(env, name, write)
-                    audit()
-                    encAudit("issue", encField(1))
-                    encCache.put(env, (1, decodeHex(e)))
-                    h
-            }
-            val bytes = decodeHex(hex)
-            cache.put(env, bytes)
-            bytes
+        val pending = new Deferred
+        val audit: () => Unit = () => pending.add(audit0())
+        val encAudit = pending.of(encAudit0)
+        pending.after(
+            // The secret's path lock (the one PUT /secrets/field-protection takes)
+            // outside this object's monitor, so an admin save and an issue never
+            // interleave their read and write. One path only; no other I/O.
+            SecretMapStore.withLocks(secretName(env))(this.synchronized {
+                val again = cache.get(env)
+                if (again != null) return again
+                val name = secretName(env)
+                val hex = read(name) match {
+                    case Failure(_) =>
+                        throw new DatrisException("Field protection: could not read the hmac key secret")
+                    case Success(Some(m)) =>
+                        m.get(Field).map(_.trim).filter(_.nonEmpty).getOrElse(
+                            throw new DatrisException("Field protection: the hmac key secret has no '" + Field + "' value")
+                        )
+                    case Success(None) =>
+                        val (_, h, e) = issueAll(env, name, write)
+                        audit()
+                        encAudit("issue", encField(1))
+                        encCache.put(env, (1, decodeHex(e)))
+                        h
+                }
+                val bytes = decodeHex(hex)
+                cache.put(env, bytes)
+                bytes
+            })
+        )
+    }
+
+    /** Audit calls collected under the secret's lock and run after it is
+      * released (no audit I/O under a secret lock). */
+    private final class Deferred {
+        private val calls = scala.collection.mutable.ListBuffer[() => Unit]()
+        def add(f: => Unit): Unit = calls += (() => f)
+        def of(f: (String, String) => Unit): (String, String) => Unit = (a, b) => add(f(a, b))
+        def after[T](body: => T): T = {
+            val r = body
+            calls.foreach(_())
+            r
         }
     }
 
@@ -150,10 +171,12 @@ object FieldProtectionKey {
       * existing secret with no encryption key yet gains `enc.v1` +
       * `encCurrent` (every other field carried over); an absent secret gets
       * `key` too. `audit` is (action, secret field). */
-    private[datris] def encryptionKey(env: String, read: Read, write: Write, audit: (String, String) => Unit): (Int, Array[Byte]) = {
+    private[datris] def encryptionKey(env: String, read: Read, write: Write, audit0: (String, String) => Unit): (Int, Array[Byte]) = {
         val cached = encCache.get(env)
         if (cached != null) return cached
-        this.synchronized {
+        val pending = new Deferred
+        val audit = pending.of(audit0)
+        pending.after(SecretMapStore.withLocks(secretName(env))(this.synchronized {
             val again = encCache.get(env)
             if (again != null) return again
             val name = secretName(env)
@@ -184,7 +207,7 @@ object FieldProtectionKey {
             }
             encCache.put(env, current)
             current
-        }
+        }))
     }
 
     /** One encryption key version, for reveal. Never issues anything. */
@@ -214,8 +237,10 @@ object FieldProtectionKey {
       * hmac `key` is carried over untouched. A secret with no encryption key
       * yet gets `enc.v1` (an issue, not a rotation). Fails closed on a read
       * error. */
-    private[datris] def rotateEncryptionKey(env: String, read: Read, write: Write, audit: (String, String) => Unit): Int =
-        this.synchronized {
+    private[datris] def rotateEncryptionKey(env: String, read: Read, write: Write, audit0: (String, String) => Unit): Int = {
+        val pending = new Deferred
+        val audit = pending.of(audit0)
+        pending.after(SecretMapStore.withLocks(secretName(env))(this.synchronized {
             val name = secretName(env)
             val m = read(name) match {
                 case Failure(_) => throw new DatrisException("Field protection: could not read the encryption key secret")
@@ -241,7 +266,8 @@ object FieldProtectionKey {
             }
             encCache.remove(env)
             version
-        }
+        }))
+    }
 
     /** Forget the environment's cached encryption key, so the next run reads
       * `encCurrent` and its `enc.v<n>` from the secret again. Called after an

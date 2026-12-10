@@ -240,6 +240,17 @@ The MCP server asks the platform which tools a session's key (and, for an in-pla
 
 A refusal or a failed lookup is tried again 10 seconds after it came back; an answer is reused for a minute. A client that fetched its tool list while the platform was down sees the right list the next time it asks for the tool list (reconnecting does that).
 
+### A client with a stale key
+
+An MCP client that still holds an old, rotated or revoked key reconnects as soon as the platform is back, so its refusals often land in the platform's first second after a restart and can look like the platform refusing a valid key. Each refused key is one line in the platform log, naming the route and the address the request came from, never any part of the key:
+
+```
+Rejected presented x-api-key: Invalid x-api-key (route=GET /api/v1/mcp/tools, from=172.20.0.1)
+Rejected presented x-api-key: API key 'cursor' is revoked (route=GET /api/v1/version, from=172.20.0.1)
+```
+
+`Invalid x-api-key` means the value is not a current key (never issued, or rotated away); `is revoked` names the revoked key's label. `from=` is the address the connection came from: the MCP server's when the call came through it, a proxy's when there is one in front of the platform; the MCP server's own log shows `the platform refused this key` for the same session. Give that client a current key. A request that arrives while the platform is still starting answers `503 {"error":"Server is starting"}` instead (with `Retry-After: 1`); the MCP server treats it as the platform not being reachable, not as a refusal, so no tools are dropped.
+
 ### Tools for a key limited to a catalog or to what it created
 
 A key that carries `catalog=` or `owner=` on a pipeline or tap capability, without unscoped read on pipelines or on taps, sees only what its scope covers (see [API Keys](/api-keys#keys-limited-to-a-catalog-or-to-what-they-created)). Tools that read across the whole installation cannot be narrowed that way, so they leave its tool list even when the key holds their capability, and calling them directly is refused with `403`:

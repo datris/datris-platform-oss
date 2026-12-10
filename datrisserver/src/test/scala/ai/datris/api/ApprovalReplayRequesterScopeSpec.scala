@@ -431,14 +431,16 @@ class ApprovalReplayRequesterScopeSpec extends AnyFunSuite with BeforeAndAfterEa
         assert(msg.contains("sales-deleter") && msg.contains("pipeline:delete") && !msg.contains("Finance"), msg)
     }
 
-    test("sign-in off: an approved delete inside the requesting key's scope runs, recorded as the platform's key with the key as originalActor") {
+    test(
+        "sign-in off: an approved delete inside the requesting key's scope runs, audited as the platform's key with the key as originalActor and version author"
+    ) {
         signIn = false
         PendingActionIO.insert(queued("pa_off_sales", keyActor(salesDeleter), "sales_orders"))
         val res = approveBy(None, "pa_off_sales")
         assert(res.getStatusCode.value == 200, res.getBody)
         assert(deleted.asScala.toList == List("sales_orders"))
         assert(lastIdentity.map(_.label).contains("sales-deleter"), String.valueOf(lastIdentity))
-        assert(lastVersionActor == "ui", lastVersionActor)
+        assert(lastVersionActor == "sales-deleter", lastVersionActor)
         val action = audit.asScala.toList.filter(e => e.resourceType.contains("pipeline") && e.category != "approval" && e.category != "security")
         assert(action.size == 1, audit.toString)
         assert(action.head.actor.actorType == "api-key" && action.head.actor.label == "ui", action.head.actor.toString)

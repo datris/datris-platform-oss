@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.model._
 import ai.datris.util.{DestinationDrop, PipelineDeletePlan, SharedDatasets, VectorContainers, VectorStoreDrop}
@@ -63,7 +64,7 @@ import scala.collection.mutable.ArrayBuffer
   * }
   * }}}
   */
-class PipelineDeleteCleanupWarningSpec extends AnyFunSuite with BeforeAndAfterEach {
+class PipelineDeleteCleanupWarningSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     import PipelineAPIController.DestinationCleanup
 
@@ -90,7 +91,7 @@ class PipelineDeleteCleanupWarningSpec extends AnyFunSuite with BeforeAndAfterEa
                 useApiKeys = false,
                 useAuditLog = false,
                 postgresDatabase = "datris",
-                mongoDbConfig = MongoDBConfig("mongodb://unused", "datris", "oss")
+                mongoDbConfig = MongoDBConfig("mongodb://unused/?serverSelectionTimeoutMS=200&connectTimeoutMS=200", "datris", "oss")
             )
         )
 
@@ -123,12 +124,12 @@ class PipelineDeleteCleanupWarningSpec extends AnyFunSuite with BeforeAndAfterEa
         dropped.clear()
         dropFailure = null
         PipelineAPIController.mongoDropClientOverride = () => fakeClient()
-        ScopeDenialFixtures.install(env())
+        GlobalStateFixture.installEnv(env())
     }
 
     override def afterEach(): Unit = {
         PipelineAPIController.mongoDropClientOverride = null
-        ScopeDenialFixtures.install(saved)
+        GlobalStateFixture.installEnv(saved)
     }
 
     private def mongoPipeline(name: String = "cf_mongo"): PipelineConfig =

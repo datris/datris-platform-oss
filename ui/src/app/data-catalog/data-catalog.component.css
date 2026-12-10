@@ -1161,3 +1161,13 @@
   font-size: inherit;
   text-decoration: underline;
 }
+
+.input-error {
+  border-color: var(--accent-red) !important;
+}
+
+.error-hint {
+  color: var(--accent-red);
+  font-size: 12px;
+  margin-top: 4px;
+}

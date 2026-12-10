@@ -5,7 +5,7 @@ import { ConfigAssistantStateService } from '../../config-chat/config-assistant-
 import { AuthService, CatalogGrantLevel, UserListItem } from '../../auth.service';
 import { TapService } from '../../tap.service';
 import { PipelineService } from '../../pipeline.service';
-import { sanitizeCatalogName, tapCatalogName } from '../../shared/sanitize';
+import { reservedCatalogName, sanitizeCatalogName, tapCatalogName } from '../../shared/sanitize';
 
 /** Editable copy of one user's catalog grants (Scoped access). */
 interface GrantDraft {
@@ -188,6 +188,9 @@ export class UsersComponent implements OnInit, OnDestroy {
       : draft.newCatalog;
     if (!name) { draft.error = 'Choose a catalog'; return; }
     if (name === 'Uncataloged') { draft.error = 'Uncataloged cannot be granted'; return; }
+    // A new catalog may not take a reserved name (an existing catalog named
+    // All keeps its grants).
+    if (draft.newCatalog === this.NEW_CATALOG && reservedCatalogName(name)) { draft.error = reservedCatalogName(name); return; }
     const existing = draft.grants.find(g => g.catalog === name);
     if (existing) existing.level = draft.newLevel;
     else draft.grants.push({ catalog: name, level: draft.newLevel });

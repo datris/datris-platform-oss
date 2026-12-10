@@ -245,7 +245,21 @@ export class ConfigAssistantStateService {
    *  reviews and presses send. */
   seedDraft(text: string): void {
     this.draft = text;
+    // Remembered for a panel that is not mounted yet (seeded from another
+    // page): the Subject below only reaches a panel already listening.
+    this.pendingOpen = true;
     this.openRequestedSubject.next();
+  }
+
+  /** Set by seedDraft until a panel opens for it. */
+  private pendingOpen = false;
+
+  /** True once per seedDraft: the panel reads it on mount (and when it
+   *  handles the open request) so the request is not lost or repeated. */
+  consumePendingOpen(): boolean {
+    const v = this.pendingOpen;
+    this.pendingOpen = false;
+    return v;
   }
 
   /** Settle a confirmation card: Confirm sends the confirm token, Cancel the

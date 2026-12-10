@@ -186,17 +186,38 @@ object AuditActor {
             Option(request.getAttribute(TenantInterceptor.ApiKeyRejectedLabelAttr)).map(_.toString).getOrElse(UnknownKey)
         }
 
+    /** Every row of one approved replay has one actor shape (owner ruling
+      * 2026-12-08, Decision 2): the approver as a plain `user`, or with no
+      * approver named the platform key that presented it. A request is such
+      * a replay once its one-time token is used ([[ApprovalReplayAttr]]),
+      * once TenantInterceptor verified it (so a refusal by the capability
+      * or role step names the approver too), or once a replay the platform's
+      * own carrier presented was refused before it ran
+      * ([[TenantInterceptor.RefusedReplay]]: requester gone, a store
+      * unreadable, approver restricted, token already used). Anything else
+      * resolves exactly as before. */
     def resolve(request: HttpServletRequest): AuditActorInfo = {
         val onBehalfOf = Option(request.getAttribute(OnBehalfOfAttr)).collect { case u: User => u }
         val carrier = Option(request.getAttribute(CarrierKeyLabelAttr)).collect { case s: String => s }
-        val replay = request.getAttribute(ApprovalReplayAttr) != null
-        val sessionUser = UserContext.get().orElse(if (replay) onBehalfOf else None)
+        val verified = TenantInterceptor.verifiedReplay(request)
+        val refused = TenantInterceptor.refusedReplay(request)
+        val replay = request.getAttribute(ApprovalReplayAttr) != null || verified.isDefined || refused.isDefined
+        val sessionUser = UserContext.get().orElse(if (replay) onBehalfOf.orElse(refused.flatMap(_.approver)) else None)
         // A replay that names no approver (user sign-in off) is recorded as
         // the platform's key that presented it, as before; the requester is
         // its `originalActor`.
         val identity =
-            (if (replay && sessionUser.isEmpty) TenantInterceptor.verifiedReplay(request).map(_.carrier) else None)
+            (if (replay && sessionUser.isEmpty) verified.map(_.carrier).orElse(refused.map(_.carrier)) else None)
                 .orElse(ResolvedKeyAccess.fromRequest(request))
         from(identity, sessionUser, if (replay) None else onBehalfOf, carrier, rejectedKeyOf(request))
     }
+
+    /** The `approval` block of an audit row written on `request`: the
+      * replay TenantInterceptor verified (who asked, who approved, whose
+      * access ran), or a replay it refused before anything ran (who asked,
+      * who approved). None on every other request, including one presenting
+      * an approval header the server did not verify. Null-safe. */
+    def approvalOf(request: HttpServletRequest): Option[AuditApprovalInfo] =
+        if (request == null) None
+        else TenantInterceptor.verifiedReplay(request).flatMap(_.approval).orElse(TenantInterceptor.refusedReplay(request).map(_.approval))
 }

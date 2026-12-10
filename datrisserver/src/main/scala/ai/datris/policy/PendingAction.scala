@@ -24,7 +24,10 @@ import scala.collection.mutable
   * to replay it verbatim once approved: method, path, query, content type,
   * body. Once approved it holds the SHA-256 hash of its one-time replay
   * token (`replayTokenHash`, never the token itself), removed again when the
-  * token is used. Neither the token nor its hash is in its public JSON. */
+  * token is used. Neither the token nor its hash is in its public JSON.
+  * The token is good for this request only: the same method, path, raw query
+  * and body ([[ai.datris.config.PolicyInterceptor.replayMatches]]),
+  * presented by the platform's replay. */
 case class PendingAction(
     id: String,
     action: String,

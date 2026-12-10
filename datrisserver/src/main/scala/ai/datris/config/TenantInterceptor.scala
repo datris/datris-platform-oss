@@ -5,8 +5,8 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
-import ai.datris.audit.{AuditActor, AuditLog}
-import ai.datris.model.{DatrisEnvironment, ResolvedKey, TenantContext, User}
+import ai.datris.audit.{AuditActor, AuditActorInfo, AuditApprovalInfo, AuditLog}
+import ai.datris.model.{DatrisEnvironment, DatrisException, ResolvedKey, TenantContext, User}
 import ai.datris.policy.{PendingAction, ReplayAuthority}
 import ai.datris.util.{APIKeyValidator, LogSafe, RevokedKeyException, UserStore}
 import jakarta.servlet.http.{HttpServletRequest, HttpServletResponse}
@@ -32,7 +32,7 @@ object TenantInterceptor {
                         case any: ai.datris.auth.RouteCheck.RequireAny => Some(any.primary)
                         case _ => None
                     }
-                ai.datris.auth.TapRunTokens.noteAnswer(token, request.getMethod, route, status, required)
+                ai.datris.auth.TapRunTokens.noteAnswer(token, request.getMethod, route, status, required, ai.datris.auth.CapabilityCheck.failedChecks(request))
             }
         } catch { case e: Throwable if scala.util.control.NonFatal(e) => () }
 
@@ -51,6 +51,51 @@ object TenantInterceptor {
       * rejected key was a known-but-revoked key. Unknown values leave it unset
       * so the audit log never echoes a presented value. */
     val ApiKeyRejectedLabelAttr: String = "datris.apiKeyRejectedLabel"
+
+    /** The reason recorded for a presented key that could not be resolved
+      * (plans/stories/api-key-rejected-at-startup.md, Decision 4). A
+      * [[DatrisException]] is the key check's own answer (unknown, missing,
+      * revoked, store outage, absent key secret, unparseable metadata) and
+      * keeps its message; any other throwable is a fault in the server
+      * (a half-built environment, an unreadable store) and becomes
+      * [[APIKeyValidator.KeyCheckFailedMessage]], answered 503, never 401. */
+    private[config] def rejectionReason(e: Throwable): String = e match {
+        case d: DatrisException => Option(d.getMessage).getOrElse(d.getClass.getSimpleName)
+        case _ => APIKeyValidator.KeyCheckFailedMessage
+    }
+
+    /** Longest request path written into the rejection line; a longer one
+      * is cut there and ends in `...`. */
+    private[config] val LoggedPathMax: Int = 200
+
+    /** `Rejected presented x-api-key: <reason> (route=<METHOD> <path>, from=<address>)`,
+      * each part made log-safe, the path cut at [[LoggedPathMax]] characters.
+      * `from=` is the address the connection came from (a proxy's, when there
+      * is one). Never any part of the key; no query string. */
+    private[config] def rejectionLogLine(reason: String, request: HttpServletRequest): String = {
+        val uri = String.valueOf(request.getRequestURI)
+        val path = if (uri.length > LoggedPathMax) uri.take(LoggedPathMax) + "..." else uri
+        "Rejected presented x-api-key: " + LogSafe.text(reason) +
+            " (route=" + LogSafe.text(request.getMethod + " " + path) +
+            ", from=" + LogSafe.text(request.getRemoteAddr) + ")"
+    }
+
+    /** Logs the rejection of a presented key and returns its reason
+      * ([[rejectionReason]]). The key check's own answer (a DatrisException)
+      * is one INFO line; a fault in the server is one WARN line that also
+      * names the exception class (never its message, which could echo
+      * anything), with the stack trace at DEBUG. */
+    private[config] def logRejection(logger: org.slf4j.Logger, e: Throwable, request: HttpServletRequest): String = {
+        val reason = rejectionReason(e)
+        val line = rejectionLogLine(reason, request)
+        e match {
+            case _: DatrisException => logger.info(line)
+            case _ =>
+                logger.warn(line + " [" + e.getClass.getName + "]")
+                logger.debug("x-api-key check fault", e)
+        }
+        reason
+    }
 
     /** True when the header carries a non-blank value. A blank header is
       * treated exactly like no header (pre-existing behaviour). */
@@ -288,26 +333,131 @@ object TenantInterceptor {
 
     /** The approval a request was verified as, the key that presented it,
       * the person who approved it (None when user sign-in is off), and the
-      * requester's label as the approval records it (`originalActor`). */
-    final case class VerifiedReplay(approvalId: String, carrier: ResolvedKey, approver: Option[User], originalActor: Option[String] = None)
+      * requester's label as the approval records it (`originalActor`).
+      *
+      * Set only by [[TenantInterceptor]] from the approval record it
+      * verified (never from a header or the body), it also carries what the
+      * audit row's `approval` block says
+      * (plans/stories/approval-replay-audit-actor.md), for any reader of the
+      * replay to use without deriving it again:
+      *   - `requestedBy`: the queued request's actor, as the approval stores it;
+      *   - `approvedBy`: the deciding username from the approval record, None
+      *     when no person is named (user sign-in off);
+      *   - `ranAs`: the label of the identity the replay runs with (the
+      *     `Right` of [[replayIdentity]]);
+      *   - `access`: whose access that is ([[replayAccess]]:
+      *     [[AuditApprovalInfo.AccessRequester]],
+      *     [[AuditApprovalInfo.AccessApproverHeldToRequester]] or
+      *     [[AuditApprovalInfo.AccessApprover]]);
+      *   - `requesterKind`: `key` (an agent key's request) or `user` (a
+      *     chat's), only where the replay runs with the requester's access
+      *     (`access` is not `approver`): see [[requester]].
+      * The defaults keep older constructions (specs) compiling; the server
+      * always fills them. */
+    final case class VerifiedReplay(
+        approvalId: String,
+        carrier: ResolvedKey,
+        approver: Option[User],
+        originalActor: Option[String] = None,
+        requestedBy: Option[AuditActorInfo] = None,
+        approvedBy: Option[String] = None,
+        ranAs: Option[String] = None,
+        access: Option[String] = None,
+        requesterKind: Option[String] = None
+    ) {
+
+        /** The requester the replay runs for, as (label, kind): a chat
+          * `("session:<user>", "user")`, an agent key `(<key label>, "key")`;
+          * None where the replay runs with the approver's access (API keys
+          * off, or the platform's own `ui` key as the requester). */
+        def requester: Option[(String, String)] =
+            for { by <- requestedBy; kind <- requesterKind } yield
+                if (kind == RequesterKindUser) ("session:" + by.username.getOrElse(by.label.stripPrefix("session:")), kind)
+                else (by.keyLabel.getOrElse(by.label), kind)
+
+        /** The audit row's `approval` block for this replay. */
+        def approval: Option[AuditApprovalInfo] =
+            requestedBy.map(by => AuditApprovalInfo(approvalId, by, approvedBy, ranAs, access))
+    }
+
+    /** `VerifiedReplay.requesterKind` of an agent key's request. */
+    val RequesterKindKey: String = "key"
+
+    /** `VerifiedReplay.requesterKind` of a chat's request. */
+    val RequesterKindUser: String = "user"
 
     def verifiedReplay(request: HttpServletRequest): Option[VerifiedReplay] =
         if (request == null) None else Option(request.getAttribute(ReplayVerifiedAttr)).collect { case v: VerifiedReplay => v }
 
-    /** Must PolicyInterceptor find a [[VerifiedReplay]] before it uses an
-      * approval token on this request? Yes for a request the platform's own
-      * carrier presented: the `ui` key with API keys on, or, with keys off, a
-      * request naming a user to act for. Those are the requests whose
-      * identity depends on the verification. (With keys off and no user
-      * named, the request already has the open API's full access.) */
-    def replayNeedsVerification(request: HttpServletRequest): Boolean = {
-        val env = DatrisEnvironment.values
-        val keysOn = env != null && env.useApiKeys
-        val presenting = verifiedReplay(request).map(_.carrier.label)
-            .orElse(Option(request.getAttribute(AuditActor.CarrierKeyLabelAttr)).collect { case l: String => l })
-            .orElse(ai.datris.auth.ResolvedKeyAccess.fromRequest(request).map(_.label))
-        if (keysOn) presenting.contains(AuditActor.UiKeyLabel)
-        else Option(request.getHeader(AuditActor.HeaderOnBehalfOf)).exists(_.trim.nonEmpty)
+    /** Request attribute holding a [[RefusedReplay]]: the approved request
+      * the platform's own carrier presented was refused before it ran (its
+      * requester gone 401, a store unreadable 503, its approver restricted
+      * 403, or its token already used). Read by the audit log only. */
+    val ReplayRefusedAttr: String = "ai.datris.policy.replayRefused"
+
+    /** A replay of approval `approvalId` refused before anything ran, from
+      * the approval record the server read: the carrier that presented it,
+      * the person named as approver (None: none named), the requester as the
+      * approval stores it, and the deciding username. Its audit row carries
+      * `approval {id, requestedBy, approvedBy}` and names the approver as
+      * actor (the carrier when none is named). */
+    final case class RefusedReplay(
+        approvalId: String,
+        carrier: ResolvedKey,
+        approver: Option[User],
+        requestedBy: AuditActorInfo,
+        approvedBy: Option[String]
+    ) {
+        def approval: AuditApprovalInfo = AuditApprovalInfo(approvalId, requestedBy, approvedBy)
+    }
+
+    def refusedReplay(request: HttpServletRequest): Option[RefusedReplay] =
+        if (request == null) None else Option(request.getAttribute(ReplayRefusedAttr)).collect { case v: RefusedReplay => v }
+
+    /** The deciding username of `pa` when a person is named for its replay
+      * (`approver` defined), else None. From the approval record. */
+    private[config] def approvedByOf(pa: PendingAction, approver: Option[User]): Option[String] =
+        if (approver.isEmpty) None else pa.decidedBy.orElse(approver.map(_.username))
+
+    /** Whose access the verified replay of `pa` runs with: the same branches
+      * as [[replayIdentity]], for a replay it lets run. Pure.
+      *   - API keys off, or the platform's own `ui` key as the requester:
+      *     [[AuditApprovalInfo.AccessApprover]];
+      *   - a chat approved by a user limited to specific catalogs:
+      *     [[AuditApprovalInfo.AccessApproverHeldToRequester]];
+      *   - otherwise (a key, or a chat approved by an unrestricted user or
+      *     with no person named): [[AuditApprovalInfo.AccessRequester]]. */
+    private[datris] def replayAccess(pa: PendingAction, approver: Option[User], useApiKeys: Boolean): String = {
+        if (!useApiKeys) return AuditApprovalInfo.AccessApprover
+        val actor = pa.actor
+        val chat = actor.actorType == "assistant" || actor.actorType == "user"
+        if (!chat && actor.keyLabel.getOrElse(actor.label) == AuditActor.UiKeyLabel) AuditApprovalInfo.AccessApprover
+        else if (chat && approver.exists(_.isRestricted)) AuditApprovalInfo.AccessApproverHeldToRequester
+        else AuditApprovalInfo.AccessRequester
+    }
+
+    /** The [[VerifiedReplay]] of `pa` presented by `carrier` for `approver`,
+      * running with `identity` (the `Right` of [[replayIdentity]]). Pure. */
+    private[config] def verifiedOf(
+        pa: PendingAction,
+        carrier: ResolvedKey,
+        approver: Option[User],
+        identity: ResolvedKey,
+        useApiKeys: Boolean
+    ): VerifiedReplay = {
+        val access = replayAccess(pa, approver, useApiKeys)
+        val chat = pa.actor.actorType == "assistant" || pa.actor.actorType == "user"
+        VerifiedReplay(
+            pa.id,
+            carrier,
+            approver,
+            originalActor = Some(pa.actor.label),
+            requestedBy = Some(pa.actor),
+            approvedBy = approvedByOf(pa, approver),
+            ranAs = Some(identity.label),
+            access = Some(access),
+            requesterKind = if (access == AuditApprovalInfo.AccessApprover) None else Some(if (chat) RequesterKindUser else RequesterKindKey)
+        )
     }
 
     /** What applyOnBehalfOf decided: the identity to attach, or a refusal
@@ -369,8 +519,7 @@ class TenantInterceptor extends AsyncHandlerInterceptor {
             } catch {
                 case e: Throwable =>
                     if (TenantInterceptor.presented(apiKey)) {
-                        val reason = Option(e.getMessage).getOrElse(e.getClass.getSimpleName)
-                        logger.info("Rejected presented x-api-key: {}", reason)
+                        val reason = TenantInterceptor.logRejection(logger, e, request)
                         request.setAttribute(TenantInterceptor.ApiKeyRejectedAttr, reason)
                         e match {
                             case r: RevokedKeyException => request.setAttribute(TenantInterceptor.ApiKeyRejectedLabelAttr, r.label)
@@ -430,8 +579,9 @@ class TenantInterceptor extends AsyncHandlerInterceptor {
       *     store 503 before anything runs or the token is used. The same
       *     holds for a replay that names no approver (user sign-in off, or
       *     no person behind the approve call), whether or not the header is
-      *     sent. An approval header that does not verify grants nothing: the
-      *     request is handled as if it carried none;
+      *     sent. An approval header that does not verify (another request,
+      *     or a named user other than the approver) grants nothing here, and
+      *     PolicyInterceptor refuses the request without using the token;
       *   - otherwise the identity is [[TenantInterceptor.onBehalfOfIdentity]]:
       *     an admin keeps the carrier's bundle relabelled `session:<user>`;
       *     every other user is narrowed to their own session bundle (role
@@ -513,7 +663,9 @@ class TenantInterceptor extends AsyncHandlerInterceptor {
       * `approver` (None: no person named): Some(identity or refusal) when it
       * is the verified replay of an approved action, or when the approval
       * store could not be read to tell (503, nothing runs); None when it is
-      * not a replay (the request is handled as if it carried no approval).
+      * not a verified replay, including one naming a user other than the
+      * approval's `decidedBy` (PolicyInterceptor refuses a request that
+      * presents an approval without this record).
       * A verified replay is recorded on the request
       * ([[TenantInterceptor.ReplayVerifiedAttr]]). */
     private def replayOf(
@@ -525,6 +677,12 @@ class TenantInterceptor extends AsyncHandlerInterceptor {
         val names = Seq("carrierKey" -> resolved.label) ++ approver.map(u => "claimedUser" -> u.username.take(64))
         ReplayAuthority.verify(request, PolicyInterceptor.store) match {
             case ReplayAuthority.NotReplay => None
+            // A replay naming a person names the one who approved it; naming
+            // anyone else it is not this approval's replay (PolicyInterceptor
+            // then refuses it, the token unused). Naming nobody stays accepted.
+            case ReplayAuthority.Replay(pa) if approver.exists(u => !pa.decidedBy.contains(u.username)) =>
+                logger.info("Approval " + LogSafe.text(pa.id) + " presented naming a user other than its approver; not verified")
+                None
             case ReplayAuthority.Unchecked =>
                 Some(TenantInterceptor.RefuseOnBehalf(
                     HttpServletResponse.SC_SERVICE_UNAVAILABLE,
@@ -543,11 +701,17 @@ class TenantInterceptor extends AsyncHandlerInterceptor {
                         }
                         request.setAttribute(
                             TenantInterceptor.ReplayVerifiedAttr,
-                            TenantInterceptor.VerifiedReplay(pa.id, resolved, approver, originalActor = Some(pa.actor.label))
+                            TenantInterceptor.verifiedOf(pa, resolved, approver, rk, env.useApiKeys)
                         )
                         TenantInterceptor.Act(rk)
                     case Left((status, body, reason)) =>
                         logger.info("Approval " + pa.id + " replay refused: " + reason)
+                        // The refusal row names the approval, its requester
+                        // and its approver (the actor), from the record read.
+                        request.setAttribute(
+                            TenantInterceptor.ReplayRefusedAttr,
+                            TenantInterceptor.RefusedReplay(pa.id, resolved, approver, pa.actor, TenantInterceptor.approvedByOf(pa, approver))
+                        )
                         TenantInterceptor.RefuseOnBehalf(status, body, reason, names ++ Seq("approvalId" -> pa.id, "originalActor" -> pa.actor.label))
                 })
         }

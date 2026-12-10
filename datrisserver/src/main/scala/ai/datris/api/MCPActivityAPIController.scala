@@ -73,12 +73,18 @@ class MCPActivityAPIController {
             val enriched = enrichWithTenantNames(formatted)
             new ResponseEntity[String](enriched, HttpStatus.OK)
         } catch {
+            // A key-store outage is a 503 (ApiErrors.classify), not an auth error
+            case e: Exception if APIKeyValidator.isKeyStoreOutage(e) => ApiErrors.internal(e)
             // Auth failure — surface honestly so the UI can differentiate
             // "your key is invalid" from "the MCP server is down." Both
             // previously returned the same "unreachable" payload, which made
             // an invalid localStorage key look like an infrastructure outage.
             case e: DatrisException =>
-                logger.warn("mcp-server activity auth error: " + e.getMessage)
+                // A key-check failure is already logged at WARN by the key
+                // check itself; the Agents tab polls every 2 s, so this line
+                // stays at DEBUG for it.
+                if (e.isInstanceOf[ai.datris.util.KeyCheckException]) logger.debug("mcp-server activity auth error: " + e.getMessage)
+                else logger.warn("mcp-server activity auth error: " + e.getMessage)
                 val payload = "{\"server_time\":0,\"sessions\":[],\"calls\":[],\"error\":\"" +
                     e.getMessage.replace("\"", "'") + "\",\"errorKind\":\"auth\"}"
                 new ResponseEntity[String](payload, HttpStatus.OK)

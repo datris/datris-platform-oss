@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.model.DatrisEnvironment
 import org.scalatest.funsuite.AnyFunSuite
@@ -17,7 +18,7 @@ import scala.collection.JavaConverters._
   * platform defines (each `*TableName` of DatrisEnvironment, as StartupRunner
   * sets them) is in `platformCollectionNames`, and no code
   * names an internal collection any other way. */
-class PlatformCollectionsSpec extends AnyFunSuite {
+class PlatformCollectionsSpec extends AnyFunSuite with GlobalStateFixture {
 
     private val env: DatrisEnvironment = PlatformCollectionFixtures.named(ScopeDenialFixtures.auditEnv().copy(environment = "probe"))
 

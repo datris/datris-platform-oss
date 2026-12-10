@@ -231,15 +231,9 @@ class ScopedKeyRecordVisibilitySpec extends AnyFunSuite with BeforeAndAfterEach 
     }
 
     /** Runs `f` with no environment at all, so any store read fails at once. */
-    private def withNoEnvironment[T](f: => T): T = {
-        val e = DatrisEnvironment.values
-        TenantContext.clear()
-        DatrisEnvironment.values = null
-        try f
-        finally {
-            DatrisEnvironment.values = e
-            if (e != null) TenantContext.set(e)
-        }
+    private def withNoEnvironment[T](f: => T): T = ai.datris.testsupport.GlobalStateFixture.around {
+        ai.datris.testsupport.GlobalStateFixture.installEnv(null)
+        f
     }
 
     // ================================================================== payload fixtures

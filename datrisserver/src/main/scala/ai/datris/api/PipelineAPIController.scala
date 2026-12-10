@@ -37,6 +37,8 @@ class PipelineAPIController {
             val config = PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, pipeline)
             PipelineAPIController.pipelineResponse(config, pipeline, request)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))
@@ -161,6 +163,8 @@ class PipelineAPIController {
             // other null field (nested ones included) stays omitted, as before.
             new ResponseEntity[String](UnityCatalogStateJson.toJson(out), HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case _: ResourceHiddenException =>
                 ResponseEntity
                     .status(HttpStatus.NOT_FOUND)
@@ -192,6 +196,8 @@ class PipelineAPIController {
             val json = gson.toJson(filteredConfigs.asJava)
             new ResponseEntity[String](json, HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))
@@ -214,6 +220,8 @@ class PipelineAPIController {
                 case Right((_, out)) => ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).body(out)
             }
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case v: ValidationException =>
                 // An invalid config is the caller's to fix: 400, same body
                 // shape as the 500 below, no stack trace in the log.
@@ -316,6 +324,15 @@ class PipelineAPIController {
         // they have already read (a restore: the live one).
         lazy val storedOfName: PipelineConfig =
             if (guarded) guardStored else PipelineConfigIO.read(table, withDefaults.name)
+        // A caller the guard above did not decide (administrators, full
+        // access, API keys off): the reserved-word rule of
+        // PipelineAPIController.saveGuardDecision, against the stored config
+        // of this name (read only when the sent catalog is a reserved word).
+        if (!guarded && config != null && CatalogOps.isReservedWord(config.catalog))
+            CatalogOps.assignRefusal(config.catalog, Option(storedOfName).map(_.catalog).orNull).foreach { m =>
+                logger.warn("POST /pipeline " + config.name + " rejected: HTTP 400 (reserved catalog name)")
+                return Left(RestrictedCatalogRules.badRequest(m))
+            }
         PipelineValidatorUtil.validate(withDefaults, () => storedOfName)
 
         // Postgres is install-time optional (POSTGRES_ENABLED=0 skips the
@@ -577,6 +594,8 @@ class PipelineAPIController {
             CapabilityCheck.assertVisible(request, "pipeline", "read", CatalogOps.scopeContext(config.catalog, config.createdByKeyLabel))
             ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).body(PipelineAPIController.codegenScriptsBody(config, PipelineScripts).toString)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case _: ResourceHiddenException =>
                 ResponseEntity
                     .status(HttpStatus.NOT_FOUND)
@@ -658,6 +677,8 @@ class PipelineAPIController {
                         )
             }
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case _: ResourceHiddenException =>
                 ResponseEntity
                     .status(HttpStatus.NOT_FOUND)
@@ -698,6 +719,8 @@ class PipelineAPIController {
             else PipelineAPIController.auditCodegenScript(request, "pull", name, kind, "failure", Some(String.valueOf(response.getBody)))
             response
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case _: ResourceHiddenException =>
                 ResponseEntity
                     .status(HttpStatus.NOT_FOUND)
@@ -736,6 +759,8 @@ class PipelineAPIController {
             val (warnings, kept) = deletePipelineOutcome(config, request, deleteData, deleteConfig, checkScope = false)
             ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).body(PipelineAPIController.deleteResponseBody(warnings, kept))
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case _: ResourceHiddenException => PipelineAPIController.pipelineNotFound(pipeline)
             case e: CapabilityDeniedException => PipelineAPIController.capabilityDenied(e)
             case e: Exception =>
@@ -773,190 +798,221 @@ class PipelineAPIController {
             PipelineAPIController.auditRename(request, newName)
 
             CatalogOps.withCatalogLock {
-                val env = DatrisEnvironment.current
-                val table = env.pipelineTableName
-                val old = PipelineConfigIO.read(table, name)
-                val existingNew =
-                    if (old == null || newName == null || newName.isEmpty || newName == name) null
-                    else PipelineConfigIO.read(table, newName)
-                val ucStateExists = old != null && UnityCatalogSyncIO.read(name) != null
-                val jobs = GlobalJobContext.synchronized(GlobalJobContext.getAll.toList).flatMap(jc => Option(jc.config).map(c => (c.name, jc.state)))
-                // A taken name is only continued when its history shows this
-                // rename wrote it (PipelineRename.priorAttempt), never for an
-                // unrelated pipeline that happens to have the same config.
-                val priorAttempt = existingNew != null && PipelineRename.priorAttempt(
-                    name,
-                    newName,
-                    EntityVersionIO.listVersions(env.pipelineVersionTableName, newName),
-                    EntityVersionIO.listVersions(env.pipelineVersionTableName, name)
-                )
-                // A new name a pipeline hidden from the caller lists in
-                // previousNames reads as taken (checked inside, after the
-                // earlier refusals; a failed read refuses, nothing renamed).
-                def hiddenAlias: Boolean =
-                    existingNew == null && PipelineAPIController.limitedVisibility(request) && {
-                        val all =
-                            try PipelineConfigIO.readAll(table)
-                            catch {
-                                case e: Exception =>
-                                    throw new IllegalStateException(
-                                        "Could not check whether the name '" + newName + "' is in use; nothing was renamed. Try again.",
-                                        e
-                                    )
-                            }
-                        PipelineAPIController.hiddenAliasClaimant(request, newName, all).isDefined
-                    }
-                PipelineAPIController.renameRefusal(
-                    request,
-                    name,
-                    requested,
-                    old,
-                    existingNew,
-                    jobs,
-                    ucStateExists,
-                    priorAttempt,
-                    hiddenAlias,
-                    n =>
-                        DestinationProbe.withDeadline(
-                            DestinationProbe.StateReadDeadline,
-                            "Unity Catalog state read",
-                            PipelineAPIController.probeOwner(request)
-                        )(DestinationProbe.catalogCommitted(n))
-                )
-                    .foreach { refused =>
-                        logger.warn("POST /pipelines/" + name + "/rename refused: HTTP " + refused.getStatusCode.value)
-                        return refused
-                    }
-
-                val actor = VersionActor.resolve(request)
-                val scriptActor = ResolvedKeyAccess.keyLabel(request).orNull
-                // The old name joins previousNames (server-maintained) so stored
-                // records filed under it stay with this pipeline.
-                val renamedBase = PipelineRename.renamedConfig(old, newName).copy(previousNames = PipelineAliases.afterRename(old, newName))
-                val resuming = existingNew != null
-                val warnings = Seq.newBuilder[String]
-
-                // Nothing written under the new name survives a refusal of a
-                // fresh rename (a resumed one keeps what the first attempt wrote).
-                def removeCopies(): Unit =
-                    if (!resuming) {
-                        try PipelineScripts.deleteAll(newName)
-                        catch { case e: Exception => logger.warn("Rename " + name + " -> " + newName + ": could not remove copied scripts: " + e.getMessage) }
-                        try EntityVersionIO.deleteAllForEntity(env.pipelineVersionTableName, newName)
-                        catch { case e: Exception => logger.warn("Rename " + name + " -> " + newName + ": could not remove copied versions: " + e.getMessage) }
-                    }
-
-                // 1. CodeGen scripts (copy; the old ones are removed at the end).
-                PipelineScripts.copyForRename(old, renamedBase, scriptActor) match {
-                    case Left(reason) =>
-                        logger.warn("POST /pipelines/" + name + "/rename refused: " + reason)
-                        removeCopies()
-                        return PipelineAPIController.renameError(HttpStatus.CONFLICT, "Pipeline " + name + " was not renamed: " + reason)
-                    case Right(w) => warnings ++= w
+                // A caller who may not see or own every pipeline is answered
+                // as before (404 missing or hidden, 403 not owned) before the
+                // name is marked: the gate's 409 must not tell it that a
+                // pipeline it cannot see exists and is ingesting, and its
+                // rename must not make that pipeline's uploads wait. The
+                // config is read again after the mark (authoritative).
+                if (PipelineAPIController.renameNeedsPreCheck(request)) {
+                    val seen = PipelineAPIController.renamePreCheckRead(DatrisEnvironment.current.pipelineTableName, name)
+                    PipelineAPIController.renameAccessRefusal(request, name, seen).foreach(r => return r)
                 }
-                // A history that could not be copied is not deleted under the old name either.
-                val historyWarnings = PipelineScripts.copyHistoryForRename(name, newName)
-                warnings ++= historyWarnings
-
-                // 2. Definition versions re-keyed under the new name, then the
-                // new config as the next version.
-                val renamed =
-                    try {
-                        PipelineAPIController.copyVersionsForRename(env.pipelineVersionTableName, old, newName)
-                        if (resuming) existingNew
-                        else {
-                            UnityCatalogStaleState.clearOnCreate(renamedBase)
-                            PipelineConfigIO.writeVersioned(renamedBase, PipelineRename.changeNote(name, newName, actor), actor)
+                // The name is marked in the ingest gate before the
+                // authoritative config read and the job snapshot, and only
+                // while no upload or feed of it is between its config read and
+                // its listed job (so none can read the old config and keep a
+                // schema change the renamed pipeline would lose). Never waits;
+                // cleared in the finally.
+                if (!PipelineIngestGate.beginRename(name)) {
+                    logger.warn("POST /pipelines/" + name + "/rename refused: an upload or tap feed is in progress")
+                    return PipelineAPIController.renameError(
+                        HttpStatus.CONFLICT,
+                        "Pipeline " + name + " has an upload or tap feed in progress; rename it once it has finished"
+                    )
+                }
+                try {
+                    val env = DatrisEnvironment.current
+                    val table = env.pipelineTableName
+                    val old = PipelineConfigIO.read(table, name)
+                    val existingNew =
+                        if (old == null || newName == null || newName.isEmpty || newName == name) null
+                        else PipelineConfigIO.read(table, newName)
+                    val ucStateExists = old != null && UnityCatalogSyncIO.read(name) != null
+                    val jobs = GlobalJobContext.synchronized(GlobalJobContext.getAll.toList).flatMap(jc => Option(jc.config).map(c => (c.name, jc.state)))
+                    // A taken name is only continued when its history shows this
+                    // rename wrote it (PipelineRename.priorAttempt), never for an
+                    // unrelated pipeline that happens to have the same config.
+                    val priorAttempt = existingNew != null && PipelineRename.priorAttempt(
+                        name,
+                        newName,
+                        EntityVersionIO.listVersions(env.pipelineVersionTableName, newName),
+                        EntityVersionIO.listVersions(env.pipelineVersionTableName, name)
+                    )
+                    // A new name a pipeline hidden from the caller lists in
+                    // previousNames reads as taken (checked inside, after the
+                    // earlier refusals; a failed read refuses, nothing renamed).
+                    def hiddenAlias: Boolean =
+                        existingNew == null && PipelineAPIController.limitedVisibility(request) && {
+                            val all =
+                                try PipelineConfigIO.readAll(table)
+                                catch {
+                                    case e: Exception =>
+                                        throw new IllegalStateException(
+                                            "Could not check whether the name '" + newName + "' is in use; nothing was renamed. Try again.",
+                                            e
+                                        )
+                                }
+                            PipelineAPIController.hiddenAliasClaimant(request, newName, all).isDefined
                         }
-                    } catch {
-                        case e: Exception =>
-                            logger.error("POST /pipelines/" + name + "/rename failed while writing the new config: " + Throwables.getStackTraceAsString(e))
-                            val written =
-                                try PipelineConfigIO.read(table, newName) != null
-                                catch { case _: Exception => true } // unknown: keep everything
-                            if (written)
+                    PipelineAPIController.renameRefusal(
+                        request,
+                        name,
+                        requested,
+                        old,
+                        existingNew,
+                        jobs,
+                        ucStateExists,
+                        priorAttempt,
+                        hiddenAlias,
+                        n =>
+                            DestinationProbe.withDeadline(
+                                DestinationProbe.StateReadDeadline,
+                                "Unity Catalog state read",
+                                PipelineAPIController.probeOwner(request)
+                            )(DestinationProbe.catalogCommitted(n))
+                    )
+                        .foreach { refused =>
+                            logger.warn("POST /pipelines/" + name + "/rename refused: HTTP " + refused.getStatusCode.value)
+                            return refused
+                        }
+
+                    val actor = VersionActor.resolve(request)
+                    val scriptActor = ResolvedKeyAccess.keyLabel(request).orNull
+                    // The old name joins previousNames (server-maintained) so stored
+                    // records filed under it stay with this pipeline.
+                    val renamedBase = PipelineRename.renamedConfig(old, newName).copy(previousNames = PipelineAliases.afterRename(old, newName))
+                    val resuming = existingNew != null
+                    val warnings = Seq.newBuilder[String]
+
+                    // Nothing written under the new name survives a refusal of a
+                    // fresh rename (a resumed one keeps what the first attempt wrote).
+                    def removeCopies(): Unit =
+                        if (!resuming) {
+                            try PipelineScripts.deleteAll(newName)
+                            catch {
+                                case e: Exception => logger.warn("Rename " + name + " -> " + newName + ": could not remove copied scripts: " + e.getMessage)
+                            }
+                            try EntityVersionIO.deleteAllForEntity(env.pipelineVersionTableName, newName)
+                            catch {
+                                case e: Exception => logger.warn("Rename " + name + " -> " + newName + ": could not remove copied versions: " + e.getMessage)
+                            }
+                        }
+
+                    // 1. CodeGen scripts (copy; the old ones are removed at the end).
+                    PipelineScripts.copyForRename(old, renamedBase, scriptActor) match {
+                        case Left(reason) =>
+                            logger.warn("POST /pipelines/" + name + "/rename refused: " + reason)
+                            removeCopies()
+                            return PipelineAPIController.renameError(HttpStatus.CONFLICT, "Pipeline " + name + " was not renamed: " + reason)
+                        case Right(w) => warnings ++= w
+                    }
+                    // A history that could not be copied is not deleted under the old name either.
+                    val historyWarnings = PipelineScripts.copyHistoryForRename(name, newName)
+                    warnings ++= historyWarnings
+
+                    // 2. Definition versions re-keyed under the new name, then the
+                    // new config as the next version.
+                    val renamed =
+                        try {
+                            PipelineAPIController.copyVersionsForRename(env.pipelineVersionTableName, old, newName)
+                            if (resuming) existingNew
+                            else {
+                                UnityCatalogStaleState.clearOnCreate(renamedBase)
+                                PipelineConfigIO.writeVersioned(renamedBase, PipelineRename.changeNote(name, newName, actor), actor)
+                            }
+                        } catch {
+                            case e: Exception =>
+                                logger.error("POST /pipelines/" + name + "/rename failed while writing the new config: " + Throwables.getStackTraceAsString(e))
+                                val written =
+                                    try PipelineConfigIO.read(table, newName) != null
+                                    catch { case _: Exception => true } // unknown: keep everything
+                                if (written)
+                                    return PipelineAPIController.renameError(
+                                        HttpStatus.INTERNAL_SERVER_ERROR,
+                                        "The rename of " + name + " to " + newName + " is incomplete: send the same rename again to finish it (" +
+                                            Option(e.getMessage).getOrElse(e.getClass.getSimpleName) + ")"
+                                    )
+                                removeCopies()
                                 return PipelineAPIController.renameError(
                                     HttpStatus.INTERNAL_SERVER_ERROR,
-                                    "The rename of " + name + " to " + newName + " is incomplete: send the same rename again to finish it (" +
-                                        Option(e.getMessage).getOrElse(e.getClass.getSimpleName) + ")"
+                                    "Pipeline " + name + " was not renamed: " + Option(e.getMessage).getOrElse(e.getClass.getSimpleName)
                                 )
-                            removeCopies()
-                            return PipelineAPIController.renameError(
-                                HttpStatus.INTERNAL_SERVER_ERROR,
-                                "Pipeline " + name + " was not renamed: " + Option(e.getMessage).getOrElse(e.getClass.getSimpleName)
-                            )
-                    }
+                        }
 
-                // 3. Pull position.
-                if (old.source != null && old.source.databaseAttributes != null)
-                    try PipelinePullTableUtil.rename(name, newName, old.source.databaseAttributes.cronExpression)
-                    catch {
-                        case e: Exception =>
-                            logger.warn("Rename " + name + " -> " + newName + ": pull-table entry not moved: " + e.getMessage)
-                            warnings += "The incremental pull position could not be moved to " + newName + ": " + e.getMessage
-                    }
+                    // 3. Pull position.
+                    if (old.source != null && old.source.databaseAttributes != null)
+                        try PipelinePullTableUtil.rename(name, newName, old.source.databaseAttributes.cronExpression)
+                        catch {
+                            case e: Exception =>
+                                logger.warn("Rename " + name + " -> " + newName + ": pull-table entry not moved: " + e.getMessage)
+                                warnings += "The incremental pull position could not be moved to " + newName + ": " + e.getMessage
+                        }
 
-                // 4. Taps that feed the pipeline, visible to the caller or not.
-                val taps =
-                    try TapConfigIO.readAll(env.tapTableName).filter(_ != null)
-                    catch {
-                        case e: Exception =>
-                            logger.warn("Rename " + name + " -> " + newName + ": taps unreadable: " + e.getMessage)
-                            warnings += "Taps could not be read, so none was re-pointed to " + newName + ": " + e.getMessage
-                            Nil
+                    // 4. Taps that feed the pipeline, visible to the caller or not.
+                    val taps =
+                        try TapConfigIO.readAll(env.tapTableName).filter(_ != null)
+                        catch {
+                            case e: Exception =>
+                                logger.warn("Rename " + name + " -> " + newName + ": taps unreadable: " + e.getMessage)
+                                warnings += "Taps could not be read, so none was re-pointed to " + newName + ": " + e.getMessage
+                                Nil
+                        }
+                    val toMove = PipelineRename.tapsToRepoint(taps, name)
+                    val tapNote = "target pipeline renamed " + name + " -> " + newName + " by " + actor
+                    // Each tap is re-read and re-pointed under its own lock, one at
+                    // a time (plans/stories/tap-definition-writes-serialised.md,
+                    // Decision 3): a tap pointed elsewhere, handed to another owner
+                    // or deleted and created again since it was listed is left as
+                    // it is and named in a warning; a run status landing meanwhile
+                    // is kept.
+                    val changedMeanwhile = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
+                    val tapResult = CatalogOps.execute(toMove.map(_.name)) { n =>
+                        val repointed = TapMemberSteps.repointMember(
+                            n,
+                            name,
+                            n => TapConfigIO.read(env.tapTableName, n),
+                            live =>
+                                TapConfigIO.updateIfSame(n, live)(_.targetPipeline == name)(live =>
+                                    TapConfigIO.writeVersioned(PipelineRename.repointed(live, newName), tapNote, actor)
+                                )
+                        )
+                        if (!repointed) changedMeanwhile.add(n)
                     }
-                val toMove = PipelineRename.tapsToRepoint(taps, name)
-                val tapNote = "target pipeline renamed " + name + " -> " + newName + " by " + actor
-                // Each tap is re-read and re-pointed under its own lock, one at
-                // a time (plans/stories/tap-definition-writes-serialised.md,
-                // Decision 3): a tap pointed elsewhere, handed to another owner
-                // or deleted and created again since it was listed is left as
-                // it is and named in a warning; a run status landing meanwhile
-                // is kept.
-                val changedMeanwhile = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
-                val tapResult = CatalogOps.execute(toMove.map(_.name)) { n =>
-                    val repointed = TapMemberSteps.repointMember(
-                        n,
-                        name,
-                        n => TapConfigIO.read(env.tapTableName, n),
-                        live =>
-                            TapConfigIO.updateIfSame(n, live)(_.targetPipeline == name)(live =>
-                                TapConfigIO.writeVersioned(PipelineRename.repointed(live, newName), tapNote, actor)
-                            )
+                    val visibleTap: String => Boolean = n =>
+                        toMove.find(_.name == n).exists(t =>
+                            CapabilityCheck.grants(request, "tap", "read", CatalogOps.scopeContext(t.catalog, t.createdByKeyLabel))
+                        )
+                    val report = TapMemberSteps.repointReport(toMove, tapResult, changedMeanwhile.asScala.toSet, visibleTap, newName)
+                    val moved = report.moved
+                    val visibleFailed = report.visibleFailed
+                    changedMeanwhile.asScala.foreach(n =>
+                        logger.warn("Rename " + name + " -> " + newName + ": tap " + n + " changed during the rename; not re-pointed")
                     )
-                    if (!repointed) changedMeanwhile.add(n)
-                }
-                val visibleTap: String => Boolean = n =>
-                    toMove.find(_.name == n).exists(t =>
-                        CapabilityCheck.grants(request, "tap", "read", CatalogOps.scopeContext(t.catalog, t.createdByKeyLabel))
-                    )
-                val report = TapMemberSteps.repointReport(toMove, tapResult, changedMeanwhile.asScala.toSet, visibleTap, newName)
-                val moved = report.moved
-                val visibleFailed = report.visibleFailed
-                changedMeanwhile.asScala.foreach(n =>
-                    logger.warn("Rename " + name + " -> " + newName + ": tap " + n + " changed during the rename; not re-pointed")
-                )
-                tapResult.failed.foreach { case (n, err) => logger.warn("Rename " + name + " -> " + newName + ": tap " + n + " not re-pointed: " + err) }
-                warnings ++= report.warnings
+                    tapResult.failed.foreach { case (n, err) => logger.warn("Rename " + name + " -> " + newName + ": tap " + n + " not re-pointed: " + err) }
+                    warnings ++= report.warnings
 
-                // 5. Old name's versions and scripts, then the old config row last.
-                try EntityVersionIO.deleteAllForEntity(env.pipelineVersionTableName, name)
-                catch { case e: Exception => logger.warn("Rename " + name + " -> " + newName + ": old version cleanup failed: " + e.getMessage) }
-                try warnings ++= PipelineScripts.deleteAll(name, keepHistory = historyWarnings.nonEmpty)
-                catch { case e: Exception => logger.warn("Rename " + name + " -> " + newName + ": old CodeGen script cleanup failed: " + e.getMessage) }
-                // Under the old name's lock (the new name's lock is not held
-                // here): a run's schema change of the old name cannot write the
-                // row back after it is deleted.
-                PipelineConfigIO.withPipelineLock(name)(NoSQLDbUtil.deleteItemJSON(table, "name", name))
+                    // 5. Old name's versions and scripts, then the old config row last.
+                    try EntityVersionIO.deleteAllForEntity(env.pipelineVersionTableName, name)
+                    catch { case e: Exception => logger.warn("Rename " + name + " -> " + newName + ": old version cleanup failed: " + e.getMessage) }
+                    try warnings ++= PipelineScripts.deleteAll(name, keepHistory = historyWarnings.nonEmpty)
+                    catch { case e: Exception => logger.warn("Rename " + name + " -> " + newName + ": old CodeGen script cleanup failed: " + e.getMessage) }
+                    // Under the old name's lock (the new name's lock is not held
+                    // here): a run's schema change of the old name cannot write the
+                    // row back after it is deleted.
+                    PipelineConfigIO.withPipelineLock(name)(NoSQLDbUtil.deleteItemJSON(table, "name", name))
 
-                logger.info("Pipeline renamed " + name + " -> " + newName + " (version " + renamed.version + ") by " + actor)
-                val out = PipelineAPIController.renameResponseBody(request, renamed, name, moved, visibleFailed, warnings.result())
-                ResponseEntity
-                    .status(if (tapResult.failed.isEmpty) HttpStatus.OK else HttpStatus.MULTI_STATUS)
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .body[String](out.toString)
+                    logger.info("Pipeline renamed " + name + " -> " + newName + " (version " + renamed.version + ") by " + actor)
+                    val out = PipelineAPIController.renameResponseBody(request, renamed, name, moved, visibleFailed, warnings.result())
+                    ResponseEntity
+                        .status(if (tapResult.failed.isEmpty) HttpStatus.OK else HttpStatus.MULTI_STATUS)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body[String](out.toString)
+                } finally PipelineIngestGate.endRename(name)
             }
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case _: ResourceHiddenException => PipelineAPIController.pipelineNotFound(name)
             case e: CapabilityDeniedException => PipelineAPIController.capabilityDenied(e)
             case e: Exception =>
@@ -1207,7 +1263,8 @@ class PipelineAPIController {
                         resourceName = Some(pipeline),
                         outcome = "warning",
                         errorMessage = Some(advice),
-                        request = Some(ai.datris.audit.AuditLog.requestInfo(request))
+                        request = Some(ai.datris.audit.AuditLog.requestInfo(request)),
+                        approval = ai.datris.audit.AuditActor.approvalOf(request)
                     )
                 )
         } catch {
@@ -1559,7 +1616,8 @@ object PipelineAPIController {
                         resourceName = Some(pipeline),
                         outcome = outcome,
                         errorMessage = error,
-                        request = Some(ai.datris.audit.AuditLog.requestInfo(request))
+                        request = Some(ai.datris.audit.AuditLog.requestInfo(request)),
+                        approval = ai.datris.audit.AuditActor.approvalOf(request)
                     )
                 )
         } catch {
@@ -2722,6 +2780,38 @@ object PipelineAPIController {
         stored: PipelineConfig,
         readAll: () => Seq[PipelineConfig]
     ): Either[ResponseEntity[String], PipelineConfig] = {
+        // Every caller: a reserved catalog word is never newly assigned
+        // (after a restricted session's hidden-item 404); a save keeping the
+        // stored value is accepted. A catalog the restricted-session rules
+        // fill in is held to the same rule.
+        if (config != null) {
+            RestrictedCatalogRules
+                .reservedWordRefusal(
+                    request,
+                    "pipeline",
+                    config.catalog,
+                    stored != null,
+                    if (stored == null) null else stored.catalog,
+                    if (stored == null) null else stored.createdByKeyLabel
+                )
+                .foreach(r => return Left(r))
+        }
+        saveGuardDecisionScoped(request, config, stored, readAll) match {
+            case Right(c) if config != null && c != null && c.catalog != config.catalog =>
+                RestrictedCatalogRules.resolvedCatalogRefusal(config.catalog, c.catalog, if (stored == null) null else stored.catalog) match {
+                    case Some(r) => Left(r)
+                    case None => Right(c)
+                }
+            case other => other
+        }
+    }
+
+    private def saveGuardDecisionScoped(
+        request: HttpServletRequest,
+        config: PipelineConfig,
+        stored: PipelineConfig,
+        readAll: () => Seq[PipelineConfig]
+    ): Either[ResponseEntity[String], PipelineConfig] = {
         overwriteRefusal(request, stored, SaveOverwriteActions).foreach(refused => return Left(refused))
         // API keys (scoped-key-read-routes, Design 4): a stored pipeline the
         // key cannot read is never overwritten (the read refusal, naming
@@ -2860,6 +2950,31 @@ object PipelineAPIController {
         ResponseEntity.status(status).contentType(MediaType.APPLICATION_JSON).body[String](o.toString)
     }
 
+    /** The first checks of [[renameRefusal]]: no such pipeline (404), one
+      * the caller may not see (404) or may not own (403). */
+    private[api] def renameAccessRefusal(request: HttpServletRequest, name: String, old: PipelineConfig): Option[ResponseEntity[String]] = {
+        if (old == null) return Some(pipelineNotFound(name))
+        refusalFor(request, name, old, "delete").foreach(r => return Some(r))
+        try {
+            CapabilityCheck.assertVisibleToWrite(request, "pipeline", "delete", CatalogOps.scopeContext(old.catalog, old.createdByKeyLabel))
+            None
+        } catch {
+            case _: ResourceHiddenException => Some(pipelineNotFound(name))
+            case e: CapabilityDeniedException => Some(capabilityDenied(e))
+        }
+    }
+
+    /** True for a caller the access checks of a rename could refuse: a
+      * restricted session, a key limited by a catalog or owner scope, or a
+      * key without an unscoped `pipeline:delete`. Everyone else sees and owns
+      * every pipeline, so the rename marks the name without a pre-check. */
+    private[api] def renameNeedsPreCheck(request: HttpServletRequest): Boolean =
+        CapabilityCheck.isRestrictedSession(request) || CapabilityCheck.isLimited(request) ||
+            !CapabilityCheck.grants(request, "pipeline", "delete", Map.empty)
+
+    /** The rename's pre-check config read (spec seam). */
+    @volatile private[api] var renamePreCheckRead: (String, String) => PipelineConfig = (table, name) => PipelineConfigIO.read(table, name)
+
     /** POST /pipelines/{name}/rename, before anything is written, in this
       * order: missing (404, [[pipelineNotFound]]); scope, own on the
       * pipeline's catalog (`pipeline:delete`: a restricted session that
@@ -2884,13 +2999,7 @@ object PipelineAPIController {
         hiddenAliasClaim: => Boolean = false,
         catalogCommitted: String => Boolean = _ => false
     ): Option[ResponseEntity[String]] = {
-        if (old == null) return Some(pipelineNotFound(name))
-        refusalFor(request, name, old, "delete").foreach(r => return Some(r))
-        try CapabilityCheck.assertVisibleToWrite(request, "pipeline", "delete", CatalogOps.scopeContext(old.catalog, old.createdByKeyLabel))
-        catch {
-            case _: ResourceHiddenException => return Some(pipelineNotFound(name))
-            case e: CapabilityDeniedException => return Some(capabilityDenied(e))
-        }
+        renameAccessRefusal(request, name, old).foreach(r => return Some(r))
         PipelineRename.nameProblem(name, newName).foreach(p => return Some(renameError(HttpStatus.BAD_REQUEST, p)))
         val target = newName.trim
         val ucEnabled = UnityCatalogSync.stateFields(old, UnityCatalogSync.defaultEnabledFromEnv)._1

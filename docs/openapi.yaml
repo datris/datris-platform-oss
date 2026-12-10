@@ -5,6 +5,22 @@ info:
     REST API for the Datris AI Data Platform. Ingest, validate, transform, store, and retrieve data.
 
     For AI agent integration, use the [MCP Server](https://docs.datris.ai/mcp-server) instead.
+
+    Answers every `/api/` route can give, not repeated per operation:
+
+    - `503 {"error":"Server is starting"}` with the header `Retry-After: 1`
+      while the server has not finished starting (the first seconds after a
+      start or restart; `/api/v1/version` and `/api/v1/health` included).
+      Nothing was read or changed: retry after a second.
+    - `503 {"error":"Server failed to start"}` when startup stopped with an
+      error and the server is shutting down.
+    - `503 {"error":"API key could not be checked"}` when checking the
+      presented `x-api-key` failed for a reason inside the server, not
+      because of the key (earlier releases answered `401`). Retry.
+    - `401 {"error":"API key is revoked or invalid"}` for an unknown,
+      rotated-away or revoked key, and `503 {"error":"API key store
+      unavailable"}` / `503 {"error":"API key metadata unavailable"}` when the
+      key store cannot be read (unchanged).
   version: 1.57.1
   contact:
     name: Datris
@@ -33,6 +49,120 @@ components:
         Shared secret for the `POST /minio-events` callback only — the value of
         `MINIO_WEBHOOK_TOKEN`, which MinIO sends as its notify_webhook
         `auth_token`. Not an API key.
+
+  responses:
+    ServerStarting:
+      description: >-
+        503: the server has not finished starting. Every `/api/` route answers
+        this until startup is done; retry after the `Retry-After` seconds.
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying (always 1).
+          schema:
+            type: integer
+            example: 1
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: string
+                enum: [Server is starting]
+          example:
+            error: Server is starting
+    ServerFailedToStart:
+      description: >-
+        503: startup stopped with an error and the server is shutting down.
+        Read the server log for the startup error.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: string
+                enum: [Server failed to start]
+          example:
+            error: Server failed to start
+    KeyCheckFailed:
+      description: >-
+        503: the presented `x-api-key` could not be checked for a reason inside
+        the server, not because of the key. Retry.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: string
+                enum: [API key could not be checked]
+          example:
+            error: API key could not be checked
+
+    PolicyPendingApproval:
+      description: >-
+        202: an agent's request that the agent policy holds for a person's
+        approval; nothing was performed. Judged by the instance-wide mode and
+        the override on the pipeline or tap the request acts on, read where
+        the endpoint reads it (a catalog operation: every member's override;
+        a target that cannot be read: the strictest override of that kind;
+        re-saving an existing pipeline or tap: the stricter of create and
+        update). `action` names the action whose rule decided: the route's
+        own action, or, when a stricter rule decided, that action (the update
+        on a re-save; a member's update, delete or create on a catalog
+        operation). A request whose body cannot be stored (a
+        file upload, a body over 256 KB) answers 409 with `status`
+        `not_queueable` and the same `action` and `resource` instead.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              status:
+                type: string
+                enum: [pending_approval]
+              approvalId:
+                type: string
+              action:
+                type: string
+                description: The policy action whose rule held the request (the route's own action unless a stricter rule of another action decided, e.g. the update on a re-save or a member's update on a catalog detach). For a duplicate (`duplicate` true), the action stored on the returned approval
+              resourceType:
+                type: string
+                description: '`pipeline`, `tap`, `catalog`, or the action''s resource for a request that acts on neither'
+              resource:
+                type: string
+                description: The pipeline, tap or catalog the request acts on; absent when it cannot be read
+              expiresAt:
+                type: string
+                format: date-time
+              duplicate:
+                type: boolean
+              message:
+                type: string
+    PolicyDenied:
+      description: >-
+        403: the agent policy refuses this agent's request (the instance-wide
+        mode or the override on the pipeline, tap or catalog members the
+        request acts on); nothing was performed.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: string
+              errorKind:
+                type: string
+                enum: [policy_denied]
+              action:
+                type: string
+                description: The policy action whose rule refused the request (the route's own action unless a stricter rule of another action decided, e.g. the update on a re-save or a member's update on a catalog detach)
+              resource:
+                type: string
+                description: The pipeline, tap or catalog the request acts on; absent when it cannot be read
+              message:
+                type: string
 
   schemas:
     CodegenScript:
@@ -349,6 +479,9 @@ components:
                 type: integer
               publisherToken:
                 type: string
+              loadedInto:
+                type: string
+                description: The pipeline the tap's run loaded its rows into (the new name when the run followed a rename of its target). Present only when the run fed a pipeline.
               rollupStatus:
                 type: string
               updatedAt:
@@ -771,7 +904,15 @@ components:
             enum: [auto, approve, deny]
         overrides:
           type: object
-          description: pipeline:<name> or tap:<name> → action map that may only tighten the default
+          description: >-
+            pipeline:<name> or tap:<name> → action map that may only tighten
+            the default. An override applies to every agent request that acts on
+            that pipeline or tap, read where the endpoint reads its name; actions
+            of another kind apply through the pipeline (`job:kill` on a kill of
+            its run, `document:upload`, `protect:reveal`); catalog operations
+            take the strictest of their members' overrides. An entry no request
+            of that kind can carry (`tap:x → pipeline:delete`) is accepted and
+            never applies; `datris doctor` reports it as `policy.inert_overrides`.
           additionalProperties:
             type: object
             additionalProperties:
@@ -1280,7 +1421,10 @@ components:
             changes the code (script, packages, HTTP endpoint, commit, version
             restore, creation) or takes the script over, never by the
             platform's own identities; ignored in a save body; cleared on
-            catalog export.
+            catalog export. A change made through an approved request names
+            its requester (the requesting API key, or session:<username> for
+            a chat), never the approver, where the action runs with the
+            requester's access or is held to it.
         scriptAuthorKind:
           type: string
           nullable: true
@@ -1409,7 +1553,7 @@ components:
         targetPipeline:
           type: string
           nullable: true
-          description: The pipeline configured on the tap (null if none — records will not persist)
+          description: The pipeline configured on the tap (null if none — records will not persist). After a `mode=run` that loaded rows, the pipeline they were loaded into, which is the new name when the run followed a rename of its target.
         persisted:
           type: boolean
           description: True iff records were fed into the target pipeline
@@ -1633,7 +1777,21 @@ components:
           type: string
         createdBy:
           type: string
-          description: Who saved this version (user, API key label, or agent identity)
+          description: >-
+            Who saved this version (user, API key label, or agent identity).
+            For a version written by an approved request, the requester (the
+            requesting API key's label, or session:<username> for a chat),
+            with the approver in approvedBy; the approver itself where the
+            action ran with the approver's access (the platform's own key as
+            requester, or API keys off).
+        approvedBy:
+          type: string
+          nullable: true
+          description: >-
+            Username of the person who approved the request that wrote this
+            version, when createdBy names that request's requester. Absent on
+            every other version, including those written before this field
+            existed and those approved with user sign-in off.
         changeNote:
           type: string
 
@@ -1980,6 +2138,8 @@ paths:
                 unityCatalog:
                   $ref: '#/components/schemas/UnityCatalogSync'
       responses:
+        '202':
+          $ref: '#/components/responses/PolicyPendingApproval'
         '200':
           description: Pipeline created/updated. `warnings` is advisory; the pipeline is saved either way (empty array when there is nothing to say). It warns when an object-store Iceberg pipeline's Unity Catalog secret points at a Databricks workspace with catalogMode register or rest, which Databricks cannot serve (set catalogMode managed or use the databricks destination), when a CodeGen script could not be generated at save, when an update changes an object-store pipeline's `partitionBy` list, including to or from an empty list (an existing Iceberg table keeps the partitioning it already has, as do Parquet and ORC files already written, and the edit repartitions neither; the warning does not name the earlier list; Parquet and ORC write new files in the new layout beside the old one; Parquet and ORC with writeMode ignore or errorifexists write nothing while the prefix holds files; no warning when the same save sets deleteBeforeWrite, except for an Iceberg table committed through Unity Catalog with catalogMode rest, sets writeMode overwrite (Parquet and ORC), or moves the prefix down, sideways or to another bucket, which gets the destination-left line below instead; a move up to a prefix containing the old one still gets it), when the save dropped an AI instruction whose script file was kept in the code repository (edited there since its recorded commit, or the repository could not be reached; the file is named so it can be removed by hand), and when an update stops writing to a table, collection, object-store prefix, topic, queue or vector collection the stored pipeline wrote to (one line per destination left, starting `This pipeline no longer writes to <label>.`; the data there is kept, is no longer written, and is not removed when the pipeline is deleted; no line when another pipeline still writes it, when the new object-store location equals or contains the earlier one (an empty prefix contains no other), on a create, or for a REST endpoint or Live Read destination). `codegenScripts` reports, per AI data-quality rule and AI transformation, whether the script generated at save is `ready` or `pending` (empty array when the pipeline has neither). Saving a pipeline with an AI instruction can wait for up to two model calls; re-saving with an unchanged instruction and source schema makes none.
           content:
@@ -2031,6 +2191,7 @@ paths:
             grants neither `pipeline:create` nor `pipeline:update` on it. A
             scoped key cannot overwrite a pipeline outside its scope; nothing
             is saved.
+            Under the agent policy, also an agent's request the policy refuses: `errorKind` `policy_denied`, with `resource` naming the pipeline, tap or catalog (see the PolicyDenied response).
         '409':
           description: >-
             For a caller who cannot see or write every pipeline (scoped
@@ -2039,7 +2200,16 @@ paths:
             save was being checked. Nothing was saved; send the save again.
         '400':
           description: >-
-            The configuration was refused and nothing was saved: it failed
+            The configuration was refused and nothing was saved: its `catalog`
+            would newly be `Uncataloged` or `All` (any case, surrounding
+            whitespace ignored), for every caller: `{"error": "'<value>' is
+            reserved and cannot be used as a catalog name. Leave catalog empty
+            for no catalog, or choose another name."}` (a save that keeps the
+            stored pipeline's catalog is accepted; for a user limited to
+            catalogs whose only catalog is named `All`, a blank catalog that
+            would be filled in with it answers `Your only catalog 'All' has a
+            reserved name and cannot take new items; ask an administrator to
+            rename it.`); it failed
             validation (including a new or changed `destination.database`
             name that breaks the naming rule, on any pipeline type, and a
             MongoDB destination that is not a data collection or, when new or
@@ -2170,6 +2340,10 @@ paths:
             default: "true"
           description: Delete pipeline configuration (default true). Set to false to delete data only.
       responses:
+        '403':
+          $ref: '#/components/responses/PolicyDenied'
+        '202':
+          $ref: '#/components/responses/PolicyPendingApproval'
         '200':
           description: Pipeline deleted. The delete removes the tables, collections, object-store files and vector collections the pipeline writes to now (a Kafka topic, an ActiveMQ queue and a REST endpoint are never removed, and what is kept for another reason is listed in `warnings`); a table, collection, object-store prefix, topic or vector collection it wrote to before a save changed its destination is kept and not removed (that save's `warnings` said so). `warnings` lists follow-up actions, e.g. a vector collection, class or table kept because another pipeline also names it (the warning starts with `Kept` and names the container; the other pipeline is named only when the caller can see it), a Postgres, SQL Server, Snowflake or Databricks table or MongoDB collection kept because another pipeline also writes to it (including a pgvector table and a Postgres table with the same schema and name; the warning starts with `Kept` and names it; it is dropped with the last pipeline that writes to it), a Unity Catalog table (catalogMode rest) an admin has to drop, a catalogMode managed table Unity Catalog owns (Datris deleted nothing there), or an AI script file kept in the code repository because it was edited there since its recorded commit (or the repository could not be reached); the file is named so it can be removed by hand. A Qdrant, Milvus or Chroma collection or Weaviate class the store could not remove (store not configured, unreachable, no answer within 5 seconds, an HTTP error or a reported error) is listed as a warning starting `Could not remove <store> collection|class <name>`, then the reason, then `Its pipeline configuration was deleted; remove it in the store.` (delete) or `Run the reset again once the store is available.` (deleteConfig=false), with `The removal may still complete in the store; check it there.` before that when the reason is that the store did not answer in time, or `It was not removed.` when a Postgres or pgvector drop hit its time limit and was rolled back; the status stays 200 and the configuration is still deleted on a delete. A Postgres, SQL Server, Snowflake or Databricks table, MongoDB collection, pgvector table, object-store prefix or scratch folder that could not be removed is listed the same way (a warning starting `Could not remove <label>`, then the reason and the same closing sentence), with the reason one of `the store is not configured`, `the store could not be reached`, `the store did not answer in time`, `the store stopped the removal at its time limit and rolled it back` (Postgres and pgvector), `the store refused the credentials`, `the store refused permission to remove it` or `the store reported an error`; never the store's message, SQL, a host or a secret name. Each such drop is bounded at 30 seconds; a Databricks connection first waits for a stopped SQL warehouse to start, as before, for up to 15 minutes, and an unreachable Databricks workspace is reported after about 30 seconds (object-store and scratch deletes keep the object store's own timeouts and retries). Data already gone is not a failure, except a missing Snowflake database or schema or a missing SQL Server database, which is reported as `the store reported an error`. An object-store prefix kept because another pipeline's prefix overlaps it is listed as a warning starting `Kept object-store prefix <bucket>.<prefix>` that names no other pipeline. A full delete also lists document-tap ledgers, stored history, CodeGen scripts or Unity Catalog sync state that could not be removed; these are removed the next time a pipeline of that name is deleted, except document-tap ledgers, which belong to the tap; that warning says to clear the ledger of the tap (DELETE /api/v1/tap/ledger) before loading again. A data-only reset whose table, collection, prefix or vector collection could not be removed keeps the document-tap ledgers.
           content:
@@ -2234,6 +2408,8 @@ paths:
                   pattern: '^[A-Za-z0-9_-]+$'
                   description: New catalog name (letters, digits, `_` and `-`; mixed case allowed). Catalog names are matched case-sensitively.
       responses:
+        '202':
+          $ref: '#/components/responses/PolicyPendingApproval'
         '200':
           description: Every member renamed
           content:
@@ -2247,9 +2423,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/CatalogRenameResult'
         '400':
-          description: Reserved or blank catalog name, missing or invalid `newName`, or `newName` equal to `name`
+          description: Reserved or blank catalog name (`Uncataloged` cannot be renamed), missing or invalid `newName`, a `newName` of `Uncataloged` or `All` (any case; reserved, though a catalog named `All` can still be renamed to another name), or `newName` equal to `name`
         '403':
-          description: 'A member or placeholder the caller may not move, or (API key) may not write under `newName`: nothing is renamed. Or a restricted user holds `view`/`edit` but not `own` on the catalog. Body: `{"error": "capability denied", "errorKind": "capability_denied", "message": ...}`'
+          description: 'A member or placeholder the caller may not move, or (API key) may not write under `newName`: nothing is renamed. Or a restricted user holds `view`/`edit` but not `own` on the catalog. Body: `{"error": "capability denied", "errorKind": "capability_denied", "message": ...}`. Under the agent policy, also an agent''s request the policy refuses: `errorKind` `policy_denied`, with `resource` naming the pipeline, tap or catalog (see the PolicyDenied response).'
         '404':
           description: No tap, pipeline or placeholder carries this catalog, or (restricted user) the catalog is not in the user's grants
         '409':
@@ -2291,6 +2467,8 @@ paths:
             type: string
           description: Required for `mode=cascade`; must equal the catalog name.
       responses:
+        '202':
+          $ref: '#/components/responses/PolicyPendingApproval'
         '200':
           description: Every member detached or deleted
           content:
@@ -2306,7 +2484,7 @@ paths:
         '400':
           description: Reserved or blank catalog name, unknown mode, or cascade without a matching `confirm`
         '403':
-          description: 'Detach: a member or placeholder the caller may not move, or (API key) may not write in Uncataloged; nothing is detached. Cascade: the catalog holds only its placeholder and the key''s scope does not cover it. Either mode: the caller is a restricted user (only admins and unrestricted users delete catalogs). Body: `{"error": "capability denied", "errorKind": "capability_denied", "message": ...}`'
+          description: 'Detach: a member or placeholder the caller may not move, or (API key) may not write in Uncataloged; nothing is detached. Cascade: the catalog holds only its placeholder and the key''s scope does not cover it. Either mode: the caller is a restricted user (only admins and unrestricted users delete catalogs). Body: `{"error": "capability denied", "errorKind": "capability_denied", "message": ...}`. Under the agent policy, also an agent''s request the policy refuses: `errorKind` `policy_denied`, with `resource` naming the pipeline, tap or catalog (see the PolicyDenied response).'
         '404':
           description: No tap, pipeline or placeholder carries this catalog, or (restricted user) the catalog is not in the user's grants
         '409':
@@ -2445,7 +2623,8 @@ paths:
             (the tap list, the secret store or the code repository settings).
             Fail closed; body `{"error": "The script reference and secret check for tap '<name>' could not be completed (a store read failed), so nothing was run or written. Try again later."}`.
         '202':
-          description: The job started
+          description: >-
+            The job started. Under the agent policy, an agent's request held for approval also answers 202, with `status` `pending_approval` and `resource` (see the PolicyPendingApproval response).
           content:
             application/json:
               schema:
@@ -2466,7 +2645,7 @@ paths:
         '400':
           description: Reserved or blank catalog name, or the catalog has no taps
         '403':
-          description: 'The key may not update or run one of the member taps. Body: `{"error": "capability denied", "errorKind": "capability_denied", "message": ...}`'
+          description: 'The key may not update or run one of the member taps. Body: `{"error": "capability denied", "errorKind": "capability_denied", "message": ...}`. Under the agent policy, also an agent''s request the policy refuses: `errorKind` `policy_denied`, with `resource` naming the pipeline, tap or catalog (see the PolicyDenied response).'
         '404':
           description: No tap, pipeline or placeholder carries this catalog
         '409':
@@ -2505,10 +2684,12 @@ paths:
           schema:
             type: string
       responses:
+        '202':
+          $ref: '#/components/responses/PolicyPendingApproval'
         '200':
           description: 'Cancel requested: `{"cancelled": true, "jobId": ...}`'
         '403':
-          description: 'The key lacks `tap:run` in scope on the catalog''s taps, or is limited to a catalog or to what it created and lacks `tap:read` in scope on them (the same answer to a cancel whether or not a job is running), or a restricted user holds only `view` on the catalog. Body: `{"error": "capability denied", "errorKind": "capability_denied", "message": ...}`'
+          description: 'The key lacks `tap:run` in scope on the catalog''s taps, or is limited to a catalog or to what it created and lacks `tap:read` in scope on them (the same answer to a cancel whether or not a job is running), or a restricted user holds only `view` on the catalog. Body: `{"error": "capability denied", "errorKind": "capability_denied", "message": ...}`. Under the agent policy, also an agent''s request the policy refuses: `errorKind` `policy_denied`, with `resource` naming the pipeline, tap or catalog (see the PolicyDenied response).'
         '404':
           description: No job is running for this catalog, or (restricted user) the catalog is not in the user's grants
         '500':
@@ -2568,6 +2749,10 @@ paths:
                   format: binary
                   description: The catalog archive (zip, at most 1000 entries and 50 MB uncompressed).
       responses:
+        '403':
+          $ref: '#/components/responses/PolicyDenied'
+        '202':
+          $ref: '#/components/responses/PolicyPendingApproval'
         '200':
           description: Every member restored
           content:
@@ -2581,7 +2766,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/CatalogRestoreResult'
         '400':
-          description: Reserved or invalid catalog name, unknown mode, overwrite without a matching `confirm`, missing file, or an invalid archive (not a zip, unsafe entry path, too large, missing or unsupported `formatVersion`)
+          description: Reserved or invalid catalog name (`Uncataloged` or `All` in any case is reserved, in every mode, so an export of a catalog named `All` cannot be restored in place; rename it first or restore under another name), unknown mode, overwrite without a matching `confirm`, missing file, or an invalid archive (not a zip, unsafe entry path, too large, missing or unsupported `formatVersion`)
         '409':
           description: The catalog or an archived name already exists
           content:
@@ -2636,7 +2821,11 @@ paths:
         finished by sending it again. Audited as `pipeline` / `rename` on the
         old name with `newName` in the metadata. A caller who cannot see
         every pipeline gets the taken-name 409 for a new name that a pipeline
-        hidden from it had before it was renamed (`previousNames`).
+        hidden from it had before it was renamed (`previousNames`). A tap
+        run already under way when its target is renamed loads into the
+        renamed pipeline and says so in its run log; an upload caught by the
+        rename answers 409 on the upload naming the new name, and nothing of
+        it is loaded.
       parameters:
         - in: path
           name: name
@@ -2692,7 +2881,10 @@ paths:
         '409':
           description: >-
             The new name is taken, a job for the pipeline is queued or running,
-            or a stored CodeGen script could not be copied to the new name.
+            an upload or tap feed into the pipeline is being handed to it
+            (`Pipeline <name> has an upload or tap feed in progress; rename it
+            once it has finished`), or a stored CodeGen script could not be
+            copied to the new name.
             For a restricted user, an object-store pipeline also gets this 409
             when Unity Catalog sync state kept for the new name records a
             catalog commit (500 when that state cannot be read within 5
@@ -3355,6 +3547,10 @@ paths:
                         type: string
                         enum: [string, boolean, int, bigint, float, double, date, timestamp]
       responses:
+        '403':
+          $ref: '#/components/responses/PolicyDenied'
+        '202':
+          $ref: '#/components/responses/PolicyPendingApproval'
         '200':
           description: What was applied
           content:
@@ -3626,6 +3822,8 @@ paths:
                     type: string
                   description: Ciphertexts (`enc:v<n>:...`), at most 1000 per call
       responses:
+        '202':
+          $ref: '#/components/responses/PolicyPendingApproval'
         '200':
           description: >-
             One slot per input value, in input order. A value that is not a
@@ -3662,7 +3860,7 @@ paths:
         '400':
           description: Missing `pipeline`, `field` or `values`, more than 1000 values, unknown pipeline, or a field not protected with `encrypt`
         '403':
-          description: 'The caller lacks `protect:reveal`, or the named pipeline is outside the key''s scope (its pipeline read or its reveal capability''s `catalog=` / `owner=`). Checked before the field. Body: `{"error": "capability denied", "errorKind": "capability_denied", "message": ...}`; the message never names the pipeline''s catalog or owner'
+          description: 'The caller lacks `protect:reveal`, or the named pipeline is outside the key''s scope (its pipeline read or its reveal capability''s `catalog=` / `owner=`). Checked before the field. Body: `{"error": "capability denied", "errorKind": "capability_denied", "message": ...}`; the message never names the pipeline''s catalog or owner. Under the agent policy, also an agent''s request the policy refuses: `errorKind` `policy_denied`, with `resource` naming the pipeline, tap or catalog (see the PolicyDenied response).'
         '500':
           description: 'The field-protection key could not be read from the secret store (`{"error": "Field protection: could not read ..."}`), or another server error (`{"error": "Reveal failed"}`). No value is revealed'
   /api/v1/protect/keys/rotate:
@@ -3712,6 +3910,8 @@ paths:
                   type: string
                   description: Optional publisher identifier
       responses:
+        '202':
+          $ref: '#/components/responses/PolicyPendingApproval'
         '200':
           description: >-
             Pipeline token (uncompressed files, single-file archives, and CSV
@@ -3732,9 +3932,27 @@ paths:
             containers is not named by them. Nothing is staged and no status row is
             written. Body:
             `{"error": "capability denied", "errorKind": "capability_denied", "message": "..."}`.
+            Under the agent policy, also an agent's request the policy refuses: `errorKind` `policy_denied`, with `resource` naming the pipeline, tap or catalog (see the PolicyDenied response).
+        '409':
+          description: >-
+            The pipeline was renamed while the upload was in progress, and the
+            caller may upload into the pipeline that now has the old name as an
+            earlier name (otherwise the not-registered 500). Nothing was
+            loaded and the upload is not sent to the new name. Body:
+            `{"error": "Pipeline <old> was renamed to <new> while this upload was in progress; nothing was loaded. Send the file to <new>."}`
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
         '500':
           description: >-
-            Error, including an unregistered pipeline, or a CSV header with a
+            Error, including an unregistered pipeline (also one deleted while
+            the upload was in progress; for an archive whose pipeline went
+            after some entries were handed on, the error says how many were
+            already submitted), or a CSV header with a
             new column whose name the destination cannot hold (a control
             character, a name equal to an existing or another new column once
             spaces and letter case are ignored, or longer than the destination
@@ -3773,6 +3991,10 @@ paths:
                   default: "false"
                   description: If "true", generate every CSV field as a string instead of inferring types
       responses:
+        '403':
+          $ref: '#/components/responses/PolicyDenied'
+        '202':
+          $ref: '#/components/responses/PolicyPendingApproval'
         '200':
           description: >-
             AI-generated pipeline configuration. When the AI model declines a CSV file
@@ -4400,6 +4622,10 @@ paths:
                   type: string
                   description: Pipeline token of the running job
       responses:
+        '403':
+          $ref: '#/components/responses/PolicyDenied'
+        '202':
+          $ref: '#/components/responses/PolicyPendingApproval'
         '200':
           description: Job cancelled
           content:
@@ -5044,9 +5270,11 @@ paths:
         '403':
           description: 'The key''s `secret:write` scope does not cover this secret (for example a `secret:write:_type=tap` key writing a non-tap secret), the field-protection key material needs `protect:admin`, or AI secrets are locked on a trial. Body: `{"error": "capability denied", "errorKind": "capability_denied", "message": ...}` for scope denials'
         '409':
-          description: 'The change would alter the field-protection key material and orphan existing ciphertexts. Body: `{"error": ...}`'
+          description: 'The change would alter the field-protection key material and orphan existing ciphertexts, or (saving `ui-api-key`) the stored API keys changed while the save was in progress: `{"error": "The key store changed while this request was in progress; nothing was changed"}`, `ui-api-key` put back. Body: `{"error": ...}`'
         '500':
-          description: Error
+          description: 'Error, including a write the secret store refused (never reported as success): `{"error": "Could not write the secret store"}` or, saving `ui-api-key`, `Could not write the key store` with `ui-api-key` put back as it was; `...the UI key was saved but the key store was not updated: save it again` when it could not be put back; `...the UI key was saved but the key store may not match it: save it again` when the key store could not be read back. Otherwise `{"error": "Secret operation failed"}`'
+        '503':
+          description: 'A read the save needs could not be completed, so nothing was changed; retry later. `{"error": "Could not read the secret store; nothing was changed"}` when the stored secret (or, saving `codegen` without an `apiKey`, `ai-primary`) could not be read; `{"error": "Could not read the key store; nothing was changed"}` when saving `ui-api-key` and the stored API keys could not be read'
     delete:
       tags: [Secrets]
       summary: Delete a secret
@@ -5072,7 +5300,9 @@ paths:
         '409':
           description: 'The field-protection key secret cannot be deleted through the API (it would orphan every ciphertext). Body: `{"error": ...}`'
         '500':
-          description: Error
+          description: 'Error, including a delete the secret store refused (never reported as success; deleting a secret that does not exist answers 200). Body: `{"error": "Secret operation failed"}`'
+        '503':
+          description: 'The secret could not be read at that moment, so nothing was deleted; retry later. Body: `{"error": "Could not read the secret store; nothing was changed"}`'
 
   # ── Schema Generation ────────────────────────────────────
 
@@ -5230,6 +5460,8 @@ paths:
             schema:
               $ref: '#/components/schemas/TapConfig'
       responses:
+        '202':
+          $ref: '#/components/responses/PolicyPendingApproval'
         '503':
           description: >-
             A store read the tap script reference and secret rules need failed
@@ -5243,7 +5475,12 @@ paths:
                 $ref: '#/components/schemas/TapConfig'
         '400':
           description: >-
-            Validation error, including a malformed `cronExpression` (body
+            Validation error, including a `catalog` that would newly be
+            `Uncataloged` or `All` (any case, surrounding whitespace ignored),
+            for every caller and for a catalog placeholder:
+            `{"error": "'<value>' is reserved and cannot be used as a catalog name.
+            Leave catalog empty for no catalog, or choose another name."}`
+            (a save that keeps the stored tap's catalog is accepted; for a user limited to catalogs whose only catalog is named `All`, a blank catalog that would be filled in with it answers `Your only catalog 'All' has a reserved name and cannot take new items; ask an administrator to rename it.`), a malformed `cronExpression` (body
             `{"error": "<tap name + the 6-field Quartz form to resend>"}`), or a
             script reference (sent, or the stored one kept) outside the tap
             script area (`tap-scripts/` with no empty, `.` or `..` segment; in a
@@ -5271,6 +5508,7 @@ paths:
             it may read) or its `secretName` (a secret its tap read does not
             cover). Shared capability-denied body naming the capability, never
             the item. Nothing is written.
+            Under the agent policy, also an agent's request the policy refuses: `errorKind` `policy_denied`, with `resource` naming the pipeline, tap or catalog (see the PolicyDenied response).
         '404':
           description: >-
             A restricted user's tap, catalog, script reference or secret outside
@@ -5485,6 +5723,8 @@ paths:
                     a restricted user's default catalog; an API key with
                     neither is judged on the secret's creator alone.
       responses:
+        '202':
+          $ref: '#/components/responses/PolicyPendingApproval'
         '503':
           description: >-
             A store read the tap script reference and secret rules need failed
@@ -5538,6 +5778,7 @@ paths:
             creator alone); or its scope refuses the named stored tap. Shared
             capability-denied body naming the capability, never a tap.
             Nothing is stored.
+            Under the agent policy, also an agent's request the policy refuses: `errorKind` `policy_denied`, with `resource` naming the pipeline, tap or catalog (see the PolicyDenied response).
         '404':
           description: >-
             The same secret case for a restricted user (judged in the body's
@@ -5617,6 +5858,10 @@ paths:
                 oldScriptPath:
                   type: string
       responses:
+        '403':
+          $ref: '#/components/responses/PolicyDenied'
+        '202':
+          $ref: '#/components/responses/PolicyPendingApproval'
         '200':
           description: Fixed script
           content:
@@ -5683,7 +5928,11 @@ paths:
         content, the script is stored as an ordinary replacement. The
         take-over answer carries `scriptEditor` (the caller) and the tap's
         recorded `scriptAuthor` and `scriptAuthorKind`, or `error`
-        saying why the tap was not repointed. A request made as the
+        saying why the tap was not repointed. A take-over of the same
+        content by the user or key already recorded as the script author
+        (same name and same kind; for an approved request, its requester)
+        writes nothing and answers `changed: false`; a take-over that
+        records the caller answers `changed: true`. A request made as the
         platform's own identity (the UI with user sign-in off) is refused
         with 400. Saving the tap unchanged never changes the last script
         editor.
@@ -5725,6 +5974,10 @@ paths:
                     at. If the file changed in the repository since, the write
                     is rejected with 409 instead of overwriting.
       responses:
+        '403':
+          $ref: '#/components/responses/PolicyDenied'
+        '202':
+          $ref: '#/components/responses/PolicyPendingApproval'
         '200':
           description: >-
             Reference of the saved script (fields depend on the backend). The
@@ -5753,6 +6006,19 @@ paths:
                   scriptEditor:
                     type: string
                     description: With takeOverScript, the tap's last script editor now (the caller).
+                  scriptAuthor:
+                    type: string
+                    description: With takeOverScript, the tap's recorded script author.
+                  scriptAuthorKind:
+                    type: string
+                    description: With takeOverScript, the kind of the recorded script author (`user` or `key`).
+                  changed:
+                    type: boolean
+                    description: >-
+                      With a take-over of the same content: `true` when a
+                      version naming the caller was written, `false` when the
+                      caller was already the recorded script author and
+                      nothing was written.
                   error:
                     type: string
                     description: With takeOverScript, why the tap was not repointed (nothing was taken over).
@@ -5824,6 +6090,10 @@ paths:
                   enum: ['true', 'false']
                   description: Advance the tap's pinned commit to the branch head when drifted
       responses:
+        '403':
+          $ref: '#/components/responses/PolicyDenied'
+        '202':
+          $ref: '#/components/responses/PolicyPendingApproval'
         '200':
           description: Drift status
           content:
@@ -5871,6 +6141,10 @@ paths:
                   type: string
                   enum: [github, minio]
       responses:
+        '403':
+          $ref: '#/components/responses/PolicyDenied'
+        '202':
+          $ref: '#/components/responses/PolicyPendingApproval'
         '200':
           description: The migrated tap config
         '400':
@@ -6006,6 +6280,8 @@ paths:
                   type: string
                   description: JSON-encoded array of prior review/optimize iterations, so the AI doesn't repeat suggestions
       responses:
+        '202':
+          $ref: '#/components/responses/PolicyPendingApproval'
         '200':
           description: Review result
           content:
@@ -6051,6 +6327,7 @@ paths:
             Capability denied: the caller holds no `tap:update` (refused at the
             route), or its `tap:update` does not cover the named tap (refused
             before the model is called). Nothing is changed.
+            Under the agent policy, also an agent's request the policy refuses: `errorKind` `policy_denied`, with `resource` naming the pipeline, tap or catalog (see the PolicyDenied response).
         '404':
           description: >-
             A user limited to catalogs named a tap outside its grants.
@@ -6092,6 +6369,10 @@ paths:
                   type: string
                   description: JSON-encoded array of prior review/optimize iterations
       responses:
+        '403':
+          $ref: '#/components/responses/PolicyDenied'
+        '202':
+          $ref: '#/components/responses/PolicyPendingApproval'
         '200':
           description: Optimized script
           content:
@@ -6159,6 +6440,8 @@ paths:
             schema:
               $ref: '#/components/schemas/TapConfig'
       responses:
+        '202':
+          $ref: '#/components/responses/PolicyPendingApproval'
         '503':
           description: >-
             A store read the tap script reference and secret rules need failed
@@ -6207,6 +6490,7 @@ paths:
             the tap script area, to the current script of a tap it cannot see, or
             naming neither this tap nor a tap it may read.
             Shared capability-denied body naming `tap:read`, never the item.
+            Under the agent policy, also an agent's request the policy refuses: `errorKind` `policy_denied`, with `resource` naming the pipeline, tap or catalog (see the PolicyDenied response).
         '404':
           description: >-
             The same cases for a restricted user: `{"error":"Tap: <name> not found"}`
@@ -6275,6 +6559,8 @@ paths:
                     since: "2026-05-01"
                     until: "2026-05-02"
       responses:
+        '202':
+          $ref: '#/components/responses/PolicyPendingApproval'
         '503':
           description: >-
             A store read the tap script reference and secret rules need failed
@@ -6301,6 +6587,7 @@ paths:
             loading into its target pipeline; or, for a key limited to a
             catalog or to what it created, the stored tap's secret is one the key's tap read does
             not cover (shared body naming `tap:read`). Nothing runs.
+            Under the agent policy, also an agent's request the policy refuses: `errorKind` `policy_denied`, with `resource` naming the pipeline, tap or catalog (see the PolicyDenied response).
         '404':
           description: 'No such tap: `{"error":"Tap: <name> not found"}`. A restricted user gets the same 404 for a tap outside its grants, and for the 403 cases above.'
           content:
@@ -6384,6 +6671,8 @@ paths:
                     refused; ui is accepted when it is an issued key.
                   example: sales-agent
       responses:
+        '202':
+          $ref: '#/components/responses/PolicyPendingApproval'
         '200':
           description: The owner was changed, or already was the one named (changed false, nothing written)
           content:
@@ -6441,6 +6730,7 @@ paths:
             administrator or a full-access API key, or an agent policy on tap
             updates refuses the API key. The error text depends on which check
             refused the request.
+            Under the agent policy, also an agent's request the policy refuses: `errorKind` `policy_denied`, with `resource` naming the pipeline, tap or catalog (see the PolicyDenied response).
         '404':
           description: No such tap
         '409':
@@ -6554,6 +6844,10 @@ paths:
                   type: object
                   additionalProperties: true
       responses:
+        '403':
+          $ref: '#/components/responses/PolicyDenied'
+        '202':
+          $ref: '#/components/responses/PolicyPendingApproval'
         '200':
           description: State saved
         '404':
@@ -6736,7 +7030,11 @@ paths:
         A deleted tap is re-created as `POST /api/v1/tap` creates a tap: in the
         version's catalog, owned by the caller, with its test status cleared (so
         a schedule must pass a test run again before it can be set); its other
-        recorded run details are as they are in the version.
+        recorded run details are as they are in the version. When the
+        version's catalog is `Uncataloged` or `All` (any case), reserved
+        names a save no longer assigns, the deleted tap is restored with no
+        catalog and the answer carries `warnings` (one sentence naming the
+        cleared catalog) beside the tap's fields.
       parameters:
         - name: name
           in: query
@@ -6869,7 +7167,7 @@ paths:
     post:
       tags: [Versions]
       summary: Restore a pipeline version
-      description: Restores the pipeline's definition from the given version snapshot. The restore is checked like a save of that version (`POST /api/v1/pipeline`), for every caller, and is saved as a new version. With a live pipeline, the restored config keeps the pipeline's current name, catalog, owner and earlier names (`previousNames`); a deleted pipeline is restored under the requested name in the version's catalog.
+      description: Restores the pipeline's definition from the given version snapshot. The restore is checked like a save of that version (`POST /api/v1/pipeline`), for every caller, and is saved as a new version. With a live pipeline, the restored config keeps the pipeline's current name, catalog, owner and earlier names (`previousNames`); a deleted pipeline is restored under the requested name in the version's catalog. When that catalog is `Uncataloged` or `All` (any case), reserved names a save no longer assigns, the pipeline is restored with no catalog and the answer carries `warnings` (one sentence naming the cleared catalog) beside the config's fields.
       parameters:
         - name: name
           in: query
@@ -7695,6 +7993,22 @@ paths:
           schema:
             type: string
           description: Resource name (substring match)
+        - name: requester
+          in: query
+          required: false
+          schema:
+            type: string
+          description: >-
+            `approval.requestedBy.label`: every entry of what this key label
+            (or `session:<user>` for a chat) asked for that went to approval
+            (the queued request, the decision, the action and any refusal).
+            Entries written before the `approval` field existed are not found.
+        - name: approvalId
+          in: query
+          required: false
+          schema:
+            type: string
+          description: '`approval.id`: every entry of one approval'
         - name: limit
           in: query
           required: false
@@ -7723,7 +8037,54 @@ paths:
                     type: array
                     items:
                       type: object
-                      description: An audit entry (`id`, `ts`, `actor`, `category`, `action`, `resource`, `outcome`, `httpStatus`, `durationMs`, `request`, `errorMessage`, ...)
+                      description: An audit entry (`id`, `ts`, `actor`, `category`, `action`, `resource`, `outcome`, `httpStatus`, `durationMs`, `request`, `errorMessage`, `metadata`, and `approval` on the entries of an approved request)
+                      properties:
+                        approval:
+                          type: object
+                          description: >-
+                            Present only on the entries of a request that went to
+                            approval under the agent policy (the queued request, the
+                            decision, the executed action and any refusal on the way).
+                            `actor` on the executed action is still the approver.
+                          required: [id, requestedBy]
+                          properties:
+                            id:
+                              type: string
+                              description: The approval id
+                            requestedBy:
+                              type: object
+                              description: Who asked, as the approval stores it (never a key value)
+                              required: [type, label]
+                              properties:
+                                type:
+                                  type: string
+                                  description: '`api-key`, `assistant` for a chat, or `user` for a signed-in user''s agent session'
+                                label:
+                                  type: string
+                                keyLabel:
+                                  type: string
+                                keyId:
+                                  type: string
+                                username:
+                                  type: string
+                            approvedBy:
+                              type: string
+                              description: >-
+                                Username of the person who approved. Absent on the queued
+                                entry, a reject or refused approve, and when no person is
+                                named (user sign-in off)
+                            ranAs:
+                              type: string
+                              description: >-
+                                Label of the identity the action ran with. Only on entries of
+                                an action that actually ran; absent on the queued entry, the
+                                decisions, and any request refused before the action was
+                                reached (requester or store checks, capability, agent policy
+                                token or role refusals)
+                            access:
+                              type: string
+                              enum: [requester, approver-held-to-requester, approver]
+                              description: Whose access `ranAs` is
                   nextCursor:
                     type: string
                     description: Present when more entries match
@@ -7876,9 +8237,21 @@ paths:
           required: false
           schema:
             type: string
+        - name: requester
+          in: query
+          required: false
+          schema:
+            type: string
+          description: '`approval.requestedBy.label`, as on `GET /api/v1/audit-log`'
+        - name: approvalId
+          in: query
+          required: false
+          schema:
+            type: string
+          description: '`approval.id`, as on `GET /api/v1/audit-log`'
       responses:
         '200':
-          description: 'CSV with header `ts,actorType,actor,keyLabel,keyId,username,category,action,resourceType,resource,outcome,httpStatus,durationMs,ip,method,path,errorMessage`'
+          description: 'CSV with header `ts,actorType,actor,keyLabel,keyId,username,category,action,resourceType,resource,outcome,httpStatus,durationMs,ip,method,path,errorMessage,approvalId,requestedBy,requestedByType,requestedByKeyId,approvedBy,ranAs,access`. The last seven columns are filled on the entries of an approved request (`requestedBy` is the requester''s label) and empty on every other entry.'
           content:
             text/csv:
               schema:
@@ -7951,6 +8324,8 @@ paths:
             `Insufficient role`.
         '500':
           description: Error
+        '503':
+          description: 'The key store could not be read at that moment. Nothing was changed; retry later, do not re-issue. Body: `{"error": "Could not read the key store; nothing was changed"}`'
     post:
       tags: [API Keys]
       summary: Issue a new API key (admin)
@@ -8018,9 +8393,11 @@ paths:
             store is unreachable. A signed-in user without the role gets `403`
             `Insufficient role`.
         '409':
-          description: A key with this label already exists
+          description: 'A key with this label already exists (`key with label ''<label>'' already exists`), or the key store changed while this request was in progress (another writer, such as the vault CLI): `{"error": "The key store changed while this request was in progress; nothing was changed"}`, nothing changed, retry'
         '500':
-          description: Error
+          description: 'Error, including a write the secret store refused (never reported as success)'
+        '503':
+          description: 'The key store could not be read at that moment. Nothing was changed; retry later, do not re-issue. Body: `{"error": "Could not read the key store; nothing was changed"}`'
 
   /api/v1/keys/{label}:
     delete:
@@ -8053,9 +8430,13 @@ paths:
             store is unreachable. A signed-in user without the role gets `403`
             `Insufficient role`.
         '404':
-          description: Key not found
+          description: Key not found (only when the key store was read and has no such label)
+        '409':
+          description: 'The key store changed while this request was in progress (another writer, such as the vault CLI). Nothing was changed; retry. Body: `{"error": "The key store changed while this request was in progress; nothing was changed"}`'
         '500':
-          description: Error
+          description: 'Error, including a write the secret store refused (never reported as success)'
+        '503':
+          description: 'The key store could not be read at that moment. Nothing was changed; retry later, do not re-issue. Body: `{"error": "Could not read the key store; nothing was changed"}`'
 
   /api/v1/keys/{label}/rotate:
     post:
@@ -8092,9 +8473,13 @@ paths:
             store is unreachable. A signed-in user without the role gets `403`
             `Insufficient role`.
         '404':
-          description: Key not found
+          description: Key not found (only when the key store was read and has no such label)
+        '409':
+          description: 'The key store changed while this request was in progress (another writer, such as the vault CLI). Nothing was changed; retry. Body: `{"error": "The key store changed while this request was in progress; nothing was changed"}`'
         '500':
-          description: Error
+          description: 'Error, including a write the secret store refused (never reported as success): `{"error": "Could not write the key store"}`. Rotating `ui`: when its copy in `ui-api-key` cannot be written the old key is put back and the failure answered; `...the key was rotated but its copy for the UI was not updated: rotate it again` when it could not be put back; `...the key was rotated but its copy for the UI may not match it: rotate it again` when the copy could not be read back'
+        '503':
+          description: 'The key store could not be read at that moment. Nothing was changed; retry later, do not re-issue. Body: `{"error": "Could not read the key store; nothing was changed"}`'
 
   /api/v1/keys/capabilities/catalog:
     get:
@@ -8243,7 +8628,16 @@ paths:
                       description: Handles of files staged via /assistant/attachment for this turn
       responses:
         '200':
-          description: Server-Sent Events stream of agent-loop events
+          description: >-
+            Server-Sent Events stream of agent-loop events. An `ask_user` event
+            (`{type, id, questions}`) carries each question's `header`,
+            `question`, `options` and `multiSelect`; on this route the question
+            that asks where data should land may also carry `kind:
+            "destination"` and, when some supported destinations are not set
+            up on this install, `notSetUp`: an array of `{name, label, needs}`
+            (`needs` is `secret` or `service`). `notSetUp` entries are not
+            options and are dropped when the questions come back in the
+            history.
           content:
             text/event-stream:
               schema:

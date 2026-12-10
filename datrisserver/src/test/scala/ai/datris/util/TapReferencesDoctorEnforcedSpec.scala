@@ -97,12 +97,14 @@ class TapReferencesDoctorEnforcedSpec extends AnyFunSuite {
 
     // ================================================================ story: tap-placeholder-name-and-small-gaps, Part C
     //
-    // Owner ruling 2026-12-07, C1 (b): REWORD NOW, ENFORCE NEXT RELEASE. The
-    // outsideArea text stops saying a code-repository schedule "keeps running
-    // until the script is moved" and announces that the next release stops
-    // those scheduled runs; nothing is refused for them in this release.
-    // (C2 (a), the scan no longer listing a tap under a recorded earlier
-    // prefix, is pinned in TapReferenceScanSpec.)
+    // Owner ruling 2026-12-07, C1 (b), kept by
+    // plans/stories/tap-repository-script-guard-enforced.md (owner ruling
+    // 2026-12-08): the outsideArea text no longer says a code-repository
+    // schedule "keeps running until the script is moved", nor that a later
+    // release stops it: a scheduled run of such a tap now fails on both
+    // storages. (C2 (a), the scan no longer listing a tap under a recorded
+    // earlier prefix, is pinned in TapReferenceScanSpec; the full wording is
+    // pinned in TapRepositoryGuardDoctorSpec.)
 
     private def outsideText: String = TapReferencesCheck.Groups.toMap.apply(TapReferenceScan.OutsideArea)
 
@@ -112,11 +114,11 @@ class TapReferencesDoctorEnforcedSpec extends AnyFunSuite {
         assert(!r.detail.contains("keeps running") && !r.namelessDetail.contains("keeps running"), r.detail)
     }
 
-    test("C1 (b): the outsideArea text announces that the next release stops scheduled runs of such taps in a code repository") {
+    test("the outsideArea text says a scheduled run of such a tap in a code repository fails now, with no 'next release'") {
         val t = outsideText.toLowerCase
         assert(t.contains("code repository"), outsideText)
-        assert(t.contains("next release"), "announces the next release: " + outsideText)
-        assert("""stop(s|ped)?\b""".r.findFirstIn(t).isDefined, "says the runs stop: " + outsideText)
+        assert(!t.contains("next release"), "no longer announces the next release: " + outsideText)
+        assert("""scheduled run[^;.]*\bfail""".r.findFirstIn(t).isDefined, "says the scheduled run fails: " + outsideText)
     }
 
     test(

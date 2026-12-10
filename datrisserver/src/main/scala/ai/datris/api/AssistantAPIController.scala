@@ -327,6 +327,11 @@ object AssistantAPIController {
         questionProps.add("question", strProp("The full question, ending with a question mark."))
         questionProps.add("options", options)
         questionProps.add("multiSelect", multi)
+        val kind = strProp("Set to \"destination\" on the question that asks where the data should land. Leave out on every other question.")
+        val kindEnum = new JsonArray()
+        kindEnum.add(AgentLoop.AskUserKindDestination)
+        kind.add("enum", kindEnum)
+        questionProps.add("kind", kind)
         val questionItem = new JsonObject()
         questionItem.addProperty("type", "object")
         questionItem.add("properties", questionProps)
@@ -502,7 +507,106 @@ object AssistantAPIController {
             )
             sb.append(" Do not offer Live Read when the user has asked for a schedule.")
         }
+        sb.append(DestinationKindRule)
         sb.toString
+    }
+
+    /** Fixed text appended to [[destinationDefaultsRule]] for every
+      * availability set (plans/stories/assistant-destination-card-not-set-up.md,
+      * D1 and D8): mark the destination question with `kind`, and never name
+      * the not-set-up destinations the card lists on its own. No destination
+      * names and no example, so nothing here varies with availability. */
+    private[datris] val DestinationKindRule: String =
+        " On a question card, set `kind: \"destination\"` on the question that asks where the data should land, and on no other question." +
+            " The card may also show destinations that are supported but not set up on this install: never list or offer them yourself, and when the user asks for one, say it must be set up under Configuration first."
+
+    /** The `needs` value for a structured destination that is not available:
+      * `secret` for the external ones, `service` for the self-hosted ones. */
+    private def notSetUpEntry(name: String): JsonObject = {
+        val o = new JsonObject()
+        o.addProperty("name", name)
+        o.addProperty("label", destinationDisplayNames(name))
+        o.addProperty("needs", DestinationAvailabilityUtil.needsOf(name))
+        o
+    }
+
+    /** Lower-case letters and digits only: "Object store" and "OBJECT-STORE"
+      * both become "objectstore". */
+    private def labelKey(s: String): String = s.toLowerCase.filter(_.isLetterOrDigit)
+
+    /** Label keys that name each structured destination: its display name,
+      * its canonical name, and the short forms `Postgres` / `Mongo`. */
+    private val destinationLabelKeys: Map[String, Set[String]] =
+        DestinationAvailabilityUtil.AllStructuredDestinations.map { n =>
+            val extra = n match {
+                case "postgres" => Set("postgres", "postgresql")
+                case "mongodb" => Set("mongo", "mongodb")
+                case _ => Set.empty[String]
+            }
+            n -> (extra + labelKey(n) + labelKey(destinationDisplayNames(n)))
+        }.toMap
+
+    /** The structured destinations a question's option labels name. */
+    private def offeredDestinations(q: JsonObject): Set[String] = {
+        val oe = q.get("options")
+        if (oe == null || !oe.isJsonArray) return Set.empty
+        val keys = oe.getAsJsonArray.asScala.toList.flatMap { el =>
+            if (!el.isJsonObject) Nil
+            else {
+                val l = el.getAsJsonObject.get("label")
+                if (l == null || !l.isJsonPrimitive) Nil else List(labelKey(l.getAsString))
+            }
+        }.toSet
+        destinationLabelKeys.collect { case (name, ks) if ks.exists(keys.contains) => name }.toSet
+    }
+
+    /** What the Assistant chat sink emits for `evt`: an `AskUser` with its
+      * questions run through [[destinationQuestionExtras]] against
+      * `available` (the availability the request's prompt was built from);
+      * every other event is returned as is (the same reference). */
+    private[datris] def assistantSinkEvent(evt: AgentLoop.LoopEvent, available: Seq[String]): AgentLoop.LoopEvent = evt match {
+        case AgentLoop.LoopEvent.AskUser(id, questions) => AgentLoop.LoopEvent.AskUser(id, destinationQuestionExtras(questions, available))
+        case other => other
+    }
+
+    /** Pure: the normalised `ask_user` questions for the Assistant's live SSE
+      * event (plans/stories/assistant-destination-card-not-set-up.md, D1-D3).
+      * `kind: "destination"` is kept only on the first question that carries
+      * it AND has an option label naming an available destination (any
+      * other question loses it); that question gains
+      * `notSetUp: [{name, label, needs}]` = every structured destination
+      * minus `available` minus the ones offered as options, in canonical
+      * order, when that is non-empty. A copy is returned: `questions` is
+      * never mutated, and a question without `kind` goes out unchanged. */
+    private[datris] def destinationQuestionExtras(questions: JsonArray, available: Seq[String]): JsonArray = {
+        val out = questions.deepCopy()
+        val availableSet = available.toSet
+        var enriched = false
+        out.asScala.foreach { el =>
+            if (el.isJsonObject) {
+                val q = el.getAsJsonObject
+                val ke = q.get("kind")
+                if (ke != null) {
+                    val isDestination = ke.isJsonPrimitive && ke.getAsJsonPrimitive.isString && ke.getAsString == AgentLoop.AskUserKindDestination
+                    val offered = if (isDestination && !enriched) offeredDestinations(q) else Set.empty[String]
+                    if (offered.exists(availableSet.contains)) {
+                        enriched = true
+                        q.remove("notSetUp")
+                        val missing = DestinationAvailabilityUtil.AllStructuredDestinations
+                            .filterNot(n => availableSet.contains(n) || offered.contains(n))
+                        if (missing.nonEmpty) {
+                            val arr = new JsonArray()
+                            missing.foreach(n => arr.add(notSetUpEntry(n)))
+                            q.add("notSetUp", arr)
+                        }
+                    } else {
+                        q.remove("kind")
+                        q.remove("notSetUp")
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
@@ -738,7 +842,11 @@ class AssistantAPIController {
         // Catalog-scoped user access: the block is injected only for a
         // restricted session user; everyone else gets today's prompt.
         val catalogAccess = identity.user.flatMap(CatalogAccessPrompt.block)
-        val systemPrompt = buildSystemPrompt(workflowReference, env.environment, catalogAccess)
+        // Read once per request: the prompt names these destinations, and the
+        // destination question card lists the rest from the same answer (no
+        // second probe, no disagreement with the prompt).
+        val structuredDests = DestinationAvailabilityUtil.availableStructuredDestinations()
+        val systemPrompt = buildSystemPrompt(workflowReference, env.environment, structuredDests, catalogAccess)
 
         logger.info("Assistant chat starting: tenant=" + env.environment + ", provider=" + aiConfig.provider +
             ", model=" + aiConfig.model + ", tools=" + toolDefs.size + ", maxIter=" + maxIterations +
@@ -762,7 +870,11 @@ class AssistantAPIController {
                     // Stop emitting once the client disconnects and flip the cancel
                     // flag so the agent loop unwinds — avoids a broken-pipe write
                     // per remaining token delta.
-                    if (!cancelled.get() && !AssistantSseSupport.emitLoopEvent(emitter, evt)) cancelled.set(true)
+                    // The Assistant's destination question also lists the
+                    // supported destinations that are not set up here. Only
+                    // this sink enriches; the shared emitter never does.
+                    val out = AssistantAPIController.assistantSinkEvent(evt, structuredDests)
+                    if (!cancelled.get() && !AssistantSseSupport.emitLoopEvent(emitter, out)) cancelled.set(true)
                 },
                 attachments = attachmentMap,
                 schemaProposalCards = true
@@ -781,7 +893,12 @@ class AssistantAPIController {
         }
     }
 
-    private def buildSystemPrompt(workflowReference: String, tenantEnv: String, catalogAccess: Option[String] = None): String = {
+    private def buildSystemPrompt(
+        workflowReference: String,
+        tenantEnv: String,
+        structuredDests: Seq[String],
+        catalogAccess: Option[String] = None
+    ): String = {
         // Empty when no registry is configured — the prompt is then byte-identical
         // to the pre-registry prompt (see plans/assistant-data-sources-registry.md).
         val sourcesSection = TapPromptInjector.approvedSourcesSection()
@@ -841,8 +958,8 @@ class AssistantAPIController {
         // mimics an example's enumeration over the prose rule. The model is
         // never told to check availability before offering (conditional
         // offers flicker); it unconditionally offers exactly what the prompt
-        // names. Fails open to the full five-destination set on any error.
-        val structuredDests = DestinationAvailabilityUtil.availableStructuredDestinations()
+        // names. Fails open to the full set on any error. Resolved once per
+        // request in runChat and passed in.
         val defaultDest = if (structuredDests.contains("mongodb")) "mongodb" else structuredDests.head
 
         sb.append(AssistantAPIController.destinationDefaultsRule(structuredDests))

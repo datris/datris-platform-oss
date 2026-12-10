@@ -172,6 +172,11 @@
   color: var(--text-muted);
 }
 
+/* An approved request's version: its requester is the author, the approver beside it. */
+.vh-approved-by {
+  color: var(--text-muted);
+}
+
 .vh-actions {
   text-align: right;
   white-space: nowrap;

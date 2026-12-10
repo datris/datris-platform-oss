@@ -55,6 +55,8 @@ class DoctorAPIController {
             val report = DoctorAPIController.forCaller(DoctorService.runLive(mode, groups, clients), CapabilityCheck.resolvedKey(request))
             new ResponseEntity[String](report.toJson, HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: ai.datris.model.DatrisException =>
                 logger.warn("Doctor request rejected: " + e.getMessage)
                 ResponseEntity.status(HttpStatus.UNAUTHORIZED).body[String]("{\"error\": \"" + e.getMessage.replace("\"", "'") + "\"}")

@@ -86,6 +86,8 @@ class FieldProtectionAPIController {
             audit("success", 200, null)
             new ResponseEntity[String](FieldProtectionAdvisor.toJson(suggestion), HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             // A scoped key outside its scope: 403 before the field list is read.
             case e: CapabilityDeniedException =>
                 logger.warn("Field protection suggest refused: capability denied")
@@ -148,6 +150,8 @@ class FieldProtectionAPIController {
             val current: Map[String, ProtectionPolicy] = input.map(f => f.name -> f.protect).toMap
             new ResponseEntity[String](ProtectionPreset.toJson(proposal, current), HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: CapabilityDeniedException =>
                 logger.warn("Field protection preset refused: capability denied")
                 PipelineAPIController.capabilityDenied(e)
@@ -251,6 +255,8 @@ class FieldProtectionAPIController {
             response.add("errors", errors)
             new ResponseEntity[String](new Gson().toJson(response), HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: CapabilityDeniedException =>
                 FieldProtectionAPIController.denied(request, e, "reveal", pipeline, fieldName)
             case e: DatrisException if e.getMessage != null && e.getMessage.startsWith("Field protection: could not read") =>
@@ -288,6 +294,8 @@ class FieldProtectionAPIController {
             response.addProperty("version", version)
             new ResponseEntity[String](new Gson().toJson(response), HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: CapabilityDeniedException =>
                 FieldProtectionAPIController.denied(request, e, "admin", null, null)
             case e: DatrisException =>

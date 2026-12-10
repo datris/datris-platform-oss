@@ -90,6 +90,7 @@
               <td [title]="actorTitle(e)">
                 <span class="actor-type" [class]="'actor-type type-' + e.actor.type">{{ e.actor.type }}</span>
                 {{ actorDisplay(e) }}
+                <span class="approval-marker" *ngIf="e.approval" [title]="approvalMarkerTitle(e)">{{ approvalMarker(e) }}</span>
               </td>
               <td>{{ e.category }}</td>
               <td>{{ e.action }}</td>
@@ -122,6 +123,12 @@
         </div>
         <dl class="detail-summary">
           <dt>Actor</dt><dd>{{ actorDisplay(selected) }} <span class="muted">({{ selected.actor.type }}<ng-container *ngIf="selected.actor.keyId">, {{ selected.actor.keyId }}</ng-container>)</span></dd>
+          <ng-container *ngIf="selected.approval as ap">
+            <dt>Requested by</dt><dd>{{ requestedByDisplay(selected) }} <span class="muted">({{ ap.requestedBy.type }}<ng-container *ngIf="ap.requestedBy.keyId">, {{ ap.requestedBy.keyId }}</ng-container>)</span>{{ ' ' }}</dd>
+            <dt *ngIf="ap.approvedBy">Approved by</dt><dd *ngIf="ap.approvedBy">{{ ap.approvedBy + ' ' }}</dd>
+            <dt *ngIf="ap.ranAs">Ran with the access of</dt><dd *ngIf="ap.ranAs">{{ ranAsDisplay(selected) + ' ' }}</dd>
+            <dt>Approval</dt><dd class="mono">{{ ap.id + ' ' }}</dd>
+          </ng-container>
           <dt>Resource</dt><dd>{{ resourceDisplay(selected) }}</dd>
           <dt>Outcome</dt><dd>{{ selected.outcome }}<span *ngIf="selected.httpStatus"> · HTTP {{ selected.httpStatus }}</span></dd>
           <dt *ngIf="selected.errorMessage">Error</dt><dd *ngIf="selected.errorMessage">{{ selected.errorMessage }}</dd>

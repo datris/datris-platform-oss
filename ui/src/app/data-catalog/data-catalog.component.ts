@@ -4,7 +4,7 @@ import { Subscription } from 'rxjs';
 import { isColumnDragActive } from '../shared/resizable-columns.directive';
 import { TapService } from '../tap.service';
 import { PipelineService } from '../pipeline.service';
-import { caseTwinMessage, findCaseTwin, isCatalogPlaceholder, sanitizeCatalogName } from '../shared/sanitize';
+import { caseTwinMessage, findCaseTwin, isCatalogPlaceholder, reservedCatalogName, sanitizeCatalogName } from '../shared/sanitize';
 import { AuthService } from '../auth.service';
 import { canEditCatalog, canOwnCatalog, editableCatalogsOf, isRestrictedUser } from '../shared/catalog-access';
 import { CatalogChatContextService, CatalogSnapshot } from '../catalog-chat/catalog-chat-context.service';
@@ -412,9 +412,26 @@ export class DataCatalogComponent implements OnInit, OnDestroy {
     });
   }
 
+  /** Inline reason Create Catalog refused the typed name (a reserved name). */
+  createCatalogError = '';
+
+  /** The reserved-name message for the Restore-as name, or '' (shown under the input). */
+  get importNameReserved(): string {
+    return reservedCatalogName((this.importName || '').trim());
+  }
+
   createCatalog(): void {
     const name = sanitizeCatalogName(this.newCatalogName);
     if (!name) return;
+    // Uncataloged and All (any case) are reserved (the server refuses them):
+    // keep the typed value and say why, inline.
+    const reserved = reservedCatalogName(name);
+    if (reserved) {
+      this.newCatalogName = name;
+      this.createCatalogError = reserved;
+      return;
+    }
+    this.createCatalogError = '';
     // A name that differs from an existing catalog only by case would create
     // a second catalog next to it (names are case-sensitive). Refuse it and
     // keep the typed value so the user can fix it in place.
@@ -445,9 +462,11 @@ export class DataCatalogComponent implements OnInit, OnDestroy {
         this.newCatalogName = '';
         this.loadCatalogs();
       },
-      error: () => {
+      error: (err) => {
         this.showCreateModal = false;
         this.newCatalogName = '';
+        // A reserved name (Uncataloged, All) is refused 400: say why.
+        if (err && err.status === 400) this.showMoveError(this.errText(err));
       }
     });
   }
@@ -691,6 +710,12 @@ export class DataCatalogComponent implements OnInit, OnDestroy {
       this.cancelRename();
       return;
     }
+    const reserved = reservedCatalogName(newName);
+    if (reserved) {
+      this.renameValue = newName;
+      this.showMoveError(reserved);
+      return;
+    }
     const others = this.catalogs
       .map(c => c.name)
       .filter(n => n !== 'Uncataloged' && n !== catalog.name);
@@ -873,7 +898,7 @@ export class DataCatalogComponent implements OnInit, OnDestroy {
   canRestore(): boolean {
     const name = (this.importName || '').trim();
     if (this.importing || !this.importFile) return false;
-    if (!name || !CATALOG_LABEL_RULE.test(name) || name === 'Uncataloged') return false;
+    if (!name || !CATALOG_LABEL_RULE.test(name) || reservedCatalogName(name)) return false;
     if (this.renamingCatalog === name || this.movingCatalog === name) return false;
     if (this.importMode === 'overwrite' && this.importConfirm !== name) return false;
     return true;

@@ -43,9 +43,25 @@ object TapScriptAuthor {
     /** True when `t` carries a recorded author (a known kind). */
     def recorded(t: TapConfig): Boolean = t != null && t.scriptAuthorKind != null && Kinds.contains(t.scriptAuthorKind)
 
+    /** True only when `tap` is recorded, its kind is `user` or `key`, and both
+      * its label and its kind equal `author` (the pair
+      * `ai.datris.auth.VersionActor.author` names for the request, the one the
+      * versioned writer would record). A repeated take-over by that identity
+      * writes nothing (plans/stories/tap-small-leftovers-v1-66.md, Part A).
+      * Pure. */
+    def sameAuthor(tap: TapConfig, author: (String, String)): Boolean =
+        recorded(tap) && author != null && author._1 != null && author._2 != null &&
+            (tap.scriptAuthorKind == KindUser || tap.scriptAuthorKind == KindKey) &&
+            tap.scriptAuthor == author._1 && tap.scriptAuthorKind == author._2
+
     /** The (label, kind) a request lane names for the versioned writes it
       * makes on this thread (`ai.datris.auth.VersionActor.author`); null when
-      * none. Read by [[requestStamped]] inside `TapConfigIO.writeVersionedWith`. */
+      * none. Read by [[requestStamped]] inside `TapConfigIO.writeVersionedWith`.
+      * On the verified replay of an approved request that runs with (or is
+      * held to) the requester's access, that is the REQUESTER, the same
+      * identity the version's `createdBy` names
+      * (plans/stories/approved-request-version-author.md); the approver is
+      * recorded on the version row only (`approvedBy`). */
     private val requestAuthor = new ThreadLocal[(String, String)]()
 
     /** Run `body` (a lane's versioned write) with `author`, the request's

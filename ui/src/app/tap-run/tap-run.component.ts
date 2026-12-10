@@ -30,6 +30,13 @@ export class TapRunComponent implements OnInit, OnDestroy {
   persisted: boolean | null = null;
   persistedReason = '';
   publisherToken = '';
+  // The pipeline the run answered it loaded into (`targetPipeline` of the
+  // run's response: the new name when the run followed a rename).
+  loadedInto = '';
+
+  /** The pipeline the rows were sent to: the run's answer once it came, the
+   * tap's target as read when the page opened before that. */
+  get sentTo(): string { return this.loadedInto || this.targetPipeline; }
 
   private runSub: Subscription | null = null;
 
@@ -74,6 +81,7 @@ export class TapRunComponent implements OnInit, OnDestroy {
     this.logs = '';
     this.records = null;
     this.recordCount = 0;
+    this.loadedInto = '';
 
     this.runSub = this.tapService.runTap(this.tapName, this.mode).subscribe({
       next: (result) => {
@@ -85,6 +93,7 @@ export class TapRunComponent implements OnInit, OnDestroy {
         this.persisted = typeof result.persisted === 'boolean' ? result.persisted : null;
         this.persistedReason = result.persistedReason || '';
         this.publisherToken = result.publisherToken || '';
+        this.loadedInto = result.targetPipeline || '';
         this.running = false;
         this.hasRun = true;
       },

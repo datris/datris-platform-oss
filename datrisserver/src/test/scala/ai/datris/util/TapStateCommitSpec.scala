@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.model.{DatrisEnvironment, TapConfig}
 import org.scalatest.BeforeAndAfterEach
@@ -55,7 +56,7 @@ import scala.collection.JavaConverters._
   * TapRunner's commit (success and no_records) calls
   * `commitStateIfUnchanged(<the row it read at start>, next, <the run's tap>)`.
   */
-class TapStateCommitSpec extends AnyFunSuite with BeforeAndAfterEach {
+class TapStateCommitSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     import TapWritesReflect._
 
@@ -67,10 +68,10 @@ class TapStateCommitSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     override def beforeEach(): Unit = {
         savedValues = DatrisEnvironment.values
-        ScopeDenialFixtures.install(env)
+        GlobalStateFixture.installEnv(env)
     }
 
-    override def afterEach(): Unit = ScopeDenialFixtures.install(savedValues)
+    override def afterEach(): Unit = GlobalStateFixture.installEnv(savedValues)
 
     private def tap(name: String): TapConfig = TapConfig(
         name = name,

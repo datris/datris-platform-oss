@@ -109,6 +109,10 @@ class CatalogAPIController {
                 return badRequest("Request body must include a non-empty \"newName\"")
             if (CatalogOps.isReserved(newName))
                 return badRequest("Cannot rename a catalog to '" + newName + "': Uncataloged is reserved")
+            // `All` (any case) is the search chat's "no scope" word: never a
+            // new catalog name (renaming FROM a stored `All` stays allowed).
+            if (CatalogOps.isReservedWord(newName))
+                return badRequest(CatalogOps.reservedMessage(newName))
             if (!CatalogOps.isValidLabel(newName))
                 return badRequest(
                     "Invalid catalog name '" + newName + "': use letters, digits, '_' and '-' only"
@@ -261,6 +265,8 @@ class CatalogAPIController {
                 respond(out, failures)
             }
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))
@@ -414,6 +420,8 @@ class CatalogAPIController {
                 respond(out, failures)
             }
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))
@@ -455,6 +463,8 @@ class CatalogAPIController {
                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + name + "-" + stamp + ".zip\"")
                 .body[Array[Byte]](bytes)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => jsonBytes(ApiErrors.internal(e))
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 jsonBytes(ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e)))
@@ -506,6 +516,8 @@ class CatalogAPIController {
             )
             new ResponseEntity[String](new Gson().toJson(out), HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))
@@ -593,6 +605,8 @@ class CatalogAPIController {
                     ResponseEntity.status(HttpStatus.ACCEPTED).body[String](new Gson().toJson(out))
             }
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))
@@ -616,6 +630,8 @@ class CatalogAPIController {
             CatalogAPIController.enableJobScopeDenial(request, "read", name).foreach(r => return r)
             new ResponseEntity[String](CatalogEnableJob.statusBody(name).toString, HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))
@@ -648,6 +664,8 @@ class CatalogAPIController {
                 ResponseEntity.status(HttpStatus.NOT_FOUND).body[String](o.toString)
             }
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))
@@ -689,6 +707,9 @@ class CatalogAPIController {
 
             if (CatalogOps.isReserved(name))
                 return badRequest("Cannot restore into '" + Option(name).getOrElse("") + "': Uncataloged and blank names are reserved")
+            // `All` (any case): never a catalog new members are written into.
+            if (CatalogOps.isReservedWord(name))
+                return badRequest(CatalogOps.reservedMessage(name))
             if (!CatalogOps.isValidLabel(name))
                 return badRequest("Invalid catalog name '" + name + "': use letters, digits, '_' and '-' only")
             val m = Option(mode).map(_.trim.toLowerCase).filter(_.nonEmpty).getOrElse("new")
@@ -973,6 +994,8 @@ class CatalogAPIController {
                 respond(out, failures)
             }
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: Exception =>
                 logger.error("Error: " + Throwables.getStackTraceAsString(e))
                 ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body[String](QueryAPIController.errorBody(e))

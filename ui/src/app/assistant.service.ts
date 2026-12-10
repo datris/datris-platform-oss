@@ -72,6 +72,20 @@ export interface AskUserQuestion {
    *  picking it clears the others and picking another clears it. */
   options?: { label: string; description: string; exclusive?: boolean }[];
   multiSelect: boolean;
+  /** `destination` on the question that asks where data should land. */
+  kind?: 'destination';
+  /** Server-attached, live event only: supported destinations this install
+   *  cannot use yet. Shown as chips under the options; never options. */
+  notSetUp?: NotSetUpDestination[];
+}
+
+/** One "Also supported, not set up here" chip on a destination question.
+ *  `needs`: `secret` (a connection secret is missing) or `service` (the
+ *  bundled service is not running on this install). */
+export interface NotSetUpDestination {
+  name: string;
+  label: string;
+  needs: 'secret' | 'service' | string;
 }
 
 /** One column of a `schema_proposal`: the recommended type and its evidence. */

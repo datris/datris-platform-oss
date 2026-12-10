@@ -271,7 +271,8 @@ object AuditLog {
         outcome: String = "success",
         httpStatus: Int = 200,
         metadata: JsonObject = null,
-        errorMessage: String = null
+        errorMessage: String = null,
+        approval: Option[AuditApprovalInfo] = None
     ): Unit = {
         if (!enabled) return
         request.setAttribute(RecordedAttr, java.lang.Boolean.TRUE)
@@ -286,7 +287,8 @@ object AuditLog {
             httpStatus = Some(httpStatus),
             errorMessage = Option(errorMessage),
             request = Some(requestInfo(request)),
-            metadata = Option(metadata).map(redact)
+            metadata = Option(metadata).map(redact),
+            approval = approval.orElse(AuditActor.approvalOf(request))
         ))
     }
 
@@ -326,7 +328,13 @@ object AuditLog {
             httpStatus = Some(httpStatus),
             errorMessage = Some(reason),
             request = Some(requestInfo(request)),
-            metadata = Some(md)
+            metadata = Some(md),
+            // `ranAs` / `access` only where the action ran: a refusal before
+            // the handler was reached (capability, policy token, role) keeps
+            // who asked and who approved, not an identity nothing ran with.
+            approval = AuditActor.approvalOf(request).map(a =>
+                if (request.getAttribute(ai.datris.config.AuditInterceptor.StartAttr) == null) a.withoutRun else a
+            )
         )
         // Strict with the gate closed: a denial changes nothing, so do not hold
         // the request thread waiting for queue room; count it at once.
@@ -368,7 +376,8 @@ object AuditLog {
             httpStatus = None,
             errorMessage = None,
             request = Some(requestInfo(request)),
-            metadata = Some(redact(md))
+            metadata = Some(redact(md)),
+            approval = AuditActor.approvalOf(request)
         ))
     }
 
@@ -649,6 +658,11 @@ object AuditLog {
             coll.createIndex(new Document("actor.label", 1))
             coll.createIndex(new Document("actor.keyId", 1))
             coll.createIndex(new Document("resource.name", 1))
+            // The rows of one approved request (`approvalId=`) and what a
+            // requester asked for (`requester=`): only approval rows hold the
+            // field, so the indexes are sparse.
+            coll.createIndex(new Document("approval.id", 1), new IndexOptions().sparse(true))
+            coll.createIndex(new Document("approval.requestedBy.label", 1), new IndexOptions().sparse(true))
             if (retentionDays > 0) {
                 val opts = new IndexOptions().expireAfter(retentionDays.toLong * 86400L, TimeUnit.SECONDS)
                 try coll.createIndex(new Document("tsDate", 1), opts)

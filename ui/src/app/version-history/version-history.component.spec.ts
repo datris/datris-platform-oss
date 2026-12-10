@@ -221,3 +221,80 @@ describe('VersionHistoryComponent: script mode', () => {
     expect(pipelineService.getPipelineVersions).not.toHaveBeenCalled();
   });
 });
+
+/**
+ * An approved request names its requester as the version author and the
+ * approver beside it (plans/stories/approved-request-version-author.md,
+ * Decision 2, Acceptance "UI"): a version whose row carries `approvedBy`
+ * shows "approved by <approver>" next to its author under "By"; a version
+ * without `approvedBy` (every version written outside an approved request,
+ * and every version written before the upgrade) renders as before.
+ */
+describe('VersionHistoryComponent: approved by', () => {
+  let fixture: ComponentFixture<VersionHistoryComponent>;
+  let tapService: jasmine.SpyObj<TapService>;
+  let pipelineService: jasmine.SpyObj<PipelineService>;
+
+  beforeEach(async () => {
+    tapService = jasmine.createSpyObj<TapService>('TapService',
+      ['getTapVersions', 'getTapVersion', 'diffTapVersions', 'restoreTapVersion']);
+    pipelineService = jasmine.createSpyObj<PipelineService>('PipelineService',
+      ['getPipelineVersions', 'getPipelineVersion', 'diffPipelineVersions', 'restorePipelineVersion']);
+    tapService.getTapVersions.and.returnValue(of([
+      { version: 3, createdAt: '2026-12-08T10:00:00Z', createdBy: 'k1', approvedBy: 'admin', changeNote: 'script replaced' },
+      { version: 2, createdAt: '2026-12-07T10:00:00Z', createdBy: 'session:admin', changeNote: 'updated' },
+      { version: 1, createdAt: '2026-12-06T10:00:00Z', createdBy: 'ed', changeNote: 'created' }
+    ]));
+    pipelineService.getPipelineVersions.and.returnValue(of([
+      { version: 2, createdAt: '2026-12-08T10:00:00Z', createdBy: 'session:bob', approvedBy: 'root', changeNote: 'updated' },
+      { version: 1, createdAt: '2026-12-06T10:00:00Z', createdBy: 'root', changeNote: 'created' }
+    ]));
+
+    await TestBed.configureTestingModule({
+      declarations: [VersionHistoryComponent],
+      schemas: [NO_ERRORS_SCHEMA],
+      providers: [
+        { provide: TapService, useValue: tapService },
+        { provide: PipelineService, useValue: pipelineService },
+        { provide: LineageService, useValue: jasmine.createSpyObj('LineageService', SCRIPT_METHODS) }
+      ]
+    }).compileComponents();
+    fixture = TestBed.createComponent(VersionHistoryComponent);
+  });
+
+  function open(entityType: string, name: string): HTMLElement[] {
+    fixture.componentRef.setInput('entityType', entityType);
+    fixture.componentRef.setInput('name', name);
+    fixture.detectChanges();
+    return Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('tr.vh-row')) as HTMLElement[];
+  }
+
+  /** The text of a row's "By" cell (the third cell). */
+  function byCell(row: HTMLElement): string {
+    return (row.querySelectorAll('td')[2]?.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+
+  it('a tap version with approvedBy shows its author and "approved by <approver>" in the By cell', () => {
+    const rows = open('tap', 'orders_tap');
+    expect(rows.length).toBe(3);
+    const by = byCell(rows[0]);
+    expect(by).toContain('k1');
+    expect(by.toLowerCase()).toContain('approved by admin');
+  });
+
+  it('passes today and after: a tap version without approvedBy renders its By cell as before', () => {
+    const rows = open('tap', 'orders_tap');
+    expect(byCell(rows[1])).toBe('session:admin');
+    expect(byCell(rows[2])).toBe('ed');
+    expect(rows[1].textContent?.toLowerCase()).not.toContain('approved by');
+    expect(rows[2].textContent?.toLowerCase()).not.toContain('approved by');
+  });
+
+  it('a pipeline version with approvedBy shows it the same way; one without renders as before', () => {
+    const rows = open('pipeline', 'orders');
+    expect(rows.length).toBe(2);
+    expect(byCell(rows[0])).toContain('session:bob');
+    expect(byCell(rows[0]).toLowerCase()).toContain('approved by root');
+    expect(byCell(rows[1])).toBe('root');
+  });
+});

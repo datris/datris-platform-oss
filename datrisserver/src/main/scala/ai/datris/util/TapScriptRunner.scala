@@ -54,6 +54,12 @@ case class TapScriptResult(
     // catalog or ownership limit (TapRunTokens.Refusal.byLimit), not a
     // write, a chat route or a capability an identity behind the run lacks.
     limitRefusedReads: Boolean = false,
+    // True when at least one of the run's refused reads was refused by the
+    // gone-script-author hold (TapRunTokens.Refusal.byGoneAuthor, carried from
+    // the token's flag, so also past the kept refusals): not a read refused
+    // only by the owner's own scope on another capability. Read by
+    // TapRunner.readsHeldByGoneAuthor.
+    goneAuthorRefusedReads: Boolean = false,
     // Set by TapRunner on a failed run held by the gone-script-author rule
     // (TapRunTokens.NoReads on its token) in which the callback refused at
     // least one read: stored not retry-safe, and the scheduler asks no AI
@@ -62,7 +68,24 @@ case class TapScriptResult(
     readsHeldByGoneAuthor: Boolean = false,
     // The script's own error of such a run (its `error` carries the reason
     // first); null otherwise. The scheduler's audit row leads with it.
-    scriptError: String = null
+    scriptError: String = null,
+    // Set by TapRunner on a run refused before its script was read because
+    // the script is stored in the enabled code repository outside the tap
+    // script area (TapRunner.scriptAreaRefusal): stored not retry-safe, and
+    // the scheduler asks no AI fix suggestion and opens no incident for it
+    // (a retry or an agent fix cannot move the script; the storage move or a
+    // recorded earlier prefix does). Never decided from the error text.
+    scriptOutsideArea: Boolean = false,
+    // Set by TapRunner on a run whose target pipeline is not stored and was
+    // not renamed to a pipeline the tap now points at
+    // (plans/stories/pipeline-rename-during-tap-run.md, D3): nothing loaded,
+    // stored not retry-safe, and the scheduler asks no AI fix suggestion and
+    // opens no incident for it (only pointing the tap at a pipeline helps).
+    targetGone: Boolean = false,
+    // Set by TapRunner on a run that fed a pipeline: the pipeline the rows
+    // were loaded into (the renamed pipeline when the run followed a rename
+    // of its target); null when nothing was fed.
+    loadedInto: String = null
 )
 
 object TapScriptRunner {
@@ -1035,6 +1058,7 @@ object TapScriptRunner {
         var usedCallback = false
         var refusals: List[ai.datris.auth.TapRunTokens.Refusal] = Nil
         var limitRead = false
+        var goneRead = false
         val result =
             StagingArea.withToken(tapToken)(runScriptStaged(
                 tapConfig,
@@ -1043,13 +1067,14 @@ object TapScriptRunner {
                 params,
                 previousState,
                 mode,
-                (used, refused, byLimit) => { usedCallback = used; refusals = refused; limitRead = byLimit },
+                (used, refused, byLimit, byGone) => { usedCallback = used; refusals = refused; limitRead = byLimit; goneRead = byGone },
                 heldTo
             ))
         if (result.error != null) StagingArea.delete(tapToken)
         val marked = if (usedCallback) result.copy(usedCallback = true) else result
         val withRefusals = if (refusals.nonEmpty) marked.copy(callbackRefusals = refusals.map(_.line)) else marked
-        if (limitRead || refusals.exists(_.byLimit)) withRefusals.copy(limitRefusedReads = true) else withRefusals
+        val withLimit = if (limitRead || refusals.exists(_.byLimit)) withRefusals.copy(limitRefusedReads = true) else withRefusals
+        if (goneRead || refusals.exists(_.byGoneAuthor)) withLimit.copy(goneAuthorRefusedReads = true) else withLimit
     }
 
     private def runScriptStaged(
@@ -1059,7 +1084,7 @@ object TapScriptRunner {
         params: Map[String, String],
         previousState: String,
         mode: String,
-        usedCallback: (Boolean, List[ai.datris.auth.TapRunTokens.Refusal], Boolean) => Unit,
+        usedCallback: (Boolean, List[ai.datris.auth.TapRunTokens.Refusal], Boolean, Boolean) => Unit,
         heldTo: ai.datris.auth.TapRunTokens.HeldTo
     ): TapScriptResult = {
         // Which ceiling this execution runs under, and the knob that raises it.
@@ -1330,8 +1355,8 @@ object TapScriptRunner {
                 val masked = failureText(e, secretValuesForMasking)
                 TapScriptResult(null, 0, masked, queuedMs = queuedMs)
         } finally {
-            val (used, refused, limitRead) = ai.datris.auth.TapRunTokens.revokeWithLimitRead(platformToken)
-            usedCallback(used, refused, limitRead)
+            val (used, refused, limitRead, goneRead) = ai.datris.auth.TapRunTokens.revokeWithReadFlags(platformToken)
+            usedCallback(used, refused, limitRead, goneRead)
             Files.deleteIfExists(scriptFile)
             Files.deleteIfExists(wrapperFile)
             venvDir.foreach(deleteRecursively)

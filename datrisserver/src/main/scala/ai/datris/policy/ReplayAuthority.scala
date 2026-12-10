@@ -14,12 +14,13 @@ import org.slf4j.LoggerFactory
   * Answers [[ReplayAuthority.Replay]] only when the agent policy is on, the
   * request carries `X-Datris-Approval: <id>.<token>`, the stored action is
   * approved and holds the hash of that unused token
-  * ([[PolicyInterceptor.replayable]]), and the request is that action
-  * ([[PolicyInterceptor.replayMatches]]: method, path and resource name).
-  * A store read that fails is [[ReplayAuthority.Unchecked]]: whether the
-  * request is an approved action cannot be told, so nothing may run on it.
-  * Anything else is [[ReplayAuthority.NotReplay]]: the request is then
-  * treated as if it carried no approval header.
+  * ([[PolicyInterceptor.replayable]]), and the request is exactly that
+  * action ([[PolicyInterceptor.replayMatches]]: method, path, raw query and
+  * body). A store read that fails is [[ReplayAuthority.Unchecked]]: whether
+  * the request is an approved action cannot be told, so nothing may run on
+  * it. Anything else is [[ReplayAuthority.NotReplay]]: the request gets no
+  * replay identity, and PolicyInterceptor refuses it (403
+  * `policy_replay_rejected`) without using the token.
   *
   * Never consumes the token: PolicyInterceptor uses it, once, further down
   * the chain. TenantInterceptor asks this before deciding the identity a
@@ -46,12 +47,14 @@ object ReplayAuthority {
         val header = Option(request.getHeader(PolicyReplay.HeaderApproval)).map(_.trim).filter(_.nonEmpty).getOrElse(return NotReplay)
         val (id, token) = split(header)
         if (id.isEmpty || token.isEmpty) return NotReplay
-        try
-            store.get(id) match {
-                case Some(pa) if pa.id == id && PolicyInterceptor.replayable(pa, token) && PolicyInterceptor.replayMatches(request, pa) => Replay(pa)
-                case _ => NotReplay
-            }
-        catch {
+        try {
+            val stored = store.get(id).filter(_.id == id)
+            // The token is always hashed and compared (against a stand-in
+            // when there is no record); the request, and so the stored body,
+            // is compared only for a caller holding the live token.
+            if (PolicyInterceptor.replayable(stored.orNull, token) && PolicyInterceptor.replayMatches(request, stored.get)) Replay(stored.get)
+            else NotReplay
+        } catch {
             case e: Exception =>
                 logger.warn("approval replay check failed: " + ai.datris.util.LogSafe.text(String.valueOf(e.getMessage)))
                 Unchecked

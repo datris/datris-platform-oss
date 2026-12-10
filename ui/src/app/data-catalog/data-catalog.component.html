@@ -32,6 +32,7 @@
              placeholder="Catalog name" aria-label="Catalog name to restore into">
       <span class="rename-rule">Letters, digits, _ and - only</span>
     </div>
+    <div class="error-hint import-name-reserved" *ngIf="importNameReserved">{{ importNameReserved }}</div>
     <div class="import-row">
       <label class="del-mode">
         <input type="radio" name="import-mode" value="new" [(ngModel)]="importMode">
@@ -95,10 +96,11 @@
   </div>
 
   <div class="create-catalog-row" *ngIf="showCreateModal && canCreateCatalogs">
-    <input class="form-input" [(ngModel)]="newCatalogName" placeholder="Catalog name" (keydown.enter)="createCatalog()">
+    <input class="form-input" [class.input-error]="!!createCatalogError" [(ngModel)]="newCatalogName" (ngModelChange)="createCatalogError = ''" placeholder="Catalog name" (keydown.enter)="createCatalog()">
     <button class="primary-btn" (click)="createCatalog()" [disabled]="!newCatalogName.trim()">Create</button>
-    <button class="secondary-btn" (click)="showCreateModal = false; newCatalogName = ''">Cancel</button>
+    <button class="secondary-btn" (click)="showCreateModal = false; newCatalogName = ''; createCatalogError = ''">Cancel</button>
   </div>
+  <div class="error-hint create-catalog-error" *ngIf="showCreateModal && createCatalogError">{{ createCatalogError }}</div>
   <p class="page-description" *ngIf="isRestricted">
     These are the catalogs you have access to. Your level on each catalog decides whether you can view,
     edit, or also move and delete its taps and pipelines.

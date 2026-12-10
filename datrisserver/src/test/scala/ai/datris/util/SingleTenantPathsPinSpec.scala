@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.api.PipelineAPIController
 import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.config.TenantInterceptor
@@ -27,7 +28,7 @@ import org.scalatest.funsuite.AnyFunSuite
   * The environment's name ("acme") differs from every database name used,
   * so a test fails if the name of the environment ever stands in for a
   * database the way the removed multi-tenant arm did. */
-class SingleTenantPathsPinSpec extends AnyFunSuite with BeforeAndAfterEach {
+class SingleTenantPathsPinSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private var saved: DatrisEnvironment = _
 
@@ -52,7 +53,7 @@ class SingleTenantPathsPinSpec extends AnyFunSuite with BeforeAndAfterEach {
                 environment = "acme",
                 useApiKeys = useApiKeys,
                 useAuditLog = false,
-                mongoDbConfig = MongoDBConfig("mongodb://unused", "lakehouse", "platform"),
+                mongoDbConfig = MongoDBConfig("mongodb://unused/?serverSelectionTimeoutMS=200&connectTimeoutMS=200", "lakehouse", "platform"),
                 postgresDatabase = "warehouse"
             )
 
@@ -68,8 +69,12 @@ class SingleTenantPathsPinSpec extends AnyFunSuite with BeforeAndAfterEach {
         val e = env()
         assert(MongoReservedNames.dataDatabase(e) == "lakehouse")
         assert(!MongoReservedNames.dataDatabaseIsInternal(e))
-        assert(MongoReservedNames.dataDatabase(e.copy(mongoDbConfig = MongoDBConfig("mongodb://unused", "platform", "platform"))) == "platform")
-        assert(MongoReservedNames.dataDatabaseIsInternal(e.copy(mongoDbConfig = MongoDBConfig("mongodb://unused", "platform", "platform"))))
+        assert(MongoReservedNames.dataDatabase(e.copy(mongoDbConfig =
+            MongoDBConfig("mongodb://unused/?serverSelectionTimeoutMS=200&connectTimeoutMS=200", "platform", "platform")
+        )) == "platform")
+        assert(MongoReservedNames.dataDatabaseIsInternal(e.copy(mongoDbConfig =
+            MongoDBConfig("mongodb://unused/?serverSelectionTimeoutMS=200&connectTimeoutMS=200", "platform", "platform")
+        )))
         assert(MongoReservedNames.dataDatabase(null) == null)
     }
 

@@ -153,6 +153,11 @@ object AgentLoop {
     private val AskUserMaxOptions: Int = 8
     private val AskUserMaxHeader: Int = 12
 
+    /** The only `kind` an `ask_user` question may carry: marks the question
+      * that asks where data should land
+      * (plans/stories/assistant-destination-card-not-set-up.md). */
+    private[datris] val AskUserKindDestination: String = "destination"
+
     /** What the model sees after a secret form is shown; the loop then ends so
       * the user can act. */
     private[datris] val SecretRequestWaitingText: String =
@@ -518,6 +523,13 @@ object AgentLoop {
             nq.addProperty("question", question)
             nq.add("options", outOpts)
             nq.addProperty("multiSelect", multi)
+            // Optional `kind`: only the string "destination" is kept; any other
+            // value or type is dropped without failing the call. Anything else
+            // on the question (a server-attached `notSetUp`, UI-held options)
+            // never reaches the model.
+            val ke = q.get("kind")
+            if (ke != null && ke.isJsonPrimitive && ke.getAsJsonPrimitive.isString && ke.getAsString == AskUserKindDestination)
+                nq.addProperty("kind", AskUserKindDestination)
             out.add(nq)
             i += 1
         }

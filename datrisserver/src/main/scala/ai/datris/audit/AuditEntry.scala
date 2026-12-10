@@ -41,6 +41,64 @@ object AuditActorInfo {
     val System: AuditActorInfo = AuditActorInfo(actorType = "system", label = "system")
 }
 
+/** The approved request an entry belongs to (plans/stories/approval-replay-audit-actor.md):
+  * who asked, who approved, and whose access the action ran with. Built only
+  * from the server's own approval record and the replay the server verified
+  * (never from request headers or body), on the queued, decision, action and
+  * refusal rows of one approval. `actor` keeps its meaning beside it.
+  *   - `requestedBy`: the queued request's actor as the approval stores it
+  *     (type, label, keyLabel, keyId, username; never a key value).
+  *   - `approvedBy`: the deciding username; None on the queued row, the
+  *     reject and denied-approve rows, and when no person is named.
+  *   - `ranAs` / `access`: the label of the identity the action ran with and
+  *     whose it is ([[AuditApprovalInfo.AccessRequester]],
+  *     [[AuditApprovalInfo.AccessApproverHeldToRequester]],
+  *     [[AuditApprovalInfo.AccessApprover]]); None where nothing ran under a
+  *     replay identity. */
+case class AuditApprovalInfo(
+    id: String,
+    requestedBy: AuditActorInfo,
+    approvedBy: Option[String] = None,
+    ranAs: Option[String] = None,
+    access: Option[String] = None
+) {
+    def toJson: JsonObject = {
+        val o = new JsonObject()
+        o.addProperty("id", id)
+        val rb = new JsonObject()
+        rb.addProperty("type", requestedBy.actorType)
+        rb.addProperty("label", requestedBy.label)
+        requestedBy.keyLabel.foreach(rb.addProperty("keyLabel", _))
+        requestedBy.keyId.foreach(rb.addProperty("keyId", _))
+        requestedBy.username.foreach(rb.addProperty("username", _))
+        o.add("requestedBy", rb)
+        approvedBy.foreach(o.addProperty("approvedBy", _))
+        ranAs.foreach(o.addProperty("ranAs", _))
+        access.foreach(o.addProperty("access", _))
+        o
+    }
+
+    /** The same approval with nothing that ran: the tenant refusals. */
+    def withoutRun: AuditApprovalInfo = copy(ranAs = None, access = None)
+}
+
+object AuditApprovalInfo {
+
+    /** The action ran with the requester's own access: a key request (the
+      * key's label), or a chat approved by an unrestricted user
+      * (`session:<requester>`). */
+    val AccessRequester = "requester"
+
+    /** A chat approved by a user limited to specific catalogs: the
+      * approver's identity held to the requesting user's (`session:<approver>`). */
+    val AccessApproverHeldToRequester = "approver-held-to-requester"
+
+    /** The approver's access: the platform's `ui` key as the requester, or
+      * API keys off (`session:<approver>`, or the carrier label when no
+      * person is named). */
+    val AccessApprover = "approver"
+}
+
 /** The HTTP request an entry came from. Absent for system / scheduler events. */
 case class AuditRequestInfo(
     method: String,
@@ -78,7 +136,10 @@ case class AuditEntry(
     /** Collection the entry belongs to — resolved on the request thread so
       * a per-request environment (TenantContext) is honored even though the
       * write happens later on the writer thread. */
-    tableName: String = null
+    tableName: String = null,
+    /** The approved request this row belongs to; None (no field at all) on
+      * every row outside an approval. */
+    approval: Option[AuditApprovalInfo] = None
 ) {
 
     /** Key used to fold bursts of the same event into one record. */
@@ -101,6 +162,7 @@ case class AuditEntry(
         errorMessage.foreach(o.addProperty("errorMessage", _))
         request.foreach(rq => o.add("request", rq.toJson))
         metadata.foreach(m => o.add("metadata", m))
+        approval.foreach(a => o.add("approval", a.toJson))
         o
     }
 

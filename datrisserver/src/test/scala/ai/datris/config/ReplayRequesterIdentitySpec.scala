@@ -110,9 +110,10 @@ class ReplayRequesterIdentitySpec extends AnyFunSuite with BeforeAndAfterEach {
         id: String,
         actor: ai.datris.audit.AuditActorInfo,
         pipeline: String,
-        hashVersion: Option[Int] = Some(PendingAction.CurrentHashVersion)
+        hashVersion: Option[Int] = Some(PendingAction.CurrentHashVersion),
+        approver: String = "ed"
     ) =
-        approved(id, actor, Token, query = Some(deleteQuery(pipeline)), hashVersion = hashVersion)
+        approved(id, actor, Token, query = Some(deleteQuery(pipeline)), hashVersion = hashVersion, approver = approver)
 
     private val fin = PipelineConfig(name = "fin_ledger", catalog = "Finance", createdByKeyLabel = "someone")
     private val sales = PipelineConfig(name = "sales_orders", catalog = "Sales", createdByKeyLabel = "someone")
@@ -185,7 +186,7 @@ class ReplayRequesterIdentitySpec extends AnyFunSuite with BeforeAndAfterEach {
     }
 
     test("a chat acting for an unrestricted editor, approved by an admin, runs with the editor's bundle, not the admin's") {
-        val o = replay(deleteAction("pa_chat_ed", chatActor(ed), fin.name), approver = "root")
+        val o = replay(deleteAction("pa_chat_ed", chatActor(ed), fin.name, approver = "root"), approver = "root")
         assertRuns(o, "replay")
         val expected = TenantInterceptor.onBehalfOfIdentity(uiLegacy, ed, approvalReplay = false)
         assert(o.identity.map(_.capabilities).contains(expected.capabilities), String.valueOf(o.identity))
@@ -195,12 +196,12 @@ class ReplayRequesterIdentitySpec extends AnyFunSuite with BeforeAndAfterEach {
     }
 
     test("a chat acting for a restricted user, approved by an admin, is held to that user's catalog grants") {
-        val outside = replay(deleteAction("pa_chat_olga_fin", chatActor(olga), fin.name), approver = "root")
+        val outside = replay(deleteAction("pa_chat_olga_fin", chatActor(olga), fin.name, approver = "root"), approver = "root")
         assertRuns(outside, "replay")
         assert(outside.identity.exists(_.restrictedSession), String.valueOf(outside.identity))
         val st = deleteStatus(outside, fin)
         assert(st == 404 || st == 403, "a Finance delete for a Sales-only user must not run: " + st)
-        val inside = replay(deleteAction("pa_chat_olga_sales", chatActor(olga), sales.name), approver = "root")
+        val inside = replay(deleteAction("pa_chat_olga_sales", chatActor(olga), sales.name, approver = "root"), approver = "root")
         assertRuns(inside, "replay")
         assert(deleteStatus(inside, sales) == 200)
     }
@@ -213,7 +214,7 @@ class ReplayRequesterIdentitySpec extends AnyFunSuite with BeforeAndAfterEach {
     }
 
     test("a restricted approver's approval of an agent key's request is refused 403 approver_restricted before anything runs") {
-        val o = replay(deleteAction("pa_bob", keyActor(oldAgent), fin.name), approver = "bob")
+        val o = replay(deleteAction("pa_bob", keyActor(oldAgent), fin.name, approver = "bob"), approver = "bob")
         assert(!o.tenant, "the replay must not reach a handler")
         assert(o.resp.status == 403 && o.resp.body == TenantInterceptor.ApproverRestrictedReplayBody, o.resp.status + " " + o.resp.body)
         assert(o.identity.isEmpty, "no identity is attached: " + o.identity)
@@ -234,7 +235,7 @@ class ReplayRequesterIdentitySpec extends AnyFunSuite with BeforeAndAfterEach {
 
     test("a chat whose user was deleted since the request does not run: 401") {
         db.rows.remove("olga")
-        assertRefused401(replay(deleteAction("pa_gone", chatActor(olga), sales.name), approver = "root"), "deleted user")
+        assertRefused401(replay(deleteAction("pa_gone", chatActor(olga), sales.name, approver = "root"), approver = "root"), "deleted user")
     }
 
     test("a key store that cannot be read never runs the replay with any identity") {
@@ -323,7 +324,8 @@ class ReplayRequesterIdentitySpec extends AnyFunSuite with BeforeAndAfterEach {
             path = CreatePath,
             body = Some("{\"name\":\"ed_docs\",\"catalog\":\"Sales\"}"),
             resourceName = Some("ed_docs"),
-            action = "pipeline:create"
+            action = "pipeline:create",
+            approver = "root"
         )
         val o = replay(create, approver = "root")
         assertRuns(o, "replay")

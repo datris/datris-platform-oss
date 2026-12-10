@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.audit.AuditActorInfo
 import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.model.DatrisEnvironment
@@ -41,7 +42,7 @@ import scala.collection.JavaConverters._
   * // unsets `replayToken` on every record; returns the number of records changed
   * def removeClearReplayTokens(): Long
   * }}} */
-class PendingActionIOTokenHashSpec extends AnyFunSuite with BeforeAndAfterEach {
+class PendingActionIOTokenHashSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private var saved: DatrisEnvironment = _
     private var fake: FakePendingActionCollection = _
@@ -49,7 +50,7 @@ class PendingActionIOTokenHashSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     override def beforeEach(): Unit = {
         saved = DatrisEnvironment.values
-        ScopeDenialFixtures.install(ScopeDenialFixtures.auditEnv().copy(
+        GlobalStateFixture.installEnv(ScopeDenialFixtures.auditEnv().copy(
             useApiKeys = false,
             useAgentPolicy = true,
             pendingActionTableName = "test-pending-action"
@@ -60,7 +61,7 @@ class PendingActionIOTokenHashSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     override def afterEach(): Unit = {
         PendingActionIO.dbOverride = null
-        ScopeDenialFixtures.install(saved)
+        GlobalStateFixture.installEnv(saved)
     }
 
     private def record(id: String, state: String, tokenHash: Option[String]) = PendingAction(

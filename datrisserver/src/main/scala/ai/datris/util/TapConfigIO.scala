@@ -404,7 +404,11 @@ object TapConfigIO {
                     scriptPath = v.scriptPath,
                     changeNote = changeNote,
                     createdAt = now,
-                    createdBy = actor
+                    createdBy = actor,
+                    // The approver of the replayed request this version
+                    // names as author (ai.datris.auth.VersionApproval); null
+                    // outside one, so the row keeps v1.66.0's fields.
+                    approvedBy = ai.datris.auth.VersionApproval.approvedByFor(actor)
                 )
             )
             v

@@ -2154,7 +2154,7 @@ def _base_tools():
                     },
                     "catalog": {
                         "type": "string",
-                        "description": "OMIT BY DEFAULT. Catalogs are a user-chosen organizational convention — do NOT set a catalog unless the user has explicitly asked to group this pipeline under a named catalog. Assigning one for them puts the pipeline into a taxonomy they didn't ask for. When unset, the platform shows the pipeline as Uncataloged, which is the correct default."
+                        "description": "OMIT BY DEFAULT. Catalogs are a user-chosen organizational convention — do NOT set a catalog unless the user has explicitly asked to group this pipeline under a named catalog. Assigning one for them puts the pipeline into a taxonomy they didn't ask for. When unset, the platform shows the pipeline as Uncataloged, which is the correct default. Uncataloged and All (any case) are reserved and cannot be used as a catalog name; the server refuses them with 400."
                     },
                     "authoritative": {
                         "type": "boolean",
@@ -2208,7 +2208,7 @@ def _base_tools():
                     },
                     "catalog": {
                         "type": "string",
-                        "description": "Catalog label. Omit or pass an empty string to clear the label."
+                        "description": "Catalog label. Omit or pass an empty string to clear the label. Uncataloged and All (any case) are reserved and cannot be used as a catalog name; the server refuses them with 400. An item that already carries such a name keeps it when saved, but no other item can be moved into it; relay the server's message to the user."
                     },
                 },
                 "required": []
@@ -2237,7 +2237,7 @@ def _base_tools():
                     },
                     "new_name": {
                         "type": "string",
-                        "description": "New catalog name (letters, digits, '_' and '-')."
+                        "description": "New catalog name (letters, digits, '_' and '-'). Uncataloged and All (any case) are reserved and cannot be used as a catalog name; the server refuses them with 400. A catalog named All can still be renamed to another name."
                     },
                 },
                 "required": ["catalog", "new_name"]
@@ -2327,7 +2327,7 @@ def _base_tools():
                 "properties": {
                     "catalog": {
                         "type": "string",
-                        "description": "Catalog name to restore into (letters, digits, '_' and '-')."
+                        "description": "Catalog name to restore into (letters, digits, '_' and '-'). Uncataloged and All (any case) are reserved and cannot be used as a catalog name; the server refuses them with 400."
                     },
                     "archive_base64": {
                         "type": "string",
@@ -5532,7 +5532,8 @@ def _dispatch(name: str, args: dict) -> str:
         return _call("get", "/api/v1/pipeline/result", params=params)
 
     elif name == "delete_tap":
-        return _call("delete", f"/api/v1/tap?name={args['name']}")
+        # One percent-encoded name: a raw `&` would split it and `#` cut it off.
+        return _call("delete", f"/api/v1/tap?name={urllib.parse.quote(str(args['name']), safe='')}")
 
     elif name == "get_tap":
         return _call("get", f"/api/v1/tap?name={args['name']}")
@@ -5548,7 +5549,7 @@ def _dispatch(name: str, args: dict) -> str:
             from urllib.parse import quote
             return _call("delete", f"/api/v1/tap/ledger?name={quote(tap_name)}&uri={quote(clear_uri)}")
         if clear_all:
-            return _call("delete", f"/api/v1/tap/ledger?name={tap_name}")
+            return _call("delete", f"/api/v1/tap/ledger?name={urllib.parse.quote(str(tap_name), safe='')}")
         return _call("get", f"/api/v1/tap/ledger?name={tap_name}")
 
     elif name == "get_tap_state":
@@ -5556,7 +5557,7 @@ def _dispatch(name: str, args: dict) -> str:
 
     elif name == "set_tap_state":
         if args.get("reset"):
-            return _call("delete", f"/api/v1/tap/state?name={args['name']}")
+            return _call("delete", f"/api/v1/tap/state?name={urllib.parse.quote(str(args['name']), safe='')}")
         state = args.get("state")
         if not isinstance(state, dict):
             return json.dumps({"error": "Pass a `state` object, or `reset: true` to clear the stored state."})

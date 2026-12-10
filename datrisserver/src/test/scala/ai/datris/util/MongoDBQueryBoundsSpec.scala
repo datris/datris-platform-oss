@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.model.{DatrisEnvironment, DatrisException, MongoDBConfig}
 import com.mongodb.{MongoExecutionTimeoutException, MongoSocketReadTimeoutException, ServerAddress, ServerCursor}
@@ -41,7 +42,7 @@ import scala.collection.JavaConverters._
   *
   * Nothing here waits on a clock: a time-limit failure is simulated by the
   * cursor throwing the driver's exception. */
-class MongoDBQueryBoundsSpec extends AnyFunSuite with BeforeAndAfterEach {
+class MongoDBQueryBoundsSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private val Mb: Long = 1024L * 1024L
     private val jsonSettings = JsonWriterSettings.builder().outputMode(JsonMode.RELAXED).build()
@@ -128,13 +129,13 @@ class MongoDBQueryBoundsSpec extends AnyFunSuite with BeforeAndAfterEach {
     override def beforeEach(): Unit = {
         savedEnv = DatrisEnvironment.values
         savedCeiling = scala.util.Try(ceiling()).toOption
-        ScopeDenialFixtures.install(
+        GlobalStateFixture.installEnv(
             PlatformCollectionFixtures.named(
                 ScopeDenialFixtures.auditEnv().copy(
                     environment = "oss",
                     useApiKeys = false,
                     useAuditLog = false,
-                    mongoDbConfig = MongoDBConfig("mongodb://unused", "datris", "oss")
+                    mongoDbConfig = MongoDBConfig("mongodb://unused/?serverSelectionTimeoutMS=200&connectTimeoutMS=200", "datris", "oss")
                 )
             )
         )
@@ -143,7 +144,7 @@ class MongoDBQueryBoundsSpec extends AnyFunSuite with BeforeAndAfterEach {
     override def afterEach(): Unit = {
         MongoDBQueryUtil.clientFactoryOverride = null
         savedCeiling.foreach(setCeiling)
-        ScopeDenialFixtures.install(savedEnv)
+        GlobalStateFixture.installEnv(savedEnv)
     }
 
     private def run(limit: Int): Seq[String] = MongoDBQueryUtil.query("items", null, null, limit, null).asScala.toSeq

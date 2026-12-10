@@ -93,6 +93,8 @@ class DestSchemaAPIController {
             val proposal = DestSchemaApply.propose(pipeline)
             new ResponseEntity[String](new Gson().toJson(proposal), HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: DatrisException =>
                 logger.warn("Dest-types proposal refused: " + e.getMessage)
                 ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String]("{\"error\": " + new Gson().toJson(e.getMessage) + "}")
@@ -137,6 +139,8 @@ class DestSchemaAPIController {
             val proposal = DestSchemaApply.proposeFromRecords(columns, records)
             new ResponseEntity[String](new Gson().toJson(proposal), HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: DatrisException =>
                 logger.warn("Propose-schema refused: " + e.getMessage)
                 ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String]("{\"error\": " + new Gson().toJson(e.getMessage) + "}")
@@ -172,6 +176,8 @@ class DestSchemaAPIController {
             val applied = DestSchemaApply.apply(body.pipeline, body.fields, VersionActor.resolve(request))
             new ResponseEntity[String](new Gson().toJson(applied), HttpStatus.OK)
         } catch {
+            // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
+            case e: Exception if APIKeyValidator.isKeyRejection(e) => ApiErrors.internal(e)
             case e: DatrisException =>
                 logger.warn("Dest-types apply refused: " + e.getMessage)
                 ResponseEntity.status(HttpStatus.BAD_REQUEST).body[String]("{\"error\": " + new Gson().toJson(e.getMessage) + "}")

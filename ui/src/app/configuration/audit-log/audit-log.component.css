@@ -198,6 +198,21 @@
   border: 1px solid rgba(255, 191, 0, 0.3);
 }
 
+/* A row of an approved request (queued, decision, the action, a refusal). */
+.approval-marker {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 10px;
+  font-size: 0.68rem;
+  background: rgba(0, 180, 255, 0.12);
+  color: #63b3ed;
+  border: 1px solid rgba(0, 180, 255, 0.3);
+  white-space: nowrap;
+}
+
+.detail-summary .mono { font-family: monospace; }
+
 .empty {
   text-align: center;
   color: #5a6b8a;

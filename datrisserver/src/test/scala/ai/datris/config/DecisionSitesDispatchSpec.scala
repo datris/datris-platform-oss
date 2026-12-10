@@ -77,6 +77,13 @@ class DecisionSitesDispatchSpec extends AnyFunSuite with BeforeAndAfterAll with 
         AuditLog.sinkOverride = (e: AuditEntry) => { entries.add(e); () }
         PolicyInterceptor.store = store
 
+        // The JVM's URL stream handler factory can be set only once per process,
+        // and a suite that ran a SparkSession earlier in this test JVM has set it
+        // (Spark's FsUrlStreamHandlerFactory): Tomcat's own registration would
+        // then fail the context start. This app serves no war:/jar URLs, so
+        // Tomcat runs without it in any suite order
+        // (plans/stories/server-tests-order-dependent.md).
+        org.apache.catalina.webresources.TomcatURLStreamHandlerFactory.disable()
         val base = Files.createTempDirectory("decision-sites").toFile
         tomcat = new Tomcat()
         tomcat.setBaseDir(base.getAbsolutePath)
@@ -335,19 +342,23 @@ class DecisionSitesDispatchSpec extends AnyFunSuite with BeforeAndAfterAll with 
 
     private def approvalHeader(pa: PendingAction) = Seq(PolicyReplay.HeaderApproval -> (pa.id + "." + tokenOf(pa)))
 
-    test("replay: the approved request skips the gate once, and its audit row carries the approval") {
+    test("replay: the approved request presented by an agent key (API keys on) is refused, the approval not used") {
+        // approval-token-bound-to-request, Decision 3: with API keys on only
+        // the platform's own replay may present the token (was: 200, used).
         PolicyIO.currentOverride = AgentPolicy(actions = Map("tap:run" -> PolicyMode.Deny))
         val pa = approved("POST", "/api/v1/tap/run", "{\"name\":\"t1\"}", Some("t1"))
         val r = send(Some(agent), "POST", "/api/v1/tap/run", Some("{\"name\":\"t1\"}"), approvalHeader(pa))
-        assert(r.status == 200, r.body)
-        assert(store.consumed.contains(pa.id))
-        eventually(assert(auditFor("tap", "run").exists(_.metadata.exists(m => m.has("approvalId") && m.get("approvalId").getAsString == pa.id))))
-        // single use
+        assert(r.status == 403 && json(r.body).get("errorKind").getAsString == "policy_replay_rejected", r.body)
+        assert(!store.consumed.contains(pa.id))
+        Thread.sleep(50)
+        assert(!auditFor("tap", "run").exists(_.metadata.exists(_.has("approvalId"))), "nothing ran under the approval")
+        // and again: still refused, still not used
         val again = send(Some(agent), "POST", "/api/v1/tap/run", Some("{\"name\":\"t1\"}"), approvalHeader(pa))
         assert(again.status == 403 && json(again.body).get("errorKind").getAsString == "policy_replay_rejected", again.body)
+        assert(!store.consumed.contains(pa.id))
     }
 
-    test("replay: a valid approval on another route, method or resource is gated as if it carried none") {
+    test("replay: a valid approval on another route, method or resource is refused, the approval not used") {
         PolicyIO.currentOverride =
             AgentPolicy(actions = Map("tap:run" -> PolicyMode.Deny, "pipeline:delete" -> PolicyMode.Deny, "tap:delete" -> PolicyMode.Deny))
         val pa = approved("POST", "/api/v1/tap/run", "{\"name\":\"t1\"}", Some("t1"))
@@ -359,13 +370,20 @@ class DecisionSitesDispatchSpec extends AnyFunSuite with BeforeAndAfterAll with 
         for ((m, p, b) <- others) {
             entries.clear()
             val r = send(Some(agent), m, p, Some(b), approvalHeader(pa))
-            assert(r.status == 403 && json(r.body).get("errorKind").getAsString == "policy_denied", s"$m $p -> ${r.status} ${r.body}")
+            // approval-token-bound-to-request, Decision 2: refused (was: gated
+            // as if it carried none, policy_denied here)
+            assert(r.status == 403 && json(r.body).get("errorKind").getAsString == "policy_replay_rejected", s"$m $p -> ${r.status} ${r.body}")
             assert(!store.consumed.contains(pa.id), s"$m $p consumed the approval")
             Thread.sleep(50)
             assert(!entries.asScala.exists(_.metadata.exists(_.has("approvalId"))), s"$m $p stamped the approval")
         }
-        // the approved request itself still replays
-        assert(send(Some(agent), "POST", "/api/v1/tap/run", Some("{\"name\":\"t1\"}"), approvalHeader(pa)).status == 200)
+        // the approved request itself still replays (the platform's replay:
+        // with API keys off, as the replay client sends it)
+        install(baseEnv.copy(useApiKeys = false))
+        PolicyReplay.port = port
+        val res = PolicyReplay.execute(store.get(pa.id).get, tokenOf(pa), None)
+        assert(res.status == 200 && res.body == "handled", s"${res.status} ${res.body}")
+        assert(store.consumed.contains(pa.id))
     }
 
     test("replay: the replay client's request matches its approval for every spelling that can have been queued") {
@@ -379,13 +397,16 @@ class DecisionSitesDispatchSpec extends AnyFunSuite with BeforeAndAfterAll with 
         }
     }
 
-    test("replay: an approval is honoured on any spelling of the approved request, and only once") {
+    test("replay: an approval presented by an agent key (API keys on) is refused on any spelling of the approved request") {
+        // approval-token-bound-to-request, Decision 3 (was: 200 and used on
+        // every spelling); the replay client's own spellings are pinned above
+        // (keys off) and in ApprovalTokenBoundToRequestSpec (the carrier).
         PolicyIO.currentOverride = AgentPolicy(actions = Map("tap:run" -> PolicyMode.Deny))
         for (p <- spellings("/api/v1/tap/run")) {
             val pa = approved("POST", "/api/v1/tap/run", "{\"name\":\"t1\"}", Some("t1"), token = "tok" + Math.abs(p.hashCode))
             val r = send(Some(agent), "POST", p, Some("{\"name\":\"t1\"}"), approvalHeader(pa))
-            assert(r.status == 200, s"$p -> ${r.status} ${r.body}")
-            assert(store.consumed.contains(pa.id), p)
+            assert(r.status == 403 && json(r.body).get("errorKind").getAsString == "policy_replay_rejected", s"$p -> ${r.status} ${r.body}")
+            assert(!store.consumed.contains(pa.id), p)
         }
     }
 
@@ -598,13 +619,28 @@ class DecisionSitesStore extends PolicyInterceptor.Store {
     def currentVersion(resourceType: String, name: String): Option[Int] = None
 }
 
-/** Attaches the test identity the way TenantInterceptor does for a key. */
+/** Attaches the test identity the way TenantInterceptor does for a key.
+  * With API keys off it also records what TenantInterceptor records for the
+  * verified replay of an approval (any caller is the open API's anonymous
+  * identity then, so the platform's replay is verified on the full-request
+  * match alone): a [[TenantInterceptor.VerifiedReplay]] for that approval. */
 class DecisionSitesIdentity extends HandlerInterceptor {
     override def preHandle(request: HttpServletRequest, response: HttpServletResponse, handler: Any): Boolean = {
         TenantContext.set(DecisionSitesDispatchSpec.env)
         Option(request.getHeader("x-test-identity")).flatMap(id => Option(DecisionSitesDispatchSpec.keys.get(id))).foreach { rk =>
             request.setAttribute(TenantInterceptor.ResolvedKeyAttr, rk)
         }
+        val env = DecisionSitesDispatchSpec.env
+        if (env != null && !env.useApiKeys)
+            ai.datris.policy.ReplayAuthority.verify(request, PolicyInterceptor.store) match {
+                case ai.datris.policy.ReplayAuthority.Replay(pa) =>
+                    val anonymous = ResolvedKey(None, "anonymous", Seq(ai.datris.model.Capability.FullAccess), isLegacyFullAccess = true)
+                    request.setAttribute(
+                        TenantInterceptor.ReplayVerifiedAttr,
+                        TenantInterceptor.verifiedOf(pa, anonymous, None, anonymous, useApiKeys = false)
+                    )
+                case _ =>
+            }
         true
     }
     override def afterCompletion(request: HttpServletRequest, response: HttpServletResponse, handler: Any, ex: Exception): Unit = {

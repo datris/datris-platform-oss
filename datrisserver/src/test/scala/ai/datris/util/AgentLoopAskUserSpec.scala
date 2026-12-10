@@ -225,4 +225,50 @@ class AgentLoopAskUserSpec extends AnyFunSuite {
         val d = toolDef.get("description").getAsString
         assert(d.contains("exclusive"), s"tool description must contain exclusive:\n$d")
     }
+
+    // -------------------------------------------------------------------
+    // Story: The Assistant's destination question also shows the supported
+    // destinations that are not set up on this install
+    // (plans/stories/assistant-destination-card-not-set-up.md), Acceptance
+    // bullet 1. `askUserQuestionsOf` keeps `kind` only when it is the string
+    // "destination"; any other value is dropped without failing the call.
+    // The tool def gains an optional `kind` with enum ["destination"].
+
+    private def kindQuestion(kindJson: Option[String]): JsonObject = {
+        val k = kindJson.map(v => s""","kind":$v""").getOrElse("")
+        val qj = s"""{"header":"Destination","question":"Where should it land?","options":[${opt("MongoDB")},${opt("PostgreSQL")}]$k}"""
+        val r = AgentLoop.askUserQuestionsOf(input(qj))
+        assert(r.isRight, s"kind=$kindJson must not fail the call: $r")
+        questionsOf(r.toOption.get).head
+    }
+
+    test("kind: \"destination\" comes out as kind: \"destination\"") {
+        val nq = kindQuestion(Some("\"destination\""))
+        assert(nq.has("kind"), s"kind must be carried through: $nq")
+        val k = nq.get("kind")
+        assert(k.isJsonPrimitive && k.getAsJsonPrimitive.isString && k.getAsString == "destination", s"kind must be the string destination: $nq")
+    }
+
+    test("kind: \"source\", 7, null or no key comes out without the key and the call is still Right") {
+        for (v <- List(Some("\"source\""), Some("7"), Some("null"), None, Some("[\"destination\"]"), Some("{\"x\":1}"))) {
+            val nq = kindQuestion(v)
+            assert(!nq.has("kind"), s"kind=$v must be dropped: $nq")
+            assert(nq.get("header").getAsString == "Destination")
+        }
+    }
+
+    private def questionItemSchema: JsonObject =
+        toolDef.getAsJsonObject("input_schema").getAsJsonObject("properties")
+            .getAsJsonObject("questions").getAsJsonObject("items")
+
+    test("kind: the tool def lists kind with enum [\"destination\"] and does not require it") {
+        val props = questionItemSchema.getAsJsonObject("properties")
+        assert(props.has("kind"), s"question properties must include kind: $props")
+        val kind = props.getAsJsonObject("kind")
+        assert(kind.get("type").getAsString == "string", s"kind is a string: $kind")
+        val enumVals = kind.getAsJsonArray("enum").asScala.map(_.getAsString).toList
+        assert(enumVals == List("destination"), s"enum must be exactly [destination]: $kind")
+        val req = questionItemSchema.getAsJsonArray("required").asScala.map(_.getAsString).toSet
+        assert(!req.contains("kind"), s"kind must not be required: $req")
+    }
 }

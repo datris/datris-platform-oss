@@ -173,4 +173,50 @@ class AssistantPromptScratchSpec extends AnyFunSuite {
             s"own-option card sentence missing without objectstore:\n$noLive"
         )
     }
+
+    // --- Story: assistant-destination-card-not-set-up
+    // (plans/stories/assistant-destination-card-not-set-up.md, Acceptance 7, D8) ---
+    // destinationDefaultsRule gains two fixed sentences for every availability
+    // set: set `kind: "destination"` on the destination question, and the card
+    // may show destinations that are supported but not set up (never list them;
+    // when the user asks for one, say it must be set up under Configuration
+    // first). Fixed text: no destination names, no example.
+
+    private val availabilitySets = Seq(
+        allSix,
+        withObjectStore,
+        withoutObjectStore,
+        Seq("objectstore"),
+        Seq("postgres"),
+        Seq("mongodb", "postgres", "objectstore", "snowflake")
+    )
+
+    test("destinationDefaultsRule carries the kind instruction and the not-set-up sentence for every availability set") {
+        val kindInstruction = """(?is)`?kind`?\W{0,6}destination""".r
+        for (dests <- availabilitySets) {
+            val text = AssistantAPIController.destinationDefaultsRule(dests)
+            assert(kindInstruction.findFirstIn(text).isDefined, s"kind instruction missing for $dests:\n$text")
+            val low = text.toLowerCase
+            assert(low.contains("not set up"), s"D8 sentence (supported but not set up) missing for $dests:\n$text")
+            assert(text.contains("Configuration"), s"D8 sentence must point to Configuration for $dests:\n$text")
+        }
+    }
+
+    test("the new sentences are fixed text: identical for every availability set") {
+        // Whatever the implementation names its sentences, the lines that carry
+        // `kind` / "not set up" must not vary with availability.
+        def newLines(text: String): Seq[String] =
+            text.split("(?<=[.!?])\\s+").toSeq.filter(s => s.contains("kind") || s.toLowerCase.contains("not set up"))
+        val all = availabilitySets.map(d => newLines(AssistantAPIController.destinationDefaultsRule(d)))
+        assert(all.head.nonEmpty, "no kind / not-set-up sentence found")
+        all.foreach(l => assert(l == all.head, s"sentences vary with availability:\n${all.head}\nvs\n$l"))
+    }
+
+    test("with [mongodb, postgres, objectstore] the rule (including the new sentences) names no Snowflake, Databricks or SQL Server") {
+        val text = AssistantAPIController.destinationDefaultsRule(withObjectStore)
+        assert(text.toLowerCase.contains("not set up"), s"the new sentence must be present:\n$text")
+        for (n <- Seq("Snowflake", "Databricks", "SQL Server"))
+            assert(!text.contains(n), s"$n named while unavailable:\n$text")
+        assert(vendorOrDomain.findAllIn(text).isEmpty, text)
+    }
 }

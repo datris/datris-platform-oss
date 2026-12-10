@@ -5,7 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
-import ai.datris.audit.{AuditActor, AuditLog}
+import ai.datris.audit.{AuditActor, AuditApprovalInfo, AuditLog}
 import ai.datris.config.{RequiresRole, TenantInterceptor}
 import ai.datris.model.{DatrisEnvironment, UserContext}
 import ai.datris.policy._
@@ -127,7 +127,17 @@ class ApprovalsAPIController {
             if (TenantInterceptor.needsUnrestrictedApprover(pa, UserContext.get(), DatrisEnvironment.values.useApiKeys)) {
                 val md = decisionMd(pa)
                 md.addProperty("errorKind", TenantInterceptor.ApproverRestrictedErrorKind)
-                AuditLog.record(request, "approval", "approve", "approval", pa.id, outcome = "denied", httpStatus = 403, metadata = md)
+                AuditLog.record(
+                    request,
+                    "approval",
+                    "approve",
+                    "approval",
+                    pa.id,
+                    outcome = "denied",
+                    httpStatus = 403,
+                    metadata = md,
+                    approval = Some(trail(pa))
+                )
                 logger.info("Approval " + pa.id + " (" + pa.action + ") refused for " + approverLabel(request) + ": approver is limited to specific catalogs")
                 return ResponseEntity.status(HttpStatus.FORBIDDEN).body[String](TenantInterceptor.ApproverRestrictedBody)
             }
@@ -147,7 +157,15 @@ class ApprovalsAPIController {
             )
             if (!moved)
                 return ResponseEntity.status(HttpStatus.CONFLICT).body[String](errorJson("this approval was decided concurrently"))
-            AuditLog.record(request, "approval", "approve", "approval", pa.id, metadata = decisionMd(pa))
+            AuditLog.record(
+                request,
+                "approval",
+                "approve",
+                "approval",
+                pa.id,
+                metadata = decisionMd(pa),
+                approval = Some(trail(pa).copy(approvedBy = UserContext.get().map(_.username)))
+            )
 
             val result =
                 try PolicyReplay.execute(pa, token, UserContext.get().map(_.username))
@@ -196,7 +214,7 @@ class ApprovalsAPIController {
             val moved = PendingActionIO.transition(pa.id, PendingAction.Pending, PendingAction.Rejected, sets: _*)
             if (!moved)
                 return ResponseEntity.status(HttpStatus.CONFLICT).body[String](errorJson("this approval was decided concurrently"))
-            AuditLog.record(request, "approval", "reject", "approval", pa.id, metadata = decisionMd(pa))
+            AuditLog.record(request, "approval", "reject", "approval", pa.id, metadata = decisionMd(pa), approval = Some(trail(pa)))
             logger.info("Approval " + pa.id + " (" + pa.action + ") rejected by " + approver)
             val updated = PendingActionIO.get(pa.id).getOrElse(pa)
             new ResponseEntity[String](gson.toJson(updated.toPublicJson), HttpStatus.OK)
@@ -214,6 +232,12 @@ class ApprovalsAPIController {
 
     private def approverLabel(request: HttpServletRequest): String =
         UserContext.get().map(_.username).getOrElse(AuditActor.resolve(request).label)
+
+    /** The `approval` block of a decision row: the approval's id and its
+      * requester as stored. The approve row adds the deciding user; the
+      * reject and denied-approve rows name nobody as approver (the actor is
+      * who decided). Nothing ran on these rows: no `ranAs` / `access`. */
+    private def trail(pa: PendingAction): AuditApprovalInfo = AuditApprovalInfo(pa.id, pa.actor)
 
     private def decisionMd(pa: PendingAction): JsonObject = {
         val m = new JsonObject()

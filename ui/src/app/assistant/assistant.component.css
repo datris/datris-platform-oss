@@ -1199,3 +1199,56 @@
   font-size: 12px;
   color: #8a8f99;
 }
+
+/* --- Destination question: supported but not set up (chips are not options) --- */
+
+.ask-notsetup-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ask-notsetup {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #8a8e96;
+}
+.ask-chip {
+  display: inline-flex;
+  align-items: center;
+  border: 1px dashed #3a3f4a;
+  border-radius: 10px;
+  padding: 1px 8px;
+  color: #8a8e96;
+  font-size: 11.5px;
+  cursor: help;
+}
+.ask-chip:hover { border-color: #4a505c; color: #c0c4cc; }
+.ask-chip:focus-visible {
+  border-color: var(--accent-cyan);
+  color: #f0f1f5;
+  outline: 2px solid var(--accent-cyan);
+  outline-offset: 2px;
+}
+.ask-chip-link {
+  background: none;
+  border: none;
+  padding: 0;
+  margin-left: 4px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--accent-cyan);
+  cursor: pointer;
+  text-decoration: underline;
+}
+.ask-chip-docs {
+  gap: 3px;
+  text-decoration: none;
+  cursor: pointer;
+}
+.ask-chip-hint {
+  font-size: 10.5px;
+  opacity: 0.8;
+}

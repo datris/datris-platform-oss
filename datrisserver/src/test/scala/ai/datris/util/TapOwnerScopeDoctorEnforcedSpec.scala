@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.auth.TapPrincipal.{Full, Resolution, Resolved, Unresolved}
 import ai.datris.model._
@@ -39,14 +40,14 @@ import org.scalatest.funsuite.AnyFunSuite
   * Uses only seams that exist at 24ce3e09 (scan results go through the real
   * scan where the case is about what the scan lists).
   */
-class TapOwnerScopeDoctorEnforcedSpec extends AnyFunSuite with BeforeAndAfterEach {
+class TapOwnerScopeDoctorEnforcedSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private var saved: DatrisEnvironment = _
     override def beforeEach(): Unit = {
         saved = DatrisEnvironment.values
-        ScopeDenialFixtures.install(ScopeDenialFixtures.auditEnv()) // API keys on
+        GlobalStateFixture.installEnv(ScopeDenialFixtures.auditEnv()) // API keys on
     }
-    override def afterEach(): Unit = ScopeDenialFixtures.install(saved)
+    override def afterEach(): Unit = GlobalStateFixture.installEnv(saved)
 
     private val doctorSpec = new DoctorServiceSpec
     private val slots = Slots("oss/ai-primary", "oss/codegen", "oss/embedding")
@@ -276,7 +277,7 @@ class TapOwnerScopeDoctorEnforcedSpec extends AnyFunSuite with BeforeAndAfterEac
     }
 
     test("pin (E7): with API keys off, a tap owned by 'anonymous' is not listed") {
-        ScopeDenialFixtures.install(ScopeDenialFixtures.auditEnv().copy(useApiKeys = false))
+        GlobalStateFixture.installEnv(ScopeDenialFixtures.auditEnv().copy(useApiKeys = false))
         val anonKey = ScopeDenialFixtures.key("anonymous", "pipeline:read", "tap:read", "tap:create")
         val t = tap("anon-owned", "anonymous", "sales-orders", used = true)
         assert(TapOwnerScopeScan.scanWith(new Stores(List(t), List(ada), List(anonKey), Map.empty)).findings.isEmpty)
@@ -321,7 +322,7 @@ class TapOwnerScopeDoctorEnforcedSpec extends AnyFunSuite with BeforeAndAfterEac
     // ================================================================ round 4, finding 1: keys off reads no history and warns of nothing
 
     test("round 4: with API keys off, an 'unknown' script author gives no finding, an ok row, and no version-history read") {
-        ScopeDenialFixtures.install(ScopeDenialFixtures.auditEnv().copy(useApiKeys = false))
+        GlobalStateFixture.installEnv(ScopeDenialFixtures.auditEnv().copy(useApiKeys = false))
         val t = tap("keys-off-busy", "session:ada", "sales-orders", used = true)
         var historyReads = 0
         val stores = new Stores(List(t), List(ada), Nil, Map.empty) {
@@ -399,7 +400,7 @@ class TapOwnerScopeDoctorEnforcedSpec extends AnyFunSuite with BeforeAndAfterEac
     }
 
     test("API keys off: no version rows are read") {
-        ScopeDenialFixtures.install(ScopeDenialFixtures.auditEnv().copy(useApiKeys = false))
+        GlobalStateFixture.installEnv(ScopeDenialFixtures.auditEnv().copy(useApiKeys = false))
         val taps = List(recorded("off-rec", "mcp-agent", "key"), tap("off-unrec", "session:ada", "sales-orders", used = true))
         val stores = new CountingStores(taps, List(ada), Nil)
         val res = TapOwnerScopeScan.scanWith(stores)

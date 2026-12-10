@@ -40,7 +40,7 @@ object CapabilityInterceptor {
     def enforcing: Boolean = enforceOverride.getOrElse(!sys.env.getOrElse("CAPABILITY_ENFORCEMENT", "enforce").equalsIgnoreCase("log-only"))
 
     /** Body returned when a presented x-api-key failed resolution. */
-    val RejectedKeyBody: String = "{\"error\":\"API key is revoked or invalid\"}"
+    val RejectedKeyBody: String = "{\"error\":\"" + APIKeyValidator.RejectedKeyMessage + "\"}"
 
     /** Body returned when the key could not be checked because the key
       * metadata secret was unreadable (secret-store outage). */

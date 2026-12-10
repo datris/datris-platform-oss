@@ -5,21 +5,21 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
-import ai.datris.model.{DatrisEnvironment, MongoDBConfig, TenantContext}
+import ai.datris.model.{DatrisEnvironment, MongoDBConfig}
+import ai.datris.testsupport.GlobalStateFixture
 
-import java.time.Instant
-import java.util.concurrent.atomic.AtomicInteger
-
-/** Test helper (strict evidence mode): closes the AUDIT_LOG_STRICT gate for
-  * real, the way AuditStrictSpec does it: the writer is held retrying a store
-  * that is down while the queue fills to the high-water mark (10000 - 1000).
-  * `reopen()` brings the store back, waits for the queue to drain and restores
-  * the environment and the AuditLog seams. */
-class StrictAuditGate {
-    private val HighWater = 10000 - 1000
-    @volatile private var down = false
-    private val attempts = new AtomicInteger(0)
-    private var saved: DatrisEnvironment = _
+/** Test helper (strict evidence mode): closes the AUDIT_LOG_STRICT gate
+  * through the `AuditLog.acceptingWritesOverride` seam, without the shared
+  * audit writer thread (plans/stories/server-tests-order-dependent.md,
+  * Decision 1). The webhook and the scheduler read only
+  * `AuditLog.acceptingWrites`; the real queue filling to its high-water mark is
+  * covered by AuditStrictSpec and AuditInterceptorStrictSpec.
+  *
+  * [[StrictAuditGate.closed]] is a loan: the strict environment, the tenant
+  * context, a discarding audit sink and the override are installed inside
+  * [[GlobalStateFixture.around]], so all of it is put back when the body
+  * returns or throws, and nothing is ever queued for the writer. */
+object StrictAuditGate {
 
     def env(strict: Boolean): DatrisEnvironment = DatrisEnvironment(
         initialized = true,
@@ -38,7 +38,7 @@ class StrictAuditGate {
         mongoDbSecretName = null,
         kafkaProducerSecretName = null,
         kafkaConsumerConfig = null,
-        mongoDbConfig = MongoDBConfig("mongodb://unused", "datris", "datris"),
+        mongoDbConfig = MongoDBConfig("mongodb://unused/?serverSelectionTimeoutMS=200&connectTimeoutMS=200", "datris", "datris"),
         minIOConfig = null,
         activeMQConfig = null,
         aiConfig = null,
@@ -55,55 +55,23 @@ class StrictAuditGate {
         auditLogStrict = strict
     )
 
-    private def await(what: String)(cond: => Boolean): Unit = {
-        val deadline = System.currentTimeMillis() + 30000L
-        while (!cond) {
-            if (System.currentTimeMillis() > deadline) throw new AssertionError("timed out waiting for " + what)
-            Thread.sleep(10)
-        }
+    /** Runs `body` with the strict environment installed and the gate closed
+      * (`AuditLog.acceptingWrites` false); restores everything after. */
+    def closed[A](body: => A): A = GlobalStateFixture.around {
+        GlobalStateFixture.installEnv(env(strict = true))
+        AuditLog.acceptingWritesOverride = java.lang.Boolean.FALSE
+        assert(!AuditLog.acceptingWrites, "the gate is closed")
+        body
     }
 
-    private def submit(action: String): Unit =
-        assert(AuditLog.submit(AuditEntry(Instant.now(), AuditActorInfo.System, "test", action, None, None, "success", tableName = "test-audit-log")))
-
-    /** Strict on, store down, queue at the high-water mark: acceptingWrites false. */
-    def close(): Unit = {
-        saved = DatrisEnvironment.values
-        val e = env(strict = true)
-        DatrisEnvironment.values = e
-        TenantContext.set(e)
-        down = true
-        attempts.set(0)
-        AuditLog.sinkOverride = null
-        AuditLog.retryDelayMsOverride = 5L
-        AuditLog.persistOverride = (_: AuditEntry) => {
-            attempts.incrementAndGet()
-            if (down) throw new RuntimeException("config store unavailable")
-        }
-        submit("gate-held")
-        await("the writer to hold an entry")(attempts.get >= 1 && AuditLog.queueDepth == 0)
-        (1 to HighWater).foreach(i => submit("gate" + i))
-        assert(!AuditLog.acceptingWrites)
-    }
-
-    /** Store back, queue drained, writer idle, environment and seams restored. */
-    def reopen(): Unit = {
-        down = false
-        try {
-            await("the queue to drain")(AuditLog.queueDepth == 0)
-            var before = -1
-            await("the writer to go idle") {
-                val now = attempts.get
-                val idle = now == before
-                before = now
-                if (!idle) Thread.sleep(50)
-                idle
-            }
-        } finally {
-            AuditLog.persistOverride = null
-            AuditLog.retryDelayMsOverride = -1L
-            TenantContext.clear()
-            DatrisEnvironment.values = saved
-        }
+    /** Runs `body` with the strict environment installed and the override
+      * removed, so `AuditLog.acceptingWrites` gives its real answer (open while
+      * the queue has room), as on the first tick after the audit log recovers;
+      * restores everything after. */
+    def open[A](body: => A): A = GlobalStateFixture.around {
+        GlobalStateFixture.installEnv(env(strict = true))
+        AuditLog.acceptingWritesOverride = null
+        assert(AuditLog.acceptingWrites, "the gate is open (queue depth " + AuditLog.queueDepth + ")")
+        body
     }
 }

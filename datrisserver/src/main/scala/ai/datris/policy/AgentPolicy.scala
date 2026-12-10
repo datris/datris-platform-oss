@@ -171,6 +171,56 @@ case class AgentPolicy(
         override_.map(PolicyMode.stricter(base, _)).getOrElse(base)
     }
 
+    /** The instance-wide mode for `actionKey`, no override consulted. */
+    def instanceMode(actionKey: String): PolicyMode = AgentPolicy.lookup(actions, actionKey).getOrElse(PolicyMode.Auto)
+
+    /** The mode the override on `kind:name` alone sets for `actionKey`
+      * (most-specific first); None when it sets none. */
+    def overrideMode(actionKey: String, kind: String, name: String): Option[PolicyMode] =
+        overrides.get(kind + ":" + name).flatMap(AgentPolicy.lookup(_, actionKey))
+
+    /** The strictest mode any stored override of `kind` sets for
+      * `actionKey` (each read most-specific first, as [[decide]] reads it);
+      * None when no override of that kind sets it. */
+    def strictestOverride(actionKey: String, kind: String): Option[PolicyMode] = {
+        val prefix = kind + ":"
+        val modes = overrides.toSeq.collect { case (k, m) if k.startsWith(prefix) => AgentPolicy.lookup(m, actionKey) }.flatten
+        if (modes.isEmpty) None else Some(modes.reduce(PolicyMode.stricter))
+    }
+
+    /** Ruling 1: the mode for `actionKey` when the request's target of
+      * `kind` cannot be read: the strictest of the instance-wide mode and
+      * every stored override of that kind that sets the action. */
+    def decideUnreadable(actionKey: String, kind: String): PolicyMode = {
+        val base = instanceMode(actionKey)
+        strictestOverride(actionKey, kind).map(PolicyMode.stricter(base, _)).getOrElse(base)
+    }
+
+    /** Ruling 2: a catalog-wide request whose own action is `actionKey`:
+      * the strictest of the instance-wide mode for it and each member's
+      * override for what the request does to that member, given as
+      * (kind, name, member action). */
+    def decideMembers(actionKey: String, members: Seq[(String, String, String)]): PolicyMode =
+        members.flatMap { case (k, n, a) => overrideMode(a, k, n) }.foldLeft(instanceMode(actionKey))(PolicyMode.stricter)
+
+    /** Ruling 1, recovery: the strictest (`off` over `propose` over
+      * `autopilot`) of the instance recovery mode and every recovery
+      * override of `kind`. */
+    def strictestRecoveryMode(kind: String): String = {
+        val prefix = kind + ":"
+        (recovery.mode +: recoveryOverrides.toSeq.collect { case (k, m) if k.startsWith(prefix) => m })
+            .reduce(AgentPolicy.stricterRecovery)
+    }
+
+    /** Ruling 3: the stored override entries whose action no route of the
+      * entry's target kind carries ([[PolicyTargets.applies]]), as
+      * (overrideKey, actionKey). They are accepted and never apply. */
+    def inertOverrides: Seq[(String, String)] =
+        overrides.toSeq.sortBy(_._1).flatMap { case (key, m) =>
+            val kind = key.takeWhile(_ != ':')
+            m.keys.toSeq.sorted.filterNot(a => PolicyTargets.applies(kind, a)).map(key -> _)
+        }
+
     def toJson: JsonObject = {
         val o = new JsonObject()
         o.addProperty("version", version)
@@ -240,6 +290,15 @@ object AgentPolicy {
         val candidates = (parts.length to 2 by -1).map(n => parts.take(n).mkString(":")) :+ (parts.head + ":*")
         candidates.iterator.map(m.get).collectFirst { case Some(v) => v }
     }
+
+    private def recoveryRank(mode: String): Int = mode match {
+        case RecoverySettings.Off => 2
+        case RecoverySettings.Propose => 1
+        case _ => 0
+    }
+
+    /** The stricter of two recovery modes: `off` over `propose` over `autopilot`. */
+    def stricterRecovery(a: String, b: String): String = if (recoveryRank(b) > recoveryRank(a)) b else a
 
     private val OverrideKey = "^(pipeline|tap):[A-Za-z0-9_.-]{1,128}$".r
 

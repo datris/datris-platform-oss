@@ -27,6 +27,10 @@ class StatusUtil {
     private var recordCountValue: Int = 0
     private var dataType: Option[String] = None
     private var rehearsal: Boolean = false
+    // The pipeline this run's events are filed under, when the writer knows it
+    // (StreamNotifier sets it before its first event): no archived-metadata
+    // read, so an event written before (or without) that row resolves.
+    private var pipelineName: Option[String] = None
     // Detail for the event being written by the current 3-argument info/error
     // call. Why not a plain `detail` parameter on `send`: the 2-argument
     // info/error are the overridable primitives that ~15 test doubles override
@@ -59,6 +63,13 @@ class StatusUtil {
     def setRehearsal(value: Boolean): Unit = rehearsal = value
 
     def isRehearsal: Boolean = rehearsal
+
+    /** The pipeline name this run's events are filed under. When set,
+      * [[getPipelineName]] answers it without reading the archived metadata. */
+    def setPipelineName(name: String): Unit = {
+        if (name != null && name.nonEmpty)
+            this.pipelineName = Some(name)
+    }
 
     def setPublisherToken(publisherToken: String): Unit = {
         if (publisherToken != null)
@@ -348,13 +359,16 @@ class StatusUtil {
     }
 
     private def getPipelineName(filename: String, pipelineToken: String): String = {
-        if (filename != null && filename.contains(".pipeline.")) {
+        if (pipelineName.isDefined) pipelineName.get
+        else if (filename != null && filename.contains(".pipeline.")) {
             val tokens = filename.split("\\.")
             tokens(0)
         } else if (pipelineToken != null) {
             // metadata.json file ingestion
             val rawValue = NoSQLDbUtil.getItemJSON(DatrisEnvironment.current.archivedMetadataTableName, "pipeline_token", pipelineToken, "metadata").getOrElse(
-                throw new DatrisException("Internal error, pipelineToken: " + pipelineToken + " was not found in the NoSQL table")
+                throw new DatrisException(
+                    "The status event of run " + pipelineToken + " was not written: the run has no pipeline recorded for it yet"
+                )
             )
             val jsonMetadata = rawValue
             val gson = new Gson

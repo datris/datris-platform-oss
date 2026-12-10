@@ -278,7 +278,8 @@ object ConfigAPIController {
                 val md = new JsonObject()
                 md.addProperty("file", filename)
                 md.addProperty("type", fileType)
-                request.setAttribute(AuditLog.MetadataAttr, md)
+                // Merged: an approved replay's trail (approvalId, originalActor) stays.
+                request.setAttribute(AuditLog.MetadataAttr, TapAPIController.mergedAuditMetadata(request.getAttribute(AuditLog.MetadataAttr), md))
             }
 
             if (fileType != "validation-schema" && !configWriter) {
@@ -334,7 +335,8 @@ object ConfigAPIController {
             if (request != null) {
                 val md = new JsonObject()
                 md.addProperty("file", filename)
-                request.setAttribute(AuditLog.MetadataAttr, md)
+                // Merged: an approved replay's trail (approvalId, originalActor) stays.
+                request.setAttribute(AuditLog.MetadataAttr, TapAPIController.mergedAuditMetadata(request.getAttribute(AuditLog.MetadataAttr), md))
             }
 
             val inUse =

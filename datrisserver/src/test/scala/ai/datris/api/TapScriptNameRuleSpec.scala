@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.model.{DatrisEnvironment, User}
 import ai.datris.util.{
@@ -38,7 +39,7 @@ import scala.collection.mutable
   * The routes run through their [[TapAPIController.TapAiIO]] seam; each fake
   * model step ends as the production one does, with
   * `TapScriptGenerator.storeScript` over an in-memory object store. */
-class TapScriptNameRuleSpec extends AnyFunSuite with BeforeAndAfterEach {
+class TapScriptNameRuleSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private val env: DatrisEnvironment = ScopeDenialFixtures.auditEnv()
     private var savedValues: DatrisEnvironment = _
@@ -46,10 +47,10 @@ class TapScriptNameRuleSpec extends AnyFunSuite with BeforeAndAfterEach {
     override def beforeEach(): Unit = {
         savedValues = DatrisEnvironment.values
         DatrisEnvironment.init(env)
-        ScopeDenialFixtures.install(env)
+        GlobalStateFixture.installEnv(env)
     }
 
-    override def afterEach(): Unit = ScopeDenialFixtures.install(savedValues)
+    override def afterEach(): Unit = GlobalStateFixture.installEnv(savedValues)
 
     private val admin = APIKeyValidator.resolveFromSession(User("ada", "h", User.RoleAdmin, null, null, null))
 

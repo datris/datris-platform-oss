@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.model.DatrisException
 import com.google.gson.{JsonObject, JsonParser}
 import org.scalatest.funsuite.AnyFunSuite
@@ -33,7 +34,7 @@ import org.scalatest.funsuite.AnyFunSuite
   *  }
   *  }}}
   */
-class QueryAPIControllerErrorBodySpec extends AnyFunSuite {
+class QueryAPIControllerErrorBodySpec extends AnyFunSuite with GlobalStateFixture {
 
     private def parse(json: String): JsonObject = JsonParser.parseString(json).getAsJsonObject
 
@@ -191,7 +192,7 @@ class QueryAPIControllerErrorBodySpec extends AnyFunSuite {
 
     test("jsonError trims on a route: POST /query/objectstore answers a bad limit with 400 and a trimmed message") {
         val saved = ai.datris.model.DatrisEnvironment.values
-        ai.datris.auth.ScopeDenialFixtures.install(
+        GlobalStateFixture.installEnv(
             ai.datris.auth.ScopeDenialFixtures.auditEnv().copy(useApiKeys = false, useAuditLog = false)
         )
         try {
@@ -213,7 +214,7 @@ class QueryAPIControllerErrorBodySpec extends AnyFunSuite {
             assert(long.getStatusCode.value == 400, long.getStatusCode + " " + long.getBody)
             val e2 = errorOf(long.getBody)
             assert(e2.length <= Cap && e2.endsWith("..."), "length " + e2.length)
-        } finally ai.datris.auth.ScopeDenialFixtures.install(saved)
+        } finally GlobalStateFixture.installEnv(saved)
     }
 
     test("the 400 branches that return a DatrisException's message go through jsonError on the object-store and warehouse routes") {

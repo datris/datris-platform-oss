@@ -204,7 +204,35 @@ object EntityVersionAPIController {
     def pipelineRestoreCandidate(name: String, snap: PipelineConfig, live: PipelineConfig): PipelineConfig =
         if (live != null)
             snap.copy(name = name, catalog = live.catalog, createdByKeyLabel = live.createdByKeyLabel, previousNames = live.previousNames)
-        else snap.copy(name = name)
+        else snap.copy(name = name, catalog = restoredCatalog(snap.catalog))
+
+    /** The catalog a version restore of a DELETED item re-creates it with
+      * (plans/stories/tap-small-leftovers-v1-66.md, Part B, Decision 5): the
+      * snapshot's, or none when that is a reserved word (`Uncataloged` or
+      * `All`, any case), which is never newly assigned. */
+    def restoredCatalog(snapCatalog: String): String =
+        if (CatalogOps.isReservedWord(snapCatalog)) null else snapCatalog
+
+    /** The `warnings` sentence of a restore that cleared a reserved catalog
+      * (Decision 5); None when nothing was cleared. */
+    def clearedCatalogWarning(kind: String, name: String, snapCatalog: String, live: AnyRef): Option[String] =
+        if (live == null && CatalogOps.isReservedWord(snapCatalog))
+            Some(
+                "The " + kind + " '" + name + "' was restored with no catalog: the version's catalog '" + snapCatalog.trim +
+                    "' is reserved and cannot be used as a catalog name."
+            )
+        else None
+
+    /** `savedJson` (the saved config's JSON object) with `warnings` added when there is one. */
+    def withWarnings(savedJson: String, warnings: Seq[String]): String =
+        if (warnings.isEmpty) savedJson
+        else {
+            val o = JsonParser.parseString(savedJson).getAsJsonObject
+            val arr = new JsonArray()
+            warnings.foreach(w => arr.add(w))
+            o.add("warnings", arr)
+            o.toString
+        }
 
     /** Version restore, every caller, decided from ONE live read (`stored`,
       * null when the pipeline was deleted), in this order: a restricted
@@ -391,7 +419,7 @@ object EntityVersionAPIController {
       * path then creates it as `POST /tap` creates a tap. `version`,
       * `updatedAt` and `inferredDependsOn` are left to the save path. */
     def tapRestoreCandidate(name: String, snap: TapConfig, live: TapConfig): TapConfig =
-        if (live == null) snap.copy(name = name)
+        if (live == null) snap.copy(name = name, catalog = restoredCatalog(snap.catalog))
         else
             snap.copy(
                 name = name,
@@ -634,7 +662,11 @@ class EntityVersionAPIController {
             case Left(refused) =>
                 logger.warn("Restore of tap " + LogSafe.text(name) + " version " + version + " rejected: HTTP " + refused.getStatusCode.value)
                 refused
-            case Right(saved) => ok(gson.toJson(saved))
+            case Right(saved) =>
+                ok(EntityVersionAPIController.withWarnings(
+                    gson.toJson(saved),
+                    EntityVersionAPIController.clearedCatalogWarning("tap", name, snap.catalog, live).toSeq
+                ))
         }
     }
 
@@ -748,7 +780,11 @@ class EntityVersionAPIController {
                 case Left(refused) =>
                     logger.warn("Restore of pipeline " + LogSafe.text(name) + " version " + version + " rejected: HTTP " + refused.getStatusCode.value)
                     refused
-                case Right(saved) => ok(gson.toJson(saved))
+                case Right(saved) =>
+                    ok(EntityVersionAPIController.withWarnings(
+                        gson.toJson(saved),
+                        EntityVersionAPIController.clearedCatalogWarning("pipeline", name, snap.catalog, live).toSeq
+                    ))
             }
         catch {
             case v: ValidationException =>
@@ -759,7 +795,8 @@ class EntityVersionAPIController {
 
     // ---- shared helpers ---------------------------------------------------
 
-    /** Lightweight list (newest first): version, createdAt, createdBy, changeNote. */
+    /** Lightweight list (newest first): version, createdAt, createdBy, changeNote,
+      * and `approvedBy` on a version an approved request wrote. */
     private def listResponse(table: String, name: String): ResponseEntity[String] = {
         val versions = EntityVersionIO.listVersions(table, name).sortBy(-_.version)
         val arr = new JsonArray()
@@ -768,6 +805,7 @@ class EntityVersionAPIController {
             o.addProperty("version", v.version)
             o.addProperty("createdAt", v.createdAt)
             o.addProperty("createdBy", v.createdBy)
+            if (v.approvedBy != null) o.addProperty("approvedBy", v.approvedBy)
             o.addProperty("changeNote", v.changeNote)
             arr.add(o)
         }
@@ -780,6 +818,7 @@ class EntityVersionAPIController {
         o.addProperty("version", v.version)
         o.addProperty("createdAt", v.createdAt)
         o.addProperty("createdBy", v.createdBy)
+        if (v.approvedBy != null) o.addProperty("approvedBy", v.approvedBy)
         o.addProperty("changeNote", v.changeNote)
         o.addProperty("scriptPath", v.scriptPath)
         o.add("config", JsonParser.parseString(if (v.config == null) "{}" else v.config))

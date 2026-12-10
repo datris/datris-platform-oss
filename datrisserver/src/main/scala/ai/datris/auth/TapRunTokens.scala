@@ -145,8 +145,13 @@ object TapRunTokens {
       * a refused READ that no identity the run is held to lacks the
       * capability for, so a catalog or ownership limit (or the
       * [[NoReads]] hold) refused it; false for a write, a chat or unmapped
-      * route, and a read some identity lacks the capability for. */
-    final case class Refusal(method: String, route: String, status: Int, why: String, byLimit: Boolean = false) {
+      * route, and a read some identity lacks the capability for.
+      * `byGoneAuthor` is true only for such a read on a run held by the
+      * gone-script-author rule ([[NoReads]]) that the hold refused: not one
+      * whose only recorded failed checks are on capabilities other than
+      * `pipeline:read` / `tap:read` (the owner's own scope refused it;
+      * plans/stories/tap-small-leftovers-v1-66.md, Part C). */
+    final case class Refusal(method: String, route: String, status: Int, why: String, byLimit: Boolean = false, byGoneAuthor: Boolean = false) {
         def line: String = method + " " + route + " answered " + status + ": " + why
     }
 
@@ -164,6 +169,12 @@ object TapRunTokens {
           * ([[Refusal.byLimit]]), whether or not that refusal still fit in
           * the kept list ([[MaxRefusals]]). Read by [[revokeWithLimitRead]]. */
         @volatile private[auth] var limitRefusedRead: Boolean = false
+
+        /** Set when the token refused a read held by the gone-script-author
+          * rule ([[Refusal.byGoneAuthor]]), whether or not that refusal still
+          * fit in the kept list ([[MaxRefusals]]). Read by
+          * [[revokeWithReadFlags]]. */
+        @volatile private[auth] var goneAuthorRefusedRead: Boolean = false
 
         /** The identity the callback gets: today's bundle, or the bundle held
           * to [[heldTo]] ([[bundle]]). Computed once, at issue. */
@@ -204,12 +215,20 @@ object TapRunTokens {
 
     /** [[revokeWithRefusals]], also answering whether the held token refused
       * any read by a limit during the run (even past [[MaxRefusals]]). */
-    def revokeWithLimitRead(token: String): (Boolean, List[Refusal], Boolean) =
-        if (token == null) (false, Nil, false)
+    def revokeWithLimitRead(token: String): (Boolean, List[Refusal], Boolean) = {
+        val (used, refused, limitRead, _) = revokeWithReadFlags(token)
+        (used, refused, limitRead)
+    }
+
+    /** [[revokeWithLimitRead]], also answering whether the held token
+      * refused a read held by the gone-script-author rule
+      * ([[Refusal.byGoneAuthor]]) during the run (even past [[MaxRefusals]]). */
+    def revokeWithReadFlags(token: String): (Boolean, List[Refusal], Boolean, Boolean) =
+        if (token == null) (false, Nil, false, false)
         else
             Option(tokens.remove(token)) match {
-                case Some(t) => (t.used, t.refusals.asScala.toList, t.limitRefusedRead)
-                case None => (false, Nil, false)
+                case Some(t) => (t.used, t.refusals.asScala.toList, t.limitRefusedRead, t.goneAuthorRefusedRead)
+                case None => (false, Nil, false, false)
             }
 
     /** The run behind a token, if it is live. Every callback request reaches
@@ -326,9 +345,18 @@ object TapRunTokens {
       * a held token ([[HeldTo.narrows]]), a 403, or a 404 for a token that
       * answers as a restricted session (its hidden items are 404), is kept
       * for the run log with the identity kind that refuses it. `route` is
-      * the route pattern (no item names); `required` the route's capability.
-      * Never throws. */
-    def noteAnswer(token: String, method: String, route: String, status: Int, required: Option[(String, String)]): Unit =
+      * the route pattern (no item names); `required` the route's capability;
+      * `failedChecks` the (resource, action) of every scope check that
+      * refused the request ([[CapabilityCheck.failedChecks]]; empty when
+      * none was recorded). Never throws. */
+    def noteAnswer(
+        token: String,
+        method: String,
+        route: String,
+        status: Int,
+        required: Option[(String, String)],
+        failedChecks: Seq[(String, String)] = Nil
+    ): Unit =
         try {
             if (token == null || !token.startsWith("trt_")) return
             val t = tokens.get(token)
@@ -343,23 +371,41 @@ object TapRunTokens {
             // Before the cap: the retry decision must see a limit-refused read
             // even when earlier refusals filled the kept list.
             if (byLimit) t.limitRefusedRead = true
+            // On a gone-held run, a read refused only by recorded scope checks
+            // on capabilities other than pipeline or tap read is the owner's
+            // own limit (the hold changes no other capability), not the hold.
+            val ownScope = ownScopeOnly(failedChecks)
+            val byGoneAuthor = byLimit && heldByGoneAuthor(t.heldTo) && !ownScope
+            if (byGoneAuthor) t.goneAuthorRefusedRead = true
             if (t.refusals.size >= MaxRefusals) return
             val routeText = String.valueOf(method) + " " + Option(route).filter(_.nonEmpty).getOrElse("(route)")
-            val why = if (isRead) refusalWhy(t.heldTo, required, hidden) else "the run token does not allow " + routeText
-            val r = Refusal(String.valueOf(method), Option(route).filter(_.nonEmpty).getOrElse("(route)"), status, why, byLimit)
+            val why = if (isRead) refusalWhy(t.heldTo, required, hidden, ownScope, failedChecks) else "the run token does not allow " + routeText
+            val r = Refusal(String.valueOf(method), Option(route).filter(_.nonEmpty).getOrElse("(route)"), status, why, byLimit, byGoneAuthor)
             if (!t.refusals.contains(r)) t.refusals.add(r)
         } catch { case e: Throwable if scala.util.control.NonFatal(e) => () }
 
     /** Which identity kinds refuse a read: those that lack the route's
       * capability; otherwise those limited to catalogs or to what they
       * created. Plain words, no names. */
-    private[auth] def refusalWhy(h: HeldTo, required: Option[(String, String)], hidden: Boolean): String = {
+    private[auth] def refusalWhy(
+        h: HeldTo,
+        required: Option[(String, String)],
+        hidden: Boolean,
+        ownScope: Boolean = false,
+        failedChecks: Seq[(String, String)] = Nil
+    ): String = {
         val lacking = lackingOf(h, required)
+        lazy val scoped = if (ownScope) ownScopeWhy(h, failedChecks) else None
         if (lacking.nonEmpty)
             lacking.map { case (rk, cap) => "the tap's " + h.kindOf(rk) + " does not hold " + cap }.distinct.mkString("; ")
-        else if (heldByGoneAuthor(h)) (if (hidden) "not found: " else "") + GoneAuthorWhy
+        else if (heldByGoneAuthor(h) && !ownScope) (if (hidden) "not found: " else "") + GoneAuthorWhy
+        else if (heldByGoneAuthor(h) && scoped.isDefined) (if (hidden) "not found: " else "") + scoped.get
         else {
-            val limited = (h.narrowingReads.filter(CallerVisibility.limited) ++ h.narrowingLimits).map(h.kindOf).distinct
+            // The NoReads hold is not among the kinds named: it did not refuse this read.
+            val limited = (h.narrowingReads.filter(CallerVisibility.limited) ++ h.narrowingLimits)
+                .filterNot(rk => rk != null && rk.label == NoReadsLabel)
+                .map(h.kindOf)
+                .distinct
             val who =
                 if (limited.isEmpty) "the identities behind the run"
                 else limited.map("the tap's " + _).mkString(" and ")
@@ -377,6 +423,41 @@ object TapRunTokens {
             required.toSeq.flatMap { case (r, a) =>
                 h.narrowingReads.filterNot(rk => CallerVisibility.holdsAny(rk, r, a)).map(rk => (rk, r + ":" + a))
             }
+
+    /** On a gone-held run, the reason for a read refused only by recorded
+      * scope checks on capabilities other than pipeline or tap read: for each
+      * recorded (resource, action), the identities the run is held to whose
+      * grant of it is scoped, by kind, and what the scope did not cover, e.g.
+      * "the tap's owner's search:vector access does not cover this
+      * collection". Built from the recorded checks and the held identities,
+      * never from the request. None when no held identity's scoped grant
+      * explains a check. */
+    private[datris] def ownScopeWhy(h: HeldTo, failedChecks: Seq[(String, String)]): Option[String] = {
+        val sources = h.narrowingReads.filterNot(rk => rk == null || rk.label == NoReadsLabel || rk.isFullAccess)
+        val parts = failedChecks.distinct.flatMap { case (r, a) =>
+            sources.flatMap { rk =>
+                val caps = rk.effectiveCapabilities.filter(_.matchesResourceAction(r, a))
+                if (caps.isEmpty || caps.exists(_.scope.isEmpty)) None
+                else {
+                    val keys = caps.flatMap(_.scope.keys).toSet
+                    val what =
+                        if (keys == Set("collection")) "this collection"
+                        else if (keys == Set("catalog")) "this catalog"
+                        else if (keys == Set("owner")) "this item's owner"
+                        else "what this request reaches"
+                    Some("the tap's " + h.kindOf(rk) + "'s " + r + ":" + a + " access does not cover " + what)
+                }
+            }
+        }.distinct
+        if (parts.isEmpty) None else Some(parts.mkString("; "))
+    }
+
+    /** True when at least one failed scope check was recorded and every one
+      * is on a capability other than `pipeline:read` / `tap:read`: a refusal
+      * the gone-script-author hold cannot have caused (it changes only those
+      * two). Decided from the typed checks only, never from message text. */
+    private[auth] def ownScopeOnly(failedChecks: Seq[(String, String)]): Boolean =
+        failedChecks != null && failedChecks.nonEmpty && failedChecks.forall(c => c != (("pipeline", "read")) && c != (("tap", "read")))
 
     def isTapLabel(label: String): Boolean = label != null && label.startsWith(LabelPrefix)
 

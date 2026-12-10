@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.{CapabilityDeniedException, CapabilityScopes, ScopeDenialFixtures, ScopeDenialWording}
 import ai.datris.model._
 import ai.datris.util.CatalogOps
@@ -19,7 +20,7 @@ import org.scalatest.funsuite.AnyFunSuite
   * before scoped reveal existed, in both `DATRIS_KEY_INERT_SCOPES` modes;
   * issue refuses it and says to grant `protect:reveal:<scope>` explicitly;
   * `*:*:catalog=Sales` still narrows to its pipeline and tap capabilities. */
-class ProtectWildcardScopeSpec extends AnyFunSuite with BeforeAndAfterEach {
+class ProtectWildcardScopeSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private val orders = PipelineConfig(name = "orders", catalog = "Sales", createdByKeyLabel = "sales-key")
     private val salesCtx = CatalogOps.scopeContext("Sales", "sales-key")
@@ -112,7 +113,7 @@ class ProtectWildcardScopeSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     test("an inert explicit reveal capability is refused at the gate before any config read, in both modes") {
         val saved = DatrisEnvironment.values
-        ScopeDenialFixtures.install(ScopeDenialFixtures.auditEnv())
+        GlobalStateFixture.installEnv(ScopeDenialFixtures.auditEnv())
         try {
             def check(mode: String): Unit = {
                 Seq("protect:reveal:catalog=Sales,collection=docs", "protect:reveal:database=x", "protect:reveal:collection=docs").foreach { raw =>
@@ -145,7 +146,7 @@ class ProtectWildcardScopeSpec extends AnyFunSuite with BeforeAndAfterEach {
             check("refuse")
             sys.props.put(CapabilityScopes.InertScopesProperty, CapabilityScopes.InertScopesAllow)
             check("allow")
-        } finally ScopeDenialFixtures.install(saved)
+        } finally GlobalStateFixture.installEnv(saved)
     }
 
     test("Capability.grants: a scoped capability grants on protect only as explicit protect:reveal asked for reveal") {

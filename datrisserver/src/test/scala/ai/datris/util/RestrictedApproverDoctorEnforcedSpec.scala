@@ -5,8 +5,8 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.audit.AuditActorInfo
-import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.config.{CapabilityInterceptor, ChatAuthorityFixtures, ReplayScopeFixtures}
 import ai.datris.model.{DatrisEnvironment, TenantContext, User}
 import ai.datris.policy.{AgentPolicy, FakePendingActionCollection, PendingAction, PendingActionIO, PolicyIO}
@@ -32,7 +32,7 @@ import org.scalatest.funsuite.AnyFunSuite
   * are put in the approval collection itself and the row is run with the
   * real `LiveProbes`, so "ok with stored approvals" and "does not read the
   * approval collection" are checked the same way before and after. */
-class RestrictedApproverDoctorEnforcedSpec extends AnyFunSuite with BeforeAndAfterEach {
+class RestrictedApproverDoctorEnforcedSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private val doctorSpec = new DoctorServiceSpec
     private val slots = Slots("oss/ai-primary", "oss/codegen", "oss/embedding")
@@ -150,7 +150,7 @@ class RestrictedApproverDoctorEnforcedSpec extends AnyFunSuite with BeforeAndAft
         UserStore.dbOverride = null
         PolicyIO.currentOverride = null
         CapabilityInterceptor.enforceOverride = savedEnforce
-        ScopeDenialFixtures.install(saved)
+        GlobalStateFixture.installEnv(saved)
         TenantContext.clear()
     }
 
@@ -189,7 +189,7 @@ class RestrictedApproverDoctorEnforcedSpec extends AnyFunSuite with BeforeAndAft
             useAgentPolicy = true,
             pendingActionTableName = "test-pending-action"
         )
-        ScopeDenialFixtures.install(env)
+        GlobalStateFixture.installEnv(env)
         val db = new InMemoryUserDb
         people.foreach(db.put)
         UserStore.dbOverride = db

@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.api.TapAPIController
 import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.auth.TapPrincipal.{Full, Resolution, Resolved}
@@ -55,7 +56,7 @@ import org.scalatest.funsuite.AnyFunSuite
   * }
   * }}}
   */
-class TapOwnerChangeSpec extends AnyFunSuite with BeforeAndAfterEach {
+class TapOwnerChangeSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     import TapOwnerChange.{Accepted, Decision, Refused}
 
@@ -63,10 +64,10 @@ class TapOwnerChangeSpec extends AnyFunSuite with BeforeAndAfterEach {
 
     override def beforeEach(): Unit = {
         saved = DatrisEnvironment.values
-        ScopeDenialFixtures.install(ScopeDenialFixtures.auditEnv().copy(useAuditLog = false))
+        GlobalStateFixture.installEnv(ScopeDenialFixtures.auditEnv().copy(useAuditLog = false))
     }
 
-    override def afterEach(): Unit = ScopeDenialFixtures.install(saved)
+    override def afterEach(): Unit = GlobalStateFixture.installEnv(saved)
 
     // ---------------------------------------------------------------- identities
 
@@ -373,7 +374,7 @@ class TapOwnerChangeSpec extends AnyFunSuite with BeforeAndAfterEach {
     test("pin (passes today and after): with API keys off, or a tap whose last run did not read through the callback, a gone editor is not named") {
         val gone: () => List[(String, List[Resolution])] = () => List("gone-agent" -> List(ai.datris.auth.TapPrincipal.Unresolved))
         assert(TapOwnerChange.heldBy(tap.copy(lastRunUsedCallback = false), "session:ada", gone).isEmpty)
-        ScopeDenialFixtures.install(ScopeDenialFixtures.auditEnv().copy(useAuditLog = false, useApiKeys = false))
+        GlobalStateFixture.installEnv(ScopeDenialFixtures.auditEnv().copy(useAuditLog = false, useApiKeys = false))
         assert(TapOwnerChange.heldBy(tap.copy(lastRunUsedCallback = true), "session:ada", gone).isEmpty)
     }
 }

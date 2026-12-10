@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.model.{DatrisEnvironment, MongoDBConfig}
 import com.mongodb.{ServerAddress, ServerCursor}
@@ -23,7 +24,7 @@ import scala.collection.JavaConverters._
   * [[MongoDBQueryBoundsSpec]] does not reach: the socket read timeout on a
   * real client's settings, the parser for `DATRIS_QUERY_MAX_RESULT_MB`, and a
   * cursor whose close fails. No MongoDB is reached. */
-class MongoDBQuerySettingsSpec extends AnyFunSuite with BeforeAndAfterEach {
+class MongoDBQuerySettingsSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private val Mb: Long = 1024L * 1024L
     private var savedEnv: DatrisEnvironment = _
@@ -32,13 +33,13 @@ class MongoDBQuerySettingsSpec extends AnyFunSuite with BeforeAndAfterEach {
     override def beforeEach(): Unit = {
         savedEnv = DatrisEnvironment.values
         savedCeiling = MongoDBQueryUtil.maxResultBytes
-        ScopeDenialFixtures.install(
+        GlobalStateFixture.installEnv(
             PlatformCollectionFixtures.named(
                 ScopeDenialFixtures.auditEnv().copy(
                     environment = "oss",
                     useApiKeys = false,
                     useAuditLog = false,
-                    mongoDbConfig = MongoDBConfig("mongodb://unused", "datris", "oss")
+                    mongoDbConfig = MongoDBConfig("mongodb://unused/?serverSelectionTimeoutMS=200&connectTimeoutMS=200", "datris", "oss")
                 )
             )
         )
@@ -47,7 +48,7 @@ class MongoDBQuerySettingsSpec extends AnyFunSuite with BeforeAndAfterEach {
     override def afterEach(): Unit = {
         MongoDBQueryUtil.clientFactoryOverride = null
         MongoDBQueryUtil.maxResultBytes = savedCeiling
-        ScopeDenialFixtures.install(savedEnv)
+        GlobalStateFixture.installEnv(savedEnv)
     }
 
     // ------------------------------------------------------------- socket read timeout

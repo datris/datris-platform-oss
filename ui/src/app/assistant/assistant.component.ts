@@ -1,6 +1,6 @@
-import { Component, OnInit, OnDestroy, ViewChild, ElementRef, AfterViewInit, AfterViewChecked, NgZone } from '@angular/core';
+import { Component, OnInit, OnDestroy, ViewChild, ElementRef, AfterViewInit, AfterViewChecked, NgZone, HostListener, Injector } from '@angular/core';
 import { ActivatedRoute, Router } from '@angular/router';
-import { AssistantStateService, AssistantTurn, ToolCard, TextSegment, askUserAnswer, askUserSelected, isExclusiveAskOption, formatAskUserAnswers, schemaProposalRows, schemaReplyName, SchemaProposalState, SCHEMA_PREVIEW_RENDER_CAP, RuleProposalState, ruleReplyItems, ruleReplyText, ruleSkipText } from './assistant-state.service';
+import { AssistantStateService, AssistantTurn, ToolCard, TextSegment, askUserAnswer, askUserSelected, askUserOptions, askUserNotSetUp, askUserApplyAvailable, isExclusiveAskOption, formatAskUserAnswers, schemaProposalRows, schemaReplyName, SchemaProposalState, SCHEMA_PREVIEW_RENDER_CAP, RuleProposalState, ruleReplyItems, ruleReplyText, ruleSkipText } from './assistant-state.service';
 import { SecretsService } from '../secrets.service';
 import { TapService } from '../tap.service';
 import { PipelineService } from '../pipeline.service';
@@ -8,6 +8,8 @@ import { ApprovalsService, PolicyToolOutcome } from '../approvals.service';
 import { httpErrorText } from '../shared/http-error';
 import { providerDisplayName } from '../shared/provider-label';
 import { AuthService } from '../auth.service';
+import { NotSetUpDestination } from '../assistant.service';
+import { ConfigAssistantStateService } from '../config-chat/config-assistant-state.service';
 
 interface StarterPrompt {
   label: string;
@@ -56,11 +58,13 @@ export class AssistantComponent implements OnInit, OnDestroy, AfterViewInit, Aft
     private route: ActivatedRoute,
     private router: Router,
     private zone: NgZone,
-    private auth: AuthService
+    private auth: AuthService,
+    private injector: Injector
   ) { }
 
   ngOnInit(): void {
     this.state.ensureInit();
+    this.refreshDestinationChips();
     this.scrollPending = true;
     this.zone.runOutsideAngular(() => {
       this.tickHandle = setInterval(() => {
@@ -673,6 +677,126 @@ export class AssistantComponent implements OnInit, OnDestroy, AfterViewInit, Aft
     if (!au || au.submitted || au.skipped) return;
     au.skipped = true;
     requestAnimationFrame(() => this.composerEl?.nativeElement.focus());
+  }
+
+  // -------- Destination question: supported but not set up --------
+
+  /** The line a chip shows on hover (D4). */
+  static readonly CHIP_SECRET_LINE = 'Needs a connection secret. Set it up under Configuration > Secrets.';
+  static readonly CHIP_SERVICE_LINE = 'Not running on this install. Your administrator can enable it; see the installation guide.';
+
+  /** Each structured destination's page on the docs site. The UI owns this
+   *  mapping (the server sends only the canonical name); a name not listed
+   *  here renders as a plain, non-link chip. */
+  static readonly DESTINATION_DOCS: Readonly<Record<string, string>> = {
+    snowflake: 'https://docs.datris.ai/destinations/snowflake',
+    databricks: 'https://docs.datris.ai/destinations/databricks',
+    sqlserver: 'https://docs.datris.ai/destinations/sql-server',
+    mongodb: 'https://docs.datris.ai/destinations/mongodb',
+    postgres: 'https://docs.datris.ai/destinations/postgres',
+    objectstore: 'https://docs.datris.ai/destinations/object-store'
+  };
+
+  private chipRefreshInFlight = false;
+  /** When the last availability read was issued (0: none yet, or the
+   *  "Set up a destination" link was used since). */
+  private chipRefreshAt = 0;
+  /** Least time between two window-focus refreshes: each read runs live
+   *  probes server-side. Mount always refreshes. */
+  static readonly CHIP_FOCUS_REFRESH_MS = 12000;
+
+  /** The model's options plus any the card added on return. */
+  askOptions(card: ToolCard, index: number): { label: string; description: string; exclusive?: boolean }[] {
+    return card.askUser ? askUserOptions(card.askUser, index) : [];
+  }
+
+  /** "Also supported, not set up here" chips for one question. */
+  askChips(card: ToolCard, index: number): NotSetUpDestination[] {
+    return card.askUser ? askUserNotSetUp(card.askUser, index) : [];
+  }
+
+  askChipReason(c: NotSetUpDestination): string {
+    return c.needs === 'secret' ? AssistantComponent.CHIP_SECRET_LINE : AssistantComponent.CHIP_SERVICE_LINE;
+  }
+
+  /** The chip's docs page, or null for a name the UI does not know. */
+  askChipDocsUrl(c: NotSetUpDestination): string | null {
+    return Object.prototype.hasOwnProperty.call(AssistantComponent.DESTINATION_DOCS, c.name)
+      ? AssistantComponent.DESTINATION_DOCS[c.name]
+      : null;
+  }
+
+  /** Accessible name of a linked chip: what it is, what is missing, and
+   *  that it opens the documentation in a new tab. */
+  askChipLinkLabel(c: NotSetUpDestination): string {
+    return c.label + ', not set up. ' + this.askChipReason(c) + ' Opens the documentation in a new tab.';
+  }
+
+  /** "Set up a destination": for someone who may open Configuration, when a
+   *  chip needs a connection secret (D5). */
+  showAskChipLink(card: ToolCard, index: number): boolean {
+    return this.canSeeConfig && this.askChips(card, index).some(c => c.needs === 'secret');
+  }
+
+  /** Go to Configuration > Secrets and leave a draft in the Configuration
+   *  chat naming the destinations; nothing is sent, the card stays open. */
+  openDestinationSetup(card: ToolCard, index: number): void {
+    const labels = this.askChips(card, index).filter(c => c.needs === 'secret').map(c => c.label);
+    if (labels.length === 0) return;
+    // Coming back from setting it up must refresh at once, whatever the
+    // focus throttle says.
+    this.chipRefreshAt = 0;
+    const configChat = this.injector.get(ConfigAssistantStateService, null);
+    if (configChat && !(configChat.draft || '').trim()) {
+      configChat.seedDraft('Help me add a connection secret so I can load data into ' + AssistantComponent.orJoin(labels) + '.');
+    }
+    this.router.navigate(['/configuration'], { queryParams: { tab: 'secrets' } });
+  }
+
+  private static orJoin(items: string[]): string {
+    if (items.length <= 1) return items.join('');
+    if (items.length === 2) return items[0] + ' or ' + items[1];
+    return items.slice(0, -1).join(', ') + ', or ' + items[items.length - 1];
+  }
+
+  /** On return (init, window focus): when a pending card shows chips,
+   *  re-read which destinations are available and turn any now listed into
+   *  options on the same card (D6). A failed or empty read changes nothing. */
+  @HostListener('window:focus')
+  onWindowFocus(): void {
+    if (Date.now() - this.chipRefreshAt < AssistantComponent.CHIP_FOCUS_REFRESH_MS) return;
+    this.refreshDestinationChips();
+  }
+
+  refreshDestinationChips(): void {
+    if (this.chipRefreshInFlight) return;
+    const pending = this.pendingChipCards();
+    if (pending.length === 0) return;
+    const svc: any = this.pipelineService;
+    if (!svc || typeof svc.getAvailableDestinations !== 'function') return;
+    this.chipRefreshInFlight = true;
+    this.chipRefreshAt = Date.now();
+    svc.getAvailableDestinations().subscribe({
+      next: (available: string[]) => {
+        this.chipRefreshInFlight = false;
+        for (const card of this.pendingChipCards()) askUserApplyAvailable(card.askUser!, available);
+      },
+      error: () => { this.chipRefreshInFlight = false; }
+    });
+  }
+
+  private pendingChipCards(): ToolCard[] {
+    const out: ToolCard[] = [];
+    for (const t of this.state.turns) {
+      if (t.role !== 'assistant') continue;
+      for (const s of (t as AssistantTurn).segments) {
+        if (s.kind !== 'tool') continue;
+        const au = (s as ToolCard).askUser;
+        if (!au || au.submitted || au.skipped) continue;
+        if (au.questions.some((_, i) => askUserNotSetUp(au, i).length > 0)) out.push(s as ToolCard);
+      }
+    }
+    return out;
   }
 
   askUserSummaryLines(card: ToolCard): string[] {

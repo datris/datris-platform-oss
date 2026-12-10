@@ -6,7 +6,7 @@ Copyright (C) 2026 Datris (https://datris.ai)
  */
 
 import ai.datris.model.DatrisEnvironment
-import ai.datris.util.{APIKeyValidator, SecretsUtil}
+import ai.datris.util.{APIKeyValidator, SecretMapStore, SecretsUtil, StoreUnreadableException}
 import com.google.gson.{Gson, JsonArray, JsonObject}
 import org.slf4j.LoggerFactory
 
@@ -96,64 +96,75 @@ object RecoveryKey {
         val env = DatrisEnvironment.values
         if (env == null || !env.useApiKeys) return
         try {
-            val existing = SecretsUtil.getSecretMap(apiKeysSecretName).map(_.asScala.toMap).getOrElse(Map.empty[String, String])
-            if (existing.contains(Label)) {
-                grantMissingCapabilities()
-                return
+            val keysPath = apiKeysSecretName
+            val metaPath = metadataSecretName
+            // Both key secrets are locked (SecretMapStore's one lock order) and
+            // read before any write; a read that could not be completed skips
+            // the whole step (StoreUnreadableException below), writing nothing.
+            val outcome: Option[(String, Option[String])] = SecretMapStore.withLocks(keysPath, metaPath) {
+                val keys = SecretMapStore.read(keysPath, "key")
+                val meta = SecretMapStore.read(metaPath, "key")
+                if (keys.data.contains(Label)) grantMissingCapabilities(meta).map(m => ("grant", Some(m)))
+                else {
+                    val value = randomHex(32)
+                    val keyId = "k_" + randomHex(6)
+                    val sdf = new java.text.SimpleDateFormat(DatrisEnvironment.current.dateFormat)
+                    sdf.setTimeZone(java.util.TimeZone.getTimeZone(DatrisEnvironment.current.dateTimezone))
+                    val now = sdf.format(new java.util.Date())
+
+                    val metaJson = new JsonObject()
+                    val caps = new JsonArray()
+                    Capabilities.foreach(caps.add)
+                    metaJson.add("capabilities", caps)
+                    metaJson.addProperty("createdAt", now)
+                    metaJson.addProperty("createdBy", "system:recovery-agent")
+                    metaJson.addProperty("revoked", false)
+                    metaJson.addProperty("keyId", keyId)
+
+                    // Metadata first, then the key (as POST /keys): a failure in
+                    // between never leaves a live key without its capabilities.
+                    try {
+                        SecretMapStore.write(meta, meta.data + (Label -> new Gson().toJson(metaJson)), "key")
+                        SecretMapStore.write(keys, keys.data + (Label -> value), "key")
+                    } finally APIKeyValidator.invalidateCache()
+                    Some(("issue", Some(keyId)))
+                }
             }
-
-            val value = randomHex(32)
-            val keyId = "k_" + randomHex(6)
-            val sdf = new java.text.SimpleDateFormat(DatrisEnvironment.current.dateFormat)
-            sdf.setTimeZone(java.util.TimeZone.getTimeZone(DatrisEnvironment.current.dateTimezone))
-            val now = sdf.format(new java.util.Date())
-
-            val keys = new java.util.LinkedHashMap[String, Object]()
-            existing.foreach { case (k, v) => keys.put(k, v) }
-            keys.put(Label, value)
-            SecretsUtil.writeSecret(apiKeysSecretName, keys)
-
-            val meta = new JsonObject()
-            val caps = new JsonArray()
-            Capabilities.foreach(caps.add)
-            meta.add("capabilities", caps)
-            meta.addProperty("createdAt", now)
-            meta.addProperty("createdBy", "system:recovery-agent")
-            meta.addProperty("revoked", false)
-            meta.addProperty("keyId", keyId)
-            val existingMeta = SecretsUtil.getSecretMap(metadataSecretName).map(_.asScala.toMap).getOrElse(Map.empty[String, String])
-            val metaMap = new java.util.LinkedHashMap[String, Object]()
-            existingMeta.foreach { case (k, v) => metaMap.put(k, v) }
-            metaMap.put(Label, new Gson().toJson(meta))
-            SecretsUtil.writeSecret(metadataSecretName, metaMap)
-
-            APIKeyValidator.invalidateCache()
-            ai.datris.audit.AuditLog.system("key", "issue", "key", Label)
-            logger.info("Issued the recovery-agent API key (keyId=" + keyId + ")")
+            outcome.foreach {
+                case ("issue", keyId) =>
+                    ai.datris.audit.AuditLog.system("key", "issue", "key", Label)
+                    logger.info("Issued the recovery-agent API key (keyId=" + keyId.getOrElse("") + ")")
+                case (_, granted) =>
+                    val md = new JsonObject()
+                    md.addProperty("granted", granted.getOrElse(""))
+                    ai.datris.audit.AuditLog.system("key", "grant", "key", Label, md)
+                    logger.info("Granted the recovery-agent API key new capabilities: " + granted.getOrElse(""))
+            }
         } catch {
-            case e: Exception => logger.error("Could not ensure the recovery-agent key: " + e.getMessage)
+            case _: StoreUnreadableException =>
+                // No retry loop: the runner refuses to act without its key
+                // (value() below) and the next restart issues it.
+                logger.error("Recovery agent: could not read the key store; the recovery-agent key was not issued and nothing was changed")
+            case e: Exception =>
+                logger.error("Could not ensure the recovery-agent key: " + e.getClass.getSimpleName + ": " + e.getMessage)
         }
     }
 
-    private def grantMissingCapabilities(): Unit = {
-        val existingMeta = SecretsUtil.getSecretMap(metadataSecretName).map(_.asScala.toMap).getOrElse(Map.empty[String, String])
-        val json = existingMeta.getOrElse(Label, "")
+    /** Widen the stored capability list of the live key (caller holds both
+      * key-secret locks and read `meta`). Answers the granted capabilities,
+      * comma-separated, or None when nothing was written. */
+    private def grantMissingCapabilities(meta: SecretMapStore.Read): Option[String] = {
+        val json = meta.data.getOrElse(Label, "")
         val missing = if (json.isEmpty) Nil else missingCapabilities(json)
-        if (missing.isEmpty) return
+        if (missing.isEmpty) return None
         val o = com.google.gson.JsonParser.parseString(json).getAsJsonObject
         val caps = new JsonArray()
         val have = if (o.has("capabilities") && o.get("capabilities").isJsonArray) o.getAsJsonArray("capabilities").asScala.map(_.getAsString).toList else Nil
         (have ++ missing).foreach(caps.add)
         o.add("capabilities", caps)
-        val metaMap = new java.util.LinkedHashMap[String, Object]()
-        existingMeta.foreach { case (k, v) => metaMap.put(k, v) }
-        metaMap.put(Label, new Gson().toJson(o))
-        SecretsUtil.writeSecret(metadataSecretName, metaMap)
-        APIKeyValidator.invalidateCache()
-        val md = new JsonObject()
-        md.addProperty("granted", missing.mkString(","))
-        ai.datris.audit.AuditLog.system("key", "grant", "key", Label, md)
-        logger.info("Granted the recovery-agent API key new capabilities: " + missing.mkString(", "))
+        try SecretMapStore.write(meta, meta.data + (Label -> new Gson().toJson(o)), "key")
+        finally APIKeyValidator.invalidateCache()
+        Some(missing.mkString(","))
     }
 
     /** The key's secret value, for the runner's MCP calls. None when keys are

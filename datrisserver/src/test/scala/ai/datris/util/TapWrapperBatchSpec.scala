@@ -89,7 +89,7 @@ class TapWrapperBatchSpec extends AnyFunSuite with BeforeAndAfterAll {
         mongoDbSecretName = null,
         kafkaProducerSecretName = null,
         kafkaConsumerConfig = null,
-        mongoDbConfig = MongoDBConfig("mongodb://unused", "datris", "datris"),
+        mongoDbConfig = MongoDBConfig("mongodb://unused/?serverSelectionTimeoutMS=200&connectTimeoutMS=200", "datris", "datris"),
         minIOConfig = null,
         activeMQConfig = null,
         aiConfig = null,

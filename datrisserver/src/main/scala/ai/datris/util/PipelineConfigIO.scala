@@ -142,7 +142,10 @@ object PipelineConfigIO {
                 scriptPath = null,
                 changeNote = changeNote,
                 createdAt = now,
-                createdBy = actor
+                createdBy = actor,
+                // The approver of the replayed request this version names as
+                // author (ai.datris.auth.VersionApproval); null outside one.
+                approvedBy = ai.datris.auth.VersionApproval.approvedByFor(actor)
             )
         )
 

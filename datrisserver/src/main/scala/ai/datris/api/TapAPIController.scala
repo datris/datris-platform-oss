@@ -362,7 +362,34 @@ object TapAPIController {
       * `tap:create` or `tap:update` over a stored one (403 on `update`).
       * Right is the config to save; keys get no catalog defaulting. Reads
       * nothing. */
-    def saveGuardDecision(request: HttpServletRequest, config: TapConfig, stored: TapConfig): Either[ResponseEntity[String], TapConfig] =
+    def saveGuardDecision(request: HttpServletRequest, config: TapConfig, stored: TapConfig): Either[ResponseEntity[String], TapConfig] = {
+        // Every caller: a reserved catalog word is never newly assigned
+        // (after a restricted session's hidden-item 404); a save keeping the
+        // stored value is accepted. A catalog the rules below fill in is held
+        // to the same rule.
+        if (config != null) {
+            RestrictedCatalogRules
+                .reservedWordRefusal(
+                    request,
+                    "tap",
+                    config.catalog,
+                    stored != null,
+                    if (stored == null) null else stored.catalog,
+                    if (stored == null) null else stored.createdByKeyLabel
+                )
+                .foreach(r => return Left(r))
+        }
+        saveGuardDecisionScoped(request, config, stored) match {
+            case Right(c) if config != null && c != null && c.catalog != config.catalog =>
+                RestrictedCatalogRules.resolvedCatalogRefusal(config.catalog, c.catalog, if (stored == null) null else stored.catalog) match {
+                    case Some(r) => Left(r)
+                    case None => Right(c)
+                }
+            case other => other
+        }
+    }
+
+    private def saveGuardDecisionScoped(request: HttpServletRequest, config: TapConfig, stored: TapConfig): Either[ResponseEntity[String], TapConfig] =
         if (CapabilityCheck.isRestrictedSession(request)) catalogForSave(request, config, stored)
         else
             CapabilityCheck.resolvedKey(request) match {
@@ -1461,6 +1488,12 @@ object TapAPIController {
     /** The `/tap/run` body for a `reuseLastTest` request answered from `held`:
       * the usual test response (records cut to `testPreviewSize(testLimit)`)
       * plus `reused: true` and `testedAt`. No logs, no tokens: nothing ran. */
+    /** The `targetPipeline` a run's answer reports: the pipeline its rows
+      * were loaded into ([[TapScriptResult.loadedInto]], the renamed pipeline
+      * when the run followed a rename of its target), else the tap's target. */
+    private[api] def reportedTarget(tap: TapConfig, result: TapScriptResult): String =
+        Option(result).flatMap(r => Option(r.loadedInto)).getOrElse(tap.targetPipeline)
+
     private[api] def reusedTestResponse(tap: TapConfig, held: TapTestPreviewCache.Held, testLimit: Int): java.util.Map[String, Any] = {
         val size = testPreviewSize(testLimit)
         val cut = held.records.size() > size
@@ -2045,8 +2078,19 @@ class TapAPIController {
                     case Left(refused) => return Left(refused)
                     case Right(c) => c
                 }
-            else if (!TapAPIController.saveGuardNeeded(request)) tapConfig
-            else
+            else if (!TapAPIController.saveGuardNeeded(request)) {
+                // Callers the guard does not decide (administrators, full
+                // access, API keys off): the reserved-word rule of
+                // saveGuardDecision, against the stored tap of this name (read
+                // only when the sent catalog is a reserved word).
+                if (CatalogOps.isReservedWord(tapConfig.catalog)) {
+                    val stored = storedOnce()
+                    CatalogOps
+                        .assignRefusal(tapConfig.catalog, if (stored == null) null else stored.catalog)
+                        .foreach(m => return Left(RestrictedCatalogRules.badRequest(m)))
+                }
+                tapConfig
+            } else
                 TapAPIController.saveGuardDecision(request, tapConfig, storedOnce()) match {
                     case Left(refused) => return Left(refused)
                     case Right(c) => c
@@ -2885,37 +2929,63 @@ class TapAPIController {
                 )
 
             def existingReference(extra: (String, String)*): ResponseEntity[String] = referenceOf(existing, extra: _*)
-            def referenceOf(t: TapConfig, extra: (String, String)*): ResponseEntity[String] = {
-                val same = new java.util.HashMap[String, String]()
+            def referenceOf(t: TapConfig, extra: (String, String)*): ResponseEntity[String] = referenceWith(t, None, extra: _*)
+            // `changed` (a JSON boolean) is answered by a take-over only.
+            def referenceWith(t: TapConfig, changed: Option[Boolean], extra: (String, String)*): ResponseEntity[String] = {
+                val same = new java.util.LinkedHashMap[String, Any]()
                 same.put("scriptPath", t.scriptPath)
                 same.put("storage", if (t.scriptStorage == "github") "github" else store.storage)
                 same.put("scriptRepoPath", t.scriptRepoPath)
                 same.put("scriptCommitSha", t.scriptCommitSha)
                 extra.foreach { case (k, v) => same.put(k, v) }
+                changed.foreach(c => same.put("changed", java.lang.Boolean.valueOf(c)))
                 new ResponseEntity[String](new Gson().toJson(same), HttpStatus.OK)
             }
 
             // The take-over of the same content: one version of the unchanged
             // tap naming the caller, under the tap's lock; nothing stored, no
-            // commit, no repoint, no gate, no test stamp change.
+            // commit, no repoint, no gate, no test stamp change. A repeat by
+            // the identity already recorded as the script author (the pair
+            // the writer would record: on a verified approval replay, the
+            // requester) writes nothing and answers `changed: false`; the
+            // request's ordinary audit row carries `takeOver: true, changed:
+            // false` (no row of its own).
             if (takeOverSame) {
                 val actor = VersionActor.resolve(request)
-                val outcome: Either[ResponseEntity[String], TapConfig] = TapConfigIO.withTapLock(tapName) {
+                val author = VersionActor.author(request)
+                // Right(Some(written)): a take-over was recorded; Right(None): the caller already holds it.
+                val outcome: Either[ResponseEntity[String], Option[TapConfig]] = TapConfigIO.withTapLock(tapName) {
                     val fresh = io.readTap(tapName)
                     if (fresh == null || !TapConfigIO.sameTap(existing, fresh)) Left(TapAPIController.tapReplacedDuringSave(tapName))
                     else if (TapAPIController.accessChanged(existing, fresh) || !TapLastEditor.sameCode(existing, fresh))
                         Left(TapAPIController.tapChangedDuringWrite(tapName))
-                    else Right(TapScriptAuthor.by(VersionActor.author(request)) { io.writeVersioned(fresh, TapLastEditor.TakeOverNote, actor) })
+                    else if (TapScriptAuthor.sameAuthor(fresh, author)) Right(None)
+                    else Right(Some(TapScriptAuthor.by(author) { io.writeVersioned(fresh, TapLastEditor.TakeOverNote, actor) }))
                 }
                 outcome match {
                     case Left(refused) => return refused
+                    case Right(None) =>
+                        val md = new com.google.gson.JsonObject
+                        md.addProperty("takeOver", true)
+                        md.addProperty("changed", false)
+                        request.setAttribute(
+                            ai.datris.audit.AuditLog.MetadataAttr,
+                            TapAPIController.mergedAuditMetadata(request.getAttribute(ai.datris.audit.AuditLog.MetadataAttr), md)
+                        )
+                        return referenceWith(
+                            existing,
+                            Some(false),
+                            "scriptEditor" -> actor,
+                            "scriptAuthor" -> author._1,
+                            "scriptAuthorKind" -> author._2
+                        )
                     // The recorded script author too, so the dialog can show it.
-                    case Right(written) =>
+                    case Right(Some(written)) =>
                         val recordedAs =
                             if (written != null && written.scriptAuthorKind != null)
                                 Seq("scriptAuthor" -> written.scriptAuthor, "scriptAuthorKind" -> written.scriptAuthorKind)
                             else Nil
-                        return existingReference(Seq("scriptEditor" -> actor) ++ recordedAs: _*)
+                        return referenceWith(existing, Some(true), Seq("scriptEditor" -> actor) ++ recordedAs: _*)
                 }
             }
 
@@ -4063,7 +4133,9 @@ class TapAPIController {
                 response.put("description", tapConfig.description)
                 response.put("status", if (result.error == null) "success" else "failure")
                 response.put("mode", mode)
-                response.put("targetPipeline", tapConfig.targetPipeline)
+                // The pipeline the rows were loaded into (a rename of the
+                // target during the run is followed); else the tap's target.
+                response.put("targetPipeline", TapAPIController.reportedTarget(tapConfig, result))
                 response.put("persisted", java.lang.Boolean.valueOf(persisted))
                 if (persistedReason != null) response.put("persistedReason", persistedReason)
                 if (result.publisherToken != null) response.put("publisherToken", result.publisherToken)

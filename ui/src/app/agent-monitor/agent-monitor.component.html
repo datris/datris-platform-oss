@@ -20,7 +20,7 @@
       <h2 class="section-title">Connections</h2>
       <span class="conn-status" [class.conn-ok]="connected" [class.conn-bad]="!connected">
         <span class="dot"></span>
-        {{ connected ? 'connected' : 'mcp-server unreachable' }}
+        <span class="conn-label">{{ connLabel }}</span>
       </span>
     </div>
 

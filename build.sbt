@@ -217,7 +217,27 @@ lazy val datrisserver = project
         ),
         // Opt-in heap cap for the forked test JVM (e.g. DATRIS_TEST_XMX=512m) so
         // the streaming specs can prove bounded memory; default heap unchanged.
-        Test / javaOptions ++= sys.env.get("DATRIS_TEST_XMX").map("-Xmx" + _).toSeq
+        Test / javaOptions ++= sys.env.get("DATRIS_TEST_XMX").map("-Xmx" + _).toSeq,
+        // Report-only leak detector: after each suite, writes any process-wide
+        // state it left behind (environment, AuditLog test seams, audit queue,
+        // datris.* system properties) to datrisserver/target/global-state-leaks.txt
+        // (plans/stories/server-tests-order-dependent.md, Decision 5).
+        Test / testOptions += Tests.Argument(TestFrameworks.ScalaTest, "-C", "ai.datris.testsupport.GlobalStateLeakReporter"),
+        // Opt-in suite order, to prove no suite depends on what ran before it:
+        // DATRIS_TEST_ORDER=reverse runs today's order backwards;
+        // DATRIS_TEST_ORDER=shuffle:<seed> shuffles the name-sorted suites with
+        // that seed (the same order on every machine). Unset: today's order.
+        Test / definedTests := {
+            val tests = (Test / definedTests).value
+            sys.env.get("DATRIS_TEST_ORDER").map(_.trim).filter(_.nonEmpty) match {
+                case None => tests
+                case Some("reverse") => tests.reverse
+                case Some(o) if o.startsWith("shuffle:") =>
+                    val seed = scala.util.Try(o.stripPrefix("shuffle:").trim.toLong).getOrElse(sys.error("DATRIS_TEST_ORDER: bad seed in " + o))
+                    new scala.util.Random(seed).shuffle(tests.sortBy(_.name))
+                case Some(o) => sys.error("DATRIS_TEST_ORDER must be reverse or shuffle:<seed>, got " + o)
+            }
+        }
     )
 
 lazy val allDependencies = Seq(

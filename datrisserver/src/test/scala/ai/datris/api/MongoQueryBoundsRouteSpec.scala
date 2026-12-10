@@ -5,6 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.model.{DatrisEnvironment, DatrisException, MongoDBConfig}
 import ai.datris.util.MongoDBQueryUtil
@@ -29,7 +30,7 @@ import java.lang.reflect.{InvocationTargetException, Method}
   *
   * `MongoDBQueryUtil.maxResultBytes` does not exist yet, so it is set by
   * reflection; until the story lands the tests that need it fail naming it. */
-class MongoQueryBoundsRouteSpec extends AnyFunSuite with BeforeAndAfterEach {
+class MongoQueryBoundsRouteSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
 
     private val Host = "mongo-7.internal.example"
     private var saved: DatrisEnvironment = _
@@ -84,13 +85,13 @@ class MongoQueryBoundsRouteSpec extends AnyFunSuite with BeforeAndAfterEach {
     override def beforeEach(): Unit = {
         saved = DatrisEnvironment.values
         savedCeiling = scala.util.Try(invoke(accessor("maxResultBytes", 0))).toOption
-        ScopeDenialFixtures.install(
+        GlobalStateFixture.installEnv(
             ai.datris.util.PlatformCollectionFixtures.named(
                 ScopeDenialFixtures.auditEnv().copy(
                     environment = "oss",
                     useApiKeys = false,
                     useAuditLog = false,
-                    mongoDbConfig = MongoDBConfig("mongodb://unused", "datris", "oss")
+                    mongoDbConfig = MongoDBConfig("mongodb://unused/?serverSelectionTimeoutMS=200&connectTimeoutMS=200", "datris", "oss")
                 )
             )
         )
@@ -102,7 +103,7 @@ class MongoQueryBoundsRouteSpec extends AnyFunSuite with BeforeAndAfterEach {
             case n: java.lang.Number => setCeiling(n.longValue)
             case _ => ()
         }
-        ScopeDenialFixtures.install(saved)
+        GlobalStateFixture.installEnv(saved)
     }
 
     private def body(limit: Int, filter: java.util.Map[String, Any] = null): java.util.Map[String, Any] = {

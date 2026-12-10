@@ -11,7 +11,7 @@ import ai.datris.model.{ObjectStoreEventMessage, DatrisEnvironment, TenantContex
 import ai.datris.util.{NoSQLDbUtil, QueueUtil}
 import ai.datris.controller.{FileNotifier, JobRunner}
 import ai.datris.model._
-import ai.datris.util.{DataPuller, TapScheduler}
+import ai.datris.util.{DataPuller, PipelineIngestGate, TapScheduler}
 import org.slf4j.{Logger, LoggerFactory}
 import org.springframework.scheduling.annotation.Scheduled
 import org.springframework.stereotype.Component
@@ -136,8 +136,20 @@ class ScheduledBatchTasks {
 
     private def newFileReceived(bucket: String, key: String): Unit = {
         try {
-            val jobContext = new FileNotifier().process(bucket, key)
-            GlobalJobContext.addJobContext(jobContext)
+            // Counted in on the pipeline the drop is attributed to (its key, or
+            // its .metadata.json companion or archive once read), from the
+            // config read until the job is listed (PipelineIngestGate).
+            new FileNotifier().process(
+                bucket,
+                key,
+                (pipeline: String, body: () => JobContext) =>
+                    PipelineIngestGate.admit(pipeline) {
+                        val jobContext = body()
+                        GlobalJobContext.addJobContext(jobContext)
+                        jobContext
+                    }
+            )
+            ()
         } finally {
             TenantContext.clear()
         }
@@ -209,13 +221,24 @@ class ScheduledBatchTasks {
         })
     }
 
-    private def isAppInitialized: Boolean = {
-        DatrisEnvironment != null && DatrisEnvironment.current != null && DatrisEnvironment.current.initialized
-    }
+    /** The environment is built AND StartupRunner.run has finished. Until
+      * then every /api/ request answers 503 Server is starting, so work that
+      * calls the platform's own API (tap scripts, the recovery agent) must
+      * not start yet. */
+    private def isAppInitialized: Boolean =
+        ScheduledBatchTasks.appInitialized(
+            DatrisEnvironment != null && DatrisEnvironment.current != null && DatrisEnvironment.current.initialized,
+            ai.datris.util.ServerReadiness.starting
+        )
 }
 
 object ScheduledBatchTasks {
     private val logger: Logger = LoggerFactory.getLogger(classOf[ScheduledBatchTasks])
+
+    /** Scheduled work runs only once the environment is initialized and the
+      * server is no longer starting (plans/stories/api-key-rejected-at-startup.md). */
+    private[datris] def appInitialized(environmentInitialized: Boolean, serverStarting: Boolean): Boolean =
+        environmentInitialized && !serverStarting
 
     /** Parse an object-store event message into (bucket, URL-decoded key) pairs, de-duplicated. Null-safe. */
     private[datris] def recordsOf(message: QueueMessage): Seq[(String, String)] = {

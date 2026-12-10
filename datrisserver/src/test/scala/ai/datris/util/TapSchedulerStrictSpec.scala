@@ -6,7 +6,7 @@ Copyright (C) 2026 Datris (https://datris.ai)
  */
 
 import ai.datris.audit.StrictAuditGate
-import ai.datris.model.{DatrisEnvironment, TapConfig, TenantContext}
+import ai.datris.model.TapConfig
 import org.scalatest.funsuite.AnyFunSuite
 
 import java.util.Date
@@ -22,20 +22,12 @@ class TapSchedulerStrictSpec extends AnyFunSuite {
     test("a due tap is skipped while the strict audit gate is closed and fires once it reopens") {
         val fired = mutable.ArrayBuffer[String]()
         TapScheduler.fireOverride = (t: TapConfig) => fired.synchronized { fired += t.name; () }
-        val gate = new StrictAuditGate
         try {
-            gate.close()
-            try {
+            StrictAuditGate.closed {
                 TapScheduler.checkSchedules(Seq(dueTap), new Date())
                 assert(fired.isEmpty, "nothing fires while audited actions are refused")
-            } finally gate.reopen()
-
-            val saved = DatrisEnvironment.values
-            val e = gate.env(strict = true)
-            DatrisEnvironment.values = e
-            TenantContext.set(e)
-            try TapScheduler.checkSchedules(Seq(dueTap), new Date())
-            finally { TenantContext.clear(); DatrisEnvironment.values = saved }
+            }
+            StrictAuditGate.open(TapScheduler.checkSchedules(Seq(dueTap), new Date()))
             assert(fired.toList == List("due"), "the due tap fires on the first open tick")
         } finally TapScheduler.fireOverride = null
     }
