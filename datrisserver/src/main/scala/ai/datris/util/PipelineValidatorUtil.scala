@@ -18,7 +18,9 @@ object PipelineValidatorUtil {
       * (DATABASE_NAME, SCHEMA_NAME) with sensible runtime defaults from DatrisEnvironment.
       * Runs before validate so configs that came from auto-generation are immediately usable.
       *
-      * - dbName: null/empty/"DATABASE_NAME" → DatrisEnvironment.current.postgresDatabase
+      * - dbName: null/empty/"DATABASE_NAME" → `mongodb.database` for a MongoDB
+      *   block ([[MongoReservedNames.saveDatabase]]), else
+      *   DatrisEnvironment.current.postgresDatabase
       * - schema: "SCHEMA_NAME" → "public"
       *
       * Table name is intentionally left alone — if it's still "TABLE_NAME" the user
@@ -34,7 +36,10 @@ object PipelineValidatorUtil {
         if (!needsDbName && !needsSchema) return config
 
         val newDb = db.copy(
-            dbName = if (needsDbName) DatrisEnvironment.current.postgresDatabase else db.dbName,
+            dbName =
+                if (!needsDbName) db.dbName
+                else if (db.useMongoDB) MongoReservedNames.saveDatabase(db, DatrisEnvironment.current)
+                else DatrisEnvironment.current.postgresDatabase,
             schema = if (needsSchema) "public" else db.schema
         )
         config.copy(destination = config.destination.copy(database = newDb))

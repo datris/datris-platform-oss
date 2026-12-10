@@ -126,7 +126,7 @@ Response:
 }
 ```
 
-Replace `DATABASE_NAME`, `SCHEMA_NAME`, and `TABLE_NAME` with real values, then register the pipeline:
+Replace `DATABASE_NAME`, `SCHEMA_NAME`, and `TABLE_NAME` with real values, then register the pipeline (if `DATABASE_NAME` or `SCHEMA_NAME` is left as is, the save replaces it: `dbName` becomes the configured Postgres database, or `mongodb.database` for a MongoDB destination, and `schema` becomes `public`):
 
 ```bash
 curl -X POST http://localhost:8080/api/v1/pipeline \

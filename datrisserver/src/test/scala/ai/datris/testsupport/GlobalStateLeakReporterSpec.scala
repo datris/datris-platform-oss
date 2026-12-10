@@ -131,6 +131,16 @@ class GlobalStateLeakReporterSpec extends AnyFunSuite {
         }
     }
 
+    test("a suite that leaves the MongoDB loader's client seam set is named with that seam") {
+        clean {
+            val report = runSuite("LeavesMongoLoaderClientSuite") {
+                ai.datris.util.MongoDBLoader.clientFactoryOverride = () => throw new IllegalStateException("never called")
+            }
+            assertNamed(report, "LeavesMongoLoaderClientSuite", "MongoDBLoader.clientFactoryOverride is set")
+            assert(ai.datris.util.MongoDBLoader.clientFactoryOverride == null)
+        }
+    }
+
     test("a suite that leaves entries in the audit queue is named with queueDepth") {
         clean {
             var report: List[String] = Nil

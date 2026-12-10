@@ -77,10 +77,10 @@ object SharedDatasets {
                 val schema = if (blank(db.schema)) "public" else db.schema
                 out += Key("pgtable", "postgres", Seq(database, schema, db.table))
             }
-            if (db.useMongoDB && !blank(db.table)) {
-                val database = if (db.dbName == null) "datris" else db.dbName
-                out += Key("mongodb", "mongodb", Seq(database, db.table))
-            }
+            // The database the loader writes to, exactly as stored; none (no
+            // key) when the stored name is unusable: such a config loads nothing.
+            if (db.useMongoDB && !blank(db.table))
+                MongoReservedNames.storedDatabase(db).foreach(database => out += Key("mongodb", "mongodb", Seq(database, db.table)))
             if (db.useSnowflake && !blank(db.table))
                 out += Key(
                     "snowflake",

@@ -90,33 +90,56 @@ object MongoReservedNames {
     /** Whether the install's data database is its internal database. */
     def dataDatabaseIsInternal(env: DatrisEnvironment): Boolean = isInternal(dataDatabase(env), env)
 
-    /** The database the MongoDB loader writes `db` to: its `dbName`, or the
-      * save-time default when blank or the placeholder
-      * ([[PipelineValidatorUtil.applyDefaults]]). */
-    def loadDatabase(db: Database, env: DatrisEnvironment): String =
-        if (db.dbName == null || db.dbName.isEmpty || db.dbName == "DATABASE_NAME") Option(env).map(_.postgresDatabase).orNull else db.dbName
+    /** The placeholder auto-generated configs carry for a database name
+      * (AISchemaUtil templates, the tap-create template). A save replaces it
+      * ([[saveDatabase]]); a stored one is an ordinary MongoDB database name. */
+    val Placeholder: String = "DATABASE_NAME"
 
-    /** The database a pipeline delete drops `db`'s collection from: its
-      * `dbName`, else `datris`. `env` is unused. */
-    def deleteDatabase(db: Database, env: DatrisEnvironment): String =
-        if (db.dbName != null) db.dbName else "datris"
+    /** Whether `name` is usable as a MongoDB database name as stored: not
+      * null, not blank, no surrounding whitespace (the driver refuses those). */
+    def usableName(name: String): Boolean = name != null && name.nonEmpty && name.trim == name
+
+    /** The database the MongoDB loader writes `db` to, the delete drops its
+      * collection from, the shared-dataset key and lineage name: its `dbName`
+      * exactly as stored. None when null, blank, whitespace-only or padded:
+      * such a config loads nothing (the run fails) and a delete drops
+      * nothing. Never defaulted after the save. */
+    def storedDatabase(db: Database): Option[String] =
+        Option(db).map(_.dbName).filter(usableName)
+
+    /** The `dbName` a save stores for a MongoDB block: null, `""` or the
+      * placeholder become `mongodb.database` (the install's data database,
+      * which the default read-back query uses); any other value is kept as
+      * given (the save's naming rule refuses whitespace and padding). */
+    def saveDatabase(db: Database, env: DatrisEnvironment): String = {
+        val n = Option(db).map(_.dbName).orNull
+        if (n == null || n.isEmpty || n == Placeholder)
+            Option(dataDatabase(env)).filter(_.nonEmpty).getOrElse(Option(env).map(_.postgresDatabase).orNull)
+        else n
+    }
 
     /** [[DestinationRefusal]] when `db` is a MongoDB destination whose
       * collection is protected ([[protectedCollection]]) in the database it
-      * loads to or deletes from. Applies to every pipeline, stored or new:
-      * the loader, delete and every save use it. None otherwise. */
+      * names (as stored; a system database is recognised in any case and
+      * with padding, though a padded name never loads). Applies to every
+      * pipeline, stored or new: the loader, delete and every save use it.
+      * None otherwise. */
     def protectedProblem(db: Database, env: DatrisEnvironment): Option[String] =
         if (db == null || !db.useMongoDB) None
-        else if (Seq(loadDatabase(db, env), deleteDatabase(db, env)).exists(protectedCollection(_, db.table, env))) Some(DestinationRefusal)
+        else if (protectedCollection(db.dbName, db.table, env)) Some(DestinationRefusal)
         else None
 
     /** Whether `db` and `stored` name the same MongoDB destination: both
-      * MongoDB, the same collection, and databases that resolve to the same
-      * one ([[loadDatabase]], so a blank or placeholder name and the default
-      * name it resolves to are the same). */
+      * MongoDB, the same collection, and usable database names
+      * ([[storedDatabase]]) that are the same database. A config with no
+      * usable name is no destination. */
     def sameMongoDestination(db: Database, stored: Database, env: DatrisEnvironment): Boolean =
-        db != null && stored != null && db.useMongoDB && stored.useMongoDB && db.table == stored.table &&
-            sameDatabase(loadDatabase(db, env), loadDatabase(stored, env))
+        db != null && stored != null && db.useMongoDB && stored.useMongoDB && db.table == stored.table && {
+            (storedDatabase(db), storedDatabase(stored)) match {
+                case (Some(a), Some(b)) => sameDatabase(a, b)
+                case _ => false
+            }
+        }
 
     /** The save rule: [[protectedProblem]], and for a destination that is not
       * `stored`'s ([[sameMongoDestination]]) one in the internal database,
@@ -124,7 +147,7 @@ object MongoReservedNames {
     def destinationProblem(db: Database, env: DatrisEnvironment, stored: Database): Option[String] =
         protectedProblem(db, env).orElse(
             if (db == null || !db.useMongoDB || sameMongoDestination(db, stored, env) || dataDatabaseIsInternal(env)) None
-            else if (Seq(loadDatabase(db, env), deleteDatabase(db, env)).exists(isInternal(_, env))) Some(DestinationRefusal)
+            else if (isInternal(db.dbName, env)) Some(DestinationRefusal)
             else None
         )
 
