@@ -26,7 +26,7 @@ object PayloadStager {
     /** Delimited rows, one per line, no trailing newline (the exact bytes
       * `CSVReader.readFromStream` produced before staging existed). See
       * [[stageRowIterator]] for one-column payloads. */
-    def stageRows(stage: String, rows: List[String], delimiter: String, oneColumn: Boolean = false): StagedPayload =
+    def stageRows(stage: String, rows: List[String], delimiter: String, oneColumn: => Boolean = false): StagedPayload =
         stageRowIterator(stage, rows.iterator, delimiter, oneColumn)
 
     /** Same layout as [[stageRows]], fed from an iterator: rows are written and
@@ -39,12 +39,16 @@ object PayloadStager {
       * when its last row is empty the file ends with "\n", since otherwise
       * the staged reader would see no last record and the row would be lost
       * (plans/stories/csv-empty-cells-row-loss.md). Any other payload is
-      * written byte for byte as before, whatever its rows hold. */
-    def stageRowIterator(stage: String, rows: Iterator[String], delimiter: String, oneColumn: Boolean = false): StagedPayload = {
+      * written byte for byte as before, whatever its rows hold. `oneColumn`
+      * is evaluated once, after the last row has been read, so a stage whose
+      * header is only known once its rows are consumed (the batched REST
+      * preprocessor) can decide it then. */
+    def stageRowIterator(stage: String, rows: Iterator[String], delimiter: String, oneColumn: => Boolean = false): StagedPayload = {
         val format = StagedFormat.Delimited(delimiter)
         val (path, writer) = StagingArea.newWriter(stage, format)
         var count = 0L
         var lastEmpty = false
+        var single = false
         try {
             while (rows.hasNext) {
                 val row = rows.next()
@@ -53,9 +57,10 @@ object PayloadStager {
                 lastEmpty = row.isEmpty
                 count += 1
             }
-            if (lastEmpty && oneColumn) writer.write("\n")
+            single = oneColumn
+            if (lastEmpty && single) writer.write("\n")
         } finally writer.close()
-        StagedPayload(path.toString, format, count, Files.size(path), emptyRecordsAreRows = oneColumn)
+        StagedPayload(path.toString, format, count, Files.size(path), emptyRecordsAreRows = single)
     }
 
     /** True when a delimited payload with `header` holds exactly one column:
