@@ -18,6 +18,24 @@ import scala.collection.JavaConverters._
 import scala.util.Try
 
 object SparkObjectStoreLoader {
+
+    /** What the loader reaches outside the run (plans/stories/object-store-loader-process-spec.md,
+      * Decision 1). Each default is the production call; a test passes its
+      * own so `process()` can run end to end without S3, the config store or
+      * ActiveMQ. Passed in, never process-wide. */
+    private[util] case class Collaborators(
+        spark: () => SparkSession = () => SparkSessionManager.getOrCreate(),
+        outputLocation: (String, String) => String = (bucket, prefixKey) => defaultOutputLocation(bucket, prefixKey),
+        prepare: (JobContext, String, Boolean) => IcebergRestSession.Plan = (ctx, outputPath, deleteBeforeWrite) =>
+            IcebergRestSession.prepare(ctx, outputPath, deleteBeforeWrite),
+        // The pipeline topic is read when a notification is sent, as before.
+        publish: (String, Map[String, String]) => Unit = (json, attributes) =>
+            NotificationUtil.add(DatrisEnvironment.current.pipelineTopic, json, attributes)
+    )
+
+    /** The production output location of an objectStore destination. */
+    private[util] def defaultOutputLocation(bucket: String, prefixKey: String): String = "s3a://" + bucket + "/" + prefixKey
+
     private val writeLocks = new ConcurrentHashMap[String, ReentrantLock]()
 
     /** Serialise writes to one objectStore destination within this JVM. Runs
@@ -360,7 +378,9 @@ object SparkObjectStoreLoader {
     }
 }
 
-class SparkObjectStoreLoader(jobContext: JobContext) {
+class SparkObjectStoreLoader(jobContext: JobContext, collaborators: SparkObjectStoreLoader.Collaborators) {
+    def this(jobContext: JobContext) = this(jobContext, SparkObjectStoreLoader.Collaborators())
+
     private val logger: Logger = LoggerFactory.getLogger(classOf[SparkObjectStoreLoader])
     private val config = jobContext.config
     private val statusUtil = jobContext.statusUtil
@@ -392,12 +412,12 @@ class SparkObjectStoreLoader(jobContext: JobContext) {
         val rowCount = if (stagedPath != null) staged.rowCount else 0L
         SparkObjectStoreLoader.refuseNullFilledRequired(config, schemaFields, jobContext.data.header, rowCount)
 
-        val spark = SparkSessionManager.getOrCreate()
+        val spark = collaborators.spark()
 
         val objectStore = config.destination.objectStore
         val bucket = ObjectStoreSpark.resolveBucket(objectStore)
         val prefixKey = objectStore.prefixKey
-        val outputPath = "s3a://" + bucket + "/" + prefixKey
+        val outputPath = collaborators.outputLocation(bucket, prefixKey)
 
         ObjectStoreSpark.applyPerBucketConfig(spark, bucket, objectStore)
 
@@ -439,7 +459,7 @@ class SparkObjectStoreLoader(jobContext: JobContext) {
             // holds (for any format: a parquet flip must not delete it either). Inactive for every other pipeline (path write). Throws
             // only when a path write would fork a catalog-committed table.
             if (fileFormat == "iceberg" || objectStore.deleteBeforeWrite)
-                restPlan = IcebergRestSession.prepare(jobContext, outputPath, objectStore.deleteBeforeWrite)
+                restPlan = collaborators.prepare(jobContext, outputPath, objectStore.deleteBeforeWrite)
             // Delete existing data if requested. Route through the Hadoop FileSystem
             // (S3A) rather than the MinIO Java SDK, so it honors the per-bucket config
             // we just applied and works for both MinIO and AWS S3. Using the MinIO SDK
@@ -609,7 +629,7 @@ class SparkObjectStoreLoader(jobContext: JobContext) {
         // Iceberg only: lets a downstream consumer pin its read to this commit.
         snapshotId.foreach(id => attributes.put("snapshotId", id.toString))
 
-        NotificationUtil.add(DatrisEnvironment.current.pipelineTopic, jsonNotification, attributes.asScala.toMap)
+        collaborators.publish(jsonNotification, attributes.asScala.toMap)
         statusUtil.info("processing", "notification sent: " + jsonNotification)
     }
 }
