@@ -133,15 +133,22 @@ class MongoDestinationDatabaseDoctorSpec extends AnyFunSuite with BeforeAndAfter
         assert(r.status == "ok" && !r.detail.contains("p_lake") && !r.detail.contains("p_crm"), r.toString)
     }
 
-    test("review round 1, finding 1: mongodb.database set but failing the naming rule is a warning saying blank saves use postgres.database") {
-        for (data <- Seq("data-lake", "my.lake", " lake ")) {
+    test("review rounds 1-2: mongodb.database that cannot be the save default is stated, informational (ok), saying blank saves use postgres.database") {
+        for (data <- Seq("data-lake", "my.lake", " lake ", "admin", "Local", "config", "DATABASE_NAME")) {
             GlobalStateFixture.installEnv(env(data = data))
             val r = run(ordinary: _*)
-            assert(r.status == "warn", data + ": " + r)
-            assert(r.detail.contains("mongodb.database") && r.detail.contains("pgdb"), r.detail)
-            assert(r.remediation.contains("mongodb.database"), r.remediation)
+            assert(r.status == "ok", "informational, a working install does not exit 1 for its setting: " + data + ": " + r)
+            assert(r.detail.contains("mongodb.database (" + data + ")") && r.detail.contains("postgres.database (pgdb)"), r.detail)
             assert(r.namelessDetail != null && r.namelessDetail.contains("mongodb.database"), r.toString)
+            // with a warning group the row warns and still states the setting
+            val w = run("p_null" -> null)
+            assert(w.status == "warn" && w.detail.contains("mongodb.database (" + data + ")"), w.toString)
         }
+        // postgres.database unset: stated as unset, never "null"
+        GlobalStateFixture.installEnv(env(pg = null, data = "data-lake"))
+        val u = run(ordinary: _*)
+        assert(u.detail.contains("postgres.database (unset)") && !u.detail.contains("null"), u.detail)
+        GlobalStateFixture.installEnv(env())
         // unset: nothing to say about the setting
         for (data <- Seq(null, "")) {
             GlobalStateFixture.installEnv(env(data = data))
@@ -149,9 +156,19 @@ class MongoDestinationDatabaseDoctorSpec extends AnyFunSuite with BeforeAndAfter
         }
     }
 
-    test("a name with a character MongoDB refuses inside it is unusable (review round 1, finding 3)") {
-        val r = run("p_space" -> "my db", "p_dot" -> "a.b", "p_crm" -> "crm")
+    test("a name with a character MongoDB refuses inside it is unusable (review round 1, finding 3); one the driver accepts is not (round 2)") {
+        val r = run("p_space" -> "my db", "p_dot" -> "a.b", "p_crm" -> "crm", "p_tab" -> "\tcrm", "p_nl" -> "crm\n")
         assert(r.status == "warn" && r.detail.contains("p_space") && r.detail.contains("p_dot") && !r.detail.contains("p_crm"), r.toString)
+        assert(!r.detail.contains("p_tab") && !r.detail.contains("p_nl"), r.detail)
+        assert(run("p_tab" -> "\tcrm", "p_nl" -> "crm\n").status == "ok")
+    }
+
+    test("remediation per group (review round 2): an explicit name for the placeholder group, which a blank re-save keeps") {
+        val ph = run("p_placeholder" -> "DATABASE_NAME")
+        assert(ph.remediation.contains("explicit database name") && ph.remediation.contains("keeps DATABASE_NAME"), ph.remediation)
+        assert(!ph.remediation.contains("becomes mongodb.database"), ph.remediation)
+        val un = run("p_null" -> null)
+        assert(un.remediation.contains("explicit database name") && !un.remediation.contains("DATABASE_NAME"), un.remediation)
     }
 
     test("ok when none") {

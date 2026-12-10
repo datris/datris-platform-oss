@@ -1578,16 +1578,16 @@ object DoctorService {
     /** Stored MongoDB pipelines whose database name the loader cannot use
       * as is, or that a save would no longer give them
       * (plans/stories/mongo-database-name-delete-vs-load.md, Decision 4).
-      * `warn` for a name that is null, blank, whitespace-only, padded or
-      * holds a character the driver refuses ([[MongoReservedNames.usableName]];
-      * every run fails; a delete drops nothing), for the placeholder
-      * `DATABASE_NAME` (it loads into a database literally named that), and
-      * when `mongodb.database` is set but fails the save's naming rule (a
-      * blank save then falls back to `postgres.database`).
-      * Informational (`ok`, named) on an install whose `postgres.database`
-      * differs from `mongodb.database`, for pipelines stored under the
-      * Postgres name (a blank name used to be saved as it; it may be
-      * deliberate). Never `error`, never a write or drop; a failed read is a
+      * `warn` for a name the driver refuses ([[MongoReservedNames.usableName]]:
+      * null, empty, a space, `.`, `/`, `\`, `"` or NUL; every run fails, a
+      * delete drops nothing) and for the placeholder `DATABASE_NAME` (it
+      * loads into a database literally named that). Informational (`ok`
+      * unless a warning group is present, stated in the detail): when
+      * `mongodb.database` is set but cannot be the save default (a blank save
+      * then falls back to `postgres.database`), and, on an install whose
+      * `postgres.database` differs from `mongodb.database`, the pipelines
+      * stored under the Postgres name (a blank name used to be saved as it;
+      * it may be deliberate). Never `error`, never a write or drop; a failed read is a
       * warn saying the check could not run. The counts-only detail names no
       * pipeline. */
     class MongoDestinationDatabaseCheck(probes: Probes) extends Check {
@@ -1619,42 +1619,41 @@ object DoctorService {
             def group(items: List[String], what: String, names: Boolean): Option[String] =
                 if (items.isEmpty) None
                 else Some(items.size + " " + what + (if (names) ": " + MongoDestinationDatabaseCheck.named(items) else ""))
+            val pgShown = if (pg == null || pg.isEmpty) "unset" else pg
             val defaultLine =
                 if (!defaultUnusable) None
                 else
                     Some(
-                        "mongodb.database (" + data + ") is not letters, digits and _ only, so a blank or " + MongoReservedNames.Placeholder +
-                            " MongoDB database name on save becomes postgres.database (" + pg + ") instead"
+                        "mongodb.database (" + data + ") cannot be the default for a new pipeline (not letters, digits and _ only, " +
+                            "a MongoDB system database, or " + MongoReservedNames.Placeholder + "), so a blank or " + MongoReservedNames.Placeholder +
+                            " MongoDB database name on a new save becomes postgres.database (" + pgShown + ") instead"
                     )
             def detail(names: Boolean): String =
-                (defaultLine.toSeq ++ Seq(
+                (Seq(
                     group(
                         unusable,
-                        "MongoDB pipeline(s) have no usable database name (blank, padded or with a character MongoDB refuses; runs fail and a delete drops nothing)",
+                        "MongoDB pipeline(s) have no usable database name (empty, or a space, '.', '/', '\\', '\"' or NUL in it; runs fail and a delete drops nothing)",
                         names
                     ),
                     group(placeholder, "MongoDB pipeline(s) load into a database literally named " + MongoReservedNames.Placeholder, names),
                     group(
                         underPg,
-                        "MongoDB pipeline(s) are stored under postgres.database (" + pg + "), not mongodb.database (" + data +
-                            "); a new blank name on save becomes " + MongoReservedNames.defaultSaveDatabase(env),
+                        "MongoDB pipeline(s) are stored under postgres.database (" + pgShown + "), not mongodb.database (" + data +
+                            "); a new pipeline saved with a blank name gets " + Option(MongoReservedNames.defaultSaveDatabase(env)).getOrElse("no name"),
                         names
                     )
-                ).flatten).mkString("; ") + (if (names) "" else MongoDestinationDatabaseCheck.NamesHidden)
-            if (!defaultUnusable && unusable.isEmpty && placeholder.isEmpty) ok(detail(names = true)).copy(namelessDetail = detail(names = false))
+                ).flatten ++ defaultLine.toSeq).mkString("; ") + (if (names) "" else MongoDestinationDatabaseCheck.NamesHidden)
+            if (unusable.isEmpty && placeholder.isEmpty) ok(detail(names = true)).copy(namelessDetail = detail(names = false))
             else {
                 val fixes = Seq(
-                    if (defaultUnusable)
-                        Some(
-                            "Set mongodb.database to a name of letters, digits and _ only (migrating the data it holds), " +
-                                "or give each MongoDB pipeline an explicit database name."
-                        )
+                    if (unusable.nonEmpty)
+                        Some("Save each pipeline listed as having no usable database name with an explicit database name.")
                     else None,
-                    if (unusable.nonEmpty || placeholder.nonEmpty)
+                    if (placeholder.nonEmpty)
                         Some(
-                            "Save each listed pipeline with a database name (a blank name on save becomes " + MongoReservedNames.defaultSaveDatabase(env) +
-                                "). Doctor moves no data: a pipeline that loaded into " + MongoReservedNames.Placeholder +
-                                " keeps its data there until you move it."
+                            "Save each pipeline listed under " + MongoReservedNames.Placeholder + " with an explicit database name: a blank or " +
+                                MongoReservedNames.Placeholder + " name on re-save keeps " + MongoReservedNames.Placeholder +
+                                ". Doctor moves no data: data already loaded into " + MongoReservedNames.Placeholder + " stays there until you move it."
                         )
                     else None
                 ).flatten

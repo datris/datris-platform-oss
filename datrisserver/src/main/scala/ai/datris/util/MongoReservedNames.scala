@@ -99,18 +99,20 @@ object MongoReservedNames {
       * (`MongoNamespace.checkDatabaseNameValidity`). */
     val ProhibitedDatabaseChars: Seq[Char] = Seq('\u0000', '/', '\\', ' ', '"', '.')
 
-    /** Whether `name` is usable as a MongoDB database name as stored: not
-      * null, not blank, no surrounding whitespace and none of
-      * [[ProhibitedDatabaseChars]] (the driver refuses those). */
+    /** Whether `name` is usable as a MongoDB database name as stored: exactly
+      * the driver's rule, not null, not empty and none of
+      * [[ProhibitedDatabaseChars]] (a space among them, so a blank or
+      * space-padded name is refused; a tab or newline is not). Unusable means
+      * the driver refuses it, so no collection can exist under it. */
     def usableName(name: String): Boolean =
-        name != null && name.nonEmpty && name.trim == name && !name.exists(ProhibitedDatabaseChars.contains)
+        name != null && name.nonEmpty && !name.exists(ProhibitedDatabaseChars.contains)
 
     /** The database the MongoDB loader writes `db` to, the delete drops its
       * collection from, the shared-dataset key and lineage name: its `dbName`
-      * exactly as stored. None when null, blank, whitespace-only, padded or
-      * with a character the driver refuses ([[usableName]]): such a config
-      * loads nothing (the run fails) and a delete drops nothing. Never
-      * defaulted after the save. */
+      * exactly as stored. None when the driver refuses it ([[usableName]]:
+      * null, empty, a space, `.`, `/`, `\`, `"` or NUL): such a config loads
+      * nothing (the run fails) and a delete drops nothing. Never defaulted
+      * after the save. */
     def storedDatabase(db: Database): Option[String] =
         Option(db).map(_.dbName).filter(usableName)
 
@@ -118,21 +120,26 @@ object MongoReservedNames {
       * (letters, digits and `_`; [[DatabaseDestinationNames.problem]]). */
     private def saveableName(name: String): Boolean = name != null && name.matches("[A-Za-z0-9_]+")
 
+    /** Whether `d` can be the save default: passes the save's naming rule,
+      * is not a MongoDB system database and is not [[Placeholder]]. */
+    private def usableAsDefault(d: String): Boolean = saveableName(d) && !systemDatabase(d) && d != Placeholder
+
     /** Whether `mongodb.database` is set but cannot be the save default (it
-      * fails the save's naming rule), so a blank save falls back to
-      * `postgres.database`. False when it is unset. */
+      * fails the save's naming rule, is a system database or is the
+      * placeholder), so a blank save falls back to `postgres.database`.
+      * False when it is unset. */
     def dataDatabaseUnusableAsDefault(env: DatrisEnvironment): Boolean = {
         val d = dataDatabase(env)
-        d != null && d.nonEmpty && !saveableName(d)
+        d != null && d.nonEmpty && !usableAsDefault(d)
     }
 
     /** The database a blank or placeholder MongoDB name becomes on save:
       * `mongodb.database` (the install's data database, which the default
-      * read-back query uses) when it passes the save's naming rule, else
-      * `postgres.database` (the default before this rule). */
+      * read-back query uses) when it can be ([[dataDatabaseUnusableAsDefault]]),
+      * else `postgres.database` (the default before this rule). */
     def defaultSaveDatabase(env: DatrisEnvironment): String = {
         val d = dataDatabase(env)
-        if (saveableName(d)) d else Option(env).map(_.postgresDatabase).orNull
+        if (usableAsDefault(d)) d else Option(env).map(_.postgresDatabase).orNull
     }
 
     /** Whether `name` is what a save replaces: null, `""` or [[Placeholder]]. */

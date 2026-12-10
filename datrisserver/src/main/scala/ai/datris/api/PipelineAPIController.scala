@@ -301,7 +301,7 @@ class PipelineAPIController {
         val guarded = restore.isDefined || config != null && PipelineAPIController.saveGuardNeeded(request)
         val guardStored: PipelineConfig =
             if (restore.isDefined) restore.get.live
-            else if (guarded) PipelineConfigIO.read(table, config.name)
+            else if (guarded) PipelineAPIController.readStoredForSave(table, config.name)
             else null
         val scoped =
             if (!guarded) config
@@ -322,12 +322,16 @@ class PipelineAPIController {
         // existing-pipeline rules, a field name that is not plain), and again
         // below as `existing`. A guarded save and a version restore use the
         // config they have already read (a restore: the live one), which the
-        // guard has just allowed this caller to overwrite.
+        // guard has just allowed this caller to overwrite. A body with no name
+        // reads nothing (the validator refuses it).
         lazy val storedOfName: PipelineConfig =
-            if (guarded) guardStored else PipelineConfigIO.read(table, scoped.name)
+            if (guarded) guardStored
+            else if (scoped == null || scoped.name == null || scoped.name.trim.isEmpty) null
+            else PipelineAPIController.readStoredForSave(table, scoped.name)
         // A MongoDB block with a blank or placeholder name keeps the stored
         // pipeline's database (a re-save never moves it); otherwise the default.
         val withDefaults = PipelineValidatorUtil.applyDefaults(scoped, storedOfName)
+        Option(PipelineAPIController.saveDefaultsObserver).foreach(_(withDefaults))
         // A caller the guard above did not decide (administrators, full
         // access, API keys off): the reserved-word rule of
         // PipelineAPIController.saveGuardDecision, against the stored config
@@ -1860,6 +1864,21 @@ object PipelineAPIController {
         else if (MongoReservedNames.protectedProblem(db, DatrisEnvironment.current).isDefined) None
         else if (MongoReservedNames.storedDatabase(db).isDefined) None
         else Some("The MongoDB collection was not dropped because the pipeline has no usable database name, so it never loaded data.")
+    }
+
+    /** Test seam for the save path: when set, the stored-config reads of
+      * `savePipelineCore` before the validator (the guard's and the defaults')
+      * use it instead of the config store. */
+    @volatile private[datris] var saveStoredReadOverride: String => PipelineConfig = null
+
+    /** Test seam for the save path: when set, it is called with the config
+      * after [[PipelineValidatorUtil.applyDefaults]], before it is validated. */
+    @volatile private[datris] var saveDefaultsObserver: PipelineConfig => Unit = null
+
+    /** The stored config of `name` for the save path ([[saveStoredReadOverride]]). */
+    private[api] def readStoredForSave(table: String, name: String): PipelineConfig = {
+        val o = saveStoredReadOverride
+        if (o != null) o(name) else PipelineConfigIO.read(table, name)
     }
 
     /** Test seam for [[dropMongoDestination]]: when set, it supplies the

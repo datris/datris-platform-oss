@@ -242,7 +242,8 @@ class MongoDestinationDatabaseSpec extends AnyFunSuite with BeforeAndAfterEach w
             }
             for (n <- Seq(null, "", " ", " crm ", "my db", "a.b", "a/b", "a\\b", "a\"b", "a\u0000b"))
                 assert(!MongoReservedNames.usableName(n), "usableName agrees with the driver: '" + n + "'")
-            for (n <- Seq("DATABASE_NAME", "crm", "data-lake", "a$b"))
+            // review round 2: a tab or newline is accepted by the driver, so usable (it may hold data)
+            for (n <- Seq("DATABASE_NAME", "crm", "data-lake", "a$b", "crm\n", "\tcrm"))
                 assert(MongoReservedNames.usableName(n) && scala.util.Try(client.getDatabase(n)).isSuccess, n)
             assert(client.getDatabase("DATABASE_NAME").getName == "DATABASE_NAME")
             assert(client.getDatabase("crm").getName == "crm")
@@ -274,7 +275,8 @@ class MongoDestinationDatabaseSpec extends AnyFunSuite with BeforeAndAfterEach w
     }
 
     test("save (review round 1, finding 1): mongodb.database that fails the naming rule is not the default; postgres.database is") {
-        for (data <- Seq("data-lake", "my.lake", " lake ", " ", "", null)) {
+        // review round 2: a system database or the placeholder is no default either
+        for (data <- Seq("data-lake", "my.lake", " lake ", " ", "", null, "admin", "Local", "config", "DATABASE_NAME")) {
             GlobalStateFixture.installEnv(env().copy(mongoDbConfig = MongoDBConfig("mongodb://unused/", data, Internal)))
             assert(MongoReservedNames.defaultSaveDatabase(DatrisEnvironment.current) == PgDefault, "'" + data + "'")
             for (blank <- Seq(null, "", "DATABASE_NAME")) {
@@ -310,6 +312,67 @@ class MongoDestinationDatabaseSpec extends AnyFunSuite with BeforeAndAfterEach w
         val pc = source("ai/datris/api/PipelineAPIController.scala")
         assert(pc.contains("PipelineValidatorUtil.applyDefaults(scoped, storedOfName)"))
         assert("PipelineValidatorUtil\\.applyDefaults\\(".r.findAllMatchIn(pc).size == 1)
+    }
+
+    // ------------------------------------------------------------ the save path (review round 2)
+
+    private case class Captured(c: PipelineConfig) extends RuntimeException("captured")
+
+    private def plainRequest(): jakarta.servlet.http.HttpServletRequest = {
+        val r = mock(classOf[jakarta.servlet.http.HttpServletRequest])
+        when(r.getMethod).thenReturn("POST")
+        when(r.getRequestURI).thenReturn("/api/v1/pipeline")
+        when(r.getRemoteAddr).thenReturn("127.0.0.1")
+        r
+    }
+
+    /** Runs `save` with the stored config of every name being `stored` and
+      * the defaults observed: the config after applyDefaults (the observer
+      * stops the save there), and the names read. */
+    private def savedThrough(stored: PipelineConfig)(save: => Any): (PipelineConfig, List[String]) = {
+        val reads = ArrayBuffer[String]()
+        PipelineAPIController.saveStoredReadOverride = n => { reads += n; stored }
+        PipelineAPIController.saveDefaultsObserver = c => throw Captured(c)
+        try {
+            try { save; fail("the save went past the defaults") }
+            catch { case Captured(c) => (c, reads.toList) }
+        } finally {
+            PipelineAPIController.saveStoredReadOverride = null
+            PipelineAPIController.saveDefaultsObserver = null
+        }
+    }
+
+    test("save path: POST /pipeline and version restore keep the stored MongoDB database for a blank or placeholder name") {
+        val stored = structured(mongoDb(PgDefault, "orders"))
+        val ctl = new PipelineAPIController()
+        for (blank <- Seq(null, "", "DATABASE_NAME")) {
+            val (posted, reads) = savedThrough(stored)(ctl.savePipelineWithBody(structured(mongoDb(blank, "orders")), null, plainRequest()))
+            assert(posted.destination.database.dbName == PgDefault, "POST '" + blank + "'")
+            assert(reads == List("docs_in"), "POST reads the stored config of this name once: " + reads)
+            val (restored, rreads) = savedThrough(null)(
+                ctl.restorePipelineInternal(structured(mongoDb(blank, "orders")), stored, 2, fail("hidden"), plainRequest())
+            )
+            assert(restored.destination.database.dbName == PgDefault, "restore '" + blank + "'")
+            assert(rreads.isEmpty, "a restore decides on the live config it has: " + rreads)
+        }
+        // a new pipeline (nothing stored) gets the default; an explicit name reads nothing
+        assert(
+            savedThrough(null)(ctl.savePipelineWithBody(structured(mongoDb("", "orders")), null, plainRequest()))._1.destination.database.dbName == DataDefault
+        )
+        val (explicit, reads) = savedThrough(stored)(ctl.savePipelineWithBody(structured(mongoDb("crm", "orders")), null, plainRequest()))
+        assert(explicit.destination.database.dbName == "crm" && reads.isEmpty, reads.toString)
+    }
+
+    test("save path: a body with no name reads no stored config and keeps its 400 (review round 2)") {
+        val ctl = new PipelineAPIController()
+        for (name <- Seq[String](null)) {
+            PipelineAPIController.saveStoredReadOverride = n => fail("stored config read for name '" + n + "'")
+            try {
+                val cfg = structured(mongoDb("", "orders"), name)
+                val e = intercept[DatrisException](ctl.savePipelineWithBody(cfg, null, plainRequest()))
+                assert(e.getMessage == "pipeline 'name' is not defined in the JSON", e.getMessage)
+            } finally PipelineAPIController.saveStoredReadOverride = null
+        }
     }
 
     // ------------------------------------------------------------ load

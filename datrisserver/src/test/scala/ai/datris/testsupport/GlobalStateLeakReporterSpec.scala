@@ -141,6 +141,20 @@ class GlobalStateLeakReporterSpec extends AnyFunSuite {
         }
     }
 
+    test("a suite that leaves either save-path seam set is named with that seam") {
+        clean {
+            val cases: Seq[(String, () => Unit)] = Seq(
+                "saveStoredReadOverride" -> (() => ai.datris.api.PipelineAPIController.saveStoredReadOverride = (_: String) => null),
+                "saveDefaultsObserver" -> (() => ai.datris.api.PipelineAPIController.saveDefaultsObserver = (_: ai.datris.model.PipelineConfig) => ())
+            )
+            for ((field, set) <- cases) {
+                val suite = "Leaves_" + field + "_Suite"
+                assertNamed(runSuite(suite)(set()), suite, "PipelineAPIController." + field + " is set")
+            }
+            assert(ai.datris.api.PipelineAPIController.saveStoredReadOverride == null && ai.datris.api.PipelineAPIController.saveDefaultsObserver == null)
+        }
+    }
+
     test("a suite that leaves entries in the audit queue is named with queueDepth") {
         clean {
             var report: List[String] = Nil
