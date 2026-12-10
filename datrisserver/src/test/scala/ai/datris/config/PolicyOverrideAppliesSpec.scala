@@ -803,6 +803,26 @@ class PolicyOverrideAppliesSpec extends AnyFunSuite with BeforeAndAfterAll with 
         assert(lost.str("action").contains("tap:update"), lost.toString)
     }
 
+    test("R7 (review): a duplicate of a held request answers the action stored on the approval it returns") {
+        catalogs()
+        setPolicy(overrides("tap:tap_t" -> Map("tap:delete" -> Approve)))
+        val cascade = P + "/catalog/cat_one?mode=cascade&confirm=cat_one"
+        val first = asAgent("DELETE", cascade)
+        val pa = assertHeld("cascade", first, "catalog", Some("cat_one"))
+        assert(pa.action == "tap:delete" && first.str("duplicate").contains("false"), first.toString)
+        // the policy changes: now the route's own action holds it
+        setPolicy(AgentPolicy(actions = Map("pipeline:delete" -> Approve)))
+        val again = asAgent("DELETE", cascade)
+        assert(again.status == 202 && again.str("duplicate").contains("true"), again.toString)
+        assert(again.str("approvalId").contains(pa.id), again.toString)
+        assert(again.str("action").contains("tap:delete"), "the duplicate names the stored action: " + again)
+        assert(again.str("message").exists(_.contains("'tap:delete'")), again.toString)
+        // a new request is answered with its own judgement
+        reset()
+        val fresh = asAgent("DELETE", cascade)
+        assert(fresh.str("duplicate").contains("false") && fresh.str("action").contains("pipeline:delete"), fresh.toString)
+    }
+
     test("R7 (e2e): the route's own action is named when its rule decided, or ties with a member's") {
         catalogs()
         // instance-wide pipeline:delete deny and a member's update deny: a tie, the route's own action

@@ -104,7 +104,7 @@ object APIKeyValidator {
             if (apiKey == null)
                 throw new KeyCheckException(MissingKeyMessage)
 
-            validateAgainst(apiKey, readKeysMap(), readMetadataMap())
+            validateAgainst(apiKey, readKeysMap(keyCheck = true), readMetadataMap(keyCheck = true))
         }
     }
 
@@ -176,11 +176,15 @@ object APIKeyValidator {
     }
 
     /** `oss/api-keys` read that fails closed: absent → "not found" (no key
-      * can be valid), read failure → store outage. */
-    private def readKeysMap(): Map[String, String] =
+      * can be valid), read failure → store outage. `keyCheck`: the
+      * per-request key check ([[checkKey]], [[resolveKey]]), whose failed
+      * reads are logged without a stack trace and rate-limited
+      * ([[KeyCheckReadLog]]); every other reader ([[keyDirectory]]: tap runs,
+      * scope scans, owner lookups) keeps the full error. */
+    private def readKeysMap(keyCheck: Boolean): Map[String, String] =
         // SecretMapStore.backend: the server's secret store (SecretsUtil),
         // or a spec's stand-in.
-        SecretMapStore.backend.tryGetSecretMapForKeyCheck(DatrisEnvironment.values.apiKeysSecretName) match {
+        read(DatrisEnvironment.values.apiKeysSecretName, keyCheck) match {
             case Success(Some(m)) => m.asScala.toMap
             case Success(None) =>
                 throw new DatrisException(
@@ -189,8 +193,11 @@ object APIKeyValidator {
             case Failure(_) => throw new KeyStoreUnavailableException(KeyStoreUnavailableMessage)
         }
 
-    private def readMetadataMap(): Map[String, String] =
-        metadataFrom(SecretMapStore.backend.tryGetSecretMapForKeyCheck(apiKeyMetadataSecretName))
+    private def readMetadataMap(keyCheck: Boolean): Map[String, String] =
+        metadataFrom(read(apiKeyMetadataSecretName, keyCheck))
+
+    private def read(path: String, keyCheck: Boolean): Try[Option[java.util.Map[String, String]]] =
+        if (keyCheck) SecretMapStore.backend.tryGetSecretMapForKeyCheck(path) else SecretMapStore.backend.tryGetSecretMap(path)
 
     /** An ABSENT metadata secret (fresh install, legacy keys only) means no
       * key has metadata → legacy full access, as before. A read FAILURE must
@@ -243,7 +250,7 @@ object APIKeyValidator {
             throw new KeyCheckException(MissingKeyMessage)
 
         // API keys enabled: find the label by value.
-        resolveAgainst(apiKey, readKeysMap(), readMetadataMap())
+        resolveAgainst(apiKey, readKeysMap(keyCheck = true), readMetadataMap(keyCheck = true))
     }
 
     /** Pure core of the single-tenant, keys-enabled branch of [[resolveKey]]:
@@ -338,7 +345,7 @@ object APIKeyValidator {
                 def byLabel(label: String): Option[ResolvedKey] = o(label)
                 def all(): List[ResolvedKey] = throw new IllegalStateException("the keys cannot be listed")
             }
-        directoryOver(() => readKeysMap(), () => readMetadataMap())
+        directoryOver(() => readKeysMap(keyCheck = false), () => readMetadataMap(keyCheck = false))
     }
 
     /** Pure core of [[keyDirectory]]: `readKeys` and `readMetadata` are each

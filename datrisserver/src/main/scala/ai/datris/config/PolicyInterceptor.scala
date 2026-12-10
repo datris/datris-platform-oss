@@ -244,17 +244,20 @@ class PolicyInterceptor extends AsyncHandlerInterceptor {
                 created
             }
 
+            // A duplicate answers with the action stored on the approval it
+            // returns (the policy may have changed since it was queued).
+            val shownAction = if (existing.isDefined) pa.action else actionKey
             val body = new JsonObject()
             body.addProperty("status", "pending_approval")
             body.addProperty("approvalId", pa.id)
-            body.addProperty("action", actionKey)
+            body.addProperty("action", shownAction)
             body.addProperty("resourceType", resourceType)
             resourceName.foreach(body.addProperty("resource", _))
             body.addProperty("expiresAt", pa.expiresAt.toString)
             body.addProperty("duplicate", existing.isDefined)
             body.addProperty(
                 "message",
-                "This action was NOT performed. The agent policy requires a person to approve '" + actionKey + "' first; it is queued as approval " + pa.id + ". " +
+                "This action was NOT performed. The agent policy requires a person to approve '" + shownAction + "' first; it is queued as approval " + pa.id + ". " +
                     "Tell the user it is waiting for approval in Datris (Activity → Approvals). " +
                     "To wait for the decision, poll get_approval with this id, pausing with wait_seconds between polls; " +
                     "do not re-issue the action — a retry returns this same id."

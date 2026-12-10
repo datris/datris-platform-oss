@@ -154,30 +154,44 @@ class VaultSecretsUtil(val vault: Vault) extends SecretsManagerUtility {
 }
 
 /** Failed secret-store reads of the per-request API key check
-  * (`oss/api-keys`, `oss/api-key-metadata`), logged without flooding: the
-  * first failure of a path logs one ERROR naming the path and the cause (the
-  * root cause's class, or the status line for an HTTP answer), never a stack
-  * trace; further failures of that path within [[IntervalMs]] are counted,
-  * not logged; the first one after the interval logs one ERROR with the
-  * count. The first successful read after a failure logs one INFO with the
-  * count still unlogged. Every request still gets its 503 and its own
-  * rejection line; only this ERROR is limited.
+  * (`oss/api-keys`, `oss/api-key-metadata`), logged without flooding. Per
+  * path, at most one ERROR and one INFO per [[IntervalMs]]:
+  *  - the first failure logs one ERROR naming the path and the cause (the
+  *    root cause's class, or the status line for an HTTP answer), never a
+  *    stack trace (that goes to DEBUG);
+  *  - further failures within the interval of the last ERROR are counted,
+  *    not logged; the first one after it logs one ERROR with the count;
+  *  - the first success after an ERROR logs one INFO with the count still
+  *    unlogged. The path is kept, marked recovered, until the interval has
+  *    passed, so a Vault that fails every other read does not log a line per
+  *    request: a failure inside the window is counted again, and no second
+  *    INFO is logged until a new ERROR has been;
+  *  - a success after the interval forgets the path (logging one INFO when
+  *    failures were counted since the last line); a failure after it, with
+  *    failures counted since the recovery, logs the count as still failing.
+  * Every request still gets its 503 and its own rejection line; only these
+  * lines are limited. At most [[MaxPaths]] paths are kept (the key check
+  * reads two); a new path beyond that drops the one logged longest ago.
   *
-  * Process-wide state (the failing paths), so the test fixtures snapshot and
-  * restore [[state]]. Updates are serialised on this object; the log call is
-  * made outside the lock. */
+  * Process-wide state, so the test fixtures snapshot and restore [[state]]
+  * (an immutable map). Updates are serialised on this object; the log calls
+  * are made outside the lock. */
 object KeyCheckReadLog {
 
     private val logger: Logger = LoggerFactory.getLogger(classOf[VaultSecretsUtil])
 
-    /** At most one ERROR a path this often while its reads keep failing. */
+    /** At most one ERROR (and one INFO) a path this often. */
     val IntervalMs: Long = 60000L
 
-    /** One failing path: when it started failing, when it was last logged,
-      * and how many failures since then were not logged. */
-    final case class Entry(sinceMs: Long, loggedAtMs: Long, unlogged: Long)
+    /** Paths kept at most. */
+    val MaxPaths: Int = 16
 
-    /** The failing paths; empty when every key-check read last succeeded. */
+    /** One path: when it started failing, when its last ERROR was logged,
+      * how many failures since then were not logged, and whether the
+      * recovery INFO was logged since that ERROR. */
+    final case class Entry(sinceMs: Long, loggedAtMs: Long, unlogged: Long, recovered: Boolean = false)
+
+    /** The paths failing, or recovered within the interval of their last ERROR. */
     @volatile private[datris] var state: Map[String, Entry] = Map.empty
 
     def failed(path: String, e: Throwable): Unit = {
@@ -187,6 +201,7 @@ object KeyCheckReadLog {
             l
         }
         line.foreach(l => logger.error(l))
+        logger.debug("key-check Vault read fault", e)
     }
 
     def succeeded(path: String): Unit =
@@ -211,40 +226,56 @@ object KeyCheckReadLog {
                 catch { case _: Throwable => other.getClass.getName }
         }
 
+    private def firstLine(path: String, cause: String): String =
+        "Vault read failed for secret path: secret/" + path + " (" + cause + ") during an API key check; " +
+            "API key checks answer 503 until it can be read. Further failures of this read are logged at most once a minute"
+
+    /** `state` with `path` added, dropping the entry logged longest ago when
+      * [[MaxPaths]] are already kept. */
+    private def bounded(state: Map[String, Entry], path: String, e: Entry): Map[String, Entry] = {
+        val room =
+            if (state.contains(path) || state.size < MaxPaths) state
+            else state - state.minBy(_._2.loggedAtMs)._1
+        room.updated(path, e)
+    }
+
     /** Pure: the next state and the ERROR to log, if any. */
     private[datris] def onFailure(state: Map[String, Entry], path: String, cause: String, nowMs: Long): (Map[String, Entry], Option[String]) =
         state.get(path) match {
-            case None =>
-                (
-                    state.updated(path, Entry(nowMs, nowMs, 0L)),
-                    Some(
-                        "Vault read failed for secret path: secret/" + path + " (" + cause + ") during an API key check; " +
-                            "API key checks answer 503 until it can be read. Further failures of this read are logged at most once a minute"
-                    )
-                )
             case Some(e) if nowMs - e.loggedAtMs < IntervalMs => (state.updated(path, e.copy(unlogged = e.unlogged + 1)), None)
-            case Some(e) =>
+            // Still failing, or recovered but failing again meanwhile: the count.
+            case Some(e) if !e.recovered || e.unlogged > 0 =>
                 (
-                    state.updated(path, e.copy(loggedAtMs = nowMs, unlogged = 0L)),
+                    state.updated(path, e.copy(loggedAtMs = nowMs, unlogged = 0L, recovered = false)),
                     Some(
                         "Vault read failed for secret path: secret/" + path + " (" + cause + ") during an API key check; failing for " +
                             ((nowMs - e.sinceMs) / 1000L) + " s, " + (e.unlogged + 1) + " failed reads since the last line"
                     )
                 )
+            // New, or recovered and quiet for the interval: a first failure again.
+            case _ => (bounded(state, path, Entry(nowMs, nowMs, 0L)), Some(firstLine(path, cause)))
         }
 
-    /** Pure: the next state and the INFO to log when `path` was failing. */
+    /** Pure: the next state and the INFO to log, if any. */
     private[datris] def onSuccess(state: Map[String, Entry], path: String, nowMs: Long): (Map[String, Entry], Option[String]) =
         state.get(path) match {
             case None => (state, None)
             case Some(e) =>
-                (
-                    state - path,
-                    Some(
-                        "Vault read for secret path: secret/" + path + " succeeded again during an API key check after failing for " +
-                            ((nowMs - e.sinceMs) / 1000L) + " s (" + e.unlogged + " failed reads since the last line)"
-                    )
-                )
+                val windowOver = nowMs - e.loggedAtMs >= IntervalMs
+                // Once after an ERROR; and once more when the path is forgotten
+                // with failures counted since the last line, so none goes unreported.
+                val line =
+                    if (!e.recovered || (windowOver && e.unlogged > 0))
+                        Some(
+                            "Vault read for secret path: secret/" + path + " succeeded again during an API key check after failing for " +
+                                ((nowMs - e.sinceMs) / 1000L) + " s (" + e.unlogged + " failed reads since the last line)"
+                        )
+                    else None
+                val next =
+                    if (windowOver) state - path
+                    else if (line.isDefined) state.updated(path, e.copy(unlogged = 0L, recovered = true))
+                    else state
+                (next, line)
         }
 }
 

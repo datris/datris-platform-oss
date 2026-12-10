@@ -126,7 +126,7 @@ components:
                 type: string
               action:
                 type: string
-                description: The policy action whose rule held the request (the route's own action unless a stricter rule of another action decided, e.g. the update on a re-save or a member's update on a catalog detach)
+                description: The policy action whose rule held the request (the route's own action unless a stricter rule of another action decided, e.g. the update on a re-save or a member's update on a catalog detach). For a duplicate (`duplicate` true), the action stored on the returned approval
               resourceType:
                 type: string
                 description: '`pipeline`, `tap`, `catalog`, or the action''s resource for a request that acts on neither'
