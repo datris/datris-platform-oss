@@ -19,7 +19,8 @@ import scala.collection.JavaConverters._
   * forked test JVM (plans/stories/server-tests-order-dependent.md): the
   * environment, the tenant thread-local of the calling thread, the five
   * AuditLog test seams, the `datris.*` system properties and the agent
-  * policy gate's lookups and body mapper. Compared by
+  * policy gate's lookups and body mapper, and the key check's failing
+  * secret-store reads ([[ai.datris.util.KeyCheckReadLog]]). Compared by
   * reference, so "restored" means the very object that was there before. */
 final case class GlobalStateSnapshot(
     values: DatrisEnvironment,
@@ -33,7 +34,9 @@ final case class GlobalStateSnapshot(
     // The agent policy gate's lookups and body mapper
     // (plans/stories/pipeline-delete-policy-override-applies.md).
     policyLookups: AnyRef = ai.datris.policy.PolicyTargets.lookups,
-    policyBodyMapper: AnyRef = ai.datris.policy.PolicyTargets.bodyMapper
+    policyBodyMapper: AnyRef = ai.datris.policy.PolicyTargets.bodyMapper,
+    // The key check's failing secret-store reads (an immutable map).
+    keyCheckReadLog: Map[String, ai.datris.util.KeyCheckReadLog.Entry] = ai.datris.util.KeyCheckReadLog.state
 ) {
 
     /** Human-readable differences from `other`, empty when none. */
@@ -49,6 +52,7 @@ final case class GlobalStateSnapshot(
             if (strictOfferTimeoutMs != other.strictOfferTimeoutMs) Some("AuditLog.strictOfferTimeoutMsOverride") else None,
             if (!same(policyLookups, other.policyLookups)) Some("PolicyTargets.lookups") else None,
             if (!same(policyBodyMapper, other.policyBodyMapper)) Some("PolicyTargets.bodyMapper") else None,
+            if (keyCheckReadLog != other.keyCheckReadLog) Some("KeyCheckReadLog.state") else None,
             if (datrisProperties != other.datrisProperties) Some("datris.* system properties " + datrisProperties + " vs " + other.datrisProperties) else None
         ).flatten
     }
@@ -65,7 +69,8 @@ object GlobalStateSnapshot {
         AuditLog.strictOfferTimeoutMsOverride,
         datrisProperties(),
         ai.datris.policy.PolicyTargets.lookups,
-        ai.datris.policy.PolicyTargets.bodyMapper
+        ai.datris.policy.PolicyTargets.bodyMapper,
+        ai.datris.util.KeyCheckReadLog.state
     )
 
     def datrisProperties(): Map[String, String] =
@@ -85,6 +90,7 @@ object GlobalStateSnapshot {
         AuditLog.strictOfferTimeoutMsOverride = s.strictOfferTimeoutMs
         ai.datris.policy.PolicyTargets.lookups = s.policyLookups.asInstanceOf[ai.datris.policy.PolicyTargets.Lookups]
         ai.datris.policy.PolicyTargets.bodyMapper = s.policyBodyMapper.asInstanceOf[com.fasterxml.jackson.databind.ObjectMapper]
+        ai.datris.util.KeyCheckReadLog.state = s.keyCheckReadLog
         val now = datrisProperties()
         (now.keySet -- s.datrisProperties.keySet).foreach(System.clearProperty)
         s.datrisProperties.foreach { case (k, v) => System.setProperty(k, v) }

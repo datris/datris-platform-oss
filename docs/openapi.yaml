@@ -108,7 +108,10 @@ components:
         the endpoint reads it (a catalog operation: every member's override;
         a target that cannot be read: the strictest override of that kind;
         re-saving an existing pipeline or tap: the stricter of create and
-        update, named in `action`). A request whose body cannot be stored (a
+        update). `action` names the action whose rule decided: the route's
+        own action, or, when a stricter rule decided, that action (the update
+        on a re-save; a member's update, delete or create on a catalog
+        operation). A request whose body cannot be stored (a
         file upload, a body over 256 KB) answers 409 with `status`
         `not_queueable` and the same `action` and `resource` instead.
       content:
@@ -123,7 +126,7 @@ components:
                 type: string
               action:
                 type: string
-                description: The policy action the request is judged as
+                description: The policy action whose rule held the request (the route's own action unless a stricter rule of another action decided, e.g. the update on a re-save or a member's update on a catalog detach)
               resourceType:
                 type: string
                 description: '`pipeline`, `tap`, `catalog`, or the action''s resource for a request that acts on neither'
@@ -154,7 +157,7 @@ components:
                 enum: [policy_denied]
               action:
                 type: string
-                description: The policy action the request is judged as (the stricter action on a re-save)
+                description: The policy action whose rule refused the request (the route's own action unless a stricter rule of another action decided, e.g. the update on a re-save or a member's update on a catalog detach)
               resource:
                 type: string
                 description: The pipeline, tap or catalog the request acts on; absent when it cannot be read

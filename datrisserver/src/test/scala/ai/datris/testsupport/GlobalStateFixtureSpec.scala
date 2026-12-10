@@ -92,6 +92,7 @@ class GlobalStateFixtureSpec extends AnyFunSuite {
         AuditLog.acceptingWritesOverride = java.lang.Boolean.FALSE
         AuditLog.retryDelayMsOverride = 5L
         AuditLog.strictOfferTimeoutMsOverride = 3L
+        ai.datris.util.KeyCheckReadLog.state = Map("gsf/api-keys" -> ai.datris.util.KeyCheckReadLog.Entry(1L, 1L, 0L))
         System.setProperty("datris.test.gsf.changed", "inside")
         System.clearProperty("datris.test.gsf.removed")
         System.setProperty("datris.test.gsf.added", "inside")

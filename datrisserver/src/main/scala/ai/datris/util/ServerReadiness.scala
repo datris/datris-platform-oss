@@ -86,6 +86,14 @@ object ServerReadiness {
     /** Names the startup step now in progress (for the stall warning). */
     def step(label: String): Unit = stepLabel = label
 
+    /** The first step `StartupRunner.run` names: the configuration checks
+      * made before any store is read. */
+    val ConfigChecksStep: String = "startup configuration checks"
+
+    /** The step that builds the environment and first reads the secret
+      * store; an unreachable or sealed secret store fails here. */
+    val EnvironmentStep: String = "secret store / environment"
+
     /** The step last named by [[step]], or None. */
     def currentStep: Option[String] = Option(stepLabel)
 

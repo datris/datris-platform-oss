@@ -180,7 +180,7 @@ object APIKeyValidator {
     private def readKeysMap(): Map[String, String] =
         // SecretMapStore.backend: the server's secret store (SecretsUtil),
         // or a spec's stand-in.
-        SecretMapStore.backend.tryGetSecretMap(DatrisEnvironment.values.apiKeysSecretName) match {
+        SecretMapStore.backend.tryGetSecretMapForKeyCheck(DatrisEnvironment.values.apiKeysSecretName) match {
             case Success(Some(m)) => m.asScala.toMap
             case Success(None) =>
                 throw new DatrisException(
@@ -190,7 +190,7 @@ object APIKeyValidator {
         }
 
     private def readMetadataMap(): Map[String, String] =
-        metadataFrom(SecretMapStore.backend.tryGetSecretMap(apiKeyMetadataSecretName))
+        metadataFrom(SecretMapStore.backend.tryGetSecretMapForKeyCheck(apiKeyMetadataSecretName))
 
     /** An ABSENT metadata secret (fresh install, legacy keys only) means no
       * key has metadata → legacy full access, as before. A read FAILURE must

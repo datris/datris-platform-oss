@@ -303,12 +303,16 @@ class StartupRunner extends ApplicationRunner {
     def run(args: ApplicationArguments): Unit = {
         // Multi-tenant mode is retired: stop before anything reads or writes a store.
         ai.datris.util.MultiTenantRetired.refuseIfOn(multiTenant)
+        ai.datris.util.ServerReadiness.step(ai.datris.util.ServerReadiness.ConfigChecksStep)
         ai.datris.util.TapScriptRunner.assertIsolationConfig()
         if (!ai.datris.util.TapScriptRunner.useTapRunner)
             ai.datris.util.TapScriptRunner.warnInProcess("startup")
         ai.datris.util.CodeGenRunner.assertConfig()
         if (!ai.datris.util.CodeGenRunner.enabled)
             ai.datris.util.CodeGenRunner.warnInProcess("startup")
+        // The secret store is first read here (MinIO, ActiveMQ, AI keys): an
+        // unreachable or sealed Vault fails in this step.
+        ai.datris.util.ServerReadiness.step(ai.datris.util.ServerReadiness.EnvironmentStep)
         initDatrisEnvironment()
         ai.datris.util.ServerReadiness.environmentBuilt()
         ai.datris.util.ServerReadiness.step("startup settings")

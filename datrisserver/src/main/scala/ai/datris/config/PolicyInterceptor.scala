@@ -450,7 +450,11 @@ object PolicyInterceptor {
       *     the strictest recovery mode of that kind.
       *   - Catalog (Ruling 2): the strictest of the instance-wide mode and
       *     each member's override for what the request does to it.
-      *   - NoTarget: the instance-wide mode only. */
+      *   - NoTarget: the instance-wide mode only.
+      *
+      * The judgement's `action` names the rule that decided: the route's own
+      * action, unless a stricter mode came from another action (a re-save's
+      * update, a catalog member's update, delete or create). */
     def judge(policy: AgentPolicy, actionKey: String, method: String, path: String, target: PolicyTargets.Target, request: HttpServletRequest): Judgement =
         target match {
             case Named(kind, name) =>
@@ -538,19 +542,20 @@ object PolicyInterceptor {
     ): Judgement = {
         val (restore, actions) = memberActions(method, path, request)
         val kinds = actions.map(_._1).distinct
+        val own = (policy.instanceMode(actionKey), actionKey)
         // The unreadable rule over the member actions: a restore (its
         // members are in the upload), or members that cannot be loaded.
-        def unreadable: (PolicyMode, String) = {
-            val mode = actions.flatMap { case (k, a) => policy.strictestOverride(a, k) }.foldLeft(policy.instanceMode(actionKey))(PolicyMode.stricter)
+        def unreadable: ((PolicyMode, String), String) = {
+            val decided = PolicyInterceptor.strictestRule(own, actions.flatMap { case (k, a) => policy.strictestOverride(a, k).map(_ -> a) })
             val recovery = kinds.map(policy.strictestRecoveryMode).foldLeft(policy.recovery.mode)(AgentPolicy.stricterRecovery)
-            (mode, recovery)
+            (decided, recovery)
         }
         val touchesOverrides = actions.exists { case (k, a) => policy.strictestOverride(a, k).isDefined } ||
             policy.recoveryOverrides.keys.exists(k => kinds.exists(kind => k.startsWith(kind + ":")))
-        val (mode, recovery) =
+        val ((mode, action), recovery) =
             if (restore) unreadable
             // No stored override can change the answer: the members are not read.
-            else if (!touchesOverrides) (policy.instanceMode(actionKey), policy.recovery.mode)
+            else if (!touchesOverrides) (own, policy.recovery.mode)
             else {
                 val members = name.flatMap { n =>
                     try PolicyTargets.lookups.catalogMembers(n)
@@ -563,11 +568,21 @@ object PolicyInterceptor {
                         val perMember = acted.flatMap { case (k, n) => actions.collect { case (ak, a) if ak == k => (k, n, a) } }
                         val recoveryMode =
                             acted.map { case (k, n) => policy.effectiveRecoveryMode(k, n) }.foldLeft(policy.recovery.mode)(AgentPolicy.stricterRecovery)
-                        (policy.decideMembers(actionKey, perMember), recoveryMode)
+                        val decided = PolicyInterceptor.strictestRule(own, perMember.flatMap { case (k, n, a) => policy.overrideMode(a, k, n).map(_ -> a) })
+                        // Same mode as AgentPolicy.decideMembers; the action is the rule that set it.
+                        (decided, recoveryMode)
                 }
             }
-        Judgement(mode, actionKey, KindCatalog, name, versioned = false, recovery)
+        Judgement(mode, action, KindCatalog, name, versioned = false, recovery)
     }
+
+    /** The strictest of `own` (the route's own action and its mode) and
+      * `others` (mode, action), as (mode, action whose rule set it). The mode
+      * is the fold of [[PolicyMode.stricter]] over all of them; the action
+      * changes from `own`'s only for a strictly stricter mode, and the first
+      * such action of the strictest mode is named. Pure. */
+    private[datris] def strictestRule(own: (PolicyMode, String), others: Seq[(PolicyMode, String)]): (PolicyMode, String) =
+        others.foldLeft(own) { case (best, next) => if (next._1.rank > best._1.rank) next else best }
 
     /** Compared with the presented token's hash when there is no record or
       * the record holds no hash, so every presentation costs one hash and

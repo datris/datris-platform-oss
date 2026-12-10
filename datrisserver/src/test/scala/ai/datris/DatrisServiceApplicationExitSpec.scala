@@ -208,6 +208,37 @@ class DatrisServiceApplicationExitSpec extends AnyFunSuite with BeforeAndAfterEa
             assert(!src.contains(s), "ServerReadiness must not end the process on a stall: found " + s)
     }
 
+    // ------------------------------------------------------------ e2e follow-up: the secret-store step is named
+
+    test(
+        "StartupRunner.run names the configuration checks right after the multi-tenant refusal and the secret store / environment step before building the environment"
+    ) {
+        val src = new String(Files.readAllBytes(mainRoot.resolve("ai/datris/StartupRunner.scala")), StandardCharsets.UTF_8)
+        val runAt = src.indexOf("def run(args: ApplicationArguments)")
+        assert(runAt > 0, "no run")
+        val run = src.substring(runAt, src.indexOf("ServerReadiness.environmentBuilt()", runAt))
+        val checksAt = run.indexOf("ServerReadiness.step(ai.datris.util.ServerReadiness.ConfigChecksStep)")
+        val refuseAt = run.indexOf("MultiTenantRetired.refuseIfOn(")
+        val envStepAt = run.indexOf("ServerReadiness.step(ai.datris.util.ServerReadiness.EnvironmentStep)")
+        val initAt = run.indexOf("initDatrisEnvironment()")
+        // the multi-tenant refusal stays the first statement (MultiTenantRetiredSpec)
+        assert(refuseAt > 0 && checksAt > refuseAt, "the configuration checks step must be named right after the multi-tenant refusal: " + run)
+        assert(run.substring(refuseAt, checksAt).count(_ == '\n') <= 1, "nothing may run between the refusal and naming the step: " + run)
+        assert(envStepAt > checksAt && envStepAt < initAt, "the environment step must be named right before initDatrisEnvironment(): " + run)
+        assert(run.substring(envStepAt, initAt).count(_ == '\n') <= 2, "nothing may run between naming the step and building the environment: " + run)
+        assert(ServerReadiness.ConfigChecksStep == "startup configuration checks")
+        assert(ServerReadiness.EnvironmentStep == "secret store / environment")
+    }
+
+    test("a secret store failure while the environment is built names the step in the last line, never the message") {
+        val (exits, errors) =
+            run(failing(new DatrisException("Vault read failed for secret path: secret/oss/minio http://vault:8200"), ServerReadiness.EnvironmentStep))
+        assert(exits == List(1))
+        val last = errors.last.getFormattedMessage
+        assert(last.startsWith("Startup failed (ai.datris.model.DatrisException) during step: secret store / environment. The server has stopped"), last)
+        for (s <- Seq("secret/oss", "vault:8200", "minio")) assert(!last.contains(s), last)
+    }
+
     // ------------------------------------------------------------ decision 4: the halt guard
 
     test("the halt guard waits 20 s by default") {

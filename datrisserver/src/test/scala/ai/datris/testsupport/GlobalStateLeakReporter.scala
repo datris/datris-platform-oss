@@ -20,8 +20,8 @@ import java.nio.charset.StandardCharsets
   * properties as the baseline. After each suite (completed or aborted) it
   * appends one line per piece of process-wide state the suite left behind:
   * `DatrisEnvironment.values` not null, an `AuditLog` test seam set,
-  * `AuditLog.queueDepth` above 0, a `datris.*` system property that differs
-  * from the baseline.
+  * `AuditLog.queueDepth` above 0, a failing path left in `KeyCheckReadLog`,
+  * a `datris.*` system property that differs from the baseline.
   *
   * ScalaTest delivers events on its own dispatch thread, so this cannot see
   * the test thread's `TenantContext` and checks only process-wide state. It
@@ -63,7 +63,8 @@ class GlobalStateLeakReporter(out: File) extends Reporter {
             if (AuditLog.retryDelayMsOverride != -1L) Some("AuditLog.retryDelayMsOverride is set") else None,
             if (AuditLog.strictOfferTimeoutMsOverride != -1L) Some("AuditLog.strictOfferTimeoutMsOverride is set") else None,
             Some(AuditLog.queueDepth).filter(_ > 0).map(d => "AuditLog.queueDepth is " + d),
-            if (ai.datris.util.ServerReadiness.starting) Some("ServerReadiness is starting (the /api/ gate is shut)") else None
+            if (ai.datris.util.ServerReadiness.starting) Some("ServerReadiness is starting (the /api/ gate is shut)") else None,
+            Some(ai.datris.util.KeyCheckReadLog.state.keys.toSeq.sorted).filter(_.nonEmpty).map(p => "KeyCheckReadLog has failing paths: " + p.mkString(", "))
         ).flatten ++ changedProps.map(k => "system property " + k + " changed: " + baseline.get(k) + " -> " + props.get(k))
     }
 

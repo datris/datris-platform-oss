@@ -37,18 +37,34 @@ class VaultSecretsUtil(val vault: Vault) extends SecretsManagerUtility {
       * with empty data, indistinguishable from an absent secret unless the
       * HTTP status is inspected. So the decision is made on the status, not
       * on exceptions. */
-    override def tryGetSecretMap(secretName: String): scala.util.Try[Option[java.util.Map[String, String]]] = {
+    override def tryGetSecretMap(secretName: String): scala.util.Try[Option[java.util.Map[String, String]]] =
+        read(secretName, keyCheck = false)
+
+    /** As [[tryGetSecretMap]], for the per-request API key check: a failed
+      * read is logged through [[KeyCheckReadLog]] (no stack trace, the first
+      * failure at once, then at most one line a minute with a count), so a
+      * Vault outage does not log a stack trace for every request. */
+    override def tryGetSecretMapForKeyCheck(secretName: String): scala.util.Try[Option[java.util.Map[String, String]]] =
+        read(secretName, keyCheck = true)
+
+    private def read(secretName: String, keyCheck: Boolean): scala.util.Try[Option[java.util.Map[String, String]]] = {
         if (!SecretNames.isSafePath(secretName)) return scala.util.Failure(new ai.datris.model.DatrisException(SecretNames.InvalidMessage))
         try {
             val response = vault.logical().read(s"secret/$secretName")
             // A missing RestResponse is unknown, not success: -1 fails closed.
             val status = VaultSecretsUtil.statusOf(response)
             val result = VaultSecretsUtil.readResult(status, response.getData)
-            result.failed.foreach(e => logger.error("Vault read failed for secret path: secret/" + secretName + ": " + e.getMessage))
+            result match {
+                case scala.util.Failure(e) =>
+                    if (keyCheck) KeyCheckReadLog.failed(secretName, e)
+                    else logger.error("Vault read failed for secret path: secret/" + secretName + ": " + e.getMessage)
+                case scala.util.Success(_) => if (keyCheck) KeyCheckReadLog.succeeded(secretName)
+            }
             result
         } catch {
             case e: Exception =>
-                logger.error("Vault read failed for secret path: secret/" + secretName, e)
+                if (keyCheck) KeyCheckReadLog.failed(secretName, e)
+                else logger.error("Vault read failed for secret path: secret/" + secretName, e)
                 scala.util.Failure(e)
         }
     }
@@ -135,6 +151,101 @@ class VaultSecretsUtil(val vault: Vault) extends SecretsManagerUtility {
         val response = vault.logical().delete(s"secret/$secretName")
         VaultSecretsUtil.deleteResult(VaultSecretsUtil.statusOf(response)).get
     }
+}
+
+/** Failed secret-store reads of the per-request API key check
+  * (`oss/api-keys`, `oss/api-key-metadata`), logged without flooding: the
+  * first failure of a path logs one ERROR naming the path and the cause (the
+  * root cause's class, or the status line for an HTTP answer), never a stack
+  * trace; further failures of that path within [[IntervalMs]] are counted,
+  * not logged; the first one after the interval logs one ERROR with the
+  * count. The first successful read after a failure logs one INFO with the
+  * count still unlogged. Every request still gets its 503 and its own
+  * rejection line; only this ERROR is limited.
+  *
+  * Process-wide state (the failing paths), so the test fixtures snapshot and
+  * restore [[state]]. Updates are serialised on this object; the log call is
+  * made outside the lock. */
+object KeyCheckReadLog {
+
+    private val logger: Logger = LoggerFactory.getLogger(classOf[VaultSecretsUtil])
+
+    /** At most one ERROR a path this often while its reads keep failing. */
+    val IntervalMs: Long = 60000L
+
+    /** One failing path: when it started failing, when it was last logged,
+      * and how many failures since then were not logged. */
+    final case class Entry(sinceMs: Long, loggedAtMs: Long, unlogged: Long)
+
+    /** The failing paths; empty when every key-check read last succeeded. */
+    @volatile private[datris] var state: Map[String, Entry] = Map.empty
+
+    def failed(path: String, e: Throwable): Unit = {
+        val line = synchronized {
+            val (next, l) = onFailure(state, path, causeOf(e), System.currentTimeMillis())
+            state = next
+            l
+        }
+        line.foreach(l => logger.error(l))
+    }
+
+    def succeeded(path: String): Unit =
+        if (state.contains(path)) {
+            val line = synchronized {
+                val (next, l) = onSuccess(state, path, System.currentTimeMillis())
+                state = next
+                l
+            }
+            line.foreach(l => logger.info(l))
+        }
+
+    /** The cause named in the line: the status text of an HTTP answer (our
+      * own text, `Vault read returned HTTP 403`), else the root cause's class
+      * name; never a driver message (it may carry the address). */
+    private[datris] def causeOf(e: Throwable): String =
+        e match {
+            case null => "unknown"
+            case d: ai.datris.model.DatrisException if d.getCause == null => Option(d.getMessage).getOrElse(d.getClass.getName)
+            case other =>
+                try com.google.common.base.Throwables.getRootCause(other).getClass.getName
+                catch { case _: Throwable => other.getClass.getName }
+        }
+
+    /** Pure: the next state and the ERROR to log, if any. */
+    private[datris] def onFailure(state: Map[String, Entry], path: String, cause: String, nowMs: Long): (Map[String, Entry], Option[String]) =
+        state.get(path) match {
+            case None =>
+                (
+                    state.updated(path, Entry(nowMs, nowMs, 0L)),
+                    Some(
+                        "Vault read failed for secret path: secret/" + path + " (" + cause + ") during an API key check; " +
+                            "API key checks answer 503 until it can be read. Further failures of this read are logged at most once a minute"
+                    )
+                )
+            case Some(e) if nowMs - e.loggedAtMs < IntervalMs => (state.updated(path, e.copy(unlogged = e.unlogged + 1)), None)
+            case Some(e) =>
+                (
+                    state.updated(path, e.copy(loggedAtMs = nowMs, unlogged = 0L)),
+                    Some(
+                        "Vault read failed for secret path: secret/" + path + " (" + cause + ") during an API key check; failing for " +
+                            ((nowMs - e.sinceMs) / 1000L) + " s, " + (e.unlogged + 1) + " failed reads since the last line"
+                    )
+                )
+        }
+
+    /** Pure: the next state and the INFO to log when `path` was failing. */
+    private[datris] def onSuccess(state: Map[String, Entry], path: String, nowMs: Long): (Map[String, Entry], Option[String]) =
+        state.get(path) match {
+            case None => (state, None)
+            case Some(e) =>
+                (
+                    state - path,
+                    Some(
+                        "Vault read for secret path: secret/" + path + " succeeded again during an API key check after failing for " +
+                            ((nowMs - e.sinceMs) / 1000L) + " s (" + e.unlogged + " failed reads since the last line)"
+                    )
+                )
+        }
 }
 
 object VaultSecretsUtil {

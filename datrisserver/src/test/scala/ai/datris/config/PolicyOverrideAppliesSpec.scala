@@ -763,6 +763,83 @@ class PolicyOverrideAppliesSpec extends AnyFunSuite with BeforeAndAfterAll with 
         assertRan("rename 'cat_sp'", asAgent("PUT", P + "/catalog/cat_sp", Some("""{"newName":"cat_renamed"}""")))
     }
 
+    private def requiredOfDenied: Option[String] =
+        deniedRows.headOption.flatMap(_.metadata).filter(_.has("required")).map(_.get("required").getAsString)
+
+    test("R7 (e2e): the refusal and the approval name the member action whose rule decided, not the route's own action") {
+        catalogs()
+        // detach (route action pipeline:delete) refused by a member's update deny
+        setPolicy(overrides("pipeline:orders_x" -> Map("pipeline:update" -> Deny)))
+        val detach = asAgent("DELETE", P + "/catalog/cat_one?mode=detach")
+        assertDenied("detach", detach, Some("cat_one"))
+        assert(detach.str("action").contains("pipeline:update"), detach.toString)
+        assert(detach.str("message").exists(_.contains("'pipeline:update'")), detach.toString)
+        assert(requiredOfDenied.contains("pipeline:update"), deniedRows.toString)
+        // held: the 202 and the stored approval name the member action
+        reset()
+        setPolicy(overrides("tap:tap_t" -> Map("tap:delete" -> Approve)))
+        val cascade = asAgent("DELETE", P + "/catalog/cat_one?mode=cascade&confirm=cat_one")
+        val pa = assertHeld("cascade", cascade, "catalog", Some("cat_one"))
+        assert(cascade.str("action").contains("tap:delete"), cascade.toString)
+        assert(pa.action == "tap:delete", pa.toString)
+        // restore mode=overwrite (route action pipeline:create) refused by an update deny
+        reset()
+        setPolicy(overrides("pipeline:orders_x" -> Map("pipeline:update" -> Deny)))
+        val overwrite = send(
+            Some(agent),
+            "POST",
+            P + "/catalog/cat_one/restore?mode=overwrite&confirm=cat_one",
+            Some(multipart(Nil, "backup.zip", "PK")),
+            Some("multipart/form-data; boundary=" + Boundary)
+        )
+        assertDenied("restore overwrite", overwrite, Some("cat_one"))
+        assert(overwrite.str("action").contains("pipeline:update"), overwrite.toString)
+        // members that cannot be loaded: the unreadable rule's action
+        reset()
+        world.members("cat_lost") = None
+        setPolicy(overrides("tap:far_away" -> Map("tap:update" -> Deny)))
+        val lost = asAgent("DELETE", P + "/catalog/cat_lost")
+        assertDenied("detach, members unreadable", lost, Some("cat_lost"))
+        assert(lost.str("action").contains("tap:update"), lost.toString)
+    }
+
+    test("R7 (e2e): the route's own action is named when its rule decided, or ties with a member's") {
+        catalogs()
+        // instance-wide pipeline:delete deny and a member's update deny: a tie, the route's own action
+        setPolicy(AgentPolicy(actions = Map("pipeline:delete" -> Deny), overrides = Map("pipeline:orders_x" -> Map("pipeline:update" -> Deny))))
+        val tie = asAgent("DELETE", P + "/catalog/cat_one?mode=detach")
+        assertDenied("detach, tie", tie, Some("cat_one"))
+        assert(tie.str("action").contains("pipeline:delete"), tie.toString)
+        // instance-wide deny beats a member's approve: the route's own action
+        reset()
+        setPolicy(AgentPolicy(actions = Map("pipeline:delete" -> Deny), overrides = Map("pipeline:orders_x" -> Map("pipeline:update" -> Approve))))
+        val own = asAgent("DELETE", P + "/catalog/cat_one?mode=detach")
+        assertDenied("detach, instance deny", own, Some("cat_one"))
+        assert(own.str("action").contains("pipeline:delete"), own.toString)
+        // restore mode=new under a create deny: the route's own action, as before
+        reset()
+        setPolicy(overrides("pipeline:far_away" -> Map("pipeline:create" -> Deny)))
+        val restoreNew = send(
+            Some(agent),
+            "POST",
+            P + "/catalog/cat_two/restore",
+            Some(multipart(Nil, "backup.zip", "PK")),
+            Some("multipart/form-data; boundary=" + Boundary)
+        )
+        assertDenied("restore new", restoreNew, None)
+        assert(restoreNew.str("action").contains("pipeline:create"), restoreNew.toString)
+    }
+
+    test("strictestRule: the mode is the strictest; the action changes only for a strictly stricter mode, first one named") {
+        import PolicyInterceptor.strictestRule
+        assert(strictestRule((Auto, "pipeline:delete"), Nil) == ((Auto, "pipeline:delete")))
+        assert(strictestRule((Auto, "pipeline:delete"), Seq(Auto -> "pipeline:update")) == ((Auto, "pipeline:delete")))
+        assert(strictestRule((Auto, "pipeline:delete"), Seq(Approve -> "pipeline:update", Deny -> "tap:update")) == ((Deny, "tap:update")))
+        assert(strictestRule((Approve, "pipeline:delete"), Seq(Approve -> "pipeline:update")) == ((Approve, "pipeline:delete")))
+        assert(strictestRule((Auto, "pipeline:delete"), Seq(Deny -> "pipeline:update", Deny -> "tap:update")) == ((Deny, "pipeline:update")))
+        assert(strictestRule((Deny, "pipeline:delete"), Seq(Deny -> "pipeline:update")) == ((Deny, "pipeline:delete")))
+    }
+
     test("R7 / Ruling 1: members that cannot be loaded get the unreadable rule for the member action") {
         world.members("cat_lost") = None
         setPolicy(overrides("pipeline:far_away" -> Map("pipeline:delete" -> Deny)))

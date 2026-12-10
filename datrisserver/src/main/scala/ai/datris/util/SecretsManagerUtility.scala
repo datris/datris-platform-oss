@@ -15,6 +15,13 @@ trait SecretsManagerUtility {
     def tryGetSecretMap(secretName: String): scala.util.Try[Option[java.util.Map[String, String]]] =
         scala.util.Try(getSecretMap(secretName))
 
+    /** [[tryGetSecretMap]] for the per-request API key check. A backend
+      * whose failures log loudly (Vault) logs them here without a stack
+      * trace and at most once a minute ([[KeyCheckReadLog]]); the answer is
+      * the same. The default is [[tryGetSecretMap]]. */
+    def tryGetSecretMapForKeyCheck(secretName: String): scala.util.Try[Option[java.util.Map[String, String]]] =
+        tryGetSecretMap(secretName)
+
     /** Like [[tryGetSecretMap]], with the stored version (KV v2
       * `metadata.version`) beside the map, for a check-and-set write
       * ([[writeSecretCas]]). Absent → Success(None); a read that could not be

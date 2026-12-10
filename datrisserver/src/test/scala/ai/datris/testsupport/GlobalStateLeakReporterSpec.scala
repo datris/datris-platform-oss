@@ -122,6 +122,15 @@ class GlobalStateLeakReporterSpec extends AnyFunSuite {
         }
     }
 
+    test("a suite that leaves a failing key-check read in KeyCheckReadLog is named with that state") {
+        clean {
+            val report = runSuite("LeavesKeyCheckReadLogSuite") {
+                ai.datris.util.KeyCheckReadLog.state = Map("leak/api-keys" -> ai.datris.util.KeyCheckReadLog.Entry(1L, 1L, 0L))
+            }
+            assertNamed(report, "LeavesKeyCheckReadLogSuite", "KeyCheckReadLog has failing paths: leak/api-keys")
+        }
+    }
+
     test("a suite that leaves entries in the audit queue is named with queueDepth") {
         clean {
             var report: List[String] = Nil
