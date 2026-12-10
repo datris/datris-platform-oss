@@ -681,12 +681,22 @@ export class AssistantComponent implements OnInit, OnDestroy, AfterViewInit, Aft
 
   // -------- Destination question: supported but not set up --------
 
-  /** The line a chip shows on hover and when clicked (D4). */
+  /** The line a chip shows on hover (D4). */
   static readonly CHIP_SECRET_LINE = 'Needs a connection secret. Set it up under Configuration > Secrets.';
   static readonly CHIP_SERVICE_LINE = 'Not running on this install. Your administrator can enable it; see the installation guide.';
 
-  /** The clicked chip's line per card and question (`id:index`). */
-  askChipLine: Record<string, string> = {};
+  /** Each structured destination's page on the docs site. The UI owns this
+   *  mapping (the server sends only the canonical name); a name not listed
+   *  here renders as a plain, non-link chip. */
+  static readonly DESTINATION_DOCS: Readonly<Record<string, string>> = {
+    snowflake: 'https://docs.datris.ai/destinations/snowflake',
+    databricks: 'https://docs.datris.ai/destinations/databricks',
+    sqlserver: 'https://docs.datris.ai/destinations/sql-server',
+    mongodb: 'https://docs.datris.ai/destinations/mongodb',
+    postgres: 'https://docs.datris.ai/destinations/postgres',
+    objectstore: 'https://docs.datris.ai/destinations/object-store'
+  };
+
   private chipRefreshInFlight = false;
   /** When the last availability read was issued (0: none yet, or the
    *  "Set up a destination" link was used since). */
@@ -709,13 +719,17 @@ export class AssistantComponent implements OnInit, OnDestroy, AfterViewInit, Aft
     return c.needs === 'secret' ? AssistantComponent.CHIP_SECRET_LINE : AssistantComponent.CHIP_SERVICE_LINE;
   }
 
-  /** A chip is not an option: clicking it only shows its line. */
-  showAskChip(card: ToolCard, index: number, c: NotSetUpDestination): void {
-    this.askChipLine[card.id + ':' + index] = this.askChipReason(c);
+  /** The chip's docs page, or null for a name the UI does not know. */
+  askChipDocsUrl(c: NotSetUpDestination): string | null {
+    return Object.prototype.hasOwnProperty.call(AssistantComponent.DESTINATION_DOCS, c.name)
+      ? AssistantComponent.DESTINATION_DOCS[c.name]
+      : null;
   }
 
-  askChipLineFor(card: ToolCard, index: number): string {
-    return this.askChipLine[card.id + ':' + index] || '';
+  /** Accessible name of a linked chip: what it is, what is missing, and
+   *  that it opens the documentation in a new tab. */
+  askChipLinkLabel(c: NotSetUpDestination): string {
+    return c.label + ', not set up. ' + this.askChipReason(c) + ' Opens the documentation in a new tab.';
   }
 
   /** "Set up a destination": for someone who may open Configuration, when a

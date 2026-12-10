@@ -251,26 +251,28 @@
                              autocomplete="off">
                       <!-- Destinations the platform supports but this install
                            cannot use yet: shown, never selectable (not options,
-                           no radio/checkbox role). Hover or click says what is
-                           missing. -->
+                           no radio/checkbox role). Hover says what is missing;
+                           a known destination's chip opens its docs page in a
+                           new tab. -->
                       <div class="ask-notsetup-wrap" *ngIf="askChips(seg, qi).length">
                         <div class="ask-notsetup">
                           <span class="ask-notsetup-text">Also supported, not set up here:</span>
-                          <span class="ask-chip"
-                                *ngFor="let c of askChips(seg, qi); trackBy: trackByIndex"
-                                role="button"
-                                tabindex="0"
-                                [attr.title]="askChipReason(c)"
-                                [attr.aria-label]="c.label + '. ' + askChipReason(c)"
-                                (click)="showAskChip(seg, qi, c)"
-                                (keydown.enter)="showAskChip(seg, qi, c)"
-                                (keydown.space)="$event.preventDefault(); showAskChip(seg, qi, c)">{{ c.label }}</span>
+                          <ng-container *ngFor="let c of askChips(seg, qi); trackBy: trackByIndex">
+                            <a class="ask-chip ask-chip-docs"
+                               *ngIf="askChipDocsUrl(c) as docsUrl; else staticChip"
+                               [href]="docsUrl"
+                               target="_blank"
+                               rel="noopener"
+                               [attr.title]="askChipReason(c)"
+                               [attr.aria-label]="askChipLinkLabel(c)"><span class="ask-chip-label">{{ c.label }}</span><span class="ask-chip-hint" aria-hidden="true">↗</span></a>
+                            <ng-template #staticChip>
+                              <span class="ask-chip" tabindex="0" [attr.title]="askChipReason(c)">{{ c.label }}</span>
+                            </ng-template>
+                          </ng-container>
                           <button type="button" class="ask-chip-link"
                                   *ngIf="showAskChipLink(seg, qi)"
                                   (click)="openDestinationSetup(seg, qi)">Set up a destination</button>
                         </div>
-                        <!-- Mounted with the row so the first clicked line is announced. -->
-                        <div class="ask-chip-line" aria-live="polite">{{ askChipLineFor(seg, qi) }}</div>
                       </div>
                     </div>
                     </ng-container>

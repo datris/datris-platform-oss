@@ -570,7 +570,18 @@ describe('Assistant destination card: supported but not set up', () => {
     httpMock = TestBed.inject(HttpTestingController);
   }
 
+  /** Chips are docs links opening a new tab. No real tab is opened in the
+   *  test run: a capture-phase listener cancels the default action of any
+   *  new-tab link click and records where it would have gone. */
+  let openedTabs: string[] = [];
+  const blockNewTabs = (e: Event) => {
+    const a = (e.target as HTMLElement | null)?.closest?.('a[target="_blank"]') as HTMLAnchorElement | null;
+    if (a) { openedTabs.push(a.href); e.preventDefault(); }
+  };
+  beforeEach(() => { openedTabs = []; document.addEventListener('click', blockNewTabs, true); });
+
   afterEach(() => {
+    document.removeEventListener('click', blockNewTabs, true);
     fixture?.destroy();
     sessionStorage.removeItem('assistant.chat.transcript');
   });
@@ -703,20 +714,23 @@ describe('Assistant destination card: supported but not set up', () => {
     return up && askCard()?.contains(up) ? up.getAttribute('title') || '' : '';
   }
 
-  it('a secret chip says the secret sentence on hover and when clicked; a service chip says the service sentence', () => {
+  it('a secret chip says the secret sentence on hover; a service chip says the service sentence; clicking opens docs, not a line', () => {
     configure({ userAuthEnabled: false, role: null });
     mount();
     askWith('toolu_dest_lines', [destQuestion({ options: [{ label: 'PostgreSQL', description: 'Tables' }, { label: 'Live Read', description: 'Now' }], notSetUp: [...SERVICE_CHIPS, SECRET_CHIPS[0]] })]);
     expect(titleOf(chip('Snowflake'))).withContext('secret chip title').toBe(SECRET_LINE);
     expect(titleOf(chip('MongoDB'))).withContext('service chip title').toBe(SERVICE_LINE);
 
+    // Owner change: a click opens the destination's docs page in a new tab
+    // instead of revealing the sentence under the row.
     chip('Snowflake').click();
     fixture.detectChanges();
-    expect(norm(askCard()?.textContent)).withContext('clicked secret chip line').toContain(SECRET_LINE);
+    expect(norm(askCard()?.textContent)).withContext('no click-revealed secret line').not.toContain(SECRET_LINE);
 
     chip('MongoDB').click();
     fixture.detectChanges();
-    expect(norm(askCard()?.textContent)).withContext('clicked service chip line').toContain(SERVICE_LINE);
+    expect(norm(askCard()?.textContent)).withContext('no click-revealed service line').not.toContain(SERVICE_LINE);
+    expect(openedTabs).toEqual(['https://docs.datris.ai/destinations/snowflake', 'https://docs.datris.ai/destinations/mongodb']);
   });
 
   // ---------------------------------------------------------- bullet 11 ---
@@ -1087,26 +1101,73 @@ describe('Assistant destination card: supported but not set up', () => {
     expect(askUserForHistory(c.askUser).questions[0].options!.map(o => o.label)).toEqual(['MongoDB', 'PostgreSQL']);
   });
 
-  it('Enter and Space on a chip show its line and select nothing', () => {
+  it('each of the six destinations links to its docs page in a new tab', () => {
+    const all = [
+      { name: 'snowflake', label: 'Snowflake', needs: 'secret', url: 'https://docs.datris.ai/destinations/snowflake' },
+      { name: 'databricks', label: 'Databricks', needs: 'secret', url: 'https://docs.datris.ai/destinations/databricks' },
+      { name: 'sqlserver', label: 'SQL Server', needs: 'secret', url: 'https://docs.datris.ai/destinations/sql-server' },
+      { name: 'mongodb', label: 'MongoDB', needs: 'service', url: 'https://docs.datris.ai/destinations/mongodb' },
+      { name: 'postgres', label: 'PostgreSQL', needs: 'service', url: 'https://docs.datris.ai/destinations/postgres' },
+      { name: 'objectstore', label: 'object store', needs: 'service', url: 'https://docs.datris.ai/destinations/object-store' }
+    ];
     configure({ userAuthEnabled: false, role: null });
     mount();
-    const c = askWith('toolu_dest_keys', [destQuestion({ notSetUp: [SECRET_CHIPS[0], SERVICE_CHIPS[0]], options: [{ label: 'PostgreSQL', description: 'T' }, { label: 'Live Read', description: 'N' }] })]);
-    const lineRegion = () => askCard()?.querySelector('[aria-live]') as HTMLElement | null;
-    expect(lineRegion()).withContext('the live region is mounted before any click').toBeTruthy();
-    expect(norm(lineRegion()?.textContent)).toBe('');
+    askWith('toolu_dest_docs', [destQuestion({
+      options: [{ label: 'Live Read', description: 'N' }, { label: 'Other place', description: 'O' }],
+      notSetUp: all.map(({ url, ...c }) => c)
+    })]);
+    for (const c of all) {
+      const a = chip(c.label).closest('a') as HTMLAnchorElement | null;
+      expect(a).withContext(`${c.label} is a link`).toBeTruthy();
+      expect(a?.getAttribute('href')).withContext(`${c.label} href`).toBe(c.url);
+      expect(a?.getAttribute('target')).withContext(`${c.label} target`).toBe('_blank');
+      expect(a?.getAttribute('rel')).withContext(`${c.label} rel`).toBe('noopener');
+      expect(a?.closest('.ask-options')).toBeNull();
+      expect(a?.getAttribute('role')).toBeNull();
+      const reason = c.needs === 'secret' ? SECRET_LINE : SERVICE_LINE;
+      expect(a?.getAttribute('title')).toBe(reason);
+      expect(a?.getAttribute('aria-label')).toBe(`${c.label}, not set up. ${reason} Opens the documentation in a new tab.`);
+    }
+  });
 
-    chip('Snowflake').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  it('a chip whose name the UI does not know renders without a link, with its title', () => {
+    configure({ userAuthEnabled: false, role: null });
+    mount();
+    askWith('toolu_dest_unknown', [destQuestion({ notSetUp: [{ name: 'futuredb', label: 'FutureDB', needs: 'secret' }, SECRET_CHIPS[0]] })]);
+    const unknown = chip('FutureDB');
+    expect(unknown.closest('a')).withContext('no link for an unknown name').toBeNull();
+    expect(unknown.querySelector('a')).toBeNull();
+    expect(titleOf(unknown)).toBe(SECRET_LINE);
+    expect(chip('Snowflake').closest('a')).withContext('control: a known name is a link').toBeTruthy();
+    unknown.click();
+    expect(openedTabs).toEqual([]);
+  });
+
+  it('clicking or pressing Enter on a chip opens only a new tab: nothing selected, nothing sent, the app does not navigate', () => {
+    configure({ userAuthEnabled: false, role: null });
+    mount();
+    const router = TestBed.inject(Router);
+    const byUrl = spyOn(router, 'navigateByUrl').and.returnValue(Promise.resolve(true));
+    const byCommands = spyOn(router, 'navigate').and.returnValue(Promise.resolve(true));
+    const c = askWith('toolu_dest_open', [destQuestion()]);
+    const sendSpy = spyOn(state, 'send');
+    const before = chatSpy.calls.count();
+
+    chip('Snowflake').click();
+    chip('Databricks').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
     fixture.detectChanges();
-    expect(norm(lineRegion()?.textContent)).toBe(SECRET_LINE);
 
-    const space = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
-    chip('MongoDB').dispatchEvent(space);
-    fixture.detectChanges();
-    expect(norm(lineRegion()?.textContent)).toBe(SERVICE_LINE);
-    expect(space.defaultPrevented).withContext('Space does not scroll the page').toBeTrue();
-
+    expect(openedTabs).toEqual(['https://docs.datris.ai/destinations/snowflake']);
     expect(Array.from(stateModule.askUserSelected(c.askUser, 0))).toEqual([]);
+    expect(fixture.componentInstance.askUserAnswered(c, 0)).toBeFalse();
     expect(fixture.componentInstance.askUserComplete(c)).toBeFalse();
-    expect(chip('Snowflake').getAttribute('tabindex')).toBe('0');
+    expect(submitButton()?.disabled).withContext('Submit unchanged (still disabled)').toBeTrue();
+    expect(sendSpy).not.toHaveBeenCalled();
+    expect(chatSpy.calls.count()).toBe(before);
+    expect(byUrl).not.toHaveBeenCalled();
+    expect(byCommands).not.toHaveBeenCalled();
+    expect(c.askUser.submitted).toBeFalse();
+    expect(c.askUser.skipped).toBeFalse();
+    expect(askCard()?.querySelector('[aria-live]')).withContext('the click-revealed line region is gone').toBeNull();
   });
 });
