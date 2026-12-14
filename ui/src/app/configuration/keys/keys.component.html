@@ -73,7 +73,7 @@
           </td>
           <td class="cell-actions">
             <button class="btn-action btn-edit" (click)="openEdit(row)" [disabled]="!canEdit(row)"
-                    [attr.title]="canEdit(row) ? null : (row.revoked ? 'A revoked key cannot be edited' : 'A legacy key has no metadata: issue a scoped replacement to give it an owner or team')">Edit</button>
+                    [attr.title]="editDisabledTitle(row)">Edit</button>
             <button class="btn-action" (click)="rotate(row)" [disabled]="row.revoked">Rotate</button>
             <button class="btn-action btn-danger" (click)="askRevoke(row)" [disabled]="row.revoked">Revoke</button>
           </td>

@@ -628,8 +628,6 @@ object SnowflakeQueryUtil {
 
         logger.info("Executing read-only Snowflake query for pipeline '" + pipelineName + "': " + finalSql)
 
-        // Access ledger: from here the read reaches the store (StoreTouch).
-        ai.datris.ledger.StoreTouch.reached()
         SnowflakeConnectionUtil.withConnection(db) { conn =>
             run(conn, finalSql, limit)
         }

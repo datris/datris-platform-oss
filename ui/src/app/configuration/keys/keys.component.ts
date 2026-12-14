@@ -183,8 +183,8 @@ export class KeysComponent implements OnInit, OnDestroy {
     // Owner and team are sent only when filled: with neither, the call (and
     // the request body) is exactly what it was before they existed.
     const ownerTeam: KeyOwnerTeam = {};
-    const owner = (this.wizardOwner || '').trim();
-    const team = (this.wizardTeam || '').trim();
+    const owner = KeysComponent.cleanText(this.wizardOwner);
+    const team = KeysComponent.cleanText(this.wizardTeam);
     if (owner) ownerTeam.owner = owner;
     if (team) ownerTeam.team = team;
     const call = (owner || team)
@@ -207,10 +207,32 @@ export class KeysComponent implements OnInit, OnDestroy {
 
   // ------- owner / team edit -------
 
+  /** Keys that take no owner or team (the server answers 400): `ui` acts
+   *  for whoever is signed in, the recovery agent's key (RecoveryKey.Label
+   *  on the server) for the platform. */
+  static readonly ReservedOwnerTeamLabels: { [label: string]: string } = {
+    'ui': 'This key acts for whoever is signed in',
+    'recovery-agent': 'This key acts for the platform'
+  };
+
   /** Revoked keys and legacy keys (no metadata) cannot be given an owner or
-   *  team: the server answers 409 for them. */
+   *  team (the server answers 409), nor the reserved keys (400). */
   canEdit(row: KeyRow): boolean {
-    return !row.revoked && !row.isLegacyFullAccess;
+    return !row.revoked && !row.isLegacyFullAccess && !(row.label in KeysComponent.ReservedOwnerTeamLabels);
+  }
+
+  /** Why Edit is disabled on `row`, or null when it is enabled. */
+  editDisabledTitle(row: KeyRow): string | null {
+    if (this.canEdit(row)) return null;
+    if (row.revoked) return 'A revoked key cannot be edited';
+    if (row.isLegacyFullAccess) return 'A legacy key has no metadata: issue a scoped replacement to give it an owner or team';
+    return KeysComponent.ReservedOwnerTeamLabels[row.label];
+  }
+
+  /** Owner and team as the server stores them: NFC, edge spaces removed
+   *  (JavaScript's trim removes the Unicode spaces the server does). */
+  static cleanText(s: string | null | undefined): string {
+    return (s || '').normalize('NFC').trim();
   }
 
   openEdit(row: KeyRow): void {
@@ -218,10 +240,12 @@ export class KeysComponent implements OnInit, OnDestroy {
     this.editOwner = row.owner ?? '';
     this.editTeam = row.team ?? '';
     this.editError = '';
-    this.editBusy = false;
   }
 
+  /** Ignored while a save is in flight, so its answer cannot close a
+   *  dialog opened afterwards for another key. */
   cancelEdit(): void {
+    if (this.editBusy) return;
     this.editTarget = null;
   }
 
@@ -231,10 +255,10 @@ export class KeysComponent implements OnInit, OnDestroy {
     const row = this.editTarget;
     if (!row) return;
     const changes: KeyOwnerTeam = {};
-    const owner = (this.editOwner || '').trim();
-    const team = (this.editTeam || '').trim();
-    if (owner !== (row.owner ?? '')) changes.owner = owner;
-    if (team !== (row.team ?? '')) changes.team = team;
+    const owner = KeysComponent.cleanText(this.editOwner);
+    const team = KeysComponent.cleanText(this.editTeam);
+    if (owner !== KeysComponent.cleanText(row.owner)) changes.owner = owner;
+    if (team !== KeysComponent.cleanText(row.team)) changes.team = team;
     if (changes.owner === undefined && changes.team === undefined) {
       this.editTarget = null;
       return;
@@ -244,12 +268,12 @@ export class KeysComponent implements OnInit, OnDestroy {
     this.keysService.update(row.label, changes).subscribe({
       next: () => {
         this.editBusy = false;
-        this.editTarget = null;
+        if (this.editTarget === row) this.editTarget = null;
         this.refresh();
       },
       error: (err) => {
         this.editBusy = false;
-        this.editError = err?.error?.error || 'Failed to update key';
+        if (this.editTarget === row) this.editError = err?.error?.error || 'Failed to update key';
       }
     });
   }

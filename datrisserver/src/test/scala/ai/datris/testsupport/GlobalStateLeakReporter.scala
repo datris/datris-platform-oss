@@ -74,6 +74,10 @@ class GlobalStateLeakReporter(out: File) extends Reporter {
             if (ai.datris.ledger.AccessLedger.collectionOverride != null) Some("AccessLedger.collectionOverride is set") else None,
             if (ai.datris.ledger.AccessLedger.sqlResolveTimeoutMsOverride != -1L) Some("AccessLedger.sqlResolveTimeoutMsOverride is set") else None,
             if (ai.datris.ledger.AccessLedger.active) Some("AccessLedger.active is true (start() ran and was not put back)") else None,
+            if (ai.datris.ledger.AccessLedgerCall.configListOverride != null) Some("AccessLedgerCall.configListOverride is set") else None,
+            if (ai.datris.ledger.AccessLedgerCall.pipelineLists.size > 0)
+                Some("AccessLedgerCall.pipelineLists holds " + ai.datris.ledger.AccessLedgerCall.pipelineLists.size + " list(s)")
+            else None,
             Some(ai.datris.ledger.AccessLedger.queueDepth).filter(_ > 0).map(d => "AccessLedger.queueDepth is " + d),
             if (ai.datris.util.ServerReadiness.starting) Some("ServerReadiness is starting (the /api/ gate is shut)") else None,
             Some(ai.datris.util.KeyCheckReadLog.state.keys.toSeq.sorted).filter(_.nonEmpty).map(p => "KeyCheckReadLog has failing paths: " + p.mkString(", "))

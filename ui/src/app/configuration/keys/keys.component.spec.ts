@@ -396,4 +396,40 @@ describe('KeysComponent — owner and team edit edges', () => {
     expect(component.canEdit({ ...row, revoked: true })).toBeFalse();
     expect(component.canEdit({ ...row, isLegacyFullAccess: true })).toBeFalse();
   });
+
+  // Review round 1 (story 2).
+  it('the ui key and the recovery key cannot be edited, with a title saying whom they act for', () => {
+    for (const label of ['ui', 'recovery-agent']) {
+      const r = { ...row, label, owner: undefined };
+      expect(component.canEdit(r)).withContext(label).toBeFalse();
+      expect(component.editDisabledTitle(r)).withContext(label).toContain('This key acts for');
+    }
+    expect(component.editDisabledTitle(row)).toBeNull();
+  });
+
+  it('closing the dialog is ignored while a save is in flight; a late answer does not close another key\'s dialog', () => {
+    const answer = new Subject<any>();
+    keysService.update.and.returnValue(answer);
+    component.openEdit(row);
+    component.editTeam = 'risk';
+    component.saveEdit();
+    expect(component.editBusy).toBeTrue();
+    component.cancelEdit();
+    expect(component.editTarget?.label).withContext('backdrop / X ignored while saving').toBe('quant-agent');
+    // Another dialog opened programmatically before the answer arrives.
+    const other = { ...row, label: 'other-agent', owner: undefined };
+    component.openEdit(other);
+    answer.next({});
+    answer.complete();
+    expect(component.editTarget?.label).withContext('the second dialog stays open').toBe('other-agent');
+  });
+
+  it('owner and team are compared and sent as the server stores them (NFC, Unicode edge spaces removed)', () => {
+    keysService.update.and.returnValue(of({}));
+    component.openEdit(row);
+    component.editOwner = '\u3000dana-quant\u2003';
+    component.editTeam = 'Cafe\u0301\u3000';
+    component.saveEdit();
+    expect(keysService.update).toHaveBeenCalledWith('quant-agent', { team: 'Caf\u00e9' });
+  });
 });

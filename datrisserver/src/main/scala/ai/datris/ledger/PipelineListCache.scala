@@ -18,7 +18,11 @@ import scala.util.control.NonFatal
   *   - A cached list that does not satisfy the caller (it does not name the
   *     pipeline, or no pipeline names the searched container) is re-read
   *     when it is older than `refreshAfterMs`, so a pipeline created a moment
-  *     ago is found without re-reading on every read of an unknown name. */
+  *     ago is found without re-reading on every read of an unknown name.
+  *   - One re-read per table at a time: while one is in flight, other reads
+  *     use the list already held (nobody waits on it; with no list held yet
+  *     each read reads), and an older read finishing late never replaces a
+  *     newer list. */
 final class PipelineListCache(
     read: String => Seq[PipelineConfig],
     ttlMs: Long = 60000L,
@@ -27,6 +31,12 @@ final class PipelineListCache(
 ) {
 
     private val entries = new ConcurrentHashMap[String, (Long, Seq[PipelineConfig])]()
+    private val refreshing = ConcurrentHashMap.newKeySet[String]()
+
+    /** How many tables have a list held (for the specs' leak guard). */
+    def size: Int = entries.size
+
+    def clear(): Unit = entries.clear()
 
     def get(table: String, satisfied: Seq[PipelineConfig] => Boolean): Either[String, Seq[PipelineConfig]] = {
         val key = String.valueOf(table)
@@ -39,13 +49,17 @@ final class PipelineListCache(
             ok || t - cached._1 < refreshAfterMs
         }
         if (usable) Right(cached._2)
-        else
-            try {
-                val list = Option(read(table)).getOrElse(Nil).filter(_ != null)
-                entries.put(key, (t, list))
-                Right(list)
-            } catch {
-                case NonFatal(e) => Left(e.getClass.getSimpleName + ": " + String.valueOf(e.getMessage))
-            }
+        else {
+            val owns = refreshing.add(key)
+            if (!owns && cached != null) Right(cached._2)
+            else
+                try {
+                    val list = Option(read(table)).getOrElse(Nil).filter(_ != null)
+                    entries.merge(key, (t, list), (held, fresh) => if (held._1 > fresh._1) held else fresh)
+                    Right(list)
+                } catch {
+                    case NonFatal(e) => Left(e.getClass.getSimpleName + ": " + String.valueOf(e.getMessage))
+                } finally if (owns) refreshing.remove(key)
+        }
     }
 }

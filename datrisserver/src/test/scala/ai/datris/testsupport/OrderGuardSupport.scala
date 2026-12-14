@@ -53,7 +53,11 @@ final case class GlobalStateSnapshot(
     ledgerCollection: AnyRef = ai.datris.ledger.AccessLedger.collectionOverride,
     ledgerActive: Boolean = ai.datris.ledger.AccessLedger.active,
     // The caller-SQL resolution's time bound (plans/stories/access-ledger-sql-tables.md).
-    ledgerSqlResolveTimeoutMs: Long = ai.datris.ledger.AccessLedger.sqlResolveTimeoutMsOverride
+    ledgerSqlResolveTimeoutMs: Long = ai.datris.ledger.AccessLedger.sqlResolveTimeoutMsOverride,
+    // The ledger's config-list seam and how many pipeline lists it holds
+    // (story 1 review follow-up).
+    ledgerConfigList: AnyRef = ai.datris.ledger.AccessLedgerCall.configListOverride,
+    ledgerCachedLists: Int = ai.datris.ledger.AccessLedgerCall.pipelineLists.size
 ) {
 
     /** Human-readable differences from `other`, empty when none. */
@@ -80,6 +84,10 @@ final case class GlobalStateSnapshot(
             if (!same(ledgerCollection, other.ledgerCollection)) Some("AccessLedger.collectionOverride") else None,
             if (ledgerActive != other.ledgerActive) Some("AccessLedger.active") else None,
             if (ledgerSqlResolveTimeoutMs != other.ledgerSqlResolveTimeoutMs) Some("AccessLedger.sqlResolveTimeoutMsOverride") else None,
+            if (!same(ledgerConfigList, other.ledgerConfigList)) Some("AccessLedgerCall.configListOverride") else None,
+            if (ledgerCachedLists != other.ledgerCachedLists)
+                Some("AccessLedgerCall.pipelineLists (" + ledgerCachedLists + " vs " + other.ledgerCachedLists + " held)")
+            else None,
             if (datrisProperties != other.datrisProperties) Some("datris.* system properties " + datrisProperties + " vs " + other.datrisProperties) else None
         ).flatten
     }
@@ -107,7 +115,9 @@ object GlobalStateSnapshot {
         ai.datris.ledger.AccessLedger.retryDelayMsOverride,
         ai.datris.ledger.AccessLedger.collectionOverride,
         ai.datris.ledger.AccessLedger.active,
-        ai.datris.ledger.AccessLedger.sqlResolveTimeoutMsOverride
+        ai.datris.ledger.AccessLedger.sqlResolveTimeoutMsOverride,
+        ai.datris.ledger.AccessLedgerCall.configListOverride,
+        ai.datris.ledger.AccessLedgerCall.pipelineLists.size
     )
 
     def datrisProperties(): Map[String, String] =
@@ -138,6 +148,8 @@ object GlobalStateSnapshot {
         ai.datris.ledger.AccessLedger.collectionOverride = s.ledgerCollection.asInstanceOf[String => com.mongodb.client.MongoCollection[org.bson.Document]]
         ai.datris.ledger.AccessLedger.active = s.ledgerActive
         ai.datris.ledger.AccessLedger.sqlResolveTimeoutMsOverride = s.ledgerSqlResolveTimeoutMs
+        ai.datris.ledger.AccessLedgerCall.configListOverride = s.ledgerConfigList.asInstanceOf[String => Seq[ai.datris.model.PipelineConfig]]
+        if (s.ledgerCachedLists == 0) ai.datris.ledger.AccessLedgerCall.pipelineLists.clear()
         val now = datrisProperties()
         (now.keySet -- s.datrisProperties.keySet).foreach(System.clearProperty)
         s.datrisProperties.foreach { case (k, v) => System.setProperty(k, v) }

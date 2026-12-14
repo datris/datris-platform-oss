@@ -826,7 +826,7 @@ object KeysAPIController {
       * when it is off. Neither value is ever used for an access decision. */
     private[api] def ownerTeamProblem(owner: Option[String], team: Option[String], userExists: String => Boolean): Option[String] = {
         def textProblem(field: String, v: String): Option[String] = {
-            val t = v.trim
+            val t = APIKeyValidator.cleanKeyText(v)
             if (t.isEmpty) Some(field + " must not be blank")
             else if (t.codePointCount(0, t.length) > MaxOwnerTeamLength) Some(field + " must be at most " + MaxOwnerTeamLength + " characters")
             else if (t.codePoints().anyMatch(cp => !isPrintable(cp))) Some(field + " must contain only printable characters")
@@ -836,7 +836,9 @@ object KeysAPIController {
             .flatMap(textProblem("owner", _))
             .orElse(team.flatMap(textProblem("team", _)))
             .orElse(
-                owner.map(_.trim).filterNot(userExists).map(o => "owner '" + o + "' is not a user; the owner must be the username of an existing user")
+                owner.map(APIKeyValidator.cleanKeyText).filterNot(userExists).map(o =>
+                    "owner '" + o + "' is not a user; the owner must be the username of an existing user"
+                )
             )
     }
 
@@ -878,20 +880,23 @@ object KeysAPIController {
     }
 
     /** One optional text field of a request body: None when absent;
-      * Some(None) when null or blank (clear); Some(Some(trimmed)) when set.
+      * Some(None) when null or blank (clear); Some(Some(value)) when set, the
+      * value in NFC with Unicode edge spaces stripped ([[APIKeyValidator.cleanKeyText]]).
       * Left when it is not a string. */
     private[api] def textField(body: JsonObject, field: String): Either[String, Option[Option[String]]] =
         if (!body.has(field)) Right(None)
         else {
             val e = body.get(field)
             if (e.isJsonNull) Right(Some(None))
-            else if (e.isJsonPrimitive && e.getAsJsonPrimitive.isString) Right(Some(Option(e.getAsString.trim).filter(_.nonEmpty)))
+            else if (e.isJsonPrimitive && e.getAsJsonPrimitive.isString) Right(Some(Option(APIKeyValidator.cleanKeyText(e.getAsString)).filter(_.nonEmpty)))
             else Left(field + " must be a string")
         }
 
     /** A stored blob's `owner` / `team` when it is a non-blank string. */
     private[api] def storedText(blob: JsonObject, field: String): Option[String] =
-        Option(blob.get(field)).filter(e => e.isJsonPrimitive && e.getAsJsonPrimitive.isString).map(_.getAsString).filter(_.trim.nonEmpty)
+        Option(blob.get(field)).filter(e => e.isJsonPrimitive && e.getAsJsonPrimitive.isString).map(e => APIKeyValidator.stripKeyText(e.getAsString)).filter(
+            _.nonEmpty
+        )
 
     /** Apply one PATCH field to the parsed blob: absent leaves it, a clear
       * removes it, a value sets it. */

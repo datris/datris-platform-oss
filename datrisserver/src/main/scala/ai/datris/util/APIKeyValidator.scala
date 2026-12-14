@@ -280,13 +280,33 @@ object APIKeyValidator {
       * are labels for records only (never an access decision). */
     private case class KeyMetadata(revoked: Boolean, capabilities: Seq[Capability], keyId: Option[String], owner: Option[String], team: Option[String])
 
-    /** The blob's optional `owner` / `team`: a non-blank string, trimmed;
+    /** A key's owner or team as stored and compared: leading and trailing
+      * code points that are whitespace or a space character
+      * (`Character.isWhitespace || Character.isSpaceChar`: U+3000, U+2003,
+      * no-break spaces as well as ASCII) removed. `String.trim` alone keeps
+      * the Unicode spaces, so a value made of them would look unset. */
+    private[datris] def stripKeyText(s: String): String = {
+        if (s == null) return null
+        def edge(cp: Int): Boolean = Character.isWhitespace(cp) || Character.isSpaceChar(cp)
+        var start = 0
+        while (start < s.length && edge(s.codePointAt(start))) start += Character.charCount(s.codePointAt(start))
+        var end = s.length
+        while (end > start && edge(s.codePointBefore(end))) end -= Character.charCount(s.codePointBefore(end))
+        s.substring(start, end)
+    }
+
+    /** [[stripKeyText]] of the NFC form: what an owner or team is stored as,
+      * so composed and decomposed spellings of one name are one value. */
+    private[datris] def cleanKeyText(s: String): String =
+        if (s == null) null else stripKeyText(java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFC))
+
+    /** The blob's optional `owner` / `team`: a non-blank string, stripped ([[stripKeyText]]);
       * anything else (absent, null, not a string) is None and never fails
       * the key check. */
     private def optionalText(obj: com.google.gson.JsonObject, field: String): Option[String] =
         Option(obj.get(field))
             .filter(e => e.isJsonPrimitive && e.getAsJsonPrimitive.isString)
-            .map(_.getAsString.trim)
+            .map(e => stripKeyText(e.getAsString))
             .filter(_.nonEmpty)
 
     private def parseMetadata(label: String, json: String): KeyMetadata = {

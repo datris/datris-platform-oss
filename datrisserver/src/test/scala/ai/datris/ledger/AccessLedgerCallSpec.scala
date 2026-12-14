@@ -141,11 +141,45 @@ class AccessLedgerCallSpec extends AnyFunSuite with GlobalStateFixture {
         after("QdrantSearchUtil.scala", "searchAsync(", Nil)
         after("MilvusSearchUtil.scala", "new MilvusClientV2(", Nil)
         after("PGVectorSearchUtil.scala", "DriverManager.getConnection(", Nil)
-        after("MongoDBQueryUtil.scala", "coll.find(", Nil)
+        after("MongoDBQueryUtil.scala", "MongoClients.create(", Nil)
         after("ObjectStoreQueryUtil.scala", "readFuture", Nil)
-        after("SnowflakeQueryUtil.scala", "SnowflakeConnectionUtil.withConnection(", Nil)
-        after("SqlServerQueryUtil.scala", "SqlServerConnectionUtil.withConnection(", Nil)
-        after("DatabricksQueryUtil.scala", "DatabricksConnectionUtil.withConnection(db, pipelineName", Nil)
+        // The warehouses signal inside withConnection, after the credentials
+        // (and Databricks' warehouse) were resolved, just before the connect.
+        after("SnowflakeConnectionUtil.scala", "DriverManager.getConnection(", Nil)
+        after("SqlServerConnectionUtil.scala", "DriverManager.getConnection(", Nil)
+        after("DatabricksConnectionUtil.scala", "DriverManager.getConnection(", Nil)
+        def before(file: String, firsts: Seq[String]): Unit = {
+            val src = read(util.resolve(file))
+            val at = src.indexOf("ai.datris.ledger.StoreTouch.reached()")
+            firsts.foreach { m =>
+                val i = src.indexOf(m)
+                assert(i >= 0 && i < at, file + ": '" + m + "' must run before the store signal")
+            }
+        }
+        before("SnowflakeConnectionUtil.scala", Seq("CredentialResolver.resolveSnowflake("))
+        before("SqlServerConnectionUtil.scala", Seq("CredentialResolver.resolveSqlServer("))
+        before("DatabricksConnectionUtil.scala", Seq("CredentialResolver.resolveDatabricks(", "DatabricksWarehouse.effective("))
+        // MongoDB: the caller's filter and projection are parsed, and the
+        // secret read, before the signal (the override path signals before
+        // its factory call).
+        before(
+            "MongoDBQueryUtil.scala",
+            Seq("Document.parse(new com.google.gson.Gson().toJson(filter))", "Document.parse(new com.google.gson.Gson().toJson(projection))")
+        )
+        locally {
+            val src = read(util.resolve("MongoDBQueryUtil.scala"))
+            val secrets = src.indexOf("SecretsRetrieverUtil.mongoDbSecrets()")
+            val second = src.indexOf("ai.datris.ledger.StoreTouch.reached()", src.indexOf("ai.datris.ledger.StoreTouch.reached()") + 1)
+            assert(
+                secrets >= 0 && second > secrets && src.indexOf("MongoClients.create(", second) > second,
+                "MongoDB signals after mongoDbSecrets() and before the client is created"
+            )
+            assert(src.indexOf("factory()") > src.indexOf("ai.datris.ledger.StoreTouch.reached()"))
+        }
+        // The query utilities themselves no longer signal before the connect.
+        Seq("SnowflakeQueryUtil.scala", "SqlServerQueryUtil.scala", "DatabricksQueryUtil.scala").foreach { f =>
+            assert(!read(util.resolve(f)).contains("StoreTouch.reached()"), f + " signals before its credentials are resolved")
+        }
         after("PostgresQueryUtil.scala", "PostgresPool.withEvictableConnection(", Nil)
         // Embedding and the secret come first: their failures are not reads.
         Seq("QdrantSearchUtil.scala", "MilvusSearchUtil.scala", "WeaviateSearchUtil.scala", "ChromaSearchUtil.scala", "PGVectorSearchUtil.scala").foreach { f =>
@@ -239,6 +273,84 @@ class AccessLedgerCallSpec extends AnyFunSuite with GlobalStateFixture {
         assert(cache.get("t", hasOrders).isLeft && reads == 4, "the error was not cached: tried again")
         fail = false
         assert(names(cache.get("t", hasOrders)).exists(_.contains("orders")))
+    }
+
+    test("PipelineListCache: one re-read at a time, others use the list held; a late older read never replaces a newer list") {
+        var clock = 0L
+        val inRead = new java.util.concurrent.CountDownLatch(1)
+        val release = new java.util.concurrent.CountDownLatch(1)
+        val reads = new java.util.concurrent.atomic.AtomicInteger()
+        @volatile var stored = Seq(objectStorePipeline("orders"))
+        @volatile var block = false
+        val cache = new PipelineListCache(
+            _ => {
+                reads.incrementAndGet()
+                val now = stored
+                if (block) { inRead.countDown(); release.await(10, java.util.concurrent.TimeUnit.SECONDS) }
+                now
+            },
+            now = () => clock
+        )
+        assert(cache.get("t", _ => true).isRight && reads.get == 1)
+        clock = 120000L // expired
+        block = true
+        val slow = new Thread(() => { cache.get("t", _ => true); () })
+        slow.start()
+        assert(inRead.await(10, java.util.concurrent.TimeUnit.SECONDS))
+        block = false
+        // While that re-read is in flight, another read uses the held list and does not wait.
+        val t0 = System.nanoTime()
+        assert(cache.get("t", _ => true).map(_.map(_.name)) == Right(Seq("orders")))
+        assert(reads.get == 2 && (System.nanoTime() - t0) < 5000000000L)
+        release.countDown()
+        slow.join(10000)
+        assert(cache.size == 1)
+
+        // The merge keeps the newer list: with no list held yet, two reads
+        // run; the one that started first (older) lands last and is dropped.
+        val firstIn = new java.util.concurrent.CountDownLatch(1)
+        val firstGo = new java.util.concurrent.CountDownLatch(1)
+        val calls = new java.util.concurrent.atomic.AtomicInteger()
+        @volatile var clock2 = 100L
+        val c2 = new PipelineListCache(
+            _ =>
+                if (calls.incrementAndGet() == 1) {
+                    firstIn.countDown()
+                    firstGo.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                    Seq(objectStorePipeline("older"))
+                } else Seq(objectStorePipeline("newer")),
+            now = () => clock2
+        )
+        val first = new Thread(() => { c2.get("t", _ => true); () })
+        first.start()
+        assert(firstIn.await(10, java.util.concurrent.TimeUnit.SECONDS))
+        clock2 = 200L
+        assert(c2.get("t", _ => true).map(_.map(_.name)) == Right(Seq("newer")))
+        firstGo.countDown()
+        first.join(10000)
+        assert(c2.get("t", _ => true).map(_.map(_.name)) == Right(Seq("newer")), "the older read replaced the newer list")
+    }
+
+    test("forPipeline and forSearch: a config list that cannot be read is recorded unresolved, config-list-unreadable") {
+        activate(env())
+        capture()
+        AccessLedgerCall.configListOverride = (_: String) => throw new IllegalStateException("config store down")
+        val rows = AccessLedgerCall.forPipeline("orders")(AccessLedgerRoutes.objectStore("orders", _))
+        assert(rows.unresolvedReason.contains(AccessLedgerRoutes.ConfigListUnreadable) && rows.flagged && rows.pipeline.contains("orders"), rows)
+        assert(rows.accessType == AccessLedgerRoutes.Rows)
+        val search = AccessLedgerCall.forSearch("qdrant", "kb", None)
+        assert(search.unresolvedReason.contains(AccessLedgerRoutes.ConfigListUnreadable) && search.accessType == AccessLedgerRoutes.Search, search)
+        // Through read: both arms recorded with the reason.
+        AccessLedgerCall.read(objectStoreRequest(), AccessLedgerCall.forPipeline("orders")(AccessLedgerRoutes.objectStore("orders", _)))(countRows)(rows3)
+        assert(captured.size == 1 && captured.head.unresolvedReason.contains(AccessLedgerRoutes.ConfigListUnreadable))
+
+        // A readable list resolves exactly, and nothing is cached through the seam.
+        AccessLedgerCall.configListOverride = (_: String) => Seq(objectStorePipeline("orders"), qdrantPipeline("kb-feed", "kb"))
+        val ok = AccessLedgerCall.forPipeline("orders")(AccessLedgerRoutes.objectStore("orders", _))
+        assert(!ok.flagged && ok.datasets.flatMap(_.pipelines) == Seq("orders"), ok)
+        val found = AccessLedgerCall.forSearch("qdrant", "kb", None)
+        assert(!found.flagged && found.datasets.flatMap(_.pipelines) == Seq("kb-feed"), found)
+        assert(AccessLedgerCall.pipelineLists.size == 0)
     }
 
     // ------------------------------------------------------------ bounded not-datris id

@@ -413,8 +413,6 @@ object DatabricksQueryUtil {
 
         logger.info("Executing read-only Databricks query for pipeline '" + pipelineName + "': " + finalSql)
 
-        // Access ledger: from here the read reaches the store (StoreTouch).
-        ai.datris.ledger.StoreTouch.reached()
         DatabricksConnectionUtil.withConnection(db, pipelineName = pipelineName) { conn =>
             run(conn, finalSql, limit)
         }

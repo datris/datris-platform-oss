@@ -289,4 +289,13 @@ class APIKeyValidatorSpec extends AnyFunSuite {
         val byValue = APIKeyValidator.resolveAgainst("v-odd", keys, metadata)
         assert(byValue.owner.isEmpty && byValue.team.isEmpty && !byValue.isLegacyFullAccess)
     }
+
+    test("owner and team read from a blob have Unicode edge spaces stripped; an all-space value is unset") {
+        val keys = Map("spaced" -> "v-spaced")
+        val metadata = Map("spaced" -> "{\"capabilities\":[\"pipeline:read\"],\"revoked\":false,\"owner\":\"\u3000\u2003\",\"team\":\"\u00a0research\u3000\"}")
+        val rk = APIKeyValidator.resolveLabelAgainst("spaced", keys, metadata).get
+        assert(rk.owner.isEmpty && rk.team.contains("research"), rk)
+        assert(APIKeyValidator.stripKeyText(" \u3000x y\u2003\t") == "x y")
+        assert(APIKeyValidator.cleanKeyText("Cafe\u0301") == "Caf\u00e9")
+    }
 }

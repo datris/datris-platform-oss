@@ -71,10 +71,20 @@ object AccessLedgerCall {
     /** The pipeline configs dataset resolution reads: a pipelines-only cached
       * list per environment ([[PipelineListCache]]), so a read does not read
       * every config and a read error is never cached as "no pipelines". */
-    private val pipelineLists = new PipelineListCache(table => ai.datris.util.PipelineConfigIO.readAll(table))
+    private[datris] val pipelineLists = new PipelineListCache(table => ai.datris.util.PipelineConfigIO.readAll(table))
 
-    private def configs(satisfied: Seq[PipelineConfig] => Boolean): Either[String, Seq[PipelineConfig]] =
-        pipelineLists.get(DatrisEnvironment.current.pipelineTableName, satisfied)
+    /** Test seam: when set, the config list is read through it on every call
+      * (no cache is filled); a throw is a list that could not be read. */
+    @volatile private[datris] var configListOverride: String => Seq[PipelineConfig] = null
+
+    private def configs(satisfied: Seq[PipelineConfig] => Boolean): Either[String, Seq[PipelineConfig]] = {
+        val table = DatrisEnvironment.current.pipelineTableName
+        val o = configListOverride
+        if (o != null)
+            try Right(Option(o(table)).getOrElse(Nil).filter(_ != null))
+            catch { case NonFatal(e) => Left(e.getClass.getSimpleName) }
+        else pipelineLists.get(table, satisfied)
+    }
 
     /** A route that names `pipeline`: `f` on the config list (re-read when it
       * does not name the pipeline and is a few seconds old); unresolved

@@ -51,6 +51,9 @@ object SqlServerConnectionUtil {
                 try {
                     val props = connectionProperties(creds)
                     timeoutProperties(timeoutSeconds, socketTimeoutSeconds).foreach { case (k, v) => props.setProperty(k, v) }
+                    // Access ledger: a read reaches the store here, after the credentials
+                    // were resolved (StoreTouch; a no-op outside a recorded read).
+                    ai.datris.ledger.StoreTouch.reached()
                     DriverManager.getConnection(url, props)
                 } catch {
                     case e: SQLException => throw connectError(e, creds, db.dbName)

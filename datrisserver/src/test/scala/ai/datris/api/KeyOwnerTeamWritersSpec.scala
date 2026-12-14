@@ -225,4 +225,28 @@ class KeyOwnerTeamWritersSpec extends AnyFunSuite with BeforeAndAfterEach with G
         assert(w.status(r3) == 200, r3.getBody)
         assert(!blob("blank-owner").has("owner") && !blob("blank-owner").has("team"))
     }
+
+    // Review round 1 (story 2): Unicode spaces at the edges are stripped and
+    // the value is stored in NFC, so an all-space value clears and a name
+    // spelt composed or decomposed is one value.
+    test("Unicode spaces at the edges are stripped and values are stored in NFC") {
+        seedOwned()
+        for (blank <- Seq("\u3000", "\u2003", "\u00a0", " \u3000 \t")) {
+            val (r, _) = patchWith("owned", "{\"team\":\"" + blank + "\"}")
+            assert(w.status(r) == 200, r.getBody)
+            assert(!blob("owned").has("team"), "an all-space team is a clear, never an invisible value: " + blob("owned"))
+            w.fake.seed(w.Metadata, w.fake.get(w.Metadata).get + ("owned" -> OwnedMeta))
+        }
+        val (r1, _) = patchWith("owned", "{\"team\":\"research\u3000\"}")
+        assert(w.status(r1) == 200 && str(blob("owned"), "team").contains("research"), blob("owned"))
+        // decomposed e + combining acute -> composed U+00E9
+        val (r2, _) = patchWith("owned", "{\"team\":\"Cafe\u0301 desk\u2003\"}")
+        assert(w.status(r2) == 200, r2.getBody)
+        assert(str(blob("owned"), "team").contains("Caf\u00e9 desk"), blob("owned"))
+        // the pure check agrees
+        assert(KeysAPIController.ownerTeamProblem(None, Some("\u3000"), _ => true).contains("team must not be blank"))
+        // a blob written with edge spaces (by hand or an older server) reads stripped
+        val row = KeysAPIController.buildListRow("x", Some("""{"capabilities":[],"revoked":false,"team":"\u3000risk\u3000","owner":"\u2003"}"""))
+        assert(str(row, "team").contains("risk") && !row.has("owner"), row)
+    }
 }
