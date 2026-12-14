@@ -13,8 +13,10 @@ import scala.util.control.NonFatal
 /** The pipeline config list the access ledger resolves datasets from, cached
   * per pipeline table for `ttlMs` (pipelines only: no taps, runs or graph).
   *
-  *   - A read error is never cached: [[get]] answers Left (the record is then
-  *     unresolved, `config-list-unreadable`) and the next read tries again.
+  *   - A read error is never cached as a list: with no list held within
+  *     `ttlMs`, [[get]] answers Left (the record is then unresolved,
+  *     `config-list-unreadable`) and the next read tries again; with one
+  *     held, it is served and the next re-read waits `refreshAfterMs`.
   *   - A cached list that does not satisfy the caller (it does not name the
   *     pipeline, or no pipeline names the searched container) is re-read
   *     when it is older than `refreshAfterMs`, so a pipeline created a moment
@@ -33,10 +35,18 @@ final class PipelineListCache(
     private val entries = new ConcurrentHashMap[String, (Long, Seq[PipelineConfig])]()
     private val refreshing = ConcurrentHashMap.newKeySet[String]()
 
-    /** How many tables have a list held (for the specs' leak guard). */
-    def size: Int = entries.size
+    /** When a re-read last failed with a list still held (review round 1,
+      * finding 4): no re-read for an unsatisfied caller until `refreshAfterMs`
+      * after it. */
+    private val failedAt = new ConcurrentHashMap[String, java.lang.Long]()
 
-    def clear(): Unit = entries.clear()
+    /** How many tables have a list held or a failed re-read noted (for the specs' leak guard). */
+    def size: Int = entries.size + failedAt.size
+
+    def clear(): Unit = {
+        entries.clear()
+        failedAt.clear()
+    }
 
     /** The list held for `table` when it is younger than `ttlMs`; never reads
       * the store (a caller that must not wait on one, such as a record's
@@ -54,7 +64,7 @@ final class PipelineListCache(
             val ok =
                 try satisfied(cached._2)
                 catch { case NonFatal(_) => false }
-            ok || t - cached._1 < refreshAfterMs
+            ok || t - cached._1 < refreshAfterMs || Option(failedAt.get(key)).exists(f => t - f < refreshAfterMs)
         }
         if (usable) Right(cached._2)
         else {
@@ -64,8 +74,14 @@ final class PipelineListCache(
                 try {
                     val list = Option(read(table)).getOrElse(Nil).filter(_ != null)
                     entries.merge(key, (t, list), (held, fresh) => if (held._1 > fresh._1) held else fresh)
+                    failedAt.remove(key)
                     Right(list)
                 } catch {
+                    // A list still within its TTL is served when a re-read fails, and the
+                    // next re-read waits `refreshAfterMs` (not one per record while the store is down).
+                    case NonFatal(_) if cached != null && t - cached._1 < ttlMs =>
+                        failedAt.put(key, t)
+                        Right(cached._2)
                     case NonFatal(e) => Left(e.getClass.getSimpleName + ": " + String.valueOf(e.getMessage))
                 } finally if (owns) refreshing.remove(key)
         }

@@ -87,12 +87,35 @@ object DatasetResolver {
     val SchemaUnknown: String = "schema-unknown"
 
     /** True when some one-part name is one [[SchemaUnknown]] describes. A
-      * qualified name is matched as usual. */
+      * qualified name is matched as usual. With no pipeline list and logins
+      * given, the PostgreSQL `"$user"` rule ([[schemaUnknown(Context, Seq, Seq, LedgerValueCache.Lookup)]])
+      * has nothing to apply to. */
     def schemaUnknown(ctx: Context, tables: Seq[Seq[String]]): Boolean =
+        schemaUnknown(ctx, tables, Nil, LedgerValueCache.Known(Set.empty[String]))
+
+    /** [[schemaUnknown]] with PostgreSQL's `"$user"` search-path entry
+      * (review round 1, finding 3). The query connection sets no
+      * `search_path`, so PostgreSQL looks a short name up in the schema named
+      * like the session user before `public`, and the loader creates each
+      * pipeline's schema. On `/query/postgres` and `/query/natural`:
+      *   - `users` Known: a short name is schema-unknown when a Postgres or
+      *     pgvector pipeline writes a schema named like one of the users
+      *     (case-folded; any table may be in that schema);
+      *   - `users` Unknown (not read yet, or unreadable): a short name is
+      *     schema-unknown when a Postgres or pgvector pipeline writes a table
+      *     of that name in a schema other than `public`. */
+    def schemaUnknown(ctx: Context, tables: Seq[Seq[String]], configs: Seq[PipelineConfig], users: LedgerValueCache.Lookup[Set[String]]): Boolean =
         ctx != null && {
             val short = Option(tables).getOrElse(Nil).filter(_.size == 1).map(t => orEmpty(t.head).toLowerCase(Locale.ROOT))
             ctx.engine match {
-                case "postgres" => short.exists(_.startsWith("pg_"))
+                case "postgres" =>
+                    short.exists(_.startsWith("pg_")) || short.nonEmpty && {
+                        val written = Option(configs).getOrElse(Nil).flatMap(postgresTablesOf).filter(_._1 != "public")
+                        users match {
+                            case LedgerValueCache.Known(us) => written.exists(w => us.contains(w._1))
+                            case LedgerValueCache.Unknown => written.exists(w => short.contains(w._2))
+                        }
+                    }
                 case "sqlserver" =>
                     short.exists(_.startsWith("sys")) || short.nonEmpty && {
                         val dbo = ai.datris.util.SqlServerConnectionUtil.DefaultSchema.toLowerCase(Locale.ROOT)
@@ -101,6 +124,28 @@ object DatasetResolver {
                 case _ => false
             }
         }
+
+    /** The (schema, table) pairs, lower-cased, a Postgres or pgvector
+      * pipeline writes (a blank schema is `public`). */
+    private[datris] def postgresTablesOf(c: PipelineConfig): Seq[(String, String)] =
+        if (c == null || c.destination == null) Nil
+        else {
+            val d = c.destination
+            def low(s: String): String = orEmpty(s).trim.toLowerCase(Locale.ROOT)
+            def schemaOr(s: String): String = if (clean(s).isEmpty) "public" else low(s)
+            val pg = Option(d.database).filter(db => db.usePostgres && clean(db.table).isDefined).map(db => (schemaOr(db.schema), low(db.table)))
+            val vec = Option(d.pgvector).filter(v => clean(v.tableName).isDefined).map(v => (schemaOr(v.schemaName), low(v.tableName)))
+            pg.toSeq ++ vec.toSeq
+        }
+
+    /** The schemas, lower-cased, a Postgres or pgvector pipeline writes. */
+    private[datris] def postgresSchemaOf(c: PipelineConfig): Seq[String] = postgresTablesOf(c).map(_._1)
+
+    /** `unresolvedReason` of a caller-SQL record that matched a pgvector table
+      * while the pgvector database was not known (its secret not read yet,
+      * unreadable or absent): the match is not claimed exact (review round 1,
+      * finding 2). */
+    val PgvectorDatabaseUnknown: String = "pgvector-database-unknown"
 
     /** One table name (`SqlTables.tablesRead` parts) to its entries. */
     def resolve(ctx: Context, parts: Seq[String], configs: Seq[PipelineConfig], env: SharedDatasets.Env): Seq[AccessDataset] = {

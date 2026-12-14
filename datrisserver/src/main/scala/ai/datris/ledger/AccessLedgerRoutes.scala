@@ -152,7 +152,19 @@ object AccessLedgerRoutes {
       * request's or the default), schema `public` for a short name, every
       * Postgres and pgvector pipeline a candidate. Pure. */
     def postgres(sql: String, database: String, configs: Seq[PipelineConfig], env: SharedDatasets.Env): ResolvedAccess =
-        sqlRead(sql, DatasetResolver.postgres(database), configs, env)
+        postgres(sql, database, configs, env, LedgerValueCache.Unknown)
+
+    /** [[postgres]] with the users PostgreSQL's `"$user"` search-path entry
+      * may name (`AccessLedgerCall.postgresSearchPathUsers`; Unknown applies
+      * the fallback rule, `DatasetResolver.schemaUnknown`). Pure. */
+    def postgres(
+        sql: String,
+        database: String,
+        configs: Seq[PipelineConfig],
+        env: SharedDatasets.Env,
+        users: LedgerValueCache.Lookup[Set[String]]
+    ): ResolvedAccess =
+        sqlRead(sql, DatasetResolver.postgres(database), configs, env, users)
 
     /** `POST /query/natural` (Decision 10): the AI-written `generatedSql` is
       * resolved like caller SQL on `/query/postgres`; the `table` and
@@ -167,6 +179,17 @@ object AccessLedgerRoutes {
         env: SharedDatasets.Env
     ): ResolvedAccess = postgres(generatedSql, database, configs, env)
 
+    /** [[natural]] with the `"$user"` users, as [[postgres]]. Pure. */
+    def natural(
+        table: String,
+        schema: String,
+        generatedSql: String,
+        database: String,
+        configs: Seq[PipelineConfig],
+        env: SharedDatasets.Env,
+        users: LedgerValueCache.Lookup[Set[String]]
+    ): ResolvedAccess = postgres(generatedSql, database, configs, env, users)
+
     /** `POST /query/mongodb` (Decision 9): the collection in `database` (as
       * `MongoDBQueryUtil.resolveQueryDatabase` resolves it). No SQL, so no
       * fingerprint. Pure. */
@@ -179,18 +202,38 @@ object AccessLedgerRoutes {
       * (`SqlTables`' reason) is unresolved with no dataset claimed. Always
       * carries the fingerprint ([[fingerprint]]), never the text. */
     def sqlRead(sql: String, ctx: DatasetResolver.Context, configs: Seq[PipelineConfig], env: SharedDatasets.Env): ResolvedAccess =
+        sqlRead(sql, ctx, configs, env, LedgerValueCache.Known(Set.empty[String]))
+
+    /** [[sqlRead]] with the `"$user"` users for the PostgreSQL rule of
+      * `DatasetResolver.schemaUnknown`. A pgvector table matched while the
+      * pgvector database is not known is an unresolved entry, and the record
+      * carries `DatasetResolver.PgvectorDatabaseUnknown`. */
+    def sqlRead(
+        sql: String,
+        ctx: DatasetResolver.Context,
+        configs: Seq[PipelineConfig],
+        env: SharedDatasets.Env,
+        users: LedgerValueCache.Lookup[Set[String]]
+    ): ResolvedAccess =
         withFingerprint(
             SqlTables.tablesRead(sql, ctx.engine) match {
                 case Left(reason) => ResolvedAccess(Rows, Nil, unresolvedReason = Some(reason))
-                case Right(tables) if DatasetResolver.schemaUnknown(ctx, tables) =>
+                case Right(tables) if DatasetResolver.schemaUnknown(ctx, tables, configs, users) =>
                     ResolvedAccess(Rows, Nil, unresolvedReason = Some(DatasetResolver.SchemaUnknown))
                 case Right(tables) =>
-                    val entries = tables.flatMap(t => DatasetResolver.resolve(ctx, t, configs, env))
+                    // DatasetResolver over-matches a pgvector table whose database is unknown; a
+                    // caller-SQL record does not claim such a match exact (review round 1, finding 2).
+                    val entries = tables.flatMap(t => DatasetResolver.resolve(ctx, t, configs, env)).map(d =>
+                        if (d.kind == "pgvector" && env != null && env.pgvectorDatabase.isEmpty && d.resolution == ResolvedAccess.Exact)
+                            d.copy(resolution = ResolvedAccess.Unresolved)
+                        else d
+                    )
                     // A table named twice (`orders`, `public.orders`) is one entry.
                     def same(a: AccessDataset, b: AccessDataset): Boolean =
                         if (b.datasetId.isDefined) a.datasetId == b.datasetId else a.datasetId.isEmpty && a.kind == b.kind && a.table == b.table
                     val distinct = entries.foldLeft(Vector.empty[AccessDataset])((acc, d) => if (acc.exists(same(_, d))) acc else acc :+ d)
-                    ResolvedAccess(Rows, distinct)
+                    val vectorUnknown = distinct.exists(d => d.kind == "pgvector" && d.resolution == ResolvedAccess.Unresolved)
+                    ResolvedAccess(Rows, distinct, unresolvedReason = if (vectorUnknown) Some(DatasetResolver.PgvectorDatabaseUnknown) else None)
             },
             sql
         )

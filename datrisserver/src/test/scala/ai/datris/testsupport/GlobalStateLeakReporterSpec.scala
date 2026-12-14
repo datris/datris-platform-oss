@@ -153,16 +153,33 @@ class GlobalStateLeakReporterSpec extends AnyFunSuite {
             val report = runSuite("LeavesLedgerPgvectorCacheSuite") {
                 ai.datris.ledger.AccessLedgerCall.pgvectorSecretReadOverride =
                     (_: String) => scala.util.Success(Some(java.util.Collections.singletonMap("jdbcUrl", "jdbc:postgresql://pg:5432/vectors")))
-                cache.get("test|leak", "leak/pgvector")
+                cache.get("test|leak")(scala.util.Success(Some("vectors")))
             }
             assertNamed(report, "LeavesLedgerPgvectorCacheSuite", "AccessLedgerCall.pgvectorDatabases holds")
             assertNamed(report, "LeavesLedgerPgvectorCacheSuite", "AccessLedgerCall.pgvectorSecretReadOverride is set")
             val empty = GlobalStateSnapshot.take()
             ai.datris.ledger.AccessLedgerCall.pgvectorSecretReadOverride = (_: String) => scala.util.Success(None)
-            cache.get("test|leak", "leak/pgvector")
+            cache.get("test|leak")(scala.util.Success(None))
             assert(GlobalStateSnapshot.take().differencesFrom(empty).exists(_.startsWith("AccessLedgerCall.pgvectorDatabases")))
             GlobalStateSnapshot.restore(empty)
             assert(cache.size == 0 && ai.datris.ledger.AccessLedgerCall.pgvectorSecretReadOverride == null)
+        }
+    }
+
+    test("a suite that leaves the ledger's Postgres-login cache filled or its seam set is named with that state; restore empties it") {
+        clean {
+            val cache = ai.datris.ledger.AccessLedgerCall.postgresLogins
+            val report = runSuite("LeavesLedgerPostgresLoginsSuite") {
+                ai.datris.ledger.AccessLedgerCall.postgresLoginReadOverride = (_: String) => scala.util.Success(Set("loader"))
+                cache.get("test|leak")(scala.util.Success(Set("loader")))
+            }
+            assertNamed(report, "LeavesLedgerPostgresLoginsSuite", "AccessLedgerCall.postgresLogins holds")
+            assertNamed(report, "LeavesLedgerPostgresLoginsSuite", "AccessLedgerCall.postgresLoginReadOverride is set")
+            val empty = GlobalStateSnapshot.take()
+            cache.get("test|leak")(scala.util.Success(Set("loader")))
+            assert(GlobalStateSnapshot.take().differencesFrom(empty).exists(_.startsWith("AccessLedgerCall.postgresLogins")))
+            GlobalStateSnapshot.restore(empty)
+            assert(cache.size == 0 && ai.datris.ledger.AccessLedgerCall.postgresLoginReadOverride == null)
         }
     }
 

@@ -255,6 +255,6 @@ object AccessLedgerIO {
             Filters.in("outcome", ReadOutcomes.asJava),
             Filters.or(what.result().asJava)
         )
-        coll.distinct("actor.label", filter, classOf[String]).maxTime(QueryMaxTimeMs, TimeUnit.MILLISECONDS).asScala.toList.filter(_ != null).distinct
+        coll.distinct("actor.label", filter, classOf[String]).maxTime(QueryMaxTimeMs, TimeUnit.MILLISECONDS).asScala.toList.filter(_ != null).distinct.sorted
     }
 }

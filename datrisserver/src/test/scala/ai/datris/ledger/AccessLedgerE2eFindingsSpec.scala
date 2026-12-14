@@ -9,6 +9,8 @@ import ai.datris.model._
 import ai.datris.testsupport.GlobalStateFixture
 import ai.datris.util.SharedDatasets
 import org.scalatest.BeforeAndAfterEach
+import org.scalatest.concurrent.Eventually
+import org.scalatest.time.{Millis, Seconds, Span}
 import org.scalatest.funsuite.AnyFunSuite
 
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, Executors, TimeUnit}
@@ -23,7 +25,7 @@ import scala.util.{Failure, Success}
   *     single-flight, a failed read not cached), so a burst resolves;
   *   - A3: caller SQL naming a table no pipeline writes re-reads a list a few
   *     seconds old once, at most one read per refresh interval in total. */
-class AccessLedgerE2eFindingsSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture {
+class AccessLedgerE2eFindingsSpec extends AnyFunSuite with BeforeAndAfterEach with GlobalStateFixture with Eventually {
     import LedgerFixtures._
 
     private val Env = SharedDatasets.Env("", Some("datris"))
@@ -116,29 +118,100 @@ class AccessLedgerE2eFindingsSpec extends AnyFunSuite with BeforeAndAfterEach wi
 
     private val PgvectorUrl = java.util.Collections.singletonMap("jdbcUrl", "jdbc:postgresql://pgvector:5432/vectors")
 
-    test("A2 the pgvector database is read once per TTL, single-flight; a failed read is not cached") {
+    import LedgerValueCache.{Known, Unknown}
+
+    test("A2 a value is read once per TTL; another key is its own; an absent secret is an answer") {
         var t = 0L
         val reads = new AtomicInteger(0)
-        var fail = false
-        val cache = new SecretDatabaseCache(
-            _ => { reads.incrementAndGet(); if (fail) Failure(new IllegalStateException("vault down")) else Success(Some(PgvectorUrl)) },
-            ttlMs = 60000L,
-            now = () => t
-        )
-        fail = true
-        assert(cache.get("test|oss/pgvector", "oss/pgvector").isEmpty && cache.get("test|oss/pgvector", "oss/pgvector").isEmpty)
-        assert(reads.get == 2, "a failed read is not cached")
-        fail = false
-        assert(cache.get("test|oss/pgvector", "oss/pgvector").contains("vectors"))
+        val cache = new LedgerValueCache[Option[String]](ttlMs = 60000L, retryAfterMs = 5000L, now = () => t)
+        def get(key: String) = cache.get(key) { reads.incrementAndGet(); Success(Some("vectors")) }
+        assert(get("test|oss/pgvector") == Known(Some("vectors")) && reads.get == 1)
         t = 59999L
-        assert(cache.get("test|oss/pgvector", "oss/pgvector").contains("vectors") && reads.get == 3)
-        // Another environment is its own key.
-        assert(cache.get("qa|oss/pgvector", "oss/pgvector").contains("vectors") && reads.get == 4)
-        t = 60000L + 3L
-        assert(cache.get("test|oss/pgvector", "oss/pgvector").contains("vectors") && reads.get == 5, "re-read after the TTL")
-        // An absent secret is an answer: cached.
-        val absent = new SecretDatabaseCache(_ => { reads.incrementAndGet(); Success(None) }, now = () => t)
-        assert(absent.get("k", "s").isEmpty && absent.get("k", "s").isEmpty && reads.get == 6)
+        assert(get("test|oss/pgvector") == Known(Some("vectors")) && reads.get == 1)
+        assert(get("qa|oss/pgvector") == Known(Some("vectors")) && reads.get == 2)
+        t = 60000L
+        assert(get("test|oss/pgvector") == Known(Some("vectors")) && reads.get == 3, "re-read after the TTL")
+        assert(cache.get("absent") { reads.incrementAndGet(); Success(None) } == Known(None))
+        assert(cache.get("absent") { reads.incrementAndGet(); Success(None) } == Known(None) && reads.get == 4)
+    }
+
+    // Review round 1, finding 2.
+    test("A2 a failed read with nothing held answers Unknown and is not retried for 5 s") {
+        var t = 0L
+        val reads = new AtomicInteger(0)
+        val cache = new LedgerValueCache[Option[String]](now = () => t)
+        def failing = cache.get("k") { reads.incrementAndGet(); Failure(new IllegalStateException("vault 403")) }
+        (0 until 100).foreach(_ => assert(failing == Unknown))
+        assert(reads.get == 1, "one read per retry interval, not per record: " + reads.get)
+        t = 5000L
+        assert(failing == Unknown && reads.get == 2)
+        t = 10000L
+        assert(cache.get("k") { reads.incrementAndGet(); Success(Some("vectors")) } == Known(Some("vectors")) && reads.get == 3)
+    }
+
+    test("A2 a failed re-read past the TTL serves the value held, re-stamped for 5 s") {
+        var t = 0L
+        val reads = new AtomicInteger(0)
+        val cache = new LedgerValueCache[Option[String]](now = () => t)
+        assert(cache.get("k")(Success(Some("vectors"))) == Known(Some("vectors")))
+        t = 61000L
+        (0 until 50).foreach(_ => assert(cache.get("k") { reads.incrementAndGet(); Failure(new IllegalStateException("slow")) } == Known(Some("vectors"))))
+        assert(reads.get == 1, reads.get)
+        t = 66000L
+        assert(cache.get("k") { reads.incrementAndGet(); Success(Some("other")) } == Known(Some("other")) && reads.get == 2)
+    }
+
+    test("A2 a caller never waits on another caller's read: it gets the value held, or Unknown") {
+        val cache = new LedgerValueCache[Option[String]]()
+        def blockedRead(key: String, answer: String): (Thread, CountDownLatch) = {
+            val entered = new CountDownLatch(1)
+            val release = new CountDownLatch(1)
+            val th = new Thread(() => {
+                cache.get(key) { entered.countDown(); release.await(60, TimeUnit.SECONDS); Success(Some(answer)) }
+                ()
+            })
+            th.start()
+            assert(entered.await(60, TimeUnit.SECONDS))
+            (th, release)
+        }
+        // Nothing held: Unknown at once, and no second read.
+        val (first, releaseFirst) = blockedRead("cold", "vectors")
+        val reads = new AtomicInteger(0)
+        assert(cache.get("cold") { reads.incrementAndGet(); Success(Some("x")) } == Unknown)
+        assert(reads.get == 0)
+        releaseFirst.countDown()
+        first.join(60000L)
+        assert(cache.get("cold") { reads.incrementAndGet(); Success(Some("x")) } == Known(Some("vectors")) && reads.get == 0)
+        // A stale value held: served at once while the re-read is blocked.
+        var t = 0L
+        val stale = new LedgerValueCache[Option[String]](now = () => t)
+        assert(stale.get("k")(Success(Some("old"))) == Known(Some("old")))
+        t = 61000L
+        val entered = new CountDownLatch(1)
+        val release = new CountDownLatch(1)
+        val th = new Thread(() => { stale.get("k") { entered.countDown(); release.await(60, TimeUnit.SECONDS); Success(Some("new")) }; () })
+        th.start()
+        assert(entered.await(60, TimeUnit.SECONDS))
+        assert(stale.get("k")(Success(Some("unused"))) == Known(Some("old")))
+        release.countDown()
+        th.join(60000L)
+        assert(stale.get("k")(Success(Some("unused"))) == Known(Some("new")))
+    }
+
+    test("A2 while the pgvector database is not known, a pgvector match is unresolved and flagged, never exact") {
+        val configs = Seq(postgresPipeline("orders"), pgvectorPipeline("kb", "kb_docs", "public"))
+        val unknown = SharedDatasets.Env("", None)
+        val r = AccessLedgerRoutes.postgres("SELECT * FROM kb_docs JOIN orders ON true", "datris", configs, unknown)
+        assert(r.unresolvedReason.contains(DatasetResolver.PgvectorDatabaseUnknown), r)
+        assert(r.resolution == ResolvedAccess.Unresolved && r.flagged, r)
+        val vec = r.datasets.find(_.kind == "pgvector").get
+        assert(vec.resolution == ResolvedAccess.Unresolved && vec.pipelines == Seq("kb"), vec)
+        assert(r.datasets.find(_.kind == "postgres").exists(_.resolution == ResolvedAccess.Exact), r)
+        // A plain Postgres read is unaffected by the unknown pgvector database.
+        assert(AccessLedgerRoutes.postgres("SELECT * FROM orders", "datris", configs, unknown).resolution == ResolvedAccess.Exact)
+        // Known: exact.
+        val known = AccessLedgerRoutes.postgres("SELECT * FROM vectors.public.kb_docs", "datris", configs, SharedDatasets.Env("", Some("vectors")))
+        assert(onlyEntry(known).resolution == ResolvedAccess.Exact)
     }
 
     test("A2 2,000 caller-SQL reads from 16 threads with a pgvector pipeline all resolve, the secret read once") {
@@ -147,48 +220,148 @@ class AccessLedgerE2eFindingsSpec extends AnyFunSuite with BeforeAndAfterEach wi
         AccessLedger.sinkOverride = (r: AccessRecord) => { sunk.add(r); () }
         AccessLedgerCall.configListOverride = (_: String) => Seq(postgresPipeline("orders"), pgvectorPipeline("kb", "kb_docs", "public"))
         val secretReads = new AtomicInteger(0)
-        AccessLedgerCall.pgvectorSecretReadOverride = (_: String) => {
-            secretReads.incrementAndGet()
-            Thread.sleep(20) // a slow secret store
-            Success(Some(PgvectorUrl))
-        }
-        val N = 2000
-        // Catalyst's first parse loads the parser (a second or more on a cold JVM); a server
-        // has done it long before a burst, so do it here too.
-        assert(SqlTables.tablesRead("SELECT * FROM t", "postgres").isRight)
-        val pool = Executors.newFixedThreadPool(16)
-        val done = new CountDownLatch(N)
+        AccessLedgerCall.pgvectorSecretReadOverride = (_: String) => { secretReads.incrementAndGet(); Success(Some(PgvectorUrl)) }
         val rows = java.util.Arrays.asList("a")
-        try {
-            (0 until N).foreach { i =>
-                pool.execute { () =>
-                    try {
-                        val sql = if (i % 2 == 0) "SELECT * FROM orders WHERE id = " + i else "SELECT * FROM vectors.public.kb_docs LIMIT " + (i + 1)
-                        AccessLedgerCall.readSql(
-                            request("POST", "/api/v1/query/postgres", key = key("agent-burst")),
-                            sql,
-                            s => AccessLedgerCall.forCallerSql(cs => AccessLedgerRoutes.postgres(s, "datris", cs, AccessLedgerCall.postgresDatasetEnv(cs)))
-                        )(AccessLedgerCall.rows[java.util.List[String]](_.size())) {
-                            // The store's read: 16 callers at 5 ms is about 3,200 reads/s, over six
-                            // times the rate the Docker E2E measured (485/s).
-                            Thread.sleep(5)
-                            rows
-                        }
-                    } finally done.countDown()
-                }
+        def readOne(i: Int): Unit = {
+            val sql = if (i % 2 == 0) "SELECT * FROM orders WHERE id = " + i else "SELECT * FROM vectors.public.kb_docs LIMIT " + (i + 1)
+            AccessLedgerCall.readSql(
+                request("POST", "/api/v1/query/postgres", key = key("agent-burst")),
+                sql,
+                s => AccessLedgerCall.forCallerSql(cs => AccessLedgerRoutes.postgres(s, "datris", cs, AccessLedgerCall.postgresDatasetEnv(cs)))
+            )(AccessLedgerCall.rows[java.util.List[String]](_.size()))(rows)
+            ()
+        }
+        // No wall clock: waves of at most 200 (under the resolver's 256 slots), each drained
+        // before the next; the wait is only a failure guard.
+        def drained(expected: Int): Unit =
+            eventually(timeout(Span(120, Seconds)), interval(Span(10, Millis))) {
+                assert(AccessLedger.pendingSqlResolutions == 0 && sunk.size == expected, (AccessLedger.pendingSqlResolutions, sunk.size))
             }
-            assert(done.await(120, TimeUnit.SECONDS))
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60)
-            while ((AccessLedger.pendingSqlResolutions > 0 || sunk.size < N) && System.nanoTime() < deadline) Thread.sleep(20)
-            assert(AccessLedger.pendingSqlResolutions == 0, "resolutions still pending")
+        // The first record reads the secret; until then a pgvector match is not claimed (spec above).
+        readOne(1)
+        drained(1)
+        val N = 2000
+        val Wave = 200
+        val pool = Executors.newFixedThreadPool(16)
+        try {
+            (0 until N by Wave).foreach { start =>
+                val done = new CountDownLatch(Wave)
+                (start until start + Wave).foreach(i =>
+                    pool.execute(() =>
+                        try readOne(i)
+                        finally done.countDown()
+                    )
+                )
+                assert(done.await(120, TimeUnit.SECONDS))
+                drained(1 + start + Wave)
+            }
         } finally pool.shutdownNow()
         val recs = sunk.asScala.toList
-        assert(recs.size == N, recs.size)
+        assert(recs.size == N + 1, recs.size)
         val reasons = recs.flatMap(_.unresolvedReason).groupBy(identity).map { case (k, v) => k -> v.size }
         assert(reasons.isEmpty, "unresolved records: " + reasons)
         assert(recs.forall(r => r.resolution == ResolvedAccess.Exact && r.datasets.size == 1), recs.filter(_.resolution != ResolvedAccess.Exact).take(3))
-        assert(recs.count(_.datasets.head.kind == "pgvector") == N / 2)
+        assert(recs.count(_.datasets.head.kind == "pgvector") == N / 2 + 1)
         assert(secretReads.get == 1, "the pgvector secret was read " + secretReads.get + " times")
+    }
+
+    // ------------------------------------------------------------------ review round 1, finding 3
+
+    test("$user: with the login known, a short name is schema-unknown when a pipeline writes a schema named like the login") {
+        val configs = Seq(pgTable("orders_pub", "orders"), pgTable("orders_dat", "orders", schema = "Datris"))
+        val known = Known(Set("datris"))
+        for (sql <- Seq("SELECT * FROM orders", "SELECT * FROM anything_else")) {
+            val r = AccessLedgerRoutes.postgres(sql, "datris", configs, Env, known)
+            assert(r.unresolvedReason.contains(DatasetResolver.SchemaUnknown), sql + ": " + r)
+        }
+        val natural = AccessLedgerRoutes.natural("orders", "public", "SELECT * FROM orders", "datris", configs, Env, known)
+        assert(natural.unresolvedReason.contains(DatasetResolver.SchemaUnknown))
+        // Qualified names are matched as usual.
+        val lowerConfigs = Seq(pgTable("orders_pub", "orders"), pgTable("orders_dat", "orders", schema = "datris"))
+        assert(AccessLedgerRoutes.postgres("SELECT * FROM orders", "datris", lowerConfigs, Env, known).unresolvedReason.contains(DatasetResolver.SchemaUnknown))
+        assert(onlyEntry(AccessLedgerRoutes.postgres("SELECT * FROM datris.orders", "datris", lowerConfigs, Env, known)).pipelines == Seq("orders_dat"))
+        // A login no pipeline schema is named like: short names keep resolving to public.
+        val other = onlyEntry(AccessLedgerRoutes.postgres("SELECT * FROM orders", "datris", configs, Env, Known(Set("reader"))))
+        assert(other.resolution == ResolvedAccess.Exact && other.pipelines == Seq("orders_pub"), other)
+    }
+
+    test("$user: with the login not known, a short name is schema-unknown when a non-public pipeline schema holds that table") {
+        val configs = Seq(pgTable("orders_pub", "orders"), pgTable("orders_sales", "orders", schema = "sales"), pgTable("only_pub", "customers"))
+        assert(AccessLedgerRoutes.postgres("SELECT * FROM orders", "datris", configs, Env, Unknown).unresolvedReason.contains(DatasetResolver.SchemaUnknown))
+        assert(AccessLedgerRoutes.postgres("SELECT * FROM ORDERS", "datris", configs, Env, Unknown).unresolvedReason.contains(DatasetResolver.SchemaUnknown))
+        val customers = onlyEntry(AccessLedgerRoutes.postgres("SELECT * FROM customers", "datris", configs, Env, Unknown))
+        assert(customers.resolution == ResolvedAccess.Exact && customers.pipelines == Seq("only_pub"), customers)
+        // A pgvector table in a non-public schema counts too.
+        val vec = Seq(pgTable("orders_pub", "orders"), pgvectorPipeline("kb", "orders", "kb"))
+        assert(AccessLedgerRoutes.postgres("SELECT * FROM orders", "datris", vec, Env, Unknown).unresolvedReason.contains(DatasetResolver.SchemaUnknown))
+    }
+
+    test("$user: an ordinary install (every pipeline in public) resolves short names to public, and the login is never looked up") {
+        val configs = Seq(pgTable("orders", "orders"), pgvectorPipeline("kb", "kb_docs", "public"))
+        AccessLedgerCall.postgresLoginReadOverride = (_: String) => fail("no lookup when every pipeline writes public")
+        assert(AccessLedgerCall.postgresSearchPathUsers(configs) == Known(Set.empty))
+        for (users <- Seq(Unknown, Known(Set("datris")), Known(Set("postgres")))) {
+            val e = onlyEntry(AccessLedgerRoutes.postgres("SELECT * FROM orders", "datris", configs, Env, users))
+            assert(e.resolution == ResolvedAccess.Exact && e.pipelines == Seq("orders"), users + ": " + e)
+        }
+        assert(AccessLedgerCall.postgresLogins.size == 0)
+    }
+
+    test("$user: the logins are read once through the cache, lower-cased by the reader; a failed read is Unknown") {
+        GlobalStateFixture.installEnv(env().copy(postgresSecretName = "oss/postgres"))
+        val configs = Seq(pgTable("orders_sales", "orders", schema = "sales"))
+        val reads = new AtomicInteger(0)
+        AccessLedgerCall.postgresLoginReadOverride = (_: String) => { reads.incrementAndGet(); Success(Set("datris", "reader")) }
+        (0 until 100).foreach(_ => assert(AccessLedgerCall.postgresSearchPathUsers(configs) == Known(Set("datris", "reader"))))
+        assert(reads.get == 1)
+        AccessLedgerCall.postgresLogins.clear()
+        AccessLedgerCall.postgresLoginReadOverride = (_: String) => { reads.incrementAndGet(); Failure(new IllegalStateException("vault")) }
+        (0 until 100).foreach(_ => assert(AccessLedgerCall.postgresSearchPathUsers(configs) == Unknown))
+        assert(reads.get == 2)
+    }
+
+    test("$user: the routes pass the logins (postgres and natural)") {
+        val src = read(mainScala.resolve("api/QueryAPIController.scala"))
+        assert(
+            src.contains("AccessLedgerRoutes.postgres(s, database, cs, AccessLedgerCall.postgresDatasetEnv(cs), AccessLedgerCall.postgresSearchPathUsers(cs))")
+        )
+        val natural = src.substring(src.indexOf("AccessLedgerRoutes.natural("))
+        assert(natural.take(400).contains("AccessLedgerCall.postgresSearchPathUsers(cs)"), natural.take(400))
+    }
+
+    // ------------------------------------------------------------------ review round 1, finding 4
+
+    test("a failed re-read while a list within its TTL is held serves that list and waits the refresh interval") {
+        var t = 0L
+        var down = false
+        val reads = new AtomicInteger(0)
+        val cache = new PipelineListCache(
+            _ => { reads.incrementAndGet(); if (down) throw new IllegalStateException("config store down") else Seq(pgTable("orders", "orders")) },
+            ttlMs = 60000L,
+            refreshAfterMs = 5000L,
+            now = () => t
+        )
+        def resolve(sql: String): ResolvedAccess =
+            AccessLedgerCall.resolveUntilMatched(
+                cache.get("datris_pipeline", _),
+                cs => AccessLedgerRoutes.postgres(sql, "datris", cs, Env),
+                _ => true,
+                AccessLedgerRoutes.configListUnreadable(AccessLedgerRoutes.Rows, None)
+            )
+        assert(onlyEntry(resolve("SELECT * FROM orders")).resolution == ResolvedAccess.Exact && reads.get == 1)
+        down = true
+        t = 6000L
+        (0 until 100).foreach { i =>
+            t = 6000L + i
+            assert(onlyEntry(resolve("SELECT * FROM elsewhere")).resolution == ResolvedAccess.NotDatris, "the held list is served")
+        }
+        assert(reads.get == 2, "one re-read while the store is down, not one per record: " + reads.get)
+        t = 11000L
+        resolve("SELECT * FROM elsewhere")
+        assert(reads.get == 3)
+        // Past the TTL with the store still down: unreadable, as before.
+        t = 61000L
+        assert(resolve("SELECT * FROM orders").unresolvedReason.contains(AccessLedgerRoutes.ConfigListUnreadable))
     }
 
     // ------------------------------------------------------------------ A3
@@ -233,7 +406,7 @@ class AccessLedgerE2eFindingsSpec extends AnyFunSuite with BeforeAndAfterEach wi
     test("A3 the routes use the refreshing resolution for caller SQL (postgres, natural, warehouses), off the request thread") {
         val src = read(mainScala.resolve("api/QueryAPIController.scala"))
         assert(!src.contains("AccessLedgerCall.forConfigs(cs => AccessLedgerRoutes.postgres("), "postgres caller SQL still uses forConfigs")
-        assert(src.contains("AccessLedgerCall.forCallerSql(cs => AccessLedgerRoutes.postgres("))
+        assert(src.contains("AccessLedgerCall.forCallerSql(cs =>\n                        AccessLedgerRoutes.postgres("))
         assert(src.contains("AccessLedgerCall.forCallerSql(cs =>\n                        AccessLedgerRoutes.natural("))
         for (e <- Seq("snowflake", "sqlserver", "databricks"))
             assert(src.contains("AccessLedgerCall.forPipelineSql(pipelineName)(AccessLedgerRoutes.warehouse(\"" + e + "\", pipelineName, Some(s), _))"), e)

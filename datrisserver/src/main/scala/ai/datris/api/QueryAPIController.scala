@@ -54,7 +54,10 @@ class QueryAPIController {
             val results = AccessLedgerCall.readSql(
                 AccessLedgerCall.currentRequest,
                 sql,
-                s => AccessLedgerCall.forCallerSql(cs => AccessLedgerRoutes.postgres(s, database, cs, AccessLedgerCall.postgresDatasetEnv(cs)))
+                s =>
+                    AccessLedgerCall.forCallerSql(cs =>
+                        AccessLedgerRoutes.postgres(s, database, cs, AccessLedgerCall.postgresDatasetEnv(cs), AccessLedgerCall.postgresSearchPathUsers(cs))
+                    )
             )(
                 AccessLedgerCall.rows[java.util.List[java.util.Map[String, Any]]](_.size())
             )(PostgresQueryUtil.query(sql, database, limit))
@@ -452,7 +455,15 @@ class QueryAPIController {
                 sql,
                 s =>
                     AccessLedgerCall.forCallerSql(cs =>
-                        AccessLedgerRoutes.natural(table, schema, s, database, cs, AccessLedgerCall.postgresDatasetEnv(cs))
+                        AccessLedgerRoutes.natural(
+                            table,
+                            schema,
+                            s,
+                            database,
+                            cs,
+                            AccessLedgerCall.postgresDatasetEnv(cs),
+                            AccessLedgerCall.postgresSearchPathUsers(cs)
+                        )
                     )
             )(
                 AccessLedgerCall.rows[java.util.List[java.util.Map[String, Any]]](_.size())

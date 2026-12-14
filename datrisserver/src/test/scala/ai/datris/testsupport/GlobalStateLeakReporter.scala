@@ -86,6 +86,10 @@ class GlobalStateLeakReporter(out: File) extends Reporter {
                 Some("AccessLedgerCall.pgvectorDatabases holds " + ai.datris.ledger.AccessLedgerCall.pgvectorDatabases.size + " entr(ies)")
             else None,
             if (ai.datris.ledger.AccessLedgerCall.pgvectorSecretReadOverride != null) Some("AccessLedgerCall.pgvectorSecretReadOverride is set") else None,
+            if (ai.datris.ledger.AccessLedgerCall.postgresLogins.size > 0)
+                Some("AccessLedgerCall.postgresLogins holds " + ai.datris.ledger.AccessLedgerCall.postgresLogins.size + " entr(ies)")
+            else None,
+            if (ai.datris.ledger.AccessLedgerCall.postgresLoginReadOverride != null) Some("AccessLedgerCall.postgresLoginReadOverride is set") else None,
             Some(ai.datris.ledger.AccessLedger.queueDepth).filter(_ > 0).map(d => "AccessLedger.queueDepth is " + d),
             Some(ai.datris.ledger.AccessLedger.pendingSqlResolutions).filter(_ > 0).map(d => "AccessLedger.pendingSqlResolutions is " + d),
             if (ai.datris.util.ServerReadiness.starting) Some("ServerReadiness is starting (the /api/ gate is shut)") else None,

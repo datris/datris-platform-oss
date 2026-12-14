@@ -219,23 +219,65 @@ object AccessLedgerCall {
         }
     }
 
-    // ------------------------------------------------------------ pgvector database
+    // ------------------------------------------------------------ values from secrets
 
-    /** The pgvector secret's database, per environment and secret name, for
-      * 60 s (Docker E2E finding A2: no secret-store read per record). */
-    private[datris] val pgvectorDatabases = new SecretDatabaseCache(name => {
-        val o = pgvectorSecretReadOverride
-        if (o != null) o(name) else scala.util.Try(ai.datris.util.SecretsUtil).flatMap(_.tryGetSecretMap(name))
-    })
+    /** The pgvector secret's database (None: the secret is absent or names
+      * none), per environment and secret name ([[LedgerValueCache]]: 60 s,
+      * never a read per record, never a wait on another caller's read). */
+    private[datris] val pgvectorDatabases = new LedgerValueCache[Option[String]]()
 
     /** Test seam: when set, the pgvector secret is read through it (still cached). */
     @volatile private[datris] var pgvectorSecretReadOverride: String => scala.util.Try[Option[java.util.Map[String, String]]] = null
 
+    private def readPgvectorDatabase(name: String): scala.util.Try[Option[String]] = {
+        val o = pgvectorSecretReadOverride
+        val m = if (o != null) o(name) else scala.util.Try(ai.datris.util.SecretsUtil).flatMap(_.tryGetSecretMap(name))
+        m.map(_.flatMap(x => Option(x.get("jdbcUrl"))).flatMap(ai.datris.util.SharedDatasets.databaseOfJdbcUrl))
+    }
+
+    /** The PostgreSQL users `/query/postgres` and `/query/natural` may run as
+      * (the platform secret's loading `username` and its `queryUsername`),
+      * lower-cased: the `"$user"` entry of PostgreSQL's default search path
+      * (review round 1, finding 3). Cached as [[pgvectorDatabases]]. */
+    private[datris] val postgresLogins = new LedgerValueCache[Set[String]]()
+
+    /** Test seam: when set, the Postgres logins are read through it (still cached). */
+    @volatile private[datris] var postgresLoginReadOverride: String => scala.util.Try[Set[String]] = null
+
+    private def readPostgresLogins(name: String): scala.util.Try[Set[String]] = {
+        val o = postgresLoginReadOverride
+        if (o != null) o(name)
+        else
+            scala.util.Try {
+                val s = ai.datris.util.SecretsRetrieverUtil.postgresSecrets()
+                (Seq(s.username) ++ Option(s.queryUsername).toSeq).filter(u => u != null && u.trim.nonEmpty).map(_.toLowerCase(java.util.Locale.ROOT)).toSet
+            }
+    }
+
+    private def isPostgresFamily(c: PipelineConfig): Boolean =
+        c != null && c.destination != null && (c.destination.pgvector != null || (c.destination.database != null && c.destination.database.usePostgres))
+
+    /** The logins for the Postgres routes' `schema-unknown` rule:
+      * Known(users) or Unknown (not read yet, or the read failed with none
+      * held). Looked up only when some Postgres or pgvector pipeline writes a
+      * schema other than `public` (otherwise no rule can apply). Runs on the
+      * resolver thread. */
+    def postgresSearchPathUsers(configs: Seq[PipelineConfig]): LedgerValueCache.Lookup[Set[String]] = {
+        val nonPublic = Option(configs).getOrElse(Nil).filter(isPostgresFamily).exists(c => DatasetResolver.postgresSchemaOf(c).exists(_ != "public"))
+        if (!nonPublic) LedgerValueCache.Known(Set.empty)
+        else
+            scala.util.Try(DatrisEnvironment.current).toOption.filter(e => e != null && e.postgresSecretName != null) match {
+                case Some(e) => postgresLogins.get(String.valueOf(e.environment) + "|" + e.postgresSecretName)(readPostgresLogins(e.postgresSecretName))
+                case None => LedgerValueCache.Unknown
+            }
+    }
+
     /** The key inputs a Postgres table match needs: the pgvector secret's
-      * database, looked up only when a pgvector pipeline is among `configs`
-      * (unknown, the over-matching direction, when it cannot be read), from
-      * [[pgvectorDatabases]]. Runs on the resolver thread, never on the
-      * request thread. */
+      * database, looked up only when a pgvector pipeline is among `configs`,
+      * from [[pgvectorDatabases]]. None when it is not known (not read yet,
+      * unreadable, or absent): a pgvector match is then recorded unresolved
+      * (`DatasetResolver.PgvectorDatabaseUnknown`), never exact. Runs on the
+      * resolver thread, never on the request thread. */
     def postgresDatasetEnv(configs: Seq[PipelineConfig]): ai.datris.util.SharedDatasets.Env = {
         val anyPgvector = Option(configs).getOrElse(Nil).exists(c => c != null && c.destination != null && c.destination.pgvector != null)
         val pgvectorDatabase =
@@ -245,7 +287,9 @@ object AccessLedgerCall {
                     .Try(DatrisEnvironment.current)
                     .toOption
                     .filter(e => e != null && e.pgvectorSecretName != null)
-                    .flatMap(e => pgvectorDatabases.get(String.valueOf(e.environment) + "|" + e.pgvectorSecretName, e.pgvectorSecretName))
+                    .flatMap(e =>
+                        pgvectorDatabases.get(String.valueOf(e.environment) + "|" + e.pgvectorSecretName)(readPgvectorDatabase(e.pgvectorSecretName)).toOption.flatten
+                    )
         ai.datris.util.SharedDatasets.Env("", pgvectorDatabase)
     }
 }
