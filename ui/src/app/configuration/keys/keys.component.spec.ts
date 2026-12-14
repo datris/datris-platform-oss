@@ -341,3 +341,59 @@ describe('KeysService — owner and team', () => {
     r.flush({});
   });
 });
+
+// Implementer's cases (plans/stories/api-key-owner-team.md): an edit that
+// changes nothing sends nothing, and a refused edit keeps the modal open
+// with the server's message.
+describe('KeysComponent — owner and team edit edges', () => {
+  let component: any;
+  let keysService: any;
+
+  beforeEach(async () => {
+    keysService = {
+      list: jasmine.createSpy('list').and.returnValue(of({ keys: [] })),
+      issue: jasmine.createSpy('issue'),
+      update: jasmine.createSpy('update'),
+      revoke: jasmine.createSpy('revoke'),
+      rotate: jasmine.createSpy('rotate'),
+      capabilities: () => of({ resources: [] }),
+      templates: () => of({ templates: [] })
+    };
+    await TestBed.configureTestingModule({
+      declarations: [KeysComponent],
+      imports: [FormsModule],
+      schemas: [CUSTOM_ELEMENTS_SCHEMA, NO_ERRORS_SCHEMA],
+      providers: [
+        { provide: KeysService, useValue: keysService },
+        { provide: ConfigAssistantStateService, useValue: { changed$: new Subject<any>() } }
+      ]
+    }).compileComponents();
+    component = TestBed.createComponent(KeysComponent).componentInstance;
+  });
+
+  const row = { label: 'quant-agent', capabilities: ['pipeline:read'], isLegacyFullAccess: false, revoked: false, owner: 'dana-quant' };
+
+  it('an unchanged edit (whitespace only) sends nothing and closes', () => {
+    component.openEdit(row);
+    component.editOwner = ' dana-quant ';
+    component.editTeam = '  ';
+    component.saveEdit();
+    expect(keysService.update).not.toHaveBeenCalled();
+    expect(component.editTarget).toBeNull();
+  });
+
+  it('a refused edit keeps the modal open with the server message', () => {
+    keysService.update.and.returnValue(throwError(() => new HttpErrorResponse({ status: 400, error: { error: "owner 'nobody-here' is not a user" } })));
+    component.openEdit(row);
+    component.editOwner = 'nobody-here';
+    component.saveEdit();
+    expect(component.editTarget?.label).toBe('quant-agent');
+    expect(component.editError).toContain('nobody-here');
+  });
+
+  it('revoked and legacy rows cannot be edited', () => {
+    expect(component.canEdit(row)).toBeTrue();
+    expect(component.canEdit({ ...row, revoked: true })).toBeFalse();
+    expect(component.canEdit({ ...row, isLegacyFullAccess: true })).toBeFalse();
+  });
+});

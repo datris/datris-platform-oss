@@ -78,7 +78,15 @@ class TapRunTokenIdentityUnchangedSpec extends AnyFunSuite {
     private val Golden = "6ae475108fba59cf33cb99e126c11c4855b2ea683af9f838860452d16b7c42b9"
 
     test("passes today and after: every run token's identity is byte-for-byte what it was at 0677ec8b") {
-        val rendering = helds.map { case (name, h) => name + " => " + identity(h).toString }.mkString("\n")
+        // ResolvedKey gained `owner` and `team` (plans/stories/api-key-owner-team.md):
+        // labels for records only. A run token never carries them, so they are
+        // checked to be unset and left out, keeping the rendering of every field
+        // that existed at 0677ec8b exactly as pinned.
+        val rendering = helds.map { case (name, h) =>
+            val rk = identity(h)
+            assert(rk.owner.isEmpty && rk.team.isEmpty, name + ": a run token carries an owner or team: " + rk)
+            name + " => " + rk.copy(owner = None, team = None).toString.stripSuffix(",None,None)") + ")"
+        }.mkString("\n")
         assert(sha256(rendering) == Golden, "a run token's identity changed; rendering:\n" + rendering.take(4000))
     }
 

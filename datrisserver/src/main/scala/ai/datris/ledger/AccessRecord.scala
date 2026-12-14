@@ -88,7 +88,13 @@ final case class AccessRecord(
     unresolvedReason: Option[String] = None,
     rowCount: Option[Long] = None,
     durationMs: Option[Long] = None,
-    tableName: String = null
+    tableName: String = null,
+    /** The owner and team of the key that made the read, as the key had
+      * them at read time (`ResolvedKey.owner` / `team`); only for an
+      * `api-key` actor, never for the Assistant (its person is
+      * `actor.username`). Labels for records, never an access decision. */
+    keyOwner: Option[String] = None,
+    keyTeam: Option[String] = None
 ) {
 
     def resolution: String = ResolvedAccess.resolutionOf(datasets, unresolvedReason)
@@ -106,6 +112,8 @@ final case class AccessRecord(
         o.addProperty("accessType", accessType)
         pipeline.foreach(o.addProperty("pipeline", _))
         catalog.foreach(o.addProperty("catalog", _))
+        keyOwner.foreach(o.addProperty("keyOwner", _))
+        keyTeam.foreach(o.addProperty("keyTeam", _))
         val arr = new JsonArray()
         Option(datasets).getOrElse(Nil).filter(_ != null).foreach(d => arr.add(d.toJson))
         o.add("datasets", arr)

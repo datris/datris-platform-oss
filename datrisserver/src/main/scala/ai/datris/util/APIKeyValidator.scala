@@ -118,8 +118,7 @@ object APIKeyValidator {
         val label = labelForValue(keys, apiKey)
             .getOrElse(throw new KeyCheckException(InvalidKeyMessage))
         metadata.get(label).foreach { json =>
-            val (revoked, _, _) = parseMetadata(label, json)
-            if (revoked) throw new RevokedKeyException(label)
+            if (parseMetadata(label, json).revoked) throw new RevokedKeyException(label)
         }
     }
 
@@ -265,19 +264,32 @@ object APIKeyValidator {
         // Look up per-key metadata. Absence = legacy full-access.
         metadata.get(label) match {
             case Some(json) =>
-                val (revoked, capabilities, keyId) = parseMetadata(label, json)
-                if (revoked) throw new RevokedKeyException(label)
+                val m = parseMetadata(label, json)
+                if (m.revoked) throw new RevokedKeyException(label)
                 // A capability whose scope the platform does not apply on it
                 // grants nothing (CapabilityScopes; DATRIS_KEY_INERT_SCOPES=allow
                 // restores it at call time, so the opt-out is not cached here).
-                val (applied, inert) = CapabilityScopes.partition(capabilities)
-                ResolvedKey(None, label, applied, isLegacyFullAccess = false, keyId = keyId, inertCapabilities = inert)
+                val (applied, inert) = CapabilityScopes.partition(m.capabilities)
+                ResolvedKey(None, label, applied, isLegacyFullAccess = false, keyId = m.keyId, inertCapabilities = inert, owner = m.owner, team = m.team)
             case None =>
                 ResolvedKey(None, label, Seq(Capability.FullAccess), isLegacyFullAccess = true)
         }
     }
 
-    private def parseMetadata(label: String, json: String): (Boolean, Seq[Capability], Option[String]) = {
+    /** What key resolution reads from one metadata blob. `owner` and `team`
+      * are labels for records only (never an access decision). */
+    private case class KeyMetadata(revoked: Boolean, capabilities: Seq[Capability], keyId: Option[String], owner: Option[String], team: Option[String])
+
+    /** The blob's optional `owner` / `team`: a non-blank string, trimmed;
+      * anything else (absent, null, not a string) is None and never fails
+      * the key check. */
+    private def optionalText(obj: com.google.gson.JsonObject, field: String): Option[String] =
+        Option(obj.get(field))
+            .filter(e => e.isJsonPrimitive && e.getAsJsonPrimitive.isString)
+            .map(_.getAsString.trim)
+            .filter(_.nonEmpty)
+
+    private def parseMetadata(label: String, json: String): KeyMetadata = {
         try {
             val obj = JsonParser.parseString(json).getAsJsonObject
             val revoked =
@@ -296,7 +308,7 @@ object APIKeyValidator {
                     }
                     builder.result()
                 } else Seq.empty
-            (revoked, caps, keyId)
+            KeyMetadata(revoked, caps, keyId, optionalText(obj, "owner"), optionalText(obj, "team"))
         } catch {
             case e: DatrisException => throw e
             case e: Exception =>
@@ -373,11 +385,22 @@ object APIKeyValidator {
         else
             metadata.get(label) match {
                 case Some(json) =>
-                    val (revoked, capabilities, keyId) = parseMetadata(label, json)
-                    if (revoked) None
+                    val m = parseMetadata(label, json)
+                    if (m.revoked) None
                     else {
-                        val (applied, inert) = CapabilityScopes.partition(capabilities)
-                        Some(ResolvedKey(None, label, applied, isLegacyFullAccess = false, keyId = keyId, inertCapabilities = inert))
+                        val (applied, inert) = CapabilityScopes.partition(m.capabilities)
+                        Some(
+                            ResolvedKey(
+                                None,
+                                label,
+                                applied,
+                                isLegacyFullAccess = false,
+                                keyId = m.keyId,
+                                inertCapabilities = inert,
+                                owner = m.owner,
+                                team = m.team
+                            )
+                        )
                     }
                 case None => Some(ResolvedKey(None, label, Seq(Capability.FullAccess), isLegacyFullAccess = true))
             }

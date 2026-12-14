@@ -7,6 +7,7 @@ import {
   KeyRow,
   IssueKeyResponse,
   RotateKeyResponse,
+  KeyOwnerTeam,
   CapabilityResource,
   KeyTemplate
 } from './keys.service';
@@ -40,6 +41,8 @@ export class KeysComponent implements OnInit, OnDestroy {
   wizardLabel = '';
   wizardTemplate = '';                 // selected template name, '' for blank
   wizardCapabilities: string[] = [];   // one capability string per row
+  wizardOwner = '';                    // optional: the person the key works for
+  wizardTeam = '';                     // optional: the team it works for
   wizardError = '';
   wizardSubmitting = false;
 
@@ -51,6 +54,13 @@ export class KeysComponent implements OnInit, OnDestroy {
   // Revoke confirmation modal.
   revokeTarget: KeyRow | null = null;
   revokeBusy = false;
+
+  // Owner / team edit modal.
+  editTarget: KeyRow | null = null;
+  editOwner = '';
+  editTeam = '';
+  editError = '';
+  editBusy = false;
 
   constructor(private keysService: KeysService, private chatState: ConfigAssistantStateService) {}
 
@@ -116,6 +126,8 @@ export class KeysComponent implements OnInit, OnDestroy {
     this.wizardLabel = '';
     this.wizardTemplate = '';
     this.wizardCapabilities = [];
+    this.wizardOwner = '';
+    this.wizardTeam = '';
     this.wizardError = '';
   }
 
@@ -168,7 +180,17 @@ export class KeysComponent implements OnInit, OnDestroy {
   submitIssue(): void {
     this.wizardError = '';
     this.wizardSubmitting = true;
-    this.keysService.issue(this.wizardLabel, this.wizardCapabilities).subscribe({
+    // Owner and team are sent only when filled: with neither, the call (and
+    // the request body) is exactly what it was before they existed.
+    const ownerTeam: KeyOwnerTeam = {};
+    const owner = (this.wizardOwner || '').trim();
+    const team = (this.wizardTeam || '').trim();
+    if (owner) ownerTeam.owner = owner;
+    if (team) ownerTeam.team = team;
+    const call = (owner || team)
+      ? this.keysService.issue(this.wizardLabel, this.wizardCapabilities, ownerTeam)
+      : this.keysService.issue(this.wizardLabel, this.wizardCapabilities);
+    call.subscribe({
       next: (resp: IssueKeyResponse) => {
         this.wizardSubmitting = false;
         this.showWizard = false;
@@ -179,6 +201,55 @@ export class KeysComponent implements OnInit, OnDestroy {
       error: (err) => {
         this.wizardSubmitting = false;
         this.wizardError = err?.error?.error || 'Failed to issue key';
+      }
+    });
+  }
+
+  // ------- owner / team edit -------
+
+  /** Revoked keys and legacy keys (no metadata) cannot be given an owner or
+   *  team: the server answers 409 for them. */
+  canEdit(row: KeyRow): boolean {
+    return !row.revoked && !row.isLegacyFullAccess;
+  }
+
+  openEdit(row: KeyRow): void {
+    this.editTarget = row;
+    this.editOwner = row.owner ?? '';
+    this.editTeam = row.team ?? '';
+    this.editError = '';
+    this.editBusy = false;
+  }
+
+  cancelEdit(): void {
+    this.editTarget = null;
+  }
+
+  /** Sends only the fields whose trimmed value changed; a cleared field
+   *  sends '' (the server removes it). Nothing changed: just closes. */
+  saveEdit(): void {
+    const row = this.editTarget;
+    if (!row) return;
+    const changes: KeyOwnerTeam = {};
+    const owner = (this.editOwner || '').trim();
+    const team = (this.editTeam || '').trim();
+    if (owner !== (row.owner ?? '')) changes.owner = owner;
+    if (team !== (row.team ?? '')) changes.team = team;
+    if (changes.owner === undefined && changes.team === undefined) {
+      this.editTarget = null;
+      return;
+    }
+    this.editError = '';
+    this.editBusy = true;
+    this.keysService.update(row.label, changes).subscribe({
+      next: () => {
+        this.editBusy = false;
+        this.editTarget = null;
+        this.refresh();
+      },
+      error: (err) => {
+        this.editBusy = false;
+        this.editError = err?.error?.error || 'Failed to update key';
       }
     });
   }

@@ -28,6 +28,8 @@
         <tr>
           <th>Label</th>
           <th>Capabilities</th>
+          <th>Owner</th>
+          <th>Team</th>
           <th>Status</th>
           <th>Created</th>
           <th></th>
@@ -49,6 +51,14 @@
               <span class="cap-chip cap-empty" *ngIf="row.capabilities.length === 0">no capabilities</span>
             </ng-container>
           </td>
+          <td class="cell-owner">
+            <span *ngIf="row.owner">{{ row.owner }}</span>
+            <span class="muted" *ngIf="!row.owner">—</span>
+          </td>
+          <td class="cell-team">
+            <span *ngIf="row.team">{{ row.team }}</span>
+            <span class="muted" *ngIf="!row.team">—</span>
+          </td>
           <td>
             <span class="status-pill" [class.status-active]="statusLabel(row) === 'active'"
                                        [class.status-legacy]="statusLabel(row) === 'legacy'"
@@ -62,6 +72,8 @@
             <span class="muted" *ngIf="!row.createdAt">—</span>
           </td>
           <td class="cell-actions">
+            <button class="btn-action btn-edit" (click)="openEdit(row)" [disabled]="!canEdit(row)"
+                    [attr.title]="canEdit(row) ? null : (row.revoked ? 'A revoked key cannot be edited' : 'A legacy key has no metadata: issue a scoped replacement to give it an owner or team')">Edit</button>
             <button class="btn-action" (click)="rotate(row)" [disabled]="row.revoked">Rotate</button>
             <button class="btn-action btn-danger" (click)="askRevoke(row)" [disabled]="row.revoked">Revoke</button>
           </td>
@@ -89,6 +101,14 @@
         <input class="field-input" type="text" placeholder="e.g. claude-desktop, support-rag, ops-agent"
                [(ngModel)]="wizardLabel" maxlength="64">
         <p class="field-hint">Lowercase letters, digits, dash, underscore. Used in audit logs to identify this key.</p>
+
+        <label class="field-label" style="margin-top:14px;">Owner (optional)</label>
+        <input class="field-input wizard-owner" type="text" placeholder="the person this key works for"
+               [(ngModel)]="wizardOwner" maxlength="128">
+        <label class="field-label" style="margin-top:14px;">Team (optional)</label>
+        <input class="field-input wizard-team" type="text" placeholder="the team this key works for"
+               [(ngModel)]="wizardTeam" maxlength="128">
+        <p class="field-hint">Recorded with every data read the key makes, so the access ledger can say whom an agent read for. With user sign-in on, the owner must be an existing username. Neither changes what the key may do; both can be edited later.</p>
 
         <label class="field-label" style="margin-top:14px;">Template (optional)</label>
         <select class="field-input" [ngModel]="wizardTemplate" (ngModelChange)="applyTemplate($event)">
@@ -143,6 +163,11 @@
         <p class="review-label">Label:</p>
         <p class="review-value"><code>{{ wizardLabel }}</code></p>
 
+        <ng-container *ngIf="wizardOwner.trim() || wizardTeam.trim()">
+          <p class="review-label">Owner / team:</p>
+          <p class="review-value">{{ wizardOwner.trim() || '—' }} / {{ wizardTeam.trim() || '—' }}</p>
+        </ng-container>
+
         <p class="review-label">Capabilities:</p>
         <ul class="review-cap-list">
           <li *ngFor="let c of wizardCapabilities; trackBy: trackByIndex"><code>{{ c }}</code></li>
@@ -184,6 +209,33 @@
         </div>
         <div class="modal-footer">
           <button class="btn-secondary" (click)="dismissShownKey()">I've saved it</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+
+  <!-- Owner / team edit ---------------------------------------------- -->
+  <div class="modal-backdrop" *ngIf="editTarget" (click)="cancelEdit()">
+    <div class="modal" (click)="$event.stopPropagation()">
+      <div class="modal-header">
+        <h3>Owner and team of <code>{{ editTarget.label }}</code></h3>
+        <button class="modal-close" (click)="cancelEdit()">×</button>
+      </div>
+      <div class="modal-body">
+        <label class="field-label">Owner</label>
+        <input class="field-input edit-owner" type="text" placeholder="the person this key works for"
+               [(ngModel)]="editOwner" maxlength="128">
+        <label class="field-label" style="margin-top:14px;">Team</label>
+        <input class="field-input edit-team" type="text" placeholder="the team this key works for"
+               [(ngModel)]="editTeam" maxlength="128">
+        <p class="field-hint">Clear a field to remove it. The key's value and capabilities do not change. Reads already recorded keep the owner and team the key had then.</p>
+        <div class="wizard-error" *ngIf="editError">{{ editError }}</div>
+        <div class="modal-footer">
+          <button class="btn-secondary" (click)="cancelEdit()" [disabled]="editBusy">Cancel</button>
+          <button class="btn-primary" (click)="saveEdit()" [disabled]="editBusy">
+            {{ editBusy ? 'Saving…' : 'Save' }}
+          </button>
         </div>
       </div>
     </div>

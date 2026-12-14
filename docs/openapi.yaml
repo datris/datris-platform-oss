@@ -8306,6 +8306,12 @@ paths:
                           type: string
                         revokedBy:
                           type: string
+                        owner:
+                          type: string
+                          description: The person the key works for (a username when user sign-in is on). Absent when unset. A label for records only; never an access decision
+                        team:
+                          type: string
+                          description: The team the key works for, free text. Absent when unset
                         isLegacyFullAccess:
                           type: boolean
                         inertCapabilities:
@@ -8350,6 +8356,16 @@ paths:
                   items:
                     type: string
                   description: Capability strings, e.g. "pipeline:read" or "secret:write:_type=tap" (see /keys/capabilities/catalog)
+                owner:
+                  type: string
+                  description: >-
+                    Optional. The person the key works for, 1-128 printable characters,
+                    trimmed (blank is the same as absent). With user sign-in on it must be
+                    an existing username. Carried as `keyOwner` on the key's access ledger
+                    records; never used for an access decision. Refused (400) for the `ui` key
+                team:
+                  type: string
+                  description: Optional. The team the key works for, free text, 1-128 printable characters, trimmed. Carried as `keyTeam` on the key's access ledger records
       responses:
         '200':
           description: The new key, including its one-time value
@@ -8374,9 +8390,18 @@ paths:
                     type: string
                   createdBy:
                     type: string
+                    description: The administrator who issued the key (not whom it works for; see `owner`)
+                  owner:
+                    type: string
+                    description: Present when set
+                  team:
+                    type: string
+                    description: Present when set
         '400':
           description: >-
-            Missing/invalid label (including a reserved label: `label '<label>' is reserved
+            An owner that is not a user (with user sign-in on; the message names it), an
+            owner or team over 128 characters, with a non-printable character or not a
+            string; missing/invalid label (including a reserved label: `label '<label>' is reserved
             for the platform's own identities; choose another label`), or a capability that may not be issued: an invalid
             string, an unknown resource or action, a repeated scope key, or a scope the
             platform does not apply on that capability (only `catalog`/`owner` on
@@ -8400,10 +8425,89 @@ paths:
           description: 'The key store could not be read at that moment. Nothing was changed; retry later, do not re-issue. Body: `{"error": "Could not read the key store; nothing was changed"}`'
 
   /api/v1/keys/{label}:
+    patch:
+      tags: [API Keys]
+      summary: Set, change or clear an API key's owner and team (admin)
+      description: >-
+        Admin-only. Changes only `owner` and `team`: an absent field is left as it is,
+        `""` or `null` removes it, a value is trimmed and set. The capabilities, the
+        value, the key id and the created/revoked fields never change. Neither field is
+        used for any access decision. Recorded in the audit log as `key` / `update` with
+        metadata `{owner, team, previousOwner, previousTeam}`. Access ledger records
+        written before the change keep the values the key had then.
+      parameters:
+        - name: label
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                owner:
+                  type: string
+                  nullable: true
+                  description: The person the key works for (with user sign-in on, an existing username); `""` or `null` clears it
+                team:
+                  type: string
+                  nullable: true
+                  description: The team the key works for, free text; `""` or `null` clears it
+      responses:
+        '200':
+          description: The key's list row (the same shape as a `GET /api/v1/keys` row; never the value)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  label:
+                    type: string
+                  keyId:
+                    type: string
+                  capabilities:
+                    type: array
+                    items:
+                      type: string
+                  owner:
+                    type: string
+                  team:
+                    type: string
+                  revoked:
+                    type: boolean
+                  isLegacyFullAccess:
+                    type: boolean
+        '400':
+          description: >-
+            A field other than `owner` and `team` (for example `capabilities`), neither of
+            them, a value that is not a string, over 128 characters or holds a non-printable
+            character, an owner that is not a user (with user sign-in on; the message names
+            it), or the `ui` key or the recovery agent's key, which take no owner or team.
+            `{"error": "..."}`
+        '401':
+          description: >-
+            With user sign-in on and API keys on, no credential (`Authentication
+            required`) or a revoked or unknown API key; `503` when the API key
+            store is unreachable. A signed-in user without the role gets `403`
+            `Insufficient role`.
+        '404':
+          description: Key not found (only when the key store was read and has no such label)
+        '409':
+          description: >-
+            The key is revoked, or it is a legacy key with no metadata (`... re-issue it as a
+            scoped key to give it an owner or team`), or the key store changed while this
+            request was in progress (nothing was changed; retry). `{"error": "..."}`
+        '500':
+          description: 'Error, including a write the secret store refused (never reported as success)'
+        '503':
+          description: 'The key store could not be read at that moment. Nothing was changed; retry later. Body: `{"error": "Could not read the key store; nothing was changed"}`'
     delete:
       tags: [API Keys]
       summary: Revoke an API key (admin)
-      description: Admin-only. Marks the key revoked; it immediately stops authenticating, and subsequent attempts are logged as "revoked key".
+      description: Admin-only. Marks the key revoked; it immediately stops authenticating, and subsequent attempts are logged as "revoked key". The key's capabilities, key id, owner and team are kept.
       parameters:
         - name: label
           in: path

@@ -228,9 +228,15 @@ object AccessLedger {
             if (request == null || access == null) return false
             val method = RequestPaths.method(request)
             val path = RequestPaths.path(request)
+            val actor = AuditActor.resolve(request)
+            // Owner and team from the key as it is now (read time): only for
+            // a key acting for itself, never lent to the Assistant's record.
+            val key =
+                if (actor != null && actor.actorType == "api-key") ai.datris.auth.ResolvedKeyAccess.fromRequest(request)
+                else None
             submit(AccessRecord(
                 ts = Instant.now(),
-                actor = AuditActor.resolve(request),
+                actor = actor,
                 route = Seq(Option(method), Option(path)).flatten.mkString(" "),
                 access = capabilityKey(method, path),
                 accessType = access.accessType,
@@ -244,7 +250,9 @@ object AccessLedger {
                 unresolvedReason = access.unresolvedReason,
                 rowCount = access.rowCount,
                 durationMs = Option(durationMs).flatten,
-                tableName = DatrisEnvironment.current.accessLedgerTableName
+                tableName = DatrisEnvironment.current.accessLedgerTableName,
+                keyOwner = key.flatMap(_.owner),
+                keyTeam = key.flatMap(_.team)
             ))
         } catch {
             case NonFatal(e) =>

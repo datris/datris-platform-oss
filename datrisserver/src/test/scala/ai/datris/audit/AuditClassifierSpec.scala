@@ -50,6 +50,7 @@ class AuditClassifierSpec extends AnyFunSuite {
         assert(c("POST", "/api/v1/keys").contains(AuditRoute("key", "issue", "key")))
         assert(c("DELETE", "/api/v1/keys/claude-desktop").contains(AuditRoute("key", "revoke", "key")))
         assert(c("POST", "/api/v1/keys/claude-desktop/rotate").contains(AuditRoute("key", "rotate", "key")))
+        assert(c("PATCH", "/api/v1/keys/claude-desktop").contains(AuditRoute("key", "update", "key")))
     }
 
     test("skip-listed reads and chat streams are not audited") {

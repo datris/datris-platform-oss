@@ -251,4 +251,42 @@ class APIKeyValidatorSpec extends AnyFunSuite {
         val built = ResolvedKey(None, "built", Nil, isLegacyFullAccess = false)
         assert(built.owner.isEmpty && built.team.isEmpty)
     }
+
+    // Story: plans/stories/api-key-owner-team.md (implementer's cases):
+    // owner and team are labels for records only; they never change a grant
+    // and an odd value never fails the key check.
+    test("owner and team never change what a key may do") {
+        val keys = Map("owned" -> "v-owned", "plain" -> "v-plain")
+        val caps = """["pipeline:read:catalog=Sales","query:objectstore"]"""
+        val metadata = Map(
+            "owned" -> ("{\"capabilities\":" + caps + ",\"revoked\":false,\"keyId\":\"k_1\",\"owner\":\"dana-quant\",\"team\":\"research\"}"),
+            "plain" -> ("{\"capabilities\":" + caps + ",\"revoked\":false,\"keyId\":\"k_1\"}")
+        )
+        val owned = APIKeyValidator.resolveLabelAgainst("owned", keys, metadata).get
+        val plain = APIKeyValidator.resolveLabelAgainst("plain", keys, metadata).get
+        assert(owned.owner.contains("dana-quant") && owned.team.contains("research"))
+        assert(owned.capabilities == plain.capabilities && owned.inertCapabilities == plain.inertCapabilities)
+        assert(owned.isFullAccess == plain.isFullAccess)
+        for (
+            (r, a) <- Seq(("pipeline", "read"), ("query", "objectstore"), ("pipeline", "update"), ("*", "*"));
+            ctx <- Seq(Map.empty[String, String], Map("catalog" -> "Sales"), Map("catalog" -> "Other"), Map("owner" -> "dana-quant"), Map("team" -> "research"))
+        ) assert(owned.grants(r, a, ctx) == plain.grants(r, a, ctx), s"$r:$a $ctx")
+        // An owner or team that happens to equal a scope value grants nothing extra.
+        val scopedSelf = ResolvedKey(None, "agent-x", Capability.parseList(Seq("pipeline:read:owner=self")), isLegacyFullAccess = false)
+        val namedAfterOwner = scopedSelf.copy(owner = Some("pipeline-owner"), team = Some("pipeline-owner"))
+        assert(namedAfterOwner.grants("pipeline", "read", Map("owner" -> "pipeline-owner")) == scopedSelf.grants(
+            "pipeline",
+            "read",
+            Map("owner" -> "pipeline-owner")
+        ))
+    }
+
+    test("a blob whose owner or team is not a string still authenticates, with neither") {
+        val keys = Map("odd" -> "v-odd")
+        val metadata = Map("odd" -> """{"capabilities":["pipeline:read"],"revoked":false,"keyId":"k_odd","owner":7,"team":{"x":1}}""")
+        val rk = APIKeyValidator.resolveLabelAgainst("odd", keys, metadata).get
+        assert(rk.owner.isEmpty && rk.team.isEmpty && rk.capabilities.map(_.raw) == Seq("pipeline:read"))
+        val byValue = APIKeyValidator.resolveAgainst("v-odd", keys, metadata)
+        assert(byValue.owner.isEmpty && byValue.team.isEmpty && !byValue.isLegacyFullAccess)
+    }
 }
