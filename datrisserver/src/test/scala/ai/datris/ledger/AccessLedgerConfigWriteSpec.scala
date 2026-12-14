@@ -238,6 +238,79 @@ class AccessLedgerConfigWriteSpec extends AnyFunSuite with GlobalStateFixture {
         assert(reads.get == 3 && cache.peek("t").map(_.map(_.name)).contains(Seq("fresh")), reads.get)
     }
 
+    // Review of 7048eaa3, finding 1: a waiter handed a stale answer retries; the
+    // retry must not meet the owner's finished flight (answered, not yet removed)
+    // and answer unreadable with its bound unused. The owner is held between
+    // answering and returning by a dependent of the answer that blocks it.
+    test("a waiter's retry after a stale answer never meets the owner's finished flight: it reads the fresh list") {
+        val reads = new AtomicInteger(0)
+        val inSecond = new CountDownLatch(1)
+        val releaseSecond = new CountDownLatch(1)
+        val waiting = new CountDownLatch(1)
+        val hold = new CountDownLatch(1)
+        val awaits = new AtomicInteger(0)
+        var cache: PipelineListCache = null
+        cache = new PipelineListCache(
+            _ =>
+                reads.incrementAndGet() match {
+                    case 1 => cache.invalidate("t"); list("moving")
+                    case 2 =>
+                        cache.invalidate("t")
+                        inSecond.countDown()
+                        releaseSecond.await(60, TimeUnit.SECONDS)
+                        list("moving")
+                    case _ => list("fresh")
+                },
+            await = (f, ms) => {
+                if (awaits.incrementAndGet() == 1) {
+                    f.whenComplete((_, _) => { hold.await(60, TimeUnit.SECONDS); () })
+                    waiting.countDown()
+                }
+                PipelineListCache.awaitFor(f, ms)
+            }
+        )
+        val owner = new Thread(() => { cache.get("t", _ => true, 60000L); () })
+        owner.start()
+        @volatile var waiterGot: Either[String, Seq[PipelineConfig]] = null
+        try {
+            assert(inSecond.await(60, TimeUnit.SECONDS))
+            val waiter = new Thread(() => { waiterGot = cache.get("t", _ => true, 60000L); () })
+            waiter.start()
+            assert(waiting.await(60, TimeUnit.SECONDS))
+            releaseSecond.countDown()
+            waiter.join(60000L)
+            assert(waiterGot.map(_.map(_.name)) == Right(Seq("fresh")), "the retry met the finished flight: " + waiterGot)
+            assert(reads.get == 3, reads.get)
+        } finally {
+            hold.countDown()
+            owner.join(60000L)
+        }
+    }
+
+    // Review of 7048eaa3, note 6: a clear never hands back a generation already
+    // used, so a read in flight across an invalidation and a clear is not kept.
+    test("a read in flight across an invalidation and a clear is not kept") {
+        val inRead = new CountDownLatch(1)
+        val release = new CountDownLatch(1)
+        val reads = new AtomicInteger(0)
+        val cache = new PipelineListCache(_ =>
+            if (reads.incrementAndGet() == 1) {
+                inRead.countDown()
+                release.await(60, TimeUnit.SECONDS)
+                list("old")
+            } else list("new")
+        )
+        val owner = new Thread(() => { cache.get("t", _ => true); () })
+        owner.start()
+        assert(inRead.await(60, TimeUnit.SECONDS))
+        cache.invalidate("t")
+        cache.clear() // a reset to generation 0 would match the read's start again
+        release.countDown()
+        owner.join(60000L)
+        assert(reads.get == 2, "the read from before the invalidation and clear was treated as current")
+        assert(cache.peek("t").map(_.map(_.name)).contains(Seq("new")), cache.peek("t"))
+    }
+
     // Review of 43cef0f2, finding 1: the keep decision uses the generation the
     // read started under. An invalidation after the read's stability check and
     // before its store (driven by the `beforeKeep` seam, no timing) keeps nothing.

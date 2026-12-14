@@ -74,9 +74,15 @@ final class PipelineListCache(
     private val sequence = new java.util.concurrent.atomic.AtomicLong(0L)
     private val generations = new ConcurrentHashMap[String, java.lang.Long]()
 
+    /** Drawn from `sequence` by [[clear]]: every table's generation is at
+      * least this, so a read in flight across a clear is never kept (a clear
+      * never hands back a generation value already used). */
+    @volatile private var clearedUnder = 0L
+    private val clears = new java.util.concurrent.atomic.AtomicLong(0L)
+
     private def generationOf(key: String): Long = {
         val g = generations.get(key)
-        if (g == null) 0L else g.longValue
+        math.max(clearedUnder, if (g == null) 0L else g.longValue)
     }
 
     /** How many tables have a list held, a failed re-read noted or a read in flight (for the specs' leak guard). */
@@ -86,11 +92,13 @@ final class PipelineListCache(
         entries.clear()
         failedAt.clear()
         flights.clear()
+        clears.incrementAndGet()
+        clearedUnder = sequence.incrementAndGet()
         generations.clear()
     }
 
     /** How many invalidations this cache has seen, all tables (for the specs' runtime guard). */
-    def invalidations: Long = sequence.get()
+    def invalidations: Long = sequence.get() - clears.get()
 
     /** Drops the list held for `table` (a config was saved or deleted through
       * this server); a read in flight when this is called is not kept, and
@@ -161,7 +169,8 @@ final class PipelineListCache(
         val inFlight = flights.get(key)
         // A list still held (not invalidated meanwhile) is used without waiting.
         def held: Option[Seq[PipelineConfig]] = Option(entries.get(key)).map(_._2)
-        if (inFlight != null && t - inFlight.startedAt < guardMs) {
+        // A finished flight (answered, not yet removed) is no live flight: this caller owns the next read.
+        if (inFlight != null && !inFlight.answer.isDone && t - inFlight.startedAt < guardMs) {
             held.map(Right(_)).getOrElse(waitFor(inFlight))
         } else {
             val mine = new Flight(t)
@@ -176,8 +185,9 @@ final class PipelineListCache(
             } else {
                 val startedUnder = generationOf(key)
                 mine.stamp = startedUnder
-                // Completed and removed whatever happens, a fatal throwable included:
-                // waiters then get unreadable, never a hang until their bound.
+                // Removed and completed whatever happens, a fatal throwable included:
+                // waiters then get unreadable, never a hang until their bound. Removed
+                // first, so a caller arriving after the answer never meets this flight.
                 var answer: Either[String, Seq[PipelineConfig]] = Left(PipelineListCache.ReadAbandoned)
                 try {
                     answer =
@@ -196,8 +206,8 @@ final class PipelineListCache(
                             case NonFatal(e) => Left(e.getClass.getSimpleName + ": " + String.valueOf(e.getMessage))
                         }
                 } finally {
-                    try mine.answer.complete(answer)
-                    finally flights.remove(key, mine)
+                    try flights.remove(key, mine)
+                    finally mine.answer.complete(answer)
                 }
                 answer
             }
