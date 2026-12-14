@@ -72,6 +72,7 @@ class GlobalStateLeakReporter(out: File) extends Reporter {
             if (ai.datris.ledger.AccessLedger.acceptingWritesOverride != null) Some("AccessLedger.acceptingWritesOverride is set") else None,
             if (ai.datris.ledger.AccessLedger.retryDelayMsOverride != -1L) Some("AccessLedger.retryDelayMsOverride is set") else None,
             if (ai.datris.ledger.AccessLedger.collectionOverride != null) Some("AccessLedger.collectionOverride is set") else None,
+            if (ai.datris.ledger.AccessLedger.sqlResolveTimeoutMsOverride != -1L) Some("AccessLedger.sqlResolveTimeoutMsOverride is set") else None,
             if (ai.datris.ledger.AccessLedger.active) Some("AccessLedger.active is true (start() ran and was not put back)") else None,
             Some(ai.datris.ledger.AccessLedger.queueDepth).filter(_ > 0).map(d => "AccessLedger.queueDepth is " + d),
             if (ai.datris.util.ServerReadiness.starting) Some("ServerReadiness is starting (the /api/ gate is shut)") else None,

@@ -51,7 +51,9 @@ final case class GlobalStateSnapshot(
     ledgerAcceptingWrites: java.lang.Boolean = ai.datris.ledger.AccessLedger.acceptingWritesOverride,
     ledgerRetryDelayMs: Long = ai.datris.ledger.AccessLedger.retryDelayMsOverride,
     ledgerCollection: AnyRef = ai.datris.ledger.AccessLedger.collectionOverride,
-    ledgerActive: Boolean = ai.datris.ledger.AccessLedger.active
+    ledgerActive: Boolean = ai.datris.ledger.AccessLedger.active,
+    // The caller-SQL resolution's time bound (plans/stories/access-ledger-sql-tables.md).
+    ledgerSqlResolveTimeoutMs: Long = ai.datris.ledger.AccessLedger.sqlResolveTimeoutMsOverride
 ) {
 
     /** Human-readable differences from `other`, empty when none. */
@@ -77,6 +79,7 @@ final case class GlobalStateSnapshot(
             if (ledgerRetryDelayMs != other.ledgerRetryDelayMs) Some("AccessLedger.retryDelayMsOverride") else None,
             if (!same(ledgerCollection, other.ledgerCollection)) Some("AccessLedger.collectionOverride") else None,
             if (ledgerActive != other.ledgerActive) Some("AccessLedger.active") else None,
+            if (ledgerSqlResolveTimeoutMs != other.ledgerSqlResolveTimeoutMs) Some("AccessLedger.sqlResolveTimeoutMsOverride") else None,
             if (datrisProperties != other.datrisProperties) Some("datris.* system properties " + datrisProperties + " vs " + other.datrisProperties) else None
         ).flatten
     }
@@ -103,7 +106,8 @@ object GlobalStateSnapshot {
         ai.datris.ledger.AccessLedger.acceptingWritesOverride,
         ai.datris.ledger.AccessLedger.retryDelayMsOverride,
         ai.datris.ledger.AccessLedger.collectionOverride,
-        ai.datris.ledger.AccessLedger.active
+        ai.datris.ledger.AccessLedger.active,
+        ai.datris.ledger.AccessLedger.sqlResolveTimeoutMsOverride
     )
 
     def datrisProperties(): Map[String, String] =
@@ -133,6 +137,7 @@ object GlobalStateSnapshot {
         ai.datris.ledger.AccessLedger.retryDelayMsOverride = s.ledgerRetryDelayMs
         ai.datris.ledger.AccessLedger.collectionOverride = s.ledgerCollection.asInstanceOf[String => com.mongodb.client.MongoCollection[org.bson.Document]]
         ai.datris.ledger.AccessLedger.active = s.ledgerActive
+        ai.datris.ledger.AccessLedger.sqlResolveTimeoutMsOverride = s.ledgerSqlResolveTimeoutMs
         val now = datrisProperties()
         (now.keySet -- s.datrisProperties.keySet).foreach(System.clearProperty)
         s.datrisProperties.foreach { case (k, v) => System.setProperty(k, v) }

@@ -108,22 +108,31 @@ class AccessLedgerRoutesSpec extends AnyFunSuite {
 
     // ------------------------------------------------------------ bullet 3
 
-    test("warehouse with caller sql: unresolved, pipeline named, no sql text") {
+    test("warehouse with caller sql: the tables it reads, pipeline named, no sql text") {
+        // plans/stories/access-ledger-sql-tables.md replaces story 1's
+        // not-resolved-yet placeholder: the caller's SQL is resolved to the
+        // tables it reads (here one no pipeline writes).
         val secret = "SELECT ssn, salary FROM HR.PAYROLL WHERE name = 'Jane Q Public'"
         for (engine <- Seq("snowflake", "sqlserver", "databricks")) {
             val p = warehousePipeline("trades_" + engine, engine)
             val r = AccessLedgerRoutes.warehouse(engine, p.name, Some(secret), Seq(p))
             assert(r.accessType == "rows")
-            assert(r.resolution == "unresolved", engine)
+            assert(r.unresolvedReason.isEmpty, engine + ": " + r.unresolvedReason)
+            assert(r.resolution == "not-datris", engine)
             assert(r.flagged, engine)
-            assert(r.unresolvedReason.contains(AccessLedgerRoutes.NotResolvedYet), engine)
-            assert(AccessLedgerRoutes.NotResolvedYet == "not-resolved-yet")
             assert(r.pipeline.contains(p.name), "the named pipeline is kept: " + r)
-            // The pipeline only picks the connection; the SQL may read any table, so
-            // the pipeline's own table is not claimed as what was read.
+            // The pipeline only picks the connection; its own table was not read.
             assert(!r.datasets.exists(_.resolution == "exact"), r.datasets)
+            assert(r.datasets.size == 1, r.datasets)
+            val d = r.datasets.head
+            assert(d.resolution == "not-datris" && d.datasetId.isEmpty && d.pipelines.isEmpty, d)
+            assert(d.kind == engine, d)
+            // database from the pipeline (Decision 6), schema and table from the SQL
+            val db = p.destination.database.dbName
+            assert(d.table.map(_.toLowerCase).contains((db + ".hr.payroll").toLowerCase), engine + ": " + d.table)
+            assert(r.sqlSha256.exists(_.length == 64), r)
             // No SQL text anywhere in what the ledger keeps (every field shows in toString).
-            Seq(secret, "PAYROLL", "Jane Q Public").foreach(s => assert(!r.toString.contains(s), engine + ": " + r))
+            Seq(secret, "SELECT", "salary", "Jane Q Public").foreach(s => assert(!r.toString.contains(s), engine + ": " + r))
         }
     }
 
@@ -255,16 +264,34 @@ class AccessLedgerRoutesSpec extends AnyFunSuite {
 
     // ------------------------------------------------------------ bullet 7
 
-    test("postgres, mongodb and natural: unresolved") {
+    test("postgres, mongodb and natural: resolved from the sql or the collection") {
+        // plans/stories/access-ledger-sql-tables.md replaces story 1's
+        // not-resolved-yet placeholder on these three routes.
         for (route <- Seq("/api/v1/query/postgres", "/api/v1/query/mongodb", "/api/v1/query/natural"))
-            assert(AccessLedgerRoutes.isRecorded("POST", route), route + " is a recorded route (nothing is dropped before story 3)")
-        val r = AccessLedgerRoutes.unresolved()
-        assert(r.accessType == "rows")
-        assert(r.resolution == "unresolved")
-        assert(r.flagged)
-        assert(r.unresolvedReason.contains("not-resolved-yet"))
-        assert(r.pipeline.isEmpty, "these routes name no pipeline")
-        assert(!r.datasets.exists(_.resolution == "exact"))
+            assert(AccessLedgerRoutes.isRecorded("POST", route), route + " is a recorded route")
+        val env = ai.datris.util.SharedDatasets.Env("datris-bucket", Some("datris"))
+        val orders = postgresPipeline("orders")
+        val events = PipelineConfig(
+            name = "events",
+            catalog = "Ops",
+            destination = Destination(database = Database(dbName = "datris", table = "events", useMongoDB = true))
+        )
+        val configs = Seq(orders, events)
+        val pg = AccessLedgerRoutes.postgres("SELECT * FROM public.orders", "datris", configs, env)
+        val mongo = AccessLedgerRoutes.mongodb("datris", "events", configs, env)
+        val natural = AccessLedgerRoutes.natural("orders", "public", "SELECT id FROM public.orders LIMIT 5", "datris", configs, env)
+        for (
+            (label, r, ds) <- Seq(("postgres", pg, orders -> "postgres"), ("mongodb", mongo, events -> "mongodb"), ("natural", natural, orders -> "postgres"))
+        ) {
+            assert(r.accessType == "rows", label)
+            assert(r.resolution == "exact", label + ": " + r)
+            assert(!r.flagged, label)
+            assert(r.unresolvedReason.isEmpty, label)
+            assert(r.pipeline.isEmpty, label + ": these routes name no pipeline")
+            assert(r.datasets.flatMap(_.datasetId) == Seq(idOf(ds._1, ds._2)), label + ": " + r.datasets)
+        }
+        assert(pg.sqlSha256.isDefined && natural.sqlSha256.isDefined)
+        assert(mongo.sqlSha256.isEmpty, "mongodb takes no SQL")
     }
 
     // ------------------------------------------------------------ the recorded route list
