@@ -264,4 +264,51 @@ class SqlServerLoaderSqlSpec extends AnyFunSuite {
             assert(colMerge.identifiers.size == 4, "SET t.c = s.c + INSERT (c) + VALUES (s.c): " + colMerge)
         }
     }
+
+    // ---- plans/stories/csv-empty-cells-row-loss.md: csvFormat keeps empty rows ----
+    // `csvFormat` uses DestSchemaProjector's predicate (payload marked
+    // emptyRecordsAreRows, or the projection loads exactly one column): then an
+    // empty line is a row of one null value. Any wider body parses as before.
+
+    private def emptyCellsCtx(source: Seq[String], dest: Seq[String], header: List[String], stagedText: String): ai.datris.model.JobContext = {
+        import ai.datris.model._
+        import scala.collection.JavaConverters._
+        def fs(ns: Seq[String]) = new java.util.ArrayList[SchemaField](ns.map(n => SchemaField(n, "string")).asJava)
+        val cfg = PipelineConfig(
+            name = "mssql_empty_cells",
+            source = Source(schemaProperties = SchemaProperties("db", fs(source)), fileAttributes = FileAttributes(csvAttributes = CsvAttributes())),
+            destination = Destination(schemaProperties = SchemaProperties("db", fs(dest)), database = db)
+        )
+        val f = java.nio.file.Files.createTempFile("mssql-empty-cells-", ".csv")
+        f.toFile.deleteOnExit()
+        java.nio.file.Files.write(f, stagedText.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+        val staged = StagedPayload(f.toString, StagedFormat.Delimited(","), 3L, java.nio.file.Files.size(f))
+        val quiet = new ai.datris.util.StatusUtil {
+            override def overrideProcessName(processName: String): Unit = ()
+            override def info(state: String, description: String): Unit = ()
+            override def warn(state: String, description: String): Unit = ()
+            override def error(state: String, description: String): Unit = ()
+        }
+        JobContext("mssql-token", null, Data(0L, header, fs(source).asScala.toList, staged, null), cfg, null, null, null, quiet)
+    }
+
+    private def parse(jc: ai.datris.model.JobContext, body: String): List[List[String]] = {
+        import scala.collection.JavaConverters._
+        SqlServerLoader.csvFormat(jc).parse(new java.io.StringReader(body)).getRecords.asScala.toList.map(_.asScala.toList)
+    }
+
+    test("csv-empty-cells: a one-column payload's body of three empty lines parses into 3 records holding null") {
+        val jc = emptyCellsCtx(Seq("c1"), Seq("c1"), List("c1"), "\n\n\n")
+        assert(parse(jc, "\n\n\n") == List(List(null), List(null), List(null)))
+    }
+
+    test("csv-empty-cells: two columns projected to one, kept cell empty x3: the body parses into 3 records holding null") {
+        val jc = emptyCellsCtx(Seq("a", "b"), Seq("b"), List("a", "b"), "x,\ny,\nz,")
+        assert(parse(jc, "\n\n\n") == List(List(null), List(null), List(null)))
+    }
+
+    test("csv-empty-cells: a multi-column body skips the empty line it skipped before, and keeps a row of empty cells") {
+        val jc = emptyCellsCtx(Seq("a", "b"), Seq("a", "b"), List("a", "b"), "1,a\n2,b\n,")
+        assert(parse(jc, "1,a\n\n2,b\n,") == List(List("1", "a"), List("2", "b"), List(null, null)))
+    }
 }

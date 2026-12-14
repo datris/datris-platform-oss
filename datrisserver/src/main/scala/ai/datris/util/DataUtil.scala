@@ -595,13 +595,14 @@ object DataUtil {
             // one pickup may stage on disk; FileNotifier drops the run dir on failure.
             val (path, writer) = StagingArea.newBudgetedWriter("notifier", format)
             var rowCount = 0L
-            try
+            var lastRowEmpty = false
+            try {
                 files.foreach { fileUrl =>
                     // readToWriter separates its own rows with "\n" but writes the
                     // first one bare; between files the separator is ours, and only
                     // once the next file proves it has a row.
                     val out = new FileSeparatorWriter(writer, rowCount > 0)
-                    rowCount += new CSVReader().readToWriter(
+                    val written = new CSVReader().readToWriterReporting(
                         open(fileUrl),
                         csvAttributes.header,
                         delimiter,
@@ -611,8 +612,14 @@ object DataUtil {
                         removeHeader = true,
                         out = out
                     )
+                    rowCount += written.rows
+                    // Between files the separator ends an empty last row; only
+                    // the last file that wrote rows decides the terminator.
+                    if (written.rows > 0) lastRowEmpty = written.lastRowEmpty
                 }
-            finally writer.close()
+                // One "\n" after an empty last row, so it is read back as a row.
+                if (lastRowEmpty) writer.write("\n")
+            } finally writer.close()
 
             if (rowCount == 0)
                 throw new DatrisException(
@@ -623,7 +630,7 @@ object DataUtil {
             // will COPY only these, and Postgres will default missing columns to NULL
             val header = if (missingColumns.isEmpty) schemaColumns else presentColumns
             val headerWithSchema = resolvedConfig.source.schemaProperties.fields.asScala.toList
-            val staged = StagedPayload(path.toString, format, rowCount, Files.size(path))
+            val staged = StagedPayload(path.toString, format, rowCount, Files.size(path), emptyRecordsAreRows = PayloadStager.isOneColumn(header))
             (new Data(size, header, headerWithSchema, staged, null), resolvedConfig)
         } else if (config.source.fileAttributes.jsonAttributes != null) {
             val fileUrl = files.head

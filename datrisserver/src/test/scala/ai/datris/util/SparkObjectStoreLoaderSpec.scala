@@ -910,4 +910,49 @@ class SparkObjectStoreLoaderSpec extends AnyFunSuite with BeforeAndAfterAll {
         }
         assert(refused > 0, "the matrix exercises refusals")
     }
+
+    // ---- plans/stories/csv-empty-cells-row-loss.md: one-column files keep empty rows ----
+    // Through the real ingest read (both lanes) and the loader's staged read,
+    // passing the payload's marker as `process()` does. Parquet and Iceberg
+    // share this read.
+
+    /** One file through `lane`'s ingest and `stagedDataFrameFor` as the loader
+      * calls it; the values of the one column, in file order. */
+    private def oneColumnValues(lane: String, csv: String): List[Option[String]] = {
+        val root = Files.createTempDirectory("spark-object-store-empty-cells-")
+        ai.datris.model.TenantContext.set(ingestEnv(root))
+        try {
+            val fields = List(SchemaField("c1", "string"))
+            val cfg = osConfig(fields, "parquet")
+            val token = "empty-cells-" + java.util.UUID.randomUUID().toString
+            StagingArea.withToken(token) {
+                val su = new CapturingStatus
+                val data = lane match {
+                    case "file lane" =>
+                        val bytes = csv.getBytes(StandardCharsets.UTF_8)
+                        DataUtil.read(List("s3://raw/os_cols/f.csv"), _ => new java.io.ByteArrayInputStream(bytes), bytes.length.toLong, cfg, su)._1
+                    case _ => ai.datris.controller.UploadLaneProbe.stage(csv, cfg, su)._1
+                }
+                try {
+                    val df = SparkObjectStoreLoader.stagedDataFrameFor(spark, data.staged.path, fields, data.header, ",", data.staged.emptyRecordsAreRows)
+                    df.collect().toList.map(r => Option(r.getString(0)))
+                } finally SparkObjectStoreLoader.deleteReadCopies(data.staged.path)
+            }
+        } finally ai.datris.model.TenantContext.clear()
+    }
+
+    test("csv-empty-cells: stagedDataFrameFor over one-column files returns every row, null where the value was empty, both lanes") {
+        val Q = "\"\""
+        val cases = Seq(
+            ("\"\" x3", "c1\n" + Q + "\n" + Q + "\n" + Q + "\n", List(None, None, None)),
+            ("A, \"\", B", "c1\nA\n" + Q + "\nB\n", List(Some("A"), None, Some("B"))),
+            ("A, B, \"\"", "c1\nA\nB\n" + Q + "\n", List(Some("A"), Some("B"), None))
+        )
+        val problems = scala.collection.mutable.ListBuffer[String]()
+        for (lane <- Seq("file lane", "upload lane"); (label, csv, expected) <- cases) {
+            val got = oneColumnValues(lane, csv)
+            if (got.sortBy(_.getOrElse("")) != expected.sortBy(_.getOrElse(""))) problems += s"$lane $label: $got, expected $expected"
+        }
+        assert(problems.isEmpty, problems.mkString("\n"))
+    }
 }

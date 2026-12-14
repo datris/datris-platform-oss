@@ -241,13 +241,13 @@ object FieldProtection {
             out.mkString(delimiter)
         }
 
-        val rows = data.rowIterator()
-        val newStaged =
-            try PayloadStager.stageRowIterator("protect", rows.map(rewrite), delimiter)
-            finally rows.close()
-
         val droppedNames: Set[String] = dropIdx.map(lowerHeader)
         val keptHeader = header.zipWithIndex.filterNot(p => dropIdx.contains(p._2)).map(_._1)
+
+        val rows = data.rowIterator()
+        val newStaged =
+            try PayloadStager.stageRowIterator("protect", rows.map(rewrite), delimiter, oneColumn = PayloadStager.isOneColumn(keptHeader))
+            finally rows.close()
         val keptWithSchema =
             if (data.headerWithSchema != null) data.headerWithSchema.filterNot(f => f != null && f.name != null && droppedNames.contains(f.name.toLowerCase))
             else data.headerWithSchema

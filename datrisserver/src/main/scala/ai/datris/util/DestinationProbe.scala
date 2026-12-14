@@ -497,10 +497,11 @@ object DestinationProbe {
 
     // ------------------------------------------------------------ MongoDB
 
-    /** The databases a MongoDB destination is addressed as: the loader's
-      * `dbName` and the key's database, distinct, blanks dropped. */
+    /** The database a MongoDB destination is addressed as: the key's
+      * database ([[SharedDatasets.keysOf]]), which is the loader's stored
+      * `dbName` ([[MongoReservedNames.storedDatabase]]). Empty when blank. */
     private[util] def mongoDatabases(c: PipelineConfig, t: DestinationTargets.Target): Seq[String] =
-        (Seq(t.key.parts.headOption.orNull) ++ Option(c.destination.database).map(_.dbName).toSeq).filterNot(blank).distinct
+        t.key.parts.headOption.filterNot(blank).toSeq
 
     /** True when a collection or view named exactly `table` (case kept) is in
       * any of [[mongoDatabases]]. A database that does not exist lists no

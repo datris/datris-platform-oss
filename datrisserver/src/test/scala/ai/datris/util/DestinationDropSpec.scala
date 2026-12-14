@@ -6,6 +6,7 @@ Copyright (C) 2026 Datris (https://datris.ai)
  */
 
 import ai.datris.model.DatrisException
+import ai.datris.testsupport.GlobalStateFixture
 import com.mongodb.{MongoCommandException, MongoCredential, MongoSecurityException, MongoSocketOpenException, MongoSocketReadTimeoutException, ServerAddress}
 import org.bson.BsonDocument
 import org.mockito.ArgumentMatchers.{anyInt, anyString}
@@ -58,7 +59,7 @@ import scala.util.Try
   * .translateConnectError drops the cause), and a missing secret as the
   * DatrisException SecretsRetrieverUtil / CredentialResolver throw; the
   * story leaves those helpers unchanged, so classify sees exactly these. */
-class DestinationDropSpec extends AnyFunSuite {
+class DestinationDropSpec extends AnyFunSuite with GlobalStateFixture {
 
     import DestinationDrop._
 
@@ -620,22 +621,239 @@ class DestinationDropSpec extends AnyFunSuite {
         } finally server.close()
     }
 
-    test("round 4: one shared deadline: each address gets the remaining time divided by the addresses left") {
-        val budgets = scala.collection.mutable.ArrayBuffer[Int]()
-        class Fake extends java.net.Socket {
+    // ---- Pre-check timing on an injected clock (plans/stories/databricks-delete-precheck-hygiene.md) ----
+    // No test here reads the real clock or waits on it to prove a bound: the
+    // clock is a counter in milliseconds that the fakes advance themselves.
+
+    /** A fake clock in milliseconds, read as nanoseconds; thread-safe because
+      * connectHost's lookup runs on its own thread. */
+    private final class FakeClock {
+        val nowMs = new java.util.concurrent.atomic.AtomicLong(0L)
+        val nanoTime: () => Long = () => nowMs.get * 1000000L
+    }
+
+    /** A socket that records the budget it was given and advances the fake
+      * clock by `use(budget)` before failing as a blackholed address does. */
+    private def recordingSockets(
+        clock: FakeClock,
+        budgets: scala.collection.mutable.ArrayBuffer[Int],
+        use: Int => Int,
+        made: AtomicInteger = new AtomicInteger()
+    ): () => java.net.Socket = () => {
+        made.incrementAndGet()
+        new java.net.Socket() {
             override def connect(endpoint: java.net.SocketAddress, timeout: Int): Unit = {
-                budgets += timeout
-                // A blackholed address: the connect uses its whole budget.
-                Thread.sleep(timeout.toLong)
-                throw new java.net.SocketTimeoutException("connect timed out")
+                budgets.synchronized(budgets += timeout)
+                val used = use(timeout)
+                clock.nowMs.addAndGet(used.toLong)
+                if (used == 0) throw new ConnectException("Connection refused")
+                throw new SocketTimeoutException("connect timed out")
             }
         }
-        val addrs = Seq("10.0.0.1", "10.0.0.2", "10.0.0.3").map(a => java.net.InetAddress.getByName(a))
-        intercept[java.net.SocketTimeoutException](DatabricksConnectionUtil.connectAny(addrs, 443, 600, () => new Fake))
-        assert(budgets.size == 3, budgets)
-        // 600 ms shared by three: about 200 each, never more than what is left.
-        assert(budgets.head <= 200 && budgets.head >= 150, budgets)
-        assert(budgets.sum <= 600, budgets)
+    }
+
+    private def ipv4(last: Int): java.net.InetAddress = java.net.InetAddress.getByAddress(Array[Byte](10, 0, 0, last.toByte))
+    private val threeAddrs = Seq(ipv4(1), ipv4(2), ipv4(3))
+
+    // connectAny's clock parameter and connectHost do not exist before the
+    // story is built, so they are reached by reflection (the spec must still
+    // compile); a missing method fails the test by name.
+    private def utilMethod(name: String, arity: Int): java.lang.reflect.Method =
+        DatabricksConnectionUtil.getClass.getMethods
+            .find(m => m.getName == name && m.getParameterCount == arity)
+            .getOrElse(fail("DatabricksConnectionUtil." + name + " with " + arity + " parameters does not exist yet"))
+
+    private def callUtil(name: String, args: AnyRef*): Unit =
+        try utilMethod(name, args.size).invoke(DatabricksConnectionUtil, args: _*)
+        catch { case e: java.lang.reflect.InvocationTargetException => throw e.getCause }
+
+    /** connectAny(addresses, port, timeoutMs, newSocket, nanoTime). */
+    private def connectAnyClocked(
+        addresses: Seq[java.net.InetAddress],
+        port: Int,
+        timeoutMs: Int,
+        newSocket: () => java.net.Socket,
+        nanoTime: () => Long
+    ): Unit =
+        callUtil("connectAny", addresses, Int.box(port), Int.box(timeoutMs), newSocket, nanoTime)
+
+    /** connectHost(host, port, timeoutMs, resolve, newSocket, nanoTime). */
+    private def connectHost(
+        host: String,
+        port: Int,
+        timeoutMs: Int,
+        resolve: String => Seq[java.net.InetAddress],
+        newSocket: () => java.net.Socket,
+        nanoTime: () => Long
+    ): Unit =
+        callUtil("connectHost", host, Int.box(port), Int.box(timeoutMs), resolve, newSocket, nanoTime)
+
+    test("one shared deadline: three addresses that use their whole budget get exactly 200, 200 and 200 of 600 ms") {
+        val clock = new FakeClock
+        val budgets = scala.collection.mutable.ArrayBuffer[Int]()
+        intercept[SocketTimeoutException](connectAnyClocked(threeAddrs, 443, 600, recordingSockets(clock, budgets, t => t), clock.nanoTime))
+        assert(budgets == Seq(200, 200, 200), budgets)
+    }
+
+    test("an address that fails at once leaves its unused time to the ones after it") {
+        val clock = new FakeClock
+        val budgets = scala.collection.mutable.ArrayBuffer[Int]()
+        var n = 0
+        // The first address is refused at once (0 ms); the others use their whole budget.
+        val use: Int => Int = t => { n += 1; if (n == 1) 0 else t }
+        intercept[SocketTimeoutException](connectAnyClocked(threeAddrs, 443, 600, recordingSockets(clock, budgets, use), clock.nanoTime))
+        assert(budgets == Seq(200, 300, 300), budgets)
+    }
+
+    test("the deadline passing between two addresses stops the loop and rethrows the last failure") {
+        val clock = new FakeClock
+        val budgets = scala.collection.mutable.ArrayBuffer[Int]()
+        val made = new AtomicInteger()
+        // The first connect stalls the clock past the whole 600 ms.
+        val e = intercept[SocketTimeoutException](
+            connectAnyClocked(threeAddrs, 443, 600, recordingSockets(clock, budgets, _ => 600, made), clock.nanoTime)
+        )
+        assert(budgets == Seq(200), budgets)
+        assert(made.get == 1, made.get)
+        assert(e.getMessage == "connect timed out", e.getMessage)
+    }
+
+    test("a name lookup that does not return fails with the workspace message") {
+        val clock = new FakeClock
+        val release = new java.util.concurrent.CountDownLatch(1)
+        val made = new AtomicInteger()
+        val budgets = scala.collection.mutable.ArrayBuffer[Int]()
+        val stuck: String => Seq[java.net.InetAddress] = _ => { release.await(); threeAddrs }
+        val saved = DatabricksConnectionUtil.tcpConnect
+        try {
+            intercept[SocketTimeoutException](connectHost(
+                "dbc-x.cloud.databricks.com",
+                443,
+                100,
+                stuck,
+                recordingSockets(clock, budgets, t => t, made),
+                clock.nanoTime
+            ))
+            assert(made.get == 0, "no socket may be created when the lookup never returned")
+
+            DatabricksConnectionUtil.tcpConnect =
+                (h, p, _) => connectHost(h, p, 100, stuck, recordingSockets(clock, budgets, t => t, made), clock.nanoTime)
+            val e = intercept[DatrisException](
+                DatabricksConnectionUtil.workspaceReachable("dbc-x.cloud.databricks.com", 443, "jdbc:databricks://dbc-x.cloud.databricks.com:443")
+            )
+            assert(e.getMessage.startsWith("No Databricks workspace answers at"), e.getMessage)
+            assert(e.getCause.isInstanceOf[SocketTimeoutException], e.getCause)
+            assert(made.get == 0, made.get)
+        } finally {
+            DatabricksConnectionUtil.tcpConnect = saved
+            release.countDown()
+        }
+    }
+
+    test("a lookup that takes part of the time leaves only the rest for the connects") {
+        val clock = new FakeClock
+        val budgets = scala.collection.mutable.ArrayBuffer[Int]()
+        // Scaled by 1000 (600 s, 240 s): connectHost waits for the lookup in
+        // real time for what the fake clock says is left, so a small budget
+        // could run out on a stalled build machine. The ratios are the same.
+        val slow: String => Seq[java.net.InetAddress] = _ => { clock.nowMs.addAndGet(240000L); threeAddrs }
+        intercept[SocketTimeoutException](
+            connectHost("dbc-x.cloud.databricks.com", 443, 600000, slow, recordingSockets(clock, budgets, t => t), clock.nanoTime)
+        )
+        assert(budgets == Seq(120000, 120000, 120000), budgets)
+    }
+
+    test("a lookup failure is thrown as itself") {
+        val clock = new FakeClock
+        val made = new AtomicInteger()
+        val cause = new UnknownHostException("dbc-x.cloud.databricks.com")
+        val failing: String => Seq[java.net.InetAddress] = _ => throw cause
+        val e = intercept[Throwable](
+            connectHost(
+                "dbc-x.cloud.databricks.com",
+                443,
+                600000,
+                failing,
+                recordingSockets(clock, scala.collection.mutable.ArrayBuffer[Int](), t => t, made),
+                clock.nanoTime
+            )
+        )
+        assert(e.getClass == classOf[UnknownHostException], e)
+        assert(e eq cause, e)
+        assert(made.get == 0, made.get)
+    }
+
+    test("an interrupt during the name lookup is rethrown as an interrupt, keeps the flag and makes no socket") {
+        val clock = new FakeClock
+        val release = new java.util.concurrent.CountDownLatch(1)
+        val made = new AtomicInteger()
+        val stuck: String => Seq[java.net.InetAddress] = _ => { release.await(); threeAddrs }
+        try {
+            Thread.currentThread().interrupt()
+            intercept[InterruptedException](connectHost(
+                "dbc-x.cloud.databricks.com",
+                443,
+                600000,
+                stuck,
+                recordingSockets(clock, scala.collection.mutable.ArrayBuffer[Int](), t => t, made),
+                clock.nanoTime
+            ))
+            assert(Thread.currentThread().isInterrupted, "the interrupt flag is restored")
+            assert(made.get == 0, made.get)
+
+            // Through workspaceReachable it stays an interrupt, not "No Databricks workspace answers".
+            val saved = DatabricksConnectionUtil.tcpConnect
+            try {
+                DatabricksConnectionUtil.tcpConnect =
+                    (h, p, _) =>
+                        connectHost(h, p, 600000, stuck, recordingSockets(clock, scala.collection.mutable.ArrayBuffer[Int](), t => t, made), clock.nanoTime)
+                intercept[InterruptedException](
+                    DatabricksConnectionUtil.workspaceReachable("dbc-x.cloud.databricks.com", 443, "jdbc:databricks://dbc-x.cloud.databricks.com:443")
+                )
+                assert(Thread.currentThread().isInterrupted, "the interrupt flag is restored")
+                assert(made.get == 0, made.get)
+            } finally DatabricksConnectionUtil.tcpConnect = saved
+        } finally {
+            Thread.interrupted() // never leak the flag into later tests
+            release.countDown()
+        }
+    }
+
+    test("a non-positive timeout is an argument error") {
+        for (t <- Seq(0, -1)) {
+            val made = new AtomicInteger()
+            val sockets: () => java.net.Socket = () => { made.incrementAndGet(); new java.net.Socket() }
+            // connectAny, through its existing four-argument call shape (the clock defaults).
+            val a = intercept[IllegalArgumentException](DatabricksConnectionUtil.connectAny(threeAddrs, 443, t, sockets))
+            assert(a.getMessage == "timeoutMs must be positive", a.getMessage)
+            // The argument check comes before the empty-address check.
+            intercept[IllegalArgumentException](DatabricksConnectionUtil.connectAny(Nil, 443, t, sockets))
+            assert(made.get == 0, made.get)
+
+            // connectHost: rejected before any lookup or socket.
+            val clock = new FakeClock
+            var looked = 0
+            val resolve: String => Seq[java.net.InetAddress] = _ => { looked += 1; threeAddrs }
+            val h = intercept[IllegalArgumentException](connectHost("dbc-x.cloud.databricks.com", 443, t, resolve, sockets, clock.nanoTime))
+            assert(h.getMessage == "timeoutMs must be positive", h.getMessage)
+            assert(looked == 0 && made.get == 0, (looked, made.get))
+        }
+    }
+
+    test("the pre-check timing tests never read or wait on the real clock") {
+        val src = new String(
+            java.nio.file.Files.readAllBytes(
+                Seq("src/test/scala/", "datrisserver/src/test/scala/")
+                    .map(r => java.nio.file.Paths.get(r + "ai/datris/util/DestinationDropSpec.scala"))
+                    .find(java.nio.file.Files.exists(_))
+                    .get
+            ),
+            java.nio.charset.StandardCharsets.UTF_8
+        )
+        // Split so this test's own text does not match.
+        Seq("Thread." + "sleep", "System." + "nanoTime", "System." + "currentTimeMillis").foreach { s =>
+            assert(!src.contains(s), s)
+        }
     }
 
     // ---- E2E follow-up: timeout wording ----

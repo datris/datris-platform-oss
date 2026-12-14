@@ -44,7 +44,22 @@ class CSVReader {
         trimColumns: Boolean = false,
         removeHeader: Boolean = false,
         out: Writer
-    ): Long = {
+    ): Long = readToWriterReporting(inputStream, header, delimiter, columnList, columnFilter, trimColumns, removeHeader, out).rows
+
+    /** [[readToWriter]], also reporting whether the last row written was
+      * empty (a one-column row with no value). No terminator is written here
+      * for such a row: a caller joining several files owns the one after the
+      * last file (plans/stories/csv-empty-cells-row-loss.md). */
+    def readToWriterReporting(
+        inputStream: InputStream,
+        header: Boolean,
+        delimiter: String,
+        columnList: List[String],
+        columnFilter: List[String],
+        trimColumns: Boolean = false,
+        removeHeader: Boolean = false,
+        out: Writer
+    ): CSVReader.Written = {
         val columnNumbers = columnFilter.flatMap(filteredColumn => {
             columnList.zipWithIndex.flatMap { case (column, index) =>
                 if (filteredColumn.equalsIgnoreCase(column)) Some(index) else None
@@ -73,6 +88,7 @@ class CSVReader {
             )
         ) { parser =>
             var written = 0L
+            var lastEmpty = false
             var skipHeader = header && removeHeader
             val records = parser.iterator()
             while (records.hasNext) {
@@ -92,10 +108,11 @@ class CSVReader {
                     }).mkString(delimiter)
                     if (written > 0) out.write("\n")
                     out.write(line)
+                    lastEmpty = line.isEmpty
                     written += 1
                 }
             }
-            written
+            CSVReader.Written(written, lastEmpty)
         }
     }
 
@@ -145,6 +162,10 @@ class CSVReader {
 }
 
 object CSVReader {
+
+    /** What [[CSVReader.readToWriter]] wrote: the row count, and whether the
+      * last row was empty (so the staged file needs a closing "\n"). */
+    case class Written(rows: Long, lastRowEmpty: Boolean)
 
     /** `in` without a leading UTF-8 byte order mark (EF BB BF); any other
       * first bytes are read back unchanged. */

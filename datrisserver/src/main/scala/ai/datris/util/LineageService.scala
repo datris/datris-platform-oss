@@ -155,7 +155,9 @@ object LineageService {
             val db = d.database
             val coords = List("database" -> db.dbName, "schema" -> db.schema, "table" -> db.table)
             if (db.usePostgres) out += DatasetRef("postgres", coords)
-            if (db.useMongoDB) out += DatasetRef("mongodb", List("database" -> db.dbName, "collection" -> db.table))
+            // The database the loader writes to; none when the stored name is unusable (it loads nothing).
+            if (db.useMongoDB)
+                MongoReservedNames.storedDatabase(db).foreach(n => out += DatasetRef("mongodb", List("database" -> n, "collection" -> db.table)))
             if (db.useSnowflake) out += DatasetRef("snowflake", coords)
             if (db.useDatabricks) out += DatasetRef("databricks", coords)
             if (db.useSqlServer) out += DatasetRef("sqlserver", coords)

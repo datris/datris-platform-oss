@@ -214,4 +214,19 @@ class CSVReaderSpec extends AnyFunSuite {
         reader.readToWriter(tracking, header = true, delimiter = ",", columnList = List("a"), columnFilter = List("a"), out = new StringWriter)
         assert(closed)
     }
+
+    // plans/stories/csv-empty-cells-row-loss.md, Step 5: the reader itself
+    // writes no terminator after an empty last row (multi-file joins own it);
+    // its bytes are unchanged.
+    test("csv-empty-cells: one column of three quoted empty values reads as two line breaks, no terminator (unchanged)") {
+        val out = reader.readFromStream(
+            stream("c1\n\"\"\n\"\"\n\"\"\n"),
+            header = true,
+            delimiter = ",",
+            columnList = List("c1"),
+            columnFilter = List("c1"),
+            removeHeader = true
+        )
+        assert(out == "\n\n")
+    }
 }

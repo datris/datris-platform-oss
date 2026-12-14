@@ -60,4 +60,25 @@ class StagedRowsSpec extends AnyFunSuite {
             finally it.close()
         assert(joined == text)
     }
+
+    // ---- plans/stories/csv-empty-cells-row-loss.md: the staged terminator ----
+
+    /** The records `StagedRows.delimited` reads from a staged file holding `text`. */
+    private def records(text: String): List[String] = {
+        val f = java.nio.file.Files.createTempFile("staged-rows-spec", ".csv")
+        try {
+            java.nio.file.Files.write(f, text.getBytes(StandardCharsets.UTF_8))
+            val it = StagedRows.delimited(f.toString, ",")
+            try it.toList
+            finally it.close()
+        } finally java.nio.file.Files.deleteIfExists(f)
+    }
+
+    test("csv-empty-cells: three line breaks read 3 empty records (a file whose last row is empty ends with a line break)") {
+        assert(records("\n\n\n") == List("", "", ""))
+    }
+
+    test("csv-empty-cells: A, line break, B, line break reads 2 records (a line break after a non-empty last row is not a row)") {
+        assert(records("A\nB\n") == List("A", "B"))
+    }
 }

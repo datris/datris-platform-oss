@@ -232,11 +232,20 @@ class RestEndpointRunner(jobContext: JobContext, restEndpointConfig: RestEndpoin
                     sent += 1
                     Option(dataMap.get("rows")).map(_.asInstanceOf[java.util.List[String]].asScala.toList).getOrElse(batchRows)
                 }
-                PayloadStager.stageRowIterator("preprocessor", rows, delimiter)
+                // The header (the first response's that carries one, else the
+                // original) is final only once every batch has been read; the
+                // stager decides "one column" after its last row, from it.
+                PayloadStager.stageRowIterator(
+                    "preprocessor",
+                    rows,
+                    delimiter,
+                    oneColumn = PayloadStager.isOneColumn(if (header != null) header else original.header)
+                )
             } finally bodies.close()
+        val outHeader = if (header != null) header else original.header
         statusUtil.info("processing", "Sent " + sent + " batch(es) of up to " + config.batchSize + " rows to " + config.endpoint)
         jobContext.copy(data =
-            original.withStaged(staged).copy(header = if (header != null) header else original.header)
+            original.withStaged(staged).copy(header = outHeader)
         )
     }
 

@@ -38,26 +38,12 @@ object DestSchemaProjector {
         logger.info("projectRowsToDestSchema: source fields=" + sourceFields.map(_.name).mkString(",") +
             " dest fields=" + destFields.map(_.name).mkString(","))
 
-        // If source and destination schemas have the same fields in the same order, no projection needed,
-        // unless the rows no longer have that layout: a transformation that added, dropped or reordered
-        // columns carries its own header, and the rows are then mapped by name below.
-        if (sourceFields.size == destFields.size && sourceFields.map(_.name.toLowerCase) == destFields.map(_.name.toLowerCase)) {
-            val header = Option(jobContext.data.header).getOrElse(Nil)
-            val headerKeys = header.map(h => if (h == null) "" else h.toLowerCase)
-            val loaded = destFields.map(_.name.toLowerCase).filter(headerKeys.contains)
-            if (header.isEmpty || loaded == headerKeys) {
-                logger.info("projectRowsToDestSchema: schemas match, no projection needed")
-                return rows
-            }
+        if (passesThrough(jobContext)) {
+            logger.info("projectRowsToDestSchema: schemas match, no projection needed")
+            return rows
         }
 
-        // Build a map from source field name (lowercase) to its position index
-        val sourceIndex: Map[String, Int] = {
-            if (jobContext.data.header != null && jobContext.data.header.nonEmpty)
-                jobContext.data.header.zipWithIndex.map { case (name, idx) => name.toLowerCase -> idx }.toMap
-            else
-                sourceFields.zipWithIndex.map { case (f, idx) => f.name.toLowerCase -> idx }.toMap
-        }
+        val sourceIndex = sourceIndexOf(jobContext)
 
         // For each destination field that exists in source, find its index
         // Missing columns (dropped from CSV) are skipped — the destination defaults them to NULL
@@ -79,6 +65,51 @@ object DestSchemaProjector {
             val columns = if (row.indexOf('"') < 0) row.split(splitter, -1) else splitQuoted(row, delim)
             destColumnIndices.map(idx => if (idx < columns.length) columns(idx) else "").mkString(delim)
         }
+    }
+
+    /** If source and destination schemas have the same fields in the same
+      * order, no projection is needed, unless the rows no longer have that
+      * layout: a transformation that added, dropped or reordered columns
+      * carries its own header, and the rows are then mapped by name. */
+    private def passesThrough(jobContext: JobContext): Boolean = {
+        val sourceFields = jobContext.config.source.schemaProperties.fields.asScala.toList
+        val destFields = jobContext.config.destination.schemaProperties.fields.asScala.toList
+        sourceFields.size == destFields.size && sourceFields.map(_.name.toLowerCase) == destFields.map(_.name.toLowerCase) && {
+            val header = Option(jobContext.data.header).getOrElse(Nil)
+            val headerKeys = header.map(h => if (h == null) "" else h.toLowerCase)
+            val loaded = destFields.map(_.name.toLowerCase).filter(headerKeys.contains)
+            header.isEmpty || loaded == headerKeys
+        }
+    }
+
+    /** Source field name (lowercase) -> its position in the rows. */
+    private def sourceIndexOf(jobContext: JobContext): Map[String, Int] =
+        if (jobContext.data.header != null && jobContext.data.header.nonEmpty)
+            jobContext.data.header.zipWithIndex.map { case (name, idx) => name.toLowerCase -> idx }.toMap
+        else
+            jobContext.config.source.schemaProperties.fields.asScala.toList.zipWithIndex.map { case (f, idx) => f.name.toLowerCase -> idx }.toMap
+
+    /** How many columns each projected row holds ([[project]]'s output). */
+    private[util] def loadedColumnCount(jobContext: JobContext): Int =
+        if (passesThrough(jobContext)) {
+            val header = Option(jobContext.data.header).getOrElse(Nil)
+            if (header.nonEmpty) header.size else jobContext.config.source.schemaProperties.fields.size
+        } else {
+            val sourceIndex = sourceIndexOf(jobContext)
+            jobContext.config.destination.schemaProperties.fields.asScala.count(f => sourceIndex.contains(f.name.toLowerCase))
+        }
+
+    /** An empty projected row is a row (of one empty value) when the payload
+      * is marked `emptyRecordsAreRows` (a one-column payload) or the
+      * projection loads exactly one column. Otherwise an empty line is not a
+      * row, as before (plans/stories/csv-empty-cells-row-loss.md). */
+    def emptyRowIsRow(jobContext: JobContext): Boolean = {
+        val data = jobContext.data
+        val staged = if (data == null) null else data.staged
+        staged != null && !staged.isEmpty && (staged.format match {
+            case StagedFormat.Delimited(_) => staged.emptyRecordsAreRows || loadedColumnCount(jobContext) == 1
+            case _ => false
+        })
     }
 
     /** `row` split on `delim` outside double quotes. Each piece keeps its
@@ -122,9 +153,9 @@ object DestSchemaProjector {
 
     def csvBody(jobContext: JobContext): CloseableIterator[String] = csvBody(jobContext, "")
 
-    /** [[csvBody]]. For a payload marked `emptyRecordsAreRows` (a row
-      * function's one-column output) a projected row that is empty is written
-      * as `emptyRow`; with the default `""` it stays an empty line, and when
+    /** [[csvBody]]. When an empty projected row is a row ([[emptyRowIsRow]]:
+      * a one-column payload, or a projection that loads one column) it is
+      * written as `emptyRow`; with the default `""` it stays an empty line, and when
       * the last row is one the body ends with a line break, so a CSV reader
       * that loads an empty line as a row of one empty value sees that last
       * row too. Any other payload's body is exactly as before. */
@@ -142,7 +173,7 @@ object DestSchemaProjector {
                             source.close()
                             throw e
                     }
-                val keepEmpty = staged.emptyRecordsAreRows
+                val keepEmpty = emptyRowIsRow(jobContext)
                 var first = true
                 var lastEmpty = false
                 val pieces = projected.map { projectedRow =>

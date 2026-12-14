@@ -19,6 +19,17 @@ object MongoDBLoader {
     /** Records read from the staged NDJSON file per batch. Fixed: loader-side
       * memory is BatchSize × record width, whatever the payload size. */
     val BatchSize: Int = 1000
+
+    /** The run failure for a stored config whose `dbName` is not a usable
+      * MongoDB database name ([[MongoReservedNames.storedDatabase]]). */
+    val NoDatabaseMessage: String =
+        "The MongoDB destination has no usable database name (it is empty or contains a space or one of . / \\ \" or NUL). " +
+            "Save the pipeline with an explicit database name."
+
+    /** Test seam: when set, the loader takes its client from here instead of
+      * reading the MongoDB secret and building one, and opens
+      * `client.getDatabase(<stored name>)` on it (both paths). */
+    @volatile private[datris] var clientFactoryOverride: () => com.mongodb.client.MongoClient = null
 }
 
 class MongoDBLoader(jobContext: JobContext) {
@@ -32,16 +43,20 @@ class MongoDBLoader(jobContext: JobContext) {
         MongoReservedNames
             .protectedProblem(config.destination.database, DatrisEnvironment.current)
             .foreach(p => throw new DatrisException(p))
+        // The database is the stored name, never defaulted after the save: a
+        // config with no usable name fails here, before any client exists.
+        val dbName = MongoReservedNames
+            .storedDatabase(config.destination.database)
+            .getOrElse(throw new DatrisException(MongoDBLoader.NoDatabaseMessage))
 
         statusUtil.overrideProcessName(this.getClass.getSimpleName)
 
         statusUtil.info(
             "begin",
             "Loading data into MongoDB database: " +
-                config.destination.database.dbName + ", collection: " + config.destination.database.table
+                dbName + ", collection: " + config.destination.database.table
         )
 
-        val secrets = SecretsRetrieverUtil.mongoDbSecrets()
         val collectionName = config.destination.database.table
 
         validateJsonSchema()
@@ -50,7 +65,7 @@ class MongoDBLoader(jobContext: JobContext) {
         statusUtil.info("processing", "everyRowContainsObject: " + everyRowContainsObject)
 
         if (config.destination.database.useTransaction) {
-            val (mongoClient, mongoUtil) = MongoDBUtilBuilder.buildWithClient(secrets.connectionString, config.destination.database.dbName)
+            val (mongoClient, mongoUtil) = openWithClient(dbName)
             statusUtil.info("processing", "MongoDB connection acquired")
             val session = mongoClient.startSession()
             session.startTransaction()
@@ -71,7 +86,7 @@ class MongoDBLoader(jobContext: JobContext) {
                 session.close()
             }
         } else {
-            val dbUtil = MongoDBUtilBuilder.build(secrets.connectionString, config.destination.database.dbName)
+            val dbUtil = open(dbName)
             statusUtil.info("processing", "MongoDB connection acquired")
             try {
                 if (config.destination.database.truncateBeforeWrite) {
@@ -86,8 +101,24 @@ class MongoDBLoader(jobContext: JobContext) {
             }
         }
 
-        sendNotification()
+        sendNotification(dbName)
         statusUtil.info("end", "Process completed")
+    }
+
+    /** A client and the stored database on it: the test seam's client when
+      * set (no secret read), else one from the MongoDB secret. */
+    private def openWithClient(dbName: String): (com.mongodb.client.MongoClient, MongoDBUtil) = {
+        val factory = MongoDBLoader.clientFactoryOverride
+        if (factory != null) {
+            val client = factory()
+            (client, new MongoDBUtil(client.getDatabase(dbName)))
+        } else MongoDBUtilBuilder.buildWithClient(SecretsRetrieverUtil.mongoDbSecrets().connectionString, dbName)
+    }
+
+    private def open(dbName: String): NoSQLDbUtility = {
+        val factory = MongoDBLoader.clientFactoryOverride
+        if (factory != null) new MongoDBUtil(factory().getDatabase(dbName))
+        else MongoDBUtilBuilder.build(SecretsRetrieverUtil.mongoDbSecrets().connectionString, dbName)
     }
 
     private def validateJsonSchema(): Unit = {
@@ -179,7 +210,7 @@ class MongoDBLoader(jobContext: JobContext) {
         count
     }
 
-    private def sendNotification(): Unit = {
+    private def sendNotification(dbName: String): Unit = {
         val notification = Notification(
             config.name,
             jobContext.metadata.publisherToken,
@@ -189,7 +220,7 @@ class MongoDBLoader(jobContext: JobContext) {
             null,
             null,
             null,
-            config.destination.database.dbName,
+            dbName,
             config.destination.database.table,
             null
         )
@@ -199,7 +230,7 @@ class MongoDBLoader(jobContext: JobContext) {
         val attributes = new java.util.HashMap[String, String]
         attributes.put("pipeline", config.name)
         attributes.put("destination", "mongodb")
-        attributes.put("database", config.destination.database.dbName)
+        attributes.put("database", dbName)
         attributes.put("table", config.destination.database.table)
 
         NotificationUtil.add(DatrisEnvironment.current.pipelineTopic, jsonNotification, attributes.asScala.toMap)

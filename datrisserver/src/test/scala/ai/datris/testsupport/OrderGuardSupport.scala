@@ -20,7 +20,8 @@ import scala.collection.JavaConverters._
   * environment, the tenant thread-local of the calling thread, the five
   * AuditLog test seams, the `datris.*` system properties and the agent
   * policy gate's lookups and body mapper, and the key check's failing
-  * secret-store reads ([[ai.datris.util.KeyCheckReadLog]]). Compared by
+  * secret-store reads ([[ai.datris.util.KeyCheckReadLog]]), and the MongoDB
+  * loader's client seam and the save path's two seams. Compared by
   * reference, so "restored" means the very object that was there before. */
 final case class GlobalStateSnapshot(
     values: DatrisEnvironment,
@@ -36,7 +37,13 @@ final case class GlobalStateSnapshot(
     policyLookups: AnyRef = ai.datris.policy.PolicyTargets.lookups,
     policyBodyMapper: AnyRef = ai.datris.policy.PolicyTargets.bodyMapper,
     // The key check's failing secret-store reads (an immutable map).
-    keyCheckReadLog: Map[String, ai.datris.util.KeyCheckReadLog.Entry] = ai.datris.util.KeyCheckReadLog.state
+    keyCheckReadLog: Map[String, ai.datris.util.KeyCheckReadLog.Entry] = ai.datris.util.KeyCheckReadLog.state,
+    // The MongoDB loader's client seam
+    // (plans/stories/mongo-database-name-delete-vs-load.md).
+    mongoLoaderClient: AnyRef = ai.datris.util.MongoDBLoader.clientFactoryOverride,
+    // The save path's stored-config read and defaults observer (same story, review round 2).
+    saveStoredRead: AnyRef = ai.datris.api.PipelineAPIController.saveStoredReadOverride,
+    saveDefaultsObserver: AnyRef = ai.datris.api.PipelineAPIController.saveDefaultsObserver
 ) {
 
     /** Human-readable differences from `other`, empty when none. */
@@ -53,6 +60,9 @@ final case class GlobalStateSnapshot(
             if (!same(policyLookups, other.policyLookups)) Some("PolicyTargets.lookups") else None,
             if (!same(policyBodyMapper, other.policyBodyMapper)) Some("PolicyTargets.bodyMapper") else None,
             if (keyCheckReadLog != other.keyCheckReadLog) Some("KeyCheckReadLog.state") else None,
+            if (!same(mongoLoaderClient, other.mongoLoaderClient)) Some("MongoDBLoader.clientFactoryOverride") else None,
+            if (!same(saveStoredRead, other.saveStoredRead)) Some("PipelineAPIController.saveStoredReadOverride") else None,
+            if (!same(saveDefaultsObserver, other.saveDefaultsObserver)) Some("PipelineAPIController.saveDefaultsObserver") else None,
             if (datrisProperties != other.datrisProperties) Some("datris.* system properties " + datrisProperties + " vs " + other.datrisProperties) else None
         ).flatten
     }
@@ -70,7 +80,10 @@ object GlobalStateSnapshot {
         datrisProperties(),
         ai.datris.policy.PolicyTargets.lookups,
         ai.datris.policy.PolicyTargets.bodyMapper,
-        ai.datris.util.KeyCheckReadLog.state
+        ai.datris.util.KeyCheckReadLog.state,
+        ai.datris.util.MongoDBLoader.clientFactoryOverride,
+        ai.datris.api.PipelineAPIController.saveStoredReadOverride,
+        ai.datris.api.PipelineAPIController.saveDefaultsObserver
     )
 
     def datrisProperties(): Map[String, String] =
@@ -91,6 +104,9 @@ object GlobalStateSnapshot {
         ai.datris.policy.PolicyTargets.lookups = s.policyLookups.asInstanceOf[ai.datris.policy.PolicyTargets.Lookups]
         ai.datris.policy.PolicyTargets.bodyMapper = s.policyBodyMapper.asInstanceOf[com.fasterxml.jackson.databind.ObjectMapper]
         ai.datris.util.KeyCheckReadLog.state = s.keyCheckReadLog
+        ai.datris.util.MongoDBLoader.clientFactoryOverride = s.mongoLoaderClient.asInstanceOf[() => com.mongodb.client.MongoClient]
+        ai.datris.api.PipelineAPIController.saveStoredReadOverride = s.saveStoredRead.asInstanceOf[String => ai.datris.model.PipelineConfig]
+        ai.datris.api.PipelineAPIController.saveDefaultsObserver = s.saveDefaultsObserver.asInstanceOf[ai.datris.model.PipelineConfig => Unit]
         val now = datrisProperties()
         (now.keySet -- s.datrisProperties.keySet).foreach(System.clearProperty)
         s.datrisProperties.foreach { case (k, v) => System.setProperty(k, v) }

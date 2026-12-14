@@ -286,9 +286,14 @@ class SharedDatasetsSpec extends AnyFunSuite {
         assert(SharedDatasets.sharedOnDelete(a, Seq(a), env).isEmpty)
         assert(SharedDatasets.sharedOnDelete(pgT("z", "datris", "public", "lonely"), others, env).isEmpty)
 
-        // mongodb: null database is datris
-        val m = mongo("m1", null, "events")
+        // mongodb: exact database and collection. A null database is no
+        // database (plans/stories/mongo-database-name-delete-vs-load.md moved
+        // this pin from "null is datris"): it shares nothing and is no sharer.
+        val m = mongo("m1", "datris", "events")
         assert(names(SharedDatasets.sharedOnDelete(m, Seq(m, mongo("m2", "datris", "events"), mongo("m3", "datris", "Events")), env)) == Set("m2"))
+        val nul = mongo("m0", null, "events")
+        assert(SharedDatasets.sharedOnDelete(nul, Seq(nul, mongo("m2", "datris", "events")), env).isEmpty)
+        assert(SharedDatasets.sharedOnDelete(m, Seq(m, nul), env).isEmpty)
         // snowflake / databricks / sqlserver with their own folding
         assert(names(SharedDatasets.sharedOnDelete(snow("s1", "DB", "PUBLIC", "T"), Seq(snow("s2", "db", "public", "t")), env)) == Set("s2"))
         assert(names(SharedDatasets.sharedOnDelete(dbx("d1", "main", "s", "t"), Seq(dbx("d2", "MAIN", "S", "T")), env)) == Set("d2"))

@@ -66,6 +66,8 @@ Compressed archives may contain multiple data files. Handling depends on the pip
 
 Files without a recognized compressed extension (e.g., `.csv`, `.json`, `.xml`, `.xls`, `.pdf`, `.docx`, `.txt`, `etc`) are streamed to the local staging area and submitted directly. They are not staged to MinIO.
 
+In a CSV file, an unquoted blank line is not a row and is skipped. An empty value is loaded as no value, including in a one-column file, where a row holding only `""` is a row.
+
 ## Processing Flow
 
 1. The client sends the multipart request.

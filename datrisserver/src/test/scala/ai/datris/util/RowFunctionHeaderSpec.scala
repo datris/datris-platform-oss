@@ -1177,25 +1177,32 @@ class RowFunctionHeaderSpec extends AnyFunSuite with BeforeAndAfterAll {
     private def sqlServerRecords(c: JobContext): List[List[String]] =
         SqlServerLoader.csvFormat(c).parse(new java.io.StringReader(sqlBodyText(c))).getRecords.asScala.toList.map(_.asScala.toList)
 
-    test("plain pin (a): one-column file with quoted empty values: object store, SQL body, SQL Server and Databricks as v1.64.0") {
+    // plans/stories/csv-empty-cells-row-loss.md replaces the v1.64.0 pins (a)
+    // and (b): a one-column payload (or a projection that keeps one column) is
+    // no longer special to row functions; its empty values are rows everywhere.
+    test(
+        "csv-empty-cells (was plain pin (a)): one-column file with quoted empty values: every row reaches the object store, SQL body, SQL Server and Databricks"
+    ) {
         inRun {
             val c = plain(Seq("name"), Seq(sf("name")), "name\nalice\n\"\"\nbob\n\"\"\n")
-            assert(!c.data.staged.emptyRecordsAreRows)
-            assert(stagedRows(c) == List("alice", "", "bob"), stagedRows(c))
-            assert(records(loaderFrame(c)).map(_("name")) == List("alice", "bob"))
-            assert(sqlBodyText(c) == "alice\n\nbob")
-            assert(sqlServerRecords(c) == List(List("alice"), List("bob")))
-            assert(sqlBodyText(c, "\"\"") == "alice\n\nbob")
+            assert(c.data.staged.emptyRecordsAreRows, "a one-column payload is marked")
+            assert(c.data.rowCount == 4L && stagedRows(c) == List("alice", "", "bob", ""), c.data.rowCount + " " + stagedRows(c))
+            assert(records(loaderFrame(c)).map(_("name")) == List("alice", null, "bob", null))
+            assert(sqlBodyText(c) == "alice\n\nbob\n\n", sqlBodyText(c).replace("\n", "\\n"))
+            assert(sqlServerRecords(c) == List(List("alice"), List(null), List("bob"), List(null)))
+            assert(sqlBodyText(c, "\"\"") == "alice\n\"\"\nbob\n\"\"", sqlBodyText(c, "\"\"").replace("\n", "\\n"))
         }
     }
 
-    test("plain pin (b): an empty value in the only column the destination keeps: SQL body, SQL Server and Databricks as v1.64.0") {
+    test(
+        "csv-empty-cells (was plain pin (b)): an empty value in the only column the destination keeps: every row reaches the SQL body, SQL Server and Databricks"
+    ) {
         inRun {
             val c = plain(Seq("id", "name"), Seq(sf("name")), "id,name\n1,bob\n2,\n3,\n")
-            assert(!c.data.staged.emptyRecordsAreRows)
-            assert(sqlBodyText(c) == "bob\n\n")
-            assert(sqlServerRecords(c) == List(List("bob")))
-            assert(sqlBodyText(c, "\"\"") == "bob\n\n")
+            assert(!c.data.staged.emptyRecordsAreRows, "a two-column payload is not marked")
+            assert(sqlBodyText(c) == "bob\n\n\n", sqlBodyText(c).replace("\n", "\\n"))
+            assert(sqlServerRecords(c) == List(List("bob"), List(null), List(null)))
+            assert(sqlBodyText(c, "\"\"") == "bob\n\"\"\n\"\"", sqlBodyText(c, "\"\"").replace("\n", "\\n"))
         }
     }
 
@@ -1333,6 +1340,35 @@ class RowFunctionHeaderSpec extends AnyFunSuite with BeforeAndAfterAll {
                 if (during != 1) Some(kind.label + ": " + during + " read copies during the write") else None,
                 if (copies != 0) Some(kind.label + ": " + copies + " read copies left after the failed load") else None
             ).flatten
+        }
+    }
+
+    // ---- plans/stories/csv-empty-cells-row-loss.md, Part A: trailing empty cells ----
+
+    private def threeColumns(kind: Kind, delimiter: String = null): PipelineConfig = {
+        val cfg = config(kind, Seq("c1", "c2", "c3"), Seq(sf("c1"), sf("c2"), sf("c3")))
+        if (delimiter == null) cfg
+        else cfg.copy(source = cfg.source.copy(fileAttributes = FileAttributes(csvAttributes = CsvAttributes(delimiter = delimiter))))
+    }
+
+    test("csv-empty-cells: a,b, then d,e,f runs through every row function and stages 2 rows with the trailing value empty") {
+        forEveryKind { kind =>
+            val out = afterRowFunction(kind, threeColumns(kind), "c1,c2,c3\na,b,\nd,e,f\n")
+            expectStage(kind.label, out, List("c1", "c2", "c3"), List("a,b,", "d,e,f"))
+        }
+    }
+
+    test("csv-empty-cells: rows ending in one or more empty cells, and a row of all empty cells, run through every row function") {
+        forEveryKind { kind =>
+            val out = afterRowFunction(kind, threeColumns(kind), "c1,c2,c3\na,b,\na,,\n,,\nd,e,f\n")
+            expectStage(kind.label, out, List("c1", "c2", "c3"), List("a,b,", "a,,", ",,", "d,e,f"))
+        }
+    }
+
+    test("csv-empty-cells: with the | delimiter every row function receives and stages the real cells") {
+        forEveryKind { kind =>
+            val out = afterRowFunction(kind, threeColumns(kind, "|"), "c1|c2|c3\na|b|c\nd|e|\n")
+            expectStage(kind.label, out, List("c1", "c2", "c3"), List("a|b|c", "d|e|"))
         }
     }
 }

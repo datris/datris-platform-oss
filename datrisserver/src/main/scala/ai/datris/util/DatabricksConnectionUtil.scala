@@ -118,29 +118,77 @@ object DatabricksConnectionUtil {
     val WorkspaceConnectSeconds = 30
 
     /** Test seam: opens (and closes) a TCP connection to (host, port) within
-      * the timeout in milliseconds, or throws. The default tries every
-      * address the host resolves to, as the driver's HTTP client does. */
+      * the timeout in milliseconds, or throws. The default looks the host up
+      * and tries every address it resolves to, as the driver's HTTP client
+      * does; the name lookup is inside the same bound (see [[connectHost]]). */
     @volatile private[util] var tcpConnect: (String, Int, Int) => Unit = (host, port, timeoutMs) =>
-        connectAny(java.net.InetAddress.getAllByName(host).toSeq, port, timeoutMs)
+        connectHost(host, port, timeoutMs)
+
+    /** Looks `host` up and connects to its addresses ([[connectAny]]), all
+      * within one deadline of `timeoutMs`: the lookup spends the same budget
+      * and only what is left goes to the connects.
+      *
+      * The lookup runs on its own daemon thread ("databricks-precheck-lookup"),
+      * waited on for at most the remaining time. A lookup that throws is
+      * rethrown as itself; one that does not return in time throws
+      * `SocketTimeoutException("name lookup timed out")`. The JVM cannot
+      * interrupt `InetAddress.getAllByName`, so a lookup that never returns
+      * leaves that one daemon thread blocked until the operating system's
+      * resolver gives up; it holds nothing else and does not block shutdown. */
+    private[util] def connectHost(
+        host: String,
+        port: Int,
+        timeoutMs: Int,
+        resolve: String => Seq[java.net.InetAddress] = h => java.net.InetAddress.getAllByName(h).toSeq,
+        newSocket: () => java.net.Socket = () => new java.net.Socket(),
+        nanoTime: () => Long = () => System.nanoTime()
+    ): Unit = {
+        if (timeoutMs <= 0) throw new IllegalArgumentException("timeoutMs must be positive")
+        val deadline = nanoTime() + timeoutMs * 1000000L
+        val lookup = new java.util.concurrent.FutureTask[Seq[java.net.InetAddress]](() => resolve(host))
+        val t = new Thread(lookup, "databricks-precheck-lookup")
+        t.setDaemon(true)
+        t.start()
+        val addresses =
+            try lookup.get(math.max(0L, deadline - nanoTime()), java.util.concurrent.TimeUnit.NANOSECONDS)
+            catch {
+                case e: java.util.concurrent.ExecutionException if e.getCause != null => throw e.getCause
+                case e: InterruptedException =>
+                    // The deleting thread was interrupted: stop the lookup, keep
+                    // the flag, and let the caller classify it as an interrupt.
+                    lookup.cancel(true)
+                    Thread.currentThread().interrupt()
+                    throw e
+                case _: java.util.concurrent.TimeoutException =>
+                    lookup.cancel(true)
+                    throw new java.net.SocketTimeoutException("name lookup timed out")
+            }
+        val remainingMs = (deadline - nanoTime()) / 1000000L
+        if (remainingMs <= 0) throw new java.net.SocketTimeoutException("connect timed out")
+        connectAny(addresses, port, math.min(remainingMs, Int.MaxValue.toLong).toInt, newSocket, nanoTime)
+    }
 
     /** Connects to each of `addresses` in turn (a fresh socket each, always
       * closed) until one accepts; otherwise rethrows the last failure. One
       * deadline of `timeoutMs` is shared: each address gets the remaining
       * time divided by the addresses left, so an unroutable first address
-      * cannot use the whole budget. */
+      * cannot use the whole budget. A non-positive `timeoutMs` is an
+      * argument error (a pre-check with no bound defeats its purpose). */
     private[util] def connectAny(
         addresses: Seq[java.net.InetAddress],
         port: Int,
         timeoutMs: Int,
-        newSocket: () => java.net.Socket = () => new java.net.Socket()
+        newSocket: () => java.net.Socket = () => new java.net.Socket(),
+        nanoTime: () => Long = () => System.nanoTime()
     ): Unit = {
+        if (timeoutMs <= 0) throw new IllegalArgumentException("timeoutMs must be positive")
         if (addresses.isEmpty) throw new java.net.UnknownHostException("no address")
-        val deadline = System.nanoTime() + timeoutMs * 1000000L
+        val deadline = nanoTime() + timeoutMs * 1000000L
         var last: Exception = null
         var connected = false
         var i = 0
         while (!connected && i < addresses.size) {
-            val remainingMs = (deadline - System.nanoTime()) / 1000000L
+            val remainingMs = (deadline - nanoTime()) / 1000000L
             if (remainingMs <= 0) throw (if (last != null) last else new java.net.SocketTimeoutException("connect timed out"))
             val budget = math.max(1L, remainingMs / (addresses.size - i)).toInt
             val s = newSocket()
@@ -162,6 +210,7 @@ object DatabricksConnectionUtil {
     private[util] def workspaceReachable(host: String, port: Int, jdbcUrl: String): Unit =
         try tcpConnect(host, port, WorkspaceConnectSeconds * 1000)
         catch {
+            case e: InterruptedException => throw e
             case e: Exception =>
                 logger.warn("Databricks workspace pre-check failed for " + LogRedactUtil.redactJdbcUrl(jdbcUrl) + ": " + e)
                 val out = new DatrisException(

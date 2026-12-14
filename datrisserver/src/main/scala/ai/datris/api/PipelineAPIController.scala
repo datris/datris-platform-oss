@@ -301,7 +301,7 @@ class PipelineAPIController {
         val guarded = restore.isDefined || config != null && PipelineAPIController.saveGuardNeeded(request)
         val guardStored: PipelineConfig =
             if (restore.isDefined) restore.get.live
-            else if (guarded) PipelineConfigIO.read(table, config.name)
+            else if (guarded) PipelineAPIController.readStoredForSave(table, config.name)
             else null
         val scoped =
             if (!guarded) config
@@ -316,14 +316,22 @@ class PipelineAPIController {
                         return Left(refused)
                     case Right(c) => c
                 }
-        val withDefaults = PipelineValidatorUtil.applyDefaults(scoped)
-        // The stored config of this name, read at most once: by the validator
-        // only when a rule needs it (an object store's existing-pipeline
-        // rules, a field name that is not plain), and again below as
-        // `existing`. A guarded save and a version restore use the config
-        // they have already read (a restore: the live one).
+        // The stored config of this name, read at most once: by the defaults
+        // only for a MongoDB block with a blank or placeholder name, by the
+        // validator only when a rule needs it (an object store's
+        // existing-pipeline rules, a field name that is not plain), and again
+        // below as `existing`. A guarded save and a version restore use the
+        // config they have already read (a restore: the live one), which the
+        // guard has just allowed this caller to overwrite. A body with no name
+        // reads nothing (the validator refuses it).
         lazy val storedOfName: PipelineConfig =
-            if (guarded) guardStored else PipelineConfigIO.read(table, withDefaults.name)
+            if (guarded) guardStored
+            else if (scoped == null || scoped.name == null || scoped.name.trim.isEmpty) null
+            else PipelineAPIController.readStoredForSave(table, scoped.name)
+        // A MongoDB block with a blank or placeholder name keeps the stored
+        // pipeline's database (a re-save never moves it); otherwise the default.
+        val withDefaults = PipelineValidatorUtil.applyDefaults(scoped, storedOfName)
+        Option(PipelineAPIController.saveDefaultsObserver).foreach(_(withDefaults))
         // A caller the guard above did not decide (administrators, full
         // access, API keys off): the reserved-word rule of
         // PipelineAPIController.saveGuardDecision, against the stored config
@@ -1118,6 +1126,7 @@ class PipelineAPIController {
             warnings ++= PipelineAPIController.blankVectorTableDeleteWarning(config)
             warnings ++= PipelineAPIController.postgresNameDeleteWarning(config, dsEnv)
             warnings ++= PipelineAPIController.mongoReservedDeleteWarning(config)
+            warnings ++= PipelineAPIController.mongoNoDatabaseDeleteWarning(config)
             warnings ++= PipelineAPIController.structuredDeleteWarnings(request, config, otherConfigs, dsEnv)
             UnityCatalogDeleteAdvice.forPipeline(config, ucPrevious, objectStoreDataDeleted, deleteConfigBool).foreach { advice =>
                 warnings += advice
@@ -1379,8 +1388,9 @@ class PipelineAPIController {
 
         // MongoDB — drop collection
         if (dest.database != null && dest.database.useMongoDB && dropStructured("mongodb")) {
-            // Never in a reserved database or collection: no client, no drop;
-            // mongoReservedDeleteWarning reports it.
+            // Never in a reserved database or collection, nor for a config with
+            // no usable database name: no client, no drop;
+            // mongoReservedDeleteWarning / mongoNoDatabaseDeleteWarning report it.
             structured += step("mongodb", "mongodb collection of this pipeline") {
                 if (PipelineAPIController.dropMongoDestination(dest.database)) DestinationDrop.Removed
                 else {
@@ -1842,18 +1852,53 @@ object PipelineAPIController {
             .map(_ => "The MongoDB collection was not dropped because its database or collection is not a pipeline destination.")
     }
 
+    /** DELETE /pipeline with data (and reset): the one warning line for a
+      * MongoDB destination whose stored config has no usable database name
+      * ([[MongoReservedNames.storedDatabase]] is None): it never loaded
+      * anything, so its drop is skipped (no client is created) and the config
+      * delete proceeds. None for every other config, and for one
+      * [[mongoReservedDeleteWarning]] already reports. */
+    def mongoNoDatabaseDeleteWarning(config: PipelineConfig): Option[String] = {
+        val db = Option(config).flatMap(c => Option(c.destination)).flatMap(d => Option(d.database)).orNull
+        if (db == null || !db.useMongoDB) None
+        else if (MongoReservedNames.protectedProblem(db, DatrisEnvironment.current).isDefined) None
+        else if (MongoReservedNames.storedDatabase(db).isDefined) None
+        else Some("The MongoDB collection was not dropped because the pipeline has no usable database name, so it never loaded data.")
+    }
+
+    /** Test seam for the save path: when set, the stored-config reads of
+      * `savePipelineCore` before the validator (the guard's and the defaults')
+      * use it instead of the config store. */
+    @volatile private[datris] var saveStoredReadOverride: String => PipelineConfig = null
+
+    /** Test seam for the save path: when set, it is called with the config
+      * after [[PipelineValidatorUtil.applyDefaults]], before it is validated. */
+    @volatile private[datris] var saveDefaultsObserver: PipelineConfig => Unit = null
+
+    /** The stored config of `name` for the save path ([[saveStoredReadOverride]]). */
+    private[api] def readStoredForSave(table: String, name: String): PipelineConfig = {
+        val o = saveStoredReadOverride
+        if (o != null) o(name) else PipelineConfigIO.read(table, name)
+    }
+
     /** Test seam for [[dropMongoDestination]]: when set, it supplies the
       * client instead of one built from the MongoDB secret. */
     @volatile private[api] var mongoDropClientOverride: () => com.mongodb.client.MongoClient = null
 
     /** DELETE /pipeline with data (and reset): drops `db`'s collection from
-      * the delete database ([[MongoReservedNames.deleteDatabase]]). Never for a
-      * reserved database or collection ([[mongoReservedDeleteWarning]] reports
-      * it): no client is created. True when dropped. */
+      * the database the loader writes to ([[MongoReservedNames.storedDatabase]]).
+      * Never for a reserved database or collection ([[mongoReservedDeleteWarning]]
+      * reports it) nor for a config with no usable database name
+      * ([[mongoNoDatabaseDeleteWarning]]): no client is created. True when
+      * dropped. */
     private[api] def dropMongoDestination(db: ai.datris.model.Database): Boolean = {
         if (db == null || !db.useMongoDB) return false
         val env = DatrisEnvironment.current
         if (MongoReservedNames.protectedProblem(db, env).isDefined) return false
+        val dbName = MongoReservedNames.storedDatabase(db) match {
+            case Some(n) => n
+            case None => return false
+        }
         val factory = mongoDropClientOverride
         val client =
             if (factory != null) factory()
@@ -1863,7 +1908,6 @@ object PipelineAPIController {
                 com.mongodb.client.MongoClients.create(DestinationDrop.mongoSettings(secrets.connectionString))
             }
         try {
-            val dbName = MongoReservedNames.deleteDatabase(db, env)
             client.getDatabase(dbName).getCollection(db.table).drop()
             auditLogger.info("Dropped MongoDB collection: " + dbName + "." + db.table)
             true

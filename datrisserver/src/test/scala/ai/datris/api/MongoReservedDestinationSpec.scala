@@ -250,9 +250,12 @@ class MongoReservedDestinationSpec extends AnyFunSuite with BeforeAndAfterEach w
             val e = load(structured(db.copy(truncateBeforeWrite = truncate, useTransaction = tx)))
             assert(e.isInstanceOf[DatrisException] && e.getMessage == MongoReservedNames.DestinationRefusal, s"$what truncate=$truncate tx=$tx: $e")
         }
-        // a stored config with a blank database writes to the default one, checked too
+        // plans/stories/mongo-database-name-delete-vs-load.md moved this pin: a
+        // stored blank name is never defaulted at run time (Decision 2), so it
+        // is not checked against postgres.database; the run fails for the
+        // missing name instead (MongoDestinationDatabaseSpec).
         GlobalStateFixture.installEnv(env().copy(postgresDatabase = "OSS"))
-        assert(load(structured(mongoDb(dbName = "", table = "oss-tap"))).getMessage == MongoReservedNames.DestinationRefusal)
+        assert(MongoReservedNames.protectedProblem(mongoDb(dbName = "", table = "oss-tap"), DatrisEnvironment.current).isEmpty)
     }
 
     test("the loader goes past the check for an ordinary destination") {
@@ -480,13 +483,26 @@ class MongoReservedDestinationSpec extends AnyFunSuite with BeforeAndAfterEach w
             stored.destination.database.copy(keyFields = java.util.Arrays.asList("id"))
         )
         for (db <- edits) assert(PipelineAPIController.databaseNameRefusal(structured(db), stored).isEmpty, db)
-        // a blank or placeholder name resolving to the same database is the same destination
+        // the same database in another case is the same destination
         GlobalStateFixture.installEnv(env().copy(postgresDatabase = Internal))
-        for (blank <- Seq("", "DATABASE_NAME", "OSS"))
-            assert(
-                MongoReservedNames.destinationProblem(mongoDb(dbName = blank, table = "legacy_orders"), DatrisEnvironment.current, stored.destination.database).isEmpty,
-                blank
-            )
+        assert(
+            MongoReservedNames.destinationProblem(mongoDb(dbName = "OSS", table = "legacy_orders"), DatrisEnvironment.current, stored.destination.database).isEmpty
+        )
+        assert(MongoReservedNames.sameMongoDestination(
+            mongoDb(dbName = "OSS", table = "legacy_orders"),
+            stored.destination.database,
+            DatrisEnvironment.current
+        ))
+        // plans/stories/mongo-database-name-delete-vs-load.md moved this pin: a
+        // blank name or the placeholder no longer resolves to postgres.database
+        // (here the internal database). Blank is no database and the
+        // placeholder is the database named DATABASE_NAME, so neither is the
+        // stored destination; neither is in the internal database either.
+        for (blank <- Seq("", "DATABASE_NAME")) {
+            val db = mongoDb(dbName = blank, table = "legacy_orders")
+            assert(!MongoReservedNames.sameMongoDestination(db, stored.destination.database, DatrisEnvironment.current), blank)
+            assert(MongoReservedNames.destinationProblem(db, DatrisEnvironment.current, stored.destination.database).isEmpty, blank)
+        }
     }
 
     test("a real change in the internal database is still refused: another collection or another database moving in") {

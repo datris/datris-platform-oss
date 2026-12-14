@@ -199,6 +199,12 @@ object DoctorService {
           * cannot be read. LiveProbes reads the config collections. */
         def catalogAssignments(): List[(String, String, String)] = Nil
 
+        /** Every stored pipeline whose destination is MongoDB: (pipeline name,
+          * `dbName` as stored, null when absent), for
+          * [[MongoDestinationDatabaseCheck]]. Throws when the configs cannot be
+          * read. LiveProbes reads `PipelineConfigIO.readAll`. */
+        def mongoDestinationDatabases(): List[(String, String)] = Nil
+
         /** True when any source field in any pipeline carries `protect`.
           * Throws when the pipeline configs cannot be read. */
         def anyPipelineProtects(): Boolean
@@ -1569,6 +1575,105 @@ object DoctorService {
         private[util] def limitText(ms: Long): String = if (ms >= 1000L && ms % 1000L == 0L) (ms / 1000L) + " s" else ms + " ms"
     }
 
+    /** Stored MongoDB pipelines whose database name the loader cannot use
+      * as is, or that a save would no longer give them
+      * (plans/stories/mongo-database-name-delete-vs-load.md, Decision 4).
+      * `warn` for a name the driver refuses ([[MongoReservedNames.usableName]]:
+      * null, empty, a space, `.`, `/`, `\`, `"` or NUL; every run fails, a
+      * delete drops nothing) and for the placeholder `DATABASE_NAME` (it
+      * loads into a database literally named that). Informational (`ok`
+      * unless a warning group is present, stated in the detail): when
+      * `mongodb.database` is set but cannot be the save default (a blank save
+      * then falls back to `postgres.database`), and, on an install whose
+      * `postgres.database` differs from `mongodb.database`, the pipelines
+      * stored under the Postgres name (a blank name used to be saved as it;
+      * it may be deliberate). Never `error`, never a write or drop; a failed read is a
+      * warn saying the check could not run. The counts-only detail names no
+      * pipeline. */
+    class MongoDestinationDatabaseCheck(probes: Probes) extends Check {
+        val id = "mongo.destination_database"
+        val startupSafe = true
+
+        def run(): CheckResult = {
+            val rows =
+                try Option(probes.mongoDestinationDatabases()).getOrElse(Nil)
+                catch {
+                    case e: Exception =>
+                        return warn(
+                            "could not read the pipeline configs to check their MongoDB database names: " + e.getMessage,
+                            "Check that MongoDB is reachable and the server can read the pipeline configs, then rerun doctor."
+                        )
+                }
+            val env = DatrisEnvironment.current
+            val pg = Option(env).map(_.postgresDatabase).orNull
+            val data = MongoReservedNames.dataDatabase(env)
+            val defaultUnusable = MongoReservedNames.dataDatabaseUnusableAsDefault(env)
+            val split = pg != null && pg.nonEmpty && !MongoReservedNames.sameDatabase(pg, data)
+            val unusable = rows.filter { case (_, d) => !MongoReservedNames.usableName(d) }.map(_._1).sorted
+            val placeholder = rows.filter { case (_, d) => d == MongoReservedNames.Placeholder }.map(_._1).sorted
+            val underPg =
+                if (!split) Nil
+                else rows.filter { case (_, d) => MongoReservedNames.usableName(d) && MongoReservedNames.sameDatabase(d, pg) }.map(_._1).sorted
+            if (!defaultUnusable && unusable.isEmpty && placeholder.isEmpty && underPg.isEmpty)
+                return ok("every MongoDB pipeline names a usable database")
+            def group(items: List[String], what: String, names: Boolean): Option[String] =
+                if (items.isEmpty) None
+                else Some(items.size + " " + what + (if (names) ": " + MongoDestinationDatabaseCheck.named(items) else ""))
+            val pgShown = if (pg == null || pg.isEmpty) "unset" else pg
+            val defaultLine =
+                if (!defaultUnusable) None
+                else
+                    Some(
+                        "mongodb.database (" + data + ") cannot be the default for a new pipeline (not letters, digits and _ only, " +
+                            "a MongoDB system database, or " + MongoReservedNames.Placeholder + "), so a blank or " + MongoReservedNames.Placeholder +
+                            " MongoDB database name on a new save becomes postgres.database (" + pgShown + ") instead"
+                    )
+            def detail(names: Boolean): String =
+                (Seq(
+                    group(
+                        unusable,
+                        "MongoDB pipeline(s) have no usable database name (empty, or a space, '.', '/', '\\', '\"' or NUL in it; runs fail and a delete drops nothing)",
+                        names
+                    ),
+                    group(placeholder, "MongoDB pipeline(s) load into a database literally named " + MongoReservedNames.Placeholder, names),
+                    group(
+                        underPg,
+                        "MongoDB pipeline(s) are stored under postgres.database (" + pgShown + "), not mongodb.database (" + data +
+                            "); a new pipeline saved with a blank name gets " + Option(MongoReservedNames.defaultSaveDatabase(env)).getOrElse("no name"),
+                        names
+                    )
+                ).flatten ++ defaultLine.toSeq).mkString("; ") + (if (names) "" else MongoDestinationDatabaseCheck.NamesHidden)
+            if (unusable.isEmpty && placeholder.isEmpty) ok(detail(names = true)).copy(namelessDetail = detail(names = false))
+            else {
+                val fixes = Seq(
+                    if (unusable.nonEmpty)
+                        Some("Save each pipeline listed as having no usable database name with an explicit database name.")
+                    else None,
+                    if (placeholder.nonEmpty)
+                        Some(
+                            "Save each pipeline listed under " + MongoReservedNames.Placeholder + " with an explicit database name: a blank or " +
+                                MongoReservedNames.Placeholder + " name on re-save keeps " + MongoReservedNames.Placeholder +
+                                ". Doctor moves no data: data already loaded into " + MongoReservedNames.Placeholder + " stays there until you move it."
+                        )
+                    else None
+                ).flatten
+                warn(detail(names = true), fixes.mkString(" ")).copy(namelessDetail = detail(names = false))
+            }
+        }
+    }
+
+    object MongoDestinationDatabaseCheck {
+
+        /** Pipelines named per group before "and N more". */
+        val Named = 20
+
+        /** Ends the counts-only detail shown to a caller that does not see the whole installation. */
+        val NamesHidden = " (pipeline names are shown only to a caller with access to the whole installation)"
+
+        private[util] def named(items: List[String]): String =
+            items.take(Named).mkString(", ") + (if (items.size > Named) " and " + (items.size - Named) + " more" else "")
+    }
+
     // ------------------------------------------------------------ assembly
 
     /** Every server-side check, in report order. */
@@ -1588,6 +1693,7 @@ object DoctorService {
             new KeyInertScopesCheck(probes),
             new RestrictedApproverCheck(probes),
             new CatalogReservedNamesCheck(probes),
+            new MongoDestinationDatabaseCheck(probes),
             new CodeGenIsolationCheck(probes, startup),
             new RunnerConcurrencyCheck(probes),
             new PostgresQueryLoginCheck(probes),
@@ -1855,6 +1961,13 @@ object DoctorService {
             val pipelines = PipelineConfigIO.readAll(env.pipelineTableName).filter(p => p != null && p.catalog != null && p.catalog.trim.nonEmpty)
             taps.map(t => ("tap", t.name, t.catalog)) ++ pipelines.map(p => ("pipeline", p.name, p.catalog))
         }
+
+        // A read failure propagates: the check says it could not run.
+        override def mongoDestinationDatabases(): List[(String, String)] =
+            PipelineConfigIO
+                .readAll(DatrisEnvironment.values.pipelineTableName)
+                .filter(c => c != null && c.destination != null && c.destination.database != null && c.destination.database.useMongoDB)
+                .map(c => (c.name, c.destination.database.dbName))
 
         // A read failure propagates: the check reports "could not read pipeline configs".
         def anyPipelineProtects(): Boolean =

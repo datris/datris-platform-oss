@@ -92,7 +92,7 @@ For XML, use the same shape with a single `_xml` field. During ingestion, the pi
 
 During ingestion, the pipeline converts field values from strings to the declared type:
 
-1. **Null or empty string** — passed through unchanged (no type conversion is applied). The Postgres `COPY` layer then converts an empty field to `NULL`.
+1. **Null or empty string** — passed through unchanged (no type conversion is applied). The Postgres `COPY` layer then converts an empty field to `NULL`. This holds in one-column files too: a row whose only value is empty (`""`, or whitespace with trimming on) is loaded as a row with no value. An unquoted blank line is not a row and is skipped.
 2. **Numeric types** (`int`, `bigint`, `float`, `double`, `decimal`, etc.) — the value is parsed using Scala's built-in conversion. `decimal` is parsed via `toDouble` in the row-map path. If parsing fails (e.g., `"abc"` in an `int` column), the job fails with an error.
 3. **String types** (`string`, `varchar`, `char`) — stored as-is with no conversion.
 4. **Date and timestamp** — stored as the raw string value. The destination (PostgreSQL, Spark) handles date/timestamp parsing according to its own rules.

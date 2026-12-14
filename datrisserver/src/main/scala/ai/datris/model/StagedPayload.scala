@@ -43,15 +43,20 @@ object StagedFormat {
   *  @param arraySource JSON only: the payload arrived as one top-level array.
   *                     The deprecated `Data.rawData` re-wraps the NDJSON lines in
   *                     `[...]` so array-expecting readers see the shape they did before.
-  *  @param emptyRecordsAreRows delimited only: an empty record in this file is a
-  *                     row of one empty value, not nothing. Set only by a row
-  *                     function stage that keeps exactly one column
-  *                     (`RowFunctionColumns`), and carried by the stages
-  *                     between it and the loaders (an AI transformation, the
-  *                     provenance stamp). Readers that would otherwise skip
-  *                     an empty line (the object-store read, the SQL body, SQL
-  *                     Server's parse) keep such rows only when it is set; any
-  *                     other payload reads exactly as before.
+  *  @param emptyRecordsAreRows delimited only: the payload holds exactly one
+  *                     column, so an empty record in this file is a row of one
+  *                     empty value, not nothing. Set by every stage that writes
+  *                     a delimited payload, from the columns it writes: ingest
+  *                     (both lanes), a row function, an AI transformation,
+  *                     dedupe, field protection, the REST preprocessor and the
+  *                     provenance stamp (whose output is never one column).
+  *                     Readers that would otherwise skip an empty line (the
+  *                     object-store read, the SQL body, SQL Server's parse)
+  *                     keep such rows when it is set; the SQL body and SQL
+  *                     Server also keep them when the projection loads one
+  *                     column. A wider payload reads exactly as before. A
+  *                     delimited file whose last record is empty ends with
+  *                     "\n" so that record can be read back.
   */
 case class StagedPayload(
     path: String,
