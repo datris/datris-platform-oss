@@ -210,6 +210,20 @@ describe('IncidentEvidenceComponent', () => {
     expect(t).not.toContain('not audited');
   });
 
+  // access-ledger-api-mcp-ui.md: the readers line names where the readers came from
+  it('names the access ledger or the audit log as the readers source, and nothing when absent', () => {
+    const ev = evidence();
+    ev.blastRadius.readersSource = 'access-ledger';
+    expect(text(render(ev))).toContain('read them this week (from the access ledger)');
+    const ev2 = evidence();
+    ev2.blastRadius.readersSource = 'audit-log';
+    ev2.blastRadius.agentsThatQueriedLast7d = [];
+    expect(text(render(ev2))).toContain('no agent reads this week (from the audit log)');
+    const t = text(render(evidence()));
+    expect(t).toContain('read them this week');
+    expect(t).not.toContain('(from the');
+  });
+
   // self-healing-5: a pipeline incident compares the regenerated stored script's versions.
   it('offers "Compare script versions" for a pipeline incident only when evidence.scriptVersions is present', () => {
     const none = render(evidence(), 'pipeline');

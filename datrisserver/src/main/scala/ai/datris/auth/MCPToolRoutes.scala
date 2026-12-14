@@ -162,6 +162,7 @@ object MCPToolRoutes {
         "list_incidents" -> Mapped("GET", "/api/v1/incidents"),
         "get_incident" -> Mapped("GET", "/api/v1/incidents/example"),
         "get_incident_evidence" -> Mapped("GET", "/api/v1/incidents/example/evidence"),
+        "list_data_access" -> Mapped("GET", "/api/v1/access-ledger"),
 
         // Discovery + provenance (read-only)
         "find_data" -> Mapped("GET", "/api/v1/catalog/find"),

@@ -1734,7 +1734,7 @@ components:
               properties:
                 tab:
                   type: string
-                  enum: [ai-providers, secrets, data-sources, code-repo, users, keys, agent-policy, audit-log, doctor]
+                  enum: [ai-providers, secrets, data-sources, code-repo, users, keys, agent-policy, audit-log, data-access, doctor]
                   description: The Configuration sub-tab the user is looking at
 
     PipelineRenameResult:
@@ -8264,6 +8264,356 @@ paths:
             `Insufficient role`.
         '404':
           description: 'The audit log is not enabled. Body: `{"enabled": false, "error": ...}`'
+
+  /api/v1/access-ledger:
+    get:
+      tags: [Data Access Ledger]
+      summary: Query the data access ledger (admin)
+      description: >-
+        Admin-only. Records of reads of pipeline data matching the filter,
+        newest first, one page at a time. Sessions need the admin role; API
+        keys need `access-ledger:read` (full-access and legacy keys hold it).
+        Answers 200 `{"enabled": false, "entries": []}` while the ledger is
+        off. Reading the ledger is neither recorded in the ledger nor audited.
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: string
+          description: 'Earliest record, as an ISO-8601 instant or epoch milliseconds; anything else is 400'
+        - name: until
+          in: query
+          required: false
+          schema:
+            type: string
+          description: 'Latest record, as an ISO-8601 instant or epoch milliseconds; anything else is 400'
+        - name: actor
+          in: query
+          required: false
+          schema:
+            type: string
+          description: 'Caller label, exactly (a key label, `session:<user>` for a chat or a person, the tap name for a tap)'
+        - name: actorType
+          in: query
+          required: false
+          schema:
+            type: string
+          description: '`api-key`, `assistant`, `user` or `tap`'
+        - name: keyOwner
+          in: query
+          required: false
+          schema:
+            type: string
+          description: 'Owner of the calling key, exactly'
+        - name: keyTeam
+          in: query
+          required: false
+          schema:
+            type: string
+          description: 'Team of the calling key, exactly'
+        - name: dataset
+          in: query
+          required: false
+          schema:
+            type: string
+          description: 'A value starting `dataset:` matches `datasets[].datasetId` exactly; other text matches dataset ids and table names containing it, case-insensitive and literal (never a pattern)'
+        - name: pipeline
+          in: query
+          required: false
+          schema:
+            type: string
+          description: 'Pipeline name, exactly: the record''s `pipeline`, or a pipeline in `datasets[].pipelines`'
+        - name: resolution
+          in: query
+          required: false
+          schema:
+            type: string
+          description: '`exact`, `not-datris` or `unresolved`'
+        - name: flagged
+          in: query
+          required: false
+          schema:
+            type: boolean
+          description: '`true`: records that are not `exact`; `false`: `exact` only'
+        - name: accessType
+          in: query
+          required: false
+          schema:
+            type: string
+          description: '`rows`, `search` or `discovery`'
+        - name: outcome
+          in: query
+          required: false
+          schema:
+            type: string
+          description: '`success` or `failure`'
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+          description: 'Page size, 1 to 1000 (default 100); larger values are clamped to 1000'
+        - name: cursor
+          in: query
+          required: false
+          schema:
+            type: string
+          description: '`nextCursor` of the previous page'
+      responses:
+        '200':
+          description: A page
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enabled:
+                    type: boolean
+                  entries:
+                    type: array
+                    items:
+                      type: object
+                      description: >-
+                        One record: `id`, `ts`, `actor` (`type`, `label`,
+                        `keyLabel`, `keyId`, `username`, `role`), `agentSession`,
+                        `reason`, `incident`, `route`, `access`, `accessType`,
+                        `pipeline`, `catalog`, `keyOwner`, `keyTeam`, `datasets`
+                        (each `datasetId`, `kind`, `pipelines`, `resolution`,
+                        `table`), `resolution`, `flagged`, `unresolvedReason`,
+                        `rowCount`, `sqlSha256`, `sqlLength`, `outcome`,
+                        `durationMs`. Optional fields are absent when not set.
+                  nextCursor:
+                    type: string
+                    description: Present when there may be more; pass as `cursor`
+                  message:
+                    type: string
+                    description: Ledger off only; names `USE_ACCESS_LEDGER`
+        '400':
+          description: 'A malformed `since` or `until`, or a non-integer `limit` / non-boolean `flagged`. Body: `{"error": ...}`'
+        '401':
+          description: >-
+            With user sign-in on and API keys on, no credential (`Authentication
+            required`) or a revoked or unknown API key; `503` when the API key
+            store is unreachable.
+        '403':
+          description: >-
+            A signed-in user who is not an admin (`Insufficient role`); a key
+            without `access-ledger:read`; or a caller limited to a catalog or to
+            what it created, which is refused install-wide even when it holds
+            the capability.
+        '503':
+          description: 'The read took longer than 15 seconds. Body: `{"error": ...}` asking for a narrower filter (add `since`, or give a dataset id)'
+        '500':
+          description: Error
+
+  /api/v1/access-ledger/facets:
+    get:
+      tags: [Data Access Ledger]
+      summary: Data access ledger filter values (admin)
+      description: >-
+        Admin-only. Distinct callers, caller types, key owners, key teams and
+        pipelines seen in the last 30 days, for filter lists. Not cached.
+        200 `{"enabled": false, ...}` while the ledger is off.
+      responses:
+        '200':
+          description: Facets
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enabled:
+                    type: boolean
+                  actors:
+                    type: array
+                    items:
+                      type: string
+                  actorTypes:
+                    type: array
+                    items:
+                      type: string
+                  keyOwners:
+                    type: array
+                    items:
+                      type: string
+                  keyTeams:
+                    type: array
+                    items:
+                      type: string
+                  pipelines:
+                    type: array
+                    items:
+                      type: string
+                  windowDays:
+                    type: integer
+        '401':
+          description: >-
+            With user sign-in on and API keys on, no credential (`Authentication
+            required`) or a revoked or unknown API key; `503` when the API key
+            store is unreachable.
+        '403':
+          description: >-
+            A signed-in user who is not an admin (`Insufficient role`); a key
+            without `access-ledger:read`; or a caller limited to a catalog or to
+            what it created, which is refused install-wide even when it holds
+            the capability.
+        '503':
+          description: The read took longer than 15 seconds
+        '500':
+          description: Error
+
+  /api/v1/access-ledger/status:
+    get:
+      tags: [Data Access Ledger]
+      summary: Data access ledger status (admin)
+      description: Admin-only. Whether the ledger records reads, its retention and strict mode, and its queue counters. Answers 200 whether or not the ledger is on.
+      responses:
+        '200':
+          description: Status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enabled:
+                    type: boolean
+                  retentionDays:
+                    type: integer
+                    description: '`ACCESS_LEDGER_RETENTION_DAYS`; 0 keeps records forever'
+                  strict:
+                    type: boolean
+                    description: '`ACCESS_LEDGER_STRICT`'
+                  dropped:
+                    type: integer
+                    description: Records dropped under load since the server started (best-effort mode)
+                  unrecorded:
+                    type: integer
+                    description: Records that could not be written at all since the server started
+                  queueDepth:
+                    type: integer
+                  message:
+                    type: string
+                    description: Ledger off only; names `USE_ACCESS_LEDGER`
+        '401':
+          description: >-
+            With user sign-in on and API keys on, no credential (`Authentication
+            required`) or a revoked or unknown API key; `503` when the API key
+            store is unreachable.
+        '403':
+          description: >-
+            A signed-in user who is not an admin (`Insufficient role`); a key
+            without `access-ledger:read`; or a caller limited to a catalog or to
+            what it created, which is refused install-wide even when it holds
+            the capability.
+
+  /api/v1/access-ledger/export:
+    get:
+      tags: [Data Access Ledger]
+      summary: Export the data access ledger as CSV (admin)
+      description: >-
+        Admin-only. CSV of the records matching the same filters as
+        `GET /api/v1/access-ledger` (no `limit`/`cursor`), newest first, one
+        row per dataset a record touched (one row for a record with none),
+        at most 50,000 rows and never part of a record. Streamed. Cells a
+        spreadsheet would read as a formula are prefixed with `'`. The export
+        is recorded in the audit log (`access-ledger` / `export`).
+        `Content-Disposition` is `attachment; filename="datris-access-ledger.csv"`.
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: string
+          description: 'Earliest record, as an ISO-8601 instant or epoch milliseconds; anything else is 400'
+        - name: until
+          in: query
+          required: false
+          schema:
+            type: string
+          description: 'Latest record, as an ISO-8601 instant or epoch milliseconds; anything else is 400'
+        - name: actor
+          in: query
+          required: false
+          schema:
+            type: string
+          description: 'Caller label, exactly (a key label, `session:<user>` for a chat or a person, the tap name for a tap)'
+        - name: actorType
+          in: query
+          required: false
+          schema:
+            type: string
+          description: '`api-key`, `assistant`, `user` or `tap`'
+        - name: keyOwner
+          in: query
+          required: false
+          schema:
+            type: string
+          description: 'Owner of the calling key, exactly'
+        - name: keyTeam
+          in: query
+          required: false
+          schema:
+            type: string
+          description: 'Team of the calling key, exactly'
+        - name: dataset
+          in: query
+          required: false
+          schema:
+            type: string
+          description: 'A value starting `dataset:` matches `datasets[].datasetId` exactly; other text matches dataset ids and table names containing it, case-insensitive and literal (never a pattern)'
+        - name: pipeline
+          in: query
+          required: false
+          schema:
+            type: string
+          description: 'Pipeline name, exactly: the record''s `pipeline`, or a pipeline in `datasets[].pipelines`'
+        - name: resolution
+          in: query
+          required: false
+          schema:
+            type: string
+          description: '`exact`, `not-datris` or `unresolved`'
+        - name: flagged
+          in: query
+          required: false
+          schema:
+            type: boolean
+          description: '`true`: records that are not `exact`; `false`: `exact` only'
+        - name: accessType
+          in: query
+          required: false
+          schema:
+            type: string
+          description: '`rows`, `search` or `discovery`'
+        - name: outcome
+          in: query
+          required: false
+          schema:
+            type: string
+          description: '`success` or `failure`'
+      responses:
+        '200':
+          description: 'CSV with header `ts,actorType,actor,keyOwner,keyTeam,onBehalfOf,agentSession,reason,route,access,accessType,pipeline,datasetId,table,resolution,flagged,rowCount,outcome`. `onBehalfOf` is the signed-in person on Assistant records; `datasetId` is empty and `table` set for a table no pipeline writes.'
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: 'A malformed `since` or `until`. Body: `{"error": ...}`'
+        '401':
+          description: >-
+            With user sign-in on and API keys on, no credential (`Authentication
+            required`) or a revoked or unknown API key; `503` when the API key
+            store is unreachable.
+        '403':
+          description: >-
+            A signed-in user who is not an admin (`Insufficient role`); a key
+            without `access-ledger:read`; or a caller limited to a catalog or to
+            what it created, which is refused install-wide even when it holds
+            the capability.
+        '404':
+          description: 'The ledger is off. Body: `{"enabled": false, "message": ...}` naming `USE_ACCESS_LEDGER`'
 
   /api/v1/keys:
     get:

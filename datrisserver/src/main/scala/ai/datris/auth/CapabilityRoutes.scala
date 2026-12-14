@@ -256,6 +256,13 @@ object CapabilityRoutes {
         Route("GET", "/api/v1/audit-log", "audit", "read"),
         Route("GET", "/api/v1/audit-log/**", "audit", "read"),
 
+        // Data access ledger — admin surface, as the audit log. A scoped key
+        // needs `access-ledger:read` explicitly; a limited caller is refused
+        // install-wide (InstallWideForLimited): records name other callers
+        // and datasets outside any catalog.
+        Route("GET", "/api/v1/access-ledger", "access-ledger", "read"),
+        Route("GET", "/api/v1/access-ledger/**", "access-ledger", "read"),
+
         // Agent policy — readable by anyone (agents consult it before acting);
         // writable only by an admin, and never by an agent (PolicyInterceptor
         // hard rule, independent of capability).
@@ -324,7 +331,11 @@ object CapabilityRoutes {
     val InstallWideForLimited: Seq[(String, String)] = UnfilterableForRestricted ++ Seq(
         ("POST", "/api/v1/query/postgres"),
         ("POST", "/api/v1/query/mongodb"),
-        ("POST", "/api/v1/query/natural")
+        ("POST", "/api/v1/query/natural"),
+        // Every caller's reads, outside any catalog or owner
+        // (plans/stories/access-ledger-api-mcp-ui.md, Decision 3).
+        ("GET", "/api/v1/access-ledger"),
+        ("GET", "/api/v1/access-ledger/**")
     )
 
     /** True when `method path` is one of [[InstallWideForLimited]]. */

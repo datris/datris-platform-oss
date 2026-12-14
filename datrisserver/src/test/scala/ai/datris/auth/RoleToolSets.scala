@@ -104,8 +104,9 @@ object RoleToolSets {
         "browse_unity_catalog"
     )
 
-    /** The 13 tools an unrestricted editor's chat loses (the story's table,
-      * less upload_config: editor-schema-file-upload.md, lead ruling D). */
+    /** The 14 tools an unrestricted editor's chat loses (the story's table,
+      * less upload_config: editor-schema-file-upload.md, lead ruling D; plus
+      * list_data_access, which needs access-ledger:read: access-ledger-api-mcp-ui.md). */
     val EditorLoses: Seq[String] = Seq(
         "update_secret",
         "list_tap_secrets",
@@ -119,7 +120,8 @@ object RoleToolSets {
         "get_approval",
         "list_incidents",
         "get_incident",
-        "get_incident_evidence"
+        "get_incident_evidence",
+        "list_data_access"
     )
 
     /** An unrestricted viewer's role bundle: 56 tools, all reads. */

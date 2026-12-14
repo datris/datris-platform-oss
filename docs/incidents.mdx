@@ -65,7 +65,7 @@ Incidents with platform-computed evidence show an **evidence card** on the incid
 
 | Field | What it shows |
 |---|---|
-| Blast radius | What the resource feeds: downstream pipelines, datasets and Unity Catalog tables, and how many agent identities queried them in the last 7 days when reads are audited |
+| Blast radius | What the resource feeds: downstream pipelines, datasets and Unity Catalog tables, and how many agent identities (API keys and the Assistant) read them in the last 7 days. The readers come from the [data access ledger](/data-access-ledger) when it is on (the default), otherwise from the audit log when `AUDIT_LOG_READS=true`; with neither, readers are unknown. The card and the evidence's `readersSource` say which answered |
 | Columns | Columns added and removed, and type changes |
 | Rows | Record count of the last good run and of the fix's run, with the percentage change |
 | DQ pass rate | Before and after |

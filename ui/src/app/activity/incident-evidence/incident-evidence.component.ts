@@ -108,12 +108,15 @@ export class IncidentEvidenceComponent implements OnChanges {
       if (ds > 0) parts.push(plural(ds, 'dataset'));
       this.blastLine = 'feeds ' + parts.join(', ');
       const agents = br.agentsThatQueriedLast7d;
+      // readersSource: 'access-ledger' (the data access ledger, when on) or 'audit-log' (audited reads).
+      const from = br.readersSource === 'access-ledger' ? ' (from the access ledger)'
+        : br.readersSource === 'audit-log' ? ' (from the audit log)' : '';
       if (agents === undefined || agents === null) {
-        this.readersLine = 'downstream readers unknown — reads are not audited';
+        this.readersLine = 'downstream readers unknown — the access ledger is off and reads are not audited';
       } else if (agents.length === 0) {
-        this.readersLine = 'no agent reads this week';
+        this.readersLine = 'no agent reads this week' + from;
       } else {
-        this.readersLine = plural(agents.length, 'agent identity', 'agent identities') + ' read them this week';
+        this.readersLine = plural(agents.length, 'agent identity', 'agent identities') + ' read them this week' + from;
       }
     }
 

@@ -35,7 +35,9 @@ class MCPToolRoutesSpec extends AnyFunSuite {
     )
 
     test("catalog has one row per MCP tool, no duplicates") {
-        assert(MCPToolRoutes.allToolNames.size == 90) // +propose_pipeline_schema (assistant-preview-confirm-schema.md)
+        assert(
+            MCPToolRoutes.allToolNames.size == 91
+        ) // +propose_pipeline_schema (assistant-preview-confirm-schema.md), +list_data_access (access-ledger-api-mcp-ui.md)
         assert(MCPToolRoutes.allToolNames.distinct.size == MCPToolRoutes.allToolNames.size)
     }
 

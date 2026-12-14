@@ -1,0 +1,156 @@
+<div class="access-pane">
+  <div class="header">
+    <div>
+      <h3>Data Access</h3>
+      <p class="hint">Who read which data: every query, vector search and discovery call over pipeline data, by caller, with the datasets each read touched. Viewing this list is not recorded.</p>
+    </div>
+    <div class="header-actions" *ngIf="enabled">
+      <button class="btn-secondary" (click)="reload()" [disabled]="loading" title="Refresh">Refresh</button>
+      <button class="btn-primary" (click)="exportCsv()" [disabled]="exporting || loading" title="Download the current filter as CSV, one row per dataset, at most 50,000 rows (the export is recorded in the audit log)">
+        {{ exporting ? 'Exporting…' : 'Export CSV' }}
+      </button>
+    </div>
+  </div>
+
+  <p class="error" role="alert" *ngIf="error">{{ error }}</p>
+
+  <!-- Disabled state -->
+  <div class="disabled-card" *ngIf="status && !enabled">
+    <p class="note-title">The data access ledger is off on this server, so reads are not recorded.</p>
+    <p>It is on by default. Remove <code>USE_ACCESS_LEDGER=false</code> from your <code>.env</code> (or set it to <code>true</code>) and recreate the container:</p>
+    <pre>docker compose up -d --force-recreate datris</pre>
+    <p>Records are kept for <code>ACCESS_LEDGER_RETENTION_DAYS</code> (default 0, which keeps them forever).</p>
+  </div>
+
+  <ng-container *ngIf="enabled">
+    <!-- Filters -->
+    <div class="filters" role="group" aria-label="Data access filters">
+      <div class="range-group" role="group" aria-label="Time range">
+        <button class="chip" [class.chip-active]="range === '1h'" [attr.aria-pressed]="range === '1h'" (click)="setRange('1h')">1h</button>
+        <button class="chip" [class.chip-active]="range === '24h'" [attr.aria-pressed]="range === '24h'" (click)="setRange('24h')">24h</button>
+        <button class="chip" [class.chip-active]="range === '7d'" [attr.aria-pressed]="range === '7d'" (click)="setRange('7d')">7d</button>
+        <button class="chip" [class.chip-active]="range === '30d'" [attr.aria-pressed]="range === '30d'" (click)="setRange('30d')">30d</button>
+        <button class="chip" [class.chip-active]="range === 'custom'" [attr.aria-pressed]="range === 'custom'" (click)="setRange('custom')">Custom</button>
+      </div>
+      <div class="custom-range" *ngIf="range === 'custom'">
+        <input type="datetime-local" [(ngModel)]="customSince" name="customSince" (change)="reload()" aria-label="From" title="From" />
+        <span class="sep" aria-hidden="true">→</span>
+        <input type="datetime-local" [(ngModel)]="customUntil" name="customUntil" (change)="reload()" aria-label="To" title="To" />
+      </div>
+
+      <select [(ngModel)]="filter.actorType" name="actorType" (change)="reload()" aria-label="Caller type" title="Caller type">
+        <option value="">All caller types</option>
+        <option *ngFor="let t of facets?.actorTypes" [value]="t">{{ t }}</option>
+      </select>
+      <select [(ngModel)]="filter.actor" name="actor" (change)="reload()" aria-label="Caller" title="Caller">
+        <option value="">All callers</option>
+        <option *ngFor="let a of facets?.actors" [value]="a">{{ a }}</option>
+      </select>
+      <select [(ngModel)]="filter.keyOwner" name="keyOwner" (change)="reload()" aria-label="Key owner" title="Key owner">
+        <option value="">Any key owner</option>
+        <option *ngFor="let o of facets?.keyOwners" [value]="o">{{ o }}</option>
+      </select>
+      <select [(ngModel)]="filter.keyTeam" name="keyTeam" (change)="reload()" aria-label="Key team" title="Key team">
+        <option value="">Any key team</option>
+        <option *ngFor="let t of facets?.keyTeams" [value]="t">{{ t }}</option>
+      </select>
+      <select [(ngModel)]="filter.pipeline" name="pipeline" (change)="reload()" aria-label="Pipeline" title="Pipeline">
+        <option value="">Any pipeline</option>
+        <option *ngFor="let p of facets?.pipelines" [value]="p">{{ p }}</option>
+      </select>
+      <select [(ngModel)]="filter.resolution" name="resolution" (change)="reload()" aria-label="Resolution" title="Resolution">
+        <option value="">Any resolution</option>
+        <option value="exact">exact</option>
+        <option value="not-datris">not-datris</option>
+        <option value="unresolved">unresolved</option>
+      </select>
+      <select [(ngModel)]="filter.flagged" name="flagged" (change)="reload()" aria-label="Flagged" title="Flagged: any read not resolved exact">
+        <option value="">Flagged or not</option>
+        <option value="true">Flagged only</option>
+        <option value="false">Not flagged</option>
+      </select>
+      <select [(ngModel)]="filter.accessType" name="accessType" (change)="reload()" aria-label="Access type" title="Access type">
+        <option value="">Any access type</option>
+        <option value="rows">rows</option>
+        <option value="search">search</option>
+        <option value="discovery">discovery</option>
+      </select>
+      <select [(ngModel)]="filter.outcome" name="outcome" (change)="reload()" aria-label="Outcome" title="Outcome">
+        <option value="">Any outcome</option>
+        <option value="success">success</option>
+        <option value="failure">failure</option>
+      </select>
+      <input type="text" placeholder="Dataset id or text…" [(ngModel)]="filter.dataset" (ngModelChange)="onTextInput()" name="dataset" aria-label="Dataset" />
+      <button class="btn-secondary" (click)="clearFilters()" *ngIf="hasFilters">Clear</button>
+    </div>
+
+    <p class="drop-warning" role="status" *ngIf="status && status.dropped > 0">
+      {{ status.dropped }} record{{ status.dropped === 1 ? ' was' : 's were' }} dropped under load since the server started: the config store could not keep up, so recent history may be incomplete.
+    </p>
+
+    <!-- Table + detail panel -->
+    <div class="body" [class.with-detail]="!!selected">
+      <div class="table-wrap">
+        <table class="access-table">
+          <thead>
+            <tr>
+              <th scope="col">Time</th>
+              <th scope="col">Caller</th>
+              <th scope="col">Owner / team</th>
+              <th scope="col">Route</th>
+              <th scope="col">Datasets</th>
+              <th scope="col">Resolution</th>
+              <th scope="col" class="num">Rows</th>
+              <th scope="col">Outcome</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr *ngFor="let e of entries; trackBy: trackById" (click)="select(e)" (keydown.enter)="select(e)" tabindex="0"
+                [class.row-selected]="selected?.id === e.id" [class.row-flagged]="e.flagged">
+              <td class="ts">{{ formatTs(e.ts) }}</td>
+              <td>
+                <span class="actor-type" [class]="'actor-type type-' + e.actor.type">{{ e.actor.type }}</span>
+                {{ actorDisplay(e) }}
+              </td>
+              <td>{{ ownerTeam(e) || '—' }}</td>
+              <td class="route">{{ e.route }}</td>
+              <td class="datasets">{{ datasetDisplay(e) }}</td>
+              <td><span class="resolution" [class]="'resolution res-' + e.resolution" [title]="resolutionTitle(e)">{{ resolutionText(e) }}</span></td>
+              <td class="num">{{ e.rowCount ?? '' }}</td>
+              <td><span class="outcome" [class]="'outcome outcome-' + e.outcome">{{ e.outcome }}</span></td>
+            </tr>
+            <tr *ngIf="!loading && entries.length === 0">
+              <td colspan="8" class="empty">No reads match this filter.</td>
+            </tr>
+            <tr *ngIf="loading">
+              <td colspan="8" class="empty">Loading…</td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="load-more" *ngIf="nextCursor">
+          <button class="btn-secondary" (click)="loadMore()" [disabled]="loadingMore">{{ loadingMore ? 'Loading…' : 'Load more' }}</button>
+        </div>
+      </div>
+
+      <aside class="detail" *ngIf="selected" aria-label="Read detail">
+        <div class="detail-header">
+          <span>{{ selected.access }}</span>
+          <button class="icon-btn" (click)="selected = null" title="Close" aria-label="Close">
+            <mat-icon>close</mat-icon>
+          </button>
+        </div>
+        <dl class="detail-summary">
+          <dt>Caller</dt><dd>{{ actorDisplay(selected) }} <span class="muted">({{ selected.actor.type }}<ng-container *ngIf="selected.actor.keyId">, {{ selected.actor.keyId }}</ng-container>)</span></dd>
+          <ng-container *ngIf="ownerTeam(selected)"><dt>Owner / team</dt><dd>{{ ownerTeam(selected) }}</dd></ng-container>
+          <ng-container *ngIf="selected.agentSession"><dt>Agent session</dt><dd class="mono">{{ selected.agentSession }}</dd></ng-container>
+          <ng-container *ngIf="selected.reason"><dt>Reason</dt><dd>{{ selected.reason }}</dd></ng-container>
+          <dt>Route</dt><dd>{{ selected.route }}</dd>
+          <ng-container *ngIf="selected.pipeline"><dt>Pipeline</dt><dd>{{ selected.pipeline }}</dd></ng-container>
+          <dt>Resolution</dt><dd>{{ resolutionText(selected) }}</dd>
+          <dt>Outcome</dt><dd>{{ selected.outcome }}<span *ngIf="selected.durationMs != null"> · {{ selected.durationMs }} ms</span></dd>
+        </dl>
+        <pre class="json">{{ json(selected) }}</pre>
+      </aside>
+    </div>
+  </ng-container>
+</div>

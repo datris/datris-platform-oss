@@ -136,6 +136,7 @@
               "api-keys",
               "agent-policy",
               "audit-log",
+              "data-access-ledger",
               "tap-execution-isolation",
               "provenance"
             ]

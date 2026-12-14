@@ -3917,7 +3917,7 @@ def _base_tools():
         ),
         Tool(
             name="get_incident_evidence",
-            description="Read the deterministic evidence the platform computed for one recovery-agent incident: the baseline profile of the last successful run before it broke, the profile of the real run after the fix, the diff between them (columns added or removed, type changes, record-count delta, null-rate deltas, distribution shift), the blast radius (downstream pipelines, datasets and catalog tables, and which agent identities queried them when reads are audited), the thresholds in force, each threshold check, and the verdict (pending | pass | fail | needs-human). Computed by platform code, never by a model; values from protected or sensitive-looking columns are never included. Returns an error when the incident has no evidence.",
+            description="Read the deterministic evidence the platform computed for one recovery-agent incident: the baseline profile of the last successful run before it broke, the profile of the real run after the fix, the diff between them (columns added or removed, type changes, record-count delta, null-rate deltas, distribution shift), the blast radius (downstream pipelines, datasets and catalog tables, and which agent identities read them in the last 7 days: from the access ledger when it is on, else from the audit log when reads are audited; `readersSource` names which), the thresholds in force, each threshold check, and the verdict (pending | pass | fail | needs-human). Computed by platform code, never by a model; values from protected or sensitive-looking columns are never included. Returns an error when the incident has no evidence.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -3927,6 +3927,40 @@ def _base_tools():
                     },
                 },
                 "required": ["incident_id"],
+            }
+        ),
+        # --- Data access ledger (read-only; the platform records reads) ---
+        Tool(
+            name="list_data_access",
+            description=(
+                "List who read which data, newest first, from the platform's data access ledger: one record per read of "
+                "pipeline data (queries, vector searches, discovery), naming the caller (an API key, an in-platform chat and "
+                "the person it acted for, or a tap), the key's owner and team, the route, the datasets the read touched and "
+                "how each was resolved (exact | not-datris | unresolved, with the reason when unresolved), the row count, "
+                "the outcome, and whether the read was flagged (any read not resolved exact: a table no pipeline writes, or one that could not be determined). "
+                "Every filter is optional and compared as data. Pages are at most `limit` records (default 100, max 1000); "
+                "pass the returned `nextCursor` as `cursor` for the next page. Reading the ledger is not itself recorded. "
+                "Needs the access-ledger:read capability (administrators); a key limited to a catalog or to what it created "
+                "is refused. Returns {enabled:false, entries:[]} when the ledger is off."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "since": {"type": "string", "description": "Only reads at or after this instant (ISO-8601, e.g. 2026-12-01T00:00:00Z, or epoch millis)."},
+                    "until": {"type": "string", "description": "Only reads at or before this instant (ISO-8601 or epoch millis)."},
+                    "actor": {"type": "string", "description": "The caller's label exactly as the records show it (a key label, session:<user> for a chat or a signed-in person, the tap name for a tap)."},
+                    "actor_type": {"type": "string", "description": "The caller kind: api-key, assistant, user or tap."},
+                    "key_owner": {"type": "string", "description": "The owner set on the calling key, exactly."},
+                    "key_team": {"type": "string", "description": "The team set on the calling key, exactly."},
+                    "dataset": {"type": "string", "description": "A dataset id (dataset:<kind>:<coordinates>) for an exact match, or any other text to match dataset ids and table names containing it (case-insensitive, taken literally)."},
+                    "pipeline": {"type": "string", "description": "A pipeline name, exactly: reads that named it, or that touched a dataset it writes."},
+                    "resolution": {"type": "string", "enum": ["exact", "not-datris", "unresolved"], "description": "How the read's datasets were resolved: exact (a known dataset), not-datris (a table no pipeline writes) or unresolved (could not be determined)."},
+                    "flagged": {"type": "boolean", "description": "true for flagged reads only (resolution not-datris or unresolved), false for exact reads only. Omit for both."},
+                    "access_type": {"type": "string", "description": "rows (a query), search (a vector search) or discovery (a listing or find)."},
+                    "outcome": {"type": "string", "description": "success or failure."},
+                    "limit": {"type": "integer", "description": "Records per page (default 100, max 1000)."},
+                    "cursor": {"type": "string", "description": "The nextCursor of the previous page."},
+                },
             }
         ),
         # --- Discovery + provenance (read-only) ---
@@ -5846,6 +5880,31 @@ def _dispatch(name: str, args: dict) -> str:
         if not incident_id:
             return json.dumps({"error": "incident_id is required"})
         return _call("get", f"/api/v1/incidents/{urllib.parse.quote(incident_id, safe='')}/evidence")
+
+    elif name == "list_data_access":
+        params = {}
+        for arg, param in (
+            ("since", "since"),
+            ("until", "until"),
+            ("actor", "actor"),
+            ("actor_type", "actorType"),
+            ("key_owner", "keyOwner"),
+            ("key_team", "keyTeam"),
+            ("dataset", "dataset"),
+            ("pipeline", "pipeline"),
+            ("resolution", "resolution"),
+            ("access_type", "accessType"),
+            ("outcome", "outcome"),
+            ("cursor", "cursor"),
+        ):
+            v = args.get(arg)
+            if v is not None and str(v).strip():
+                params[param] = str(v)
+        if isinstance(args.get("flagged"), bool):
+            params["flagged"] = "true" if args["flagged"] else "false"
+        if args.get("limit") is not None and str(args.get("limit")).strip():
+            params["limit"] = args["limit"]
+        return _call("get", "/api/v1/access-ledger", params=params)
 
     elif name == "find_data":
         query = str(args.get("query", "")).strip()

@@ -97,7 +97,9 @@ With the audit log on: writes, runs, deletes, logins, key and user management, a
 
 Each entry also carries the outcome (`success`, `failure`, `denied`, or `warning` for an action that succeeded but needs follow-up, such as a pipeline delete that leaves a Unity Catalog table behind), the HTTP status, how long the request took, the caller's IP address (first hop of `X-Forwarded-For` when the UI sits behind a proxy) and user agent, and the name of the resource touched. For a request that acts on a pipeline, tap or catalog, that name is read from the same place the endpoint reads it (for example `?pipeline=` on a pipeline delete, `tapName` on a tap script store, the run's pipeline on a job kill), so another name sent elsewhere in the request never names the entry.
 
-To record reads as well — every query, search, and listing an agent runs — set `AUDIT_LOG_READS=true` in `.env` and recreate the container. Expect a lot more rows: each query is its own entry, so filter by category when you're looking for changes rather than activity.
+To see which agents read which data, use the [data access ledger](/data-access-ledger) (Configuration → Data Access): it is on by default, records every read of pipeline data with the datasets it touched and for whom, and does not need this setting.
+
+To record reads in the audit log as well — every query, search, and listing an agent runs — set `AUDIT_LOG_READS=true` in `.env` and recreate the container. Expect a lot more rows: each query is its own entry, so filter by category when you're looking for changes rather than activity.
 
 ### What is never recorded
 

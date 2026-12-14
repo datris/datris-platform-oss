@@ -1,0 +1,146 @@
+---
+title: "Data access ledger: which agents read which data"
+sidebarTitle: "Data Access Ledger"
+description: "A record of every read of pipeline data: which agent or person read which dataset, for whom, through which route, how many rows came back. Filterable in the UI, over REST and as an agent tool, exportable to CSV, and used by incident evidence."
+---
+
+The data access ledger answers *which agents read this dataset, for whom, and when*. Every read of data a pipeline landed writes one record. The [audit log](/audit-log) records changes (creates, updates, runs, deletes). The ledger records reads, and it does not need `AUDIT_LOG_READS`.
+
+## What is recorded
+
+One record per call to a route that reads landed data:
+
+| Route | Access type |
+|-------|-------------|
+| `POST /api/v1/query/{postgres,mongodb,objectstore,snowflake,databricks,sqlserver,natural}` | `rows` |
+| `POST /api/v1/search/{store}` (vector search) | `search` |
+| `GET /api/v1/catalog/find` (`find_data`) | `discovery` |
+
+Each record holds:
+
+- **The caller** (`actor`): an API key (`api-key`, by label and key id), the in-platform Assistant acting for a signed-in person (`assistant`, with that person's username), a signed-in person (`user`), or a tap's run (`tap`).
+- **For whom**: the calling key's **owner** and **team** (`keyOwner`, `keyTeam`), when the key has them. See [API keys](/api-keys#owner-and-team).
+- **The agent session and reason**, when the caller sent them (`agentSession`, `reason`), and the incident id for calls the recovery agent makes.
+- **The route and capability** it used (`route`, `access`, `accessType`), and the pipeline the request named (`pipeline`).
+- **The datasets the read touched** (`datasets[]`): each with its `datasetId` (`dataset:<kind>:<coordinates>`), the pipelines that write it, and how it was resolved. A table no pipeline writes carries its `table` name instead of a dataset id.
+- **The record's resolution and flag** (`resolution`, `flagged`, and `unresolvedReason` when unresolved).
+- **The row count, outcome and duration** (`rowCount`, `outcome` `success` or `failure`, `durationMs`).
+
+Records hold no row values and no SQL text. For caller SQL the record keeps the statement's SHA-256 (`sqlSha256`) and length (`sqlLength`) so identical statements can be matched. Responses and permissions are the same whether the ledger is on or off.
+
+Reading the ledger (the page, facets and status, in the UI or over REST) is not itself recorded, in the ledger or the audit log. The CSV export is recorded in the audit log.
+
+## Turning it on and off
+
+The ledger is **on by default**. Three settings in `.env` control it:
+
+| Setting | Default | Effect |
+|---------|---------|--------|
+| `USE_ACCESS_LEDGER` | `true` | `false` turns it off: no collection is created, no request is touched, and a collection left by an earlier run is kept |
+| `ACCESS_LEDGER_RETENTION_DAYS` | `0` | Days to keep records; `0` keeps them forever, so the collection grows with read volume |
+| `ACCESS_LEDGER_STRICT` | `false` | `false`: best effort; a record the config store cannot take is dropped and counted, and a read is never refused. `true`: nothing is dropped; while the ledger's queue is backed up, a recorded read gets HTTP 503 before it runs |
+
+Recreate the container after changing any of them:
+
+```bash
+docker compose up -d --force-recreate datris
+```
+
+Records live in the `{environment}-access-ledger` collection of the config store. See the [configuration reference](/configuration-reference) for the full rows.
+
+## Resolution and the flag
+
+Every record is resolved to one of three values:
+
+| Resolution | Meaning | Flagged |
+|------------|---------|---------|
+| `exact` | Every dataset the read touched is one a pipeline writes | No |
+| `not-datris` | The read touched a table or collection no pipeline writes: a system catalog, a view, a table loaded outside Datris | Yes |
+| `unresolved` | What the read touched could not be worked out; `unresolvedReason` says why | Yes |
+
+`flagged` is true for every record that is not `exact`. Filter on `flagged=true` to see reads outside the datasets your pipelines own.
+
+Unresolved reasons that are not about SQL:
+
+| Reason | Meaning |
+|--------|---------|
+| `no-dataset` | The named pipeline lands no dataset of the route's kind (a pipeline list older than the store) |
+| `config-list-unreadable` | The pipeline list could not be read, so no dataset could be matched |
+| `resolve-failed` | Working out the datasets failed unexpectedly |
+
+For caller SQL (`/query/postgres`, `/query/natural`, and the warehouse routes with `sql`), the record names the tables the SQL reads. The reasons a statement is recorded as unresolved (dialect syntax, quoting, size and time limits, `schema-unknown` on SQL Server) are listed in [What the access ledger records for your SQL](/api-reference/query-api#what-the-access-ledger-records-for-your-sql).
+
+## Owner and team
+
+A key issued to an agent outside the platform can name a person (**owner**) and a **team**. Every record of a read made with that key carries them, so you can filter by owner or team and answer "for whom was this read" for external agents. Records of the in-platform Assistant name the signed-in person instead (`actor.username`, the CSV's `onBehalfOf`). Owner and team are labels for records only; they never change what a key may do. Set them under Configuration → API-Keys. See [API keys](/api-keys#owner-and-team).
+
+## Who may read it
+
+- **Signed-in people:** administrators only, like the audit log.
+- **API keys:** keys holding the `access-ledger:read` capability. Full-access and legacy keys hold it implicitly. No key template grants it, so a scoped key must be issued with it explicitly.
+- **Callers limited to a catalog or to what they created** (a key with `catalog=` or `owner=` on its pipeline or tap capabilities, or a user restricted to catalogs) are refused with 403 even when they hold the capability. A record names other callers, their owners, teams and sessions, and datasets that belong to no catalog, so it cannot be narrowed to a catalog.
+- **The agent tool** `list_data_access` is offered only to callers that may read the ledger. A chat acting for a non-admin does not see it.
+
+## In the UI
+
+Configuration → **Data Access** (beside Audit Log, administrators only) lists records newest first, with a time range and filters for caller type, caller, key owner, key team, pipeline, resolution, flagged, access type, outcome and dataset. Flagged rows say `not-datris (flagged)` or `unresolved: <reason> (flagged)` in the Resolution column. Click a row for every field, including each dataset. With the ledger off, the tab explains how to turn it on.
+
+## Over REST
+
+All routes are `GET`, need an administrator session or a key with `access-ledger:read`, and answer `{"enabled": false, ...}` with 200 while the ledger is off (the export answers 404).
+
+| Route | Returns |
+|-------|---------|
+| `GET /api/v1/access-ledger` | A page of records, newest first: `{"enabled": true, "entries": [...], "nextCursor": "..."}` |
+| `GET /api/v1/access-ledger/facets` | The callers, caller types, key owners, key teams and pipelines seen in the last 30 days |
+| `GET /api/v1/access-ledger/status` | Whether it is on, retention, strict mode, and the dropped, unrecorded and queue counters |
+| `GET /api/v1/access-ledger/export` | CSV of the filter (below) |
+
+Page and export filters, all optional and compared as data:
+
+| Parameter | Matches |
+|-----------|---------|
+| `since`, `until` | ISO-8601 instant or epoch milliseconds; a malformed value is 400 |
+| `actor` | The caller's label, exactly (a key label, `session:<user>` for a chat or a person, the tap name for a tap) |
+| `actorType` | `api-key`, `assistant`, `user` or `tap` |
+| `keyOwner`, `keyTeam` | Exactly |
+| `dataset` | A value starting `dataset:` matches that dataset id exactly; any other text matches dataset ids and table names containing it, case-insensitive, taken literally (not a pattern) |
+| `pipeline` | Exactly: records that named the pipeline, or that touched a dataset it writes |
+| `resolution` | `exact`, `not-datris` or `unresolved` |
+| `flagged` | `true` or `false` |
+| `accessType` | `rows`, `search` or `discovery` |
+| `outcome` | `success` or `failure` |
+| `limit` | Page only: 1 to 1000, default 100 |
+| `cursor` | Page only: the previous page's `nextCursor` |
+
+```bash
+curl -s -H "x-api-key: $KEY" \
+  "http://localhost:8080/api/v1/access-ledger?dataset=orders&flagged=true&since=2026-12-01T00:00:00Z"
+```
+
+A read that takes longer than 15 seconds (a text `dataset` filter over a large ledger, for example) answers 503 asking for a narrower filter; add `since` or give a dataset id.
+
+## Export
+
+`GET /api/v1/access-ledger/export` (the **Export CSV** button) returns the filter as CSV, newest first, with one row per dataset a record touched: a record that read three datasets is three rows, and a record with none is one row. It stops at 50,000 rows and never splits a record. Columns:
+
+```
+ts,actorType,actor,keyOwner,keyTeam,onBehalfOf,agentSession,reason,route,access,accessType,pipeline,datasetId,table,resolution,flagged,rowCount,outcome
+```
+
+`onBehalfOf` is the signed-in person for Assistant records. Cells that a spreadsheet would read as a formula are prefixed with `'`. Each export writes one audit log entry (`access-ledger` / `export`, with the row count and filters) when the audit log is on.
+
+## Incident evidence
+
+When the ledger is on, an incident's [blast radius](/incidents) names the agent identities (API keys and the Assistant) that read the affected data in the last 7 days, from the ledger: reads whose dataset is one the failing resource feeds, or that named one of its downstream pipelines. People's own reads and reads refused by policy are not counted. With the ledger off the evidence falls back to the audit log when `AUDIT_LOG_READS=true`, as before; otherwise readers are unknown. The evidence's `readersSource` says which answered.
+
+## Doctor
+
+`datris doctor` reports the ledger under `access_ledger.size`: whether it is on, how many records the collection holds and how large it is, and whether records expire. It warns when the ledger is on but did not start, and errors when strict mode is on and records are not being accepted. See [Doctor](/doctor).
+
+## Related
+
+- [Audit Log](/audit-log): who changed what
+- [API keys](/api-keys): capabilities, owner and team
+- [Incidents](/incidents): blast radius
+- [Query API](/api-reference/query-api#what-the-access-ledger-records-for-your-sql): how SQL is resolved to tables

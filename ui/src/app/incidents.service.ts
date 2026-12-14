@@ -65,8 +65,10 @@ export interface BlastRadius {
   ucTables: string[];
   consumersFromContracts?: string[];
   lastDownstreamRunAt?: string;
-  /** Absent (or null) when reads are not audited — readers unknown. */
+  /** Absent (or null) when the access ledger is off and reads are not audited — readers unknown. */
   agentsThatQueriedLast7d?: string[] | null;
+  /** Where the readers came from: the data access ledger, or audited reads. Absent when unknown. */
+  readersSource?: 'access-ledger' | 'audit-log';
   secretName?: string;
 }
 

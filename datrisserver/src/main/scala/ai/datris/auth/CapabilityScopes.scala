@@ -33,6 +33,7 @@ object CapabilityScopes {
         "config" -> Seq("read", "write"),
         "mcp" -> Seq("tool"),
         "audit" -> Seq("read"),
+        "access-ledger" -> Seq("read"),
         "policy" -> Seq("read", "update"),
         "approval" -> Seq("read", "decide"),
         "incident" -> Seq("read", "abandon", "proceed"),

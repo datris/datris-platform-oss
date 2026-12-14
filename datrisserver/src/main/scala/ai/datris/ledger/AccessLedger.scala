@@ -242,11 +242,17 @@ object AccessLedger {
 
     /** The ledger's indexes: `tsDate` (a TTL index when `retentionDays` is
       * positive, a plain one at 0 = never expire; a changed value recreates
-      * it), `actor.label` and `datasets.datasetId`. Only createIndex and
+      * it), `actor.label`, `datasets.datasetId`, and the read side's filters
+      * `pipeline`, `datasets.pipelines`, `keyOwner`, `keyTeam`. Only createIndex and
       * dropIndex. Throws on failure. */
     private[datris] def ensureIndexes(coll: MongoCollection[Document], retentionDays: Int): Unit = {
         coll.createIndex(new Document("actor.label", 1))
         coll.createIndex(new Document("datasets.datasetId", 1))
+        // The read side's equality filters (plans/stories/access-ledger-api-mcp-ui.md).
+        coll.createIndex(new Document("pipeline", 1))
+        coll.createIndex(new Document("datasets.pipelines", 1))
+        coll.createIndex(new Document("keyOwner", 1))
+        coll.createIndex(new Document("keyTeam", 1))
         val opts =
             if (retentionDays > 0) new IndexOptions().expireAfter(retentionDays.toLong * 86400L, TimeUnit.SECONDS)
             else new IndexOptions()

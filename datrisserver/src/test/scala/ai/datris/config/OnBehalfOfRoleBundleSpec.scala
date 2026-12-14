@@ -136,17 +136,17 @@ class OnBehalfOfRoleBundleSpec extends AnyFunSuite with BeforeAndAfterEach {
         }
     }
 
-    test("an editor on behalf-of lists 77 tools without the 13") {
+    test("an editor on behalf-of lists 77 tools without the 14") {
         for (carrier <- carriers :+ uiStored) {
             val tools = MCPToolRoutes.allowedTools(obo(carrier, ed))
             assert(tools == RoleToolSets.Editor, carrier.label)
             assert(tools.size == 77, carrier.label)
             assert(tools == MCPToolRoutes.allToolNames.filterNot(RoleToolSets.EditorLoses.contains), carrier.label)
-            assert(RoleToolSets.EditorLoses.size == 13)
+            assert(RoleToolSets.EditorLoses.size == 14) // +list_data_access (access-ledger-api-mcp-ui.md)
             Seq("delete_pipeline", "delete_catalog", "delete_tap", "kill_job", "upload_config").foreach(t => assert(tools.contains(t), t))
-            Seq("update_secret", "list_incidents", "get_agent_policy").foreach(t => assert(!tools.contains(t), t))
+            Seq("update_secret", "list_incidents", "get_agent_policy", "list_data_access").foreach(t => assert(!tools.contains(t), t))
         }
-        assert(MCPToolRoutes.allToolNames.size == 90)
+        assert(MCPToolRoutes.allToolNames.size == 91) // +list_data_access (access-ledger-api-mcp-ui.md)
     }
 
     test("a viewer lists 56 and no mutating tool") {
@@ -208,7 +208,7 @@ class OnBehalfOfRoleBundleSpec extends AnyFunSuite with BeforeAndAfterEach {
         }
     }
 
-    test("a viewer loses exactly the editor's 13 plus 21 writes, all mutating; the viewer bundle grants no write") {
+    test("a viewer loses exactly the editor's 14 plus 21 writes, all mutating; the viewer bundle grants no write") {
         val lost = RoleToolSets.Editor.filterNot(RoleToolSets.Viewer.contains)
         assert(lost.size == 21, lost)
         assert(lost.forall(RoleToolSets.mutating), lost.filterNot(RoleToolSets.mutating))

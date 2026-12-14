@@ -213,10 +213,7 @@ object IncidentEvidenceBuilder {
                 attempt("tap")(TapConfigIO.read(env.tapTableName, incident.resourceName)).flatMap(t => Option(t.secretName)).filter(_.nonEmpty)
             else None
 
-        val agents =
-            if (Option(DatrisEnvironment.values).exists(_.auditLogLogReads))
-                attempt("audit reads")(agentsThatQueried(pipelines ++ datasets.map(_._2).map(lastSegment)))
-            else None
+        val (agents, readersSource) = readersOf(pipelines, datasets)
 
         BlastRadius(
             downstreamPipelines = pipelines,
@@ -225,9 +222,33 @@ object IncidentEvidenceBuilder {
             consumersFromContracts = Nil,
             lastDownstreamRunAt = lastRunAt,
             agentsThatQueriedLast7d = agents,
-            secretName = secretName
+            secretName = secretName,
+            readersSource = readersSource
         )
     }
+
+    /** The agents that read the downstream data in the last 7 days, and which
+      * store answered (plans/stories/access-ledger-api-mcp-ui.md, Decision
+      * 8). Access ledger on: its records of API keys and the Assistant whose
+      * dataset id is one of `downstreamDatasets` (`dataset:<kind>:<coords>`)
+      * or whose pipeline is one of `downstreamPipelines`; an empty list when
+      * nobody read. Ledger off: as before, the audit log's query rows when
+      * reads are audited, else unknown. A store that cannot be read is
+      * unknown. */
+    private[incident] def readersOf(downstreamPipelines: List[String], downstreamDatasets: List[(String, String)]): (Option[List[String]], Option[String]) =
+        if (ai.datris.ledger.AccessLedger.enabled) {
+            val ids = downstreamDatasets.map { case (kind, coords) => "dataset:" + kind + ":" + coords }
+            val since = Instant.now().minus(7, ChronoUnit.DAYS)
+            attempt("access ledger reads")(ai.datris.ledger.AccessLedgerIO.agentsThatRead(ids, downstreamPipelines, since)) match {
+                case Some(a) => (Some(a), Some(IncidentEvidence.SourceAccessLedger))
+                case None => (None, None)
+            }
+        } else if (Option(DatrisEnvironment.values).exists(_.auditLogLogReads))
+            attempt("audit reads")(agentsThatQueried(downstreamPipelines ++ downstreamDatasets.map(_._2).map(lastSegment))) match {
+                case Some(a) => (Some(a), Some(IncidentEvidence.SourceAuditLog))
+                case None => (None, None)
+            }
+        else (None, None)
 
     private def lastSegment(coords: String): String = {
         val i = coords.lastIndexOf('.')
@@ -378,7 +399,13 @@ object IncidentEvidenceBuilder {
         val head = noun + " feeds " + b.downstreamPipelines.size + " pipeline" + (if (b.downstreamPipelines.size == 1) "" else "s") +
             " and " + b.ucTables.size + " Unity Catalog table" + (if (b.ucTables.size == 1) "" else "s")
         b.agentsThatQueriedLast7d match {
-            case Some(a) => head + "; " + a.size + " agent identit" + (if (a.size == 1) "y" else "ies") + " queried them this week."
+            case Some(a) =>
+                val from = b.readersSource match {
+                    case Some(IncidentEvidence.SourceAccessLedger) => " (from the access ledger)"
+                    case Some(IncidentEvidence.SourceAuditLog) => " (from the audit log)"
+                    case _ => ""
+                }
+                head + "; " + a.size + " agent identit" + (if (a.size == 1) "y" else "ies") + " queried them this week" + from + "."
             case None => head + "; downstream readers unknown (reads not audited)."
         }
     }

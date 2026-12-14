@@ -40,6 +40,7 @@ import { ChangePasswordModalComponent } from './change-password-modal/change-pas
 import { UsersComponent } from './configuration/users/users.component';
 import { KeysComponent } from './configuration/keys/keys.component';
 import { AuditLogComponent } from './configuration/audit-log/audit-log.component';
+import { DataAccessComponent } from './configuration/data-access/data-access.component';
 import { AgentPolicyComponent } from './configuration/agent-policy/agent-policy.component';
 import { DoctorComponent } from './configuration/doctor/doctor.component';
 import { IncidentEvidenceComponent } from './activity/incident-evidence/incident-evidence.component';
@@ -92,6 +93,7 @@ import { NgxEchartsModule } from 'ngx-echarts';
     UsersComponent,
     KeysComponent,
     AuditLogComponent,
+    DataAccessComponent,
     AgentPolicyComponent,
     DoctorComponent,
     VersionHistoryComponent,

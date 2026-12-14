@@ -162,7 +162,13 @@ Every tool that changes platform state also accepts an optional `reason` — one
 |------|-------------|
 | `list_incidents` | The platform's [recovery-agent incidents](/incidents), newest first — kind, resource, state, classification and narrative. Read-only: only the platform opens incidents |
 | `get_incident` | One incident by id, with its full step-by-step story, any approvals it waits on, and its evidence and verdict. When the operator asks about a failure the platform is already working, explain this record instead of re-diagnosing |
-| `get_incident_evidence` | The evidence the platform computed for one incident: before/after run profiles, their diff, blast radius, thresholds and verdict. Never includes values from protected or sensitive-looking columns |
+| `get_incident_evidence` | The evidence the platform computed for one incident: before/after run profiles, their diff, blast radius (with the agents that read the affected data, from the access ledger), thresholds and verdict. Never includes values from protected or sensitive-looking columns |
+
+### Data access ledger
+
+| Tool | Description |
+|------|-------------|
+| `list_data_access` | The [data access ledger](/data-access-ledger), newest first: who read which data, for whom, through which route, how each dataset was resolved, and whether the read was flagged. Every filter optional; pages with `cursor`. Needs `access-ledger:read` (administrators); hidden from every other caller |
 
 ### Discovery and provenance
 
@@ -258,6 +264,7 @@ A key that carries `catalog=` or `owner=` on a pipeline or tap capability, witho
 - the table and collection listings: `list_postgres_databases`, `list_postgres_schemas`, `list_postgres_tables`, `list_postgres_columns`, `list_mongodb_databases`, `list_mongodb_collections`, `list_qdrant_collections`, `list_weaviate_classes`, `list_milvus_collections`, `list_chroma_collections`, `list_pgvector_collections`
 - `browse_unity_catalog`
 - the free-form queries `query_postgres`, `query_mongodb` and `query_natural`
+- `list_data_access` (the [data access ledger](/data-access-ledger) names every caller's reads)
 
 `find_data` stays, and returns only pipelines in the key's scope; with `include_unity_catalog` it adds no Unity Catalog tables for such a key. `query_snowflake`, `query_sqlserver` and `query_databricks` stay for previewing a pipeline in scope, but refuse a custom `sql`. The in-platform chats offer the same tools when they run with that key. The same tools are hidden from users limited to catalogs ([Catalog access](/user-auth#catalog-access)).
 
