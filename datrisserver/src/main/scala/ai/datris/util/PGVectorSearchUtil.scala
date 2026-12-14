@@ -70,6 +70,8 @@ object PGVectorSearchUtil extends VectorSearchUtility {
         props.setProperty("password", password)
 
         var conn: Connection = null
+        // Access ledger: from here the search reaches the store (StoreTouch).
+        ai.datris.ledger.StoreTouch.reached()
         try {
             conn = DriverManager.getConnection(jdbcUrl, props)
             conn.setReadOnly(true)
@@ -95,12 +97,15 @@ object PGVectorSearchUtil extends VectorSearchUtility {
                 } finally storedDimStmt.close()
 
             storedDim.foreach { dim =>
-                if (dim != queryEmbedding.length)
+                if (dim != queryEmbedding.length) {
+                    // A refusal before any row is read: not a store failure.
+                    ai.datris.ledger.StoreTouch.refused()
                     throw new DatrisException(
                         s"Vector dimension mismatch on $schema.$table: collection stores $dim-dim vectors but the current embedding model " +
                             s"('${embeddingConfig.model}' at ${embeddingConfig.endpoint}) produces ${queryEmbedding.length}-dim vectors. " +
                             s"Switch the embedding provider in Configuration to one that produces $dim-dim vectors, or re-ingest the collection under the current provider."
                     )
+                }
             }
 
             // Discover columns (exclude id and embedding)

@@ -238,8 +238,7 @@ class SearchAPIController {
             // writes it, else not-datris); rowCount is the hits returned.
             val results = ai.datris.ledger.AccessLedgerCall.read(
                 request,
-                ai.datris.ledger.AccessLedgerRoutes.search(store, container, schema, ai.datris.ledger.AccessLedgerCall.configs()),
-                ai.datris.ledger.AccessLedgerCall.PlatformRefusal
+                ai.datris.ledger.AccessLedgerCall.forSearch(store, container, schema)
             )(ai.datris.ledger.AccessLedgerCall.rows[java.util.List[java.util.Map[String, Any]]](_.size())) {
                 SearchAPIController.hitsFor(
                     request,

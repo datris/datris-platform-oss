@@ -183,8 +183,10 @@ object PostgresQueryUtil {
 
         val timeout = timeoutSeconds(limit)
         val testPool = poolOverride
-        if (testPool != null)
+        if (testPool != null) {
+            ai.datris.ledger.StoreTouch.reached()
             return PostgresPool.withEvictableConnectionFrom(testPool) { (conn, evict) => runOn(conn, finalSql, params, timeout, evict) }
+        }
 
         val secrets = SecretsRetrieverUtil.postgresSecrets()
         // The login queries connect with: the secret's query login when it
@@ -201,6 +203,8 @@ object PostgresQueryUtil {
         // Pooled: this is the interactive path where per-request DriverManager
         // connections hurt most. Connect/login timeouts live in PostgresPool.
         // Pools are keyed by (jdbcUrl, user), so the query login has its own.
+        // Access ledger: from here the read reaches the store (StoreTouch).
+        ai.datris.ledger.StoreTouch.reached()
         PostgresPool.withEvictableConnection(jdbcUrl, user, pass) { (conn, evict) =>
             runOn(conn, finalSql, params, timeout, evict)
         }

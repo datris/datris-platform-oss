@@ -26,10 +26,36 @@ object AccessLedgerRoutes {
 
     /** `unresolvedReason` when the named pipeline is not in the config list
       * or lands no dataset of the route's kind. The query utilities refuse
-      * such a pipeline before reading anything, so a failure with this
-      * reason is not a read and is not recorded ([[AccessLedgerCall]]); a
-      * success (a config list older than the store) is recorded, flagged. */
+      * such a pipeline before touching the store, so only a success (a config
+      * list older than the store) carries it, flagged. */
     val NoDataset: String = "no-dataset"
+
+    /** `unresolvedReason` when the pipeline config list could not be read, so
+      * no dataset could be resolved. The read is still recorded, success or
+      * store failure. */
+    val ConfigListUnreadable: String = "config-list-unreadable"
+
+    /** Longest `datasetId` built from a request (a `not-datris` container):
+      * a longer one keeps a readable prefix and the SHA-256 of the whole id,
+      * so identical oversized names still correlate. */
+    val MaxRequestDatasetIdLength: Int = 255
+
+    private val HashMarker = "~sha256:"
+
+    /** `id` itself when at most [[MaxRequestDatasetIdLength]] characters,
+      * else its prefix plus `~sha256:` and the hex SHA-256 of the whole id,
+      * [[MaxRequestDatasetIdLength]] characters in all. */
+    def boundedDatasetId(id: String): String =
+        if (id == null || id.length <= MaxRequestDatasetIdLength) id
+        else {
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(id.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+            val hex = digest.map(b => f"${b & 0xff}%02x").mkString
+            id.take(MaxRequestDatasetIdLength - HashMarker.length - hex.length) + HashMarker + hex
+        }
+
+    /** The record of a read whose config list could not be read. */
+    def configListUnreadable(accessType: String, pipeline: Option[String]): ResolvedAccess =
+        ResolvedAccess(accessType, Nil, pipeline = pipeline, unresolvedReason = Some(ConfigListUnreadable))
 
     val Rows = "rows"
     val Search = "search"
@@ -105,13 +131,14 @@ object AccessLedgerRoutes {
       * that write it (`VectorSearchRegistry.pipelinesForContainer`): one
       * exact dataset, the first writer's stored `DatasetRef.id`, every writer
       * listed. None: `not-datris`, the id built from the request by
-      * `LineageService.vectorDatasetRef` (Decision 7). */
+      * `LineageService.vectorDatasetRef` (Decision 7), bounded by
+      * [[boundedDatasetId]] (the matching above uses the full name). */
     def search(store: String, container: String, schema: Option[String], configs: Seq[PipelineConfig]): ResolvedAccess = {
         val all = Option(configs).getOrElse(Nil).filter(_ != null)
         val namers = VectorSearchRegistry.pipelinesForContainer(store, container, all, Option(schema).flatten)
         val requested = LineageService.vectorDatasetRef(store, container, Option(schema).flatten)
         val ds =
-            if (namers.isEmpty) AccessDataset(Some(requested.id), requested.kind, Nil, ResolvedAccess.NotDatris)
+            if (namers.isEmpty) AccessDataset(Some(boundedDatasetId(requested.id)), requested.kind, Nil, ResolvedAccess.NotDatris)
             else {
                 val ref = LineageService.datasets(namers.head).find(_.kind == store).getOrElse(requested)
                 AccessDataset(Some(ref.id), ref.kind, namers.map(_.name).distinct, ResolvedAccess.Exact)

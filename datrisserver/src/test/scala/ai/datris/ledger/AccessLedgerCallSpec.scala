@@ -75,51 +75,196 @@ class AccessLedgerCallSpec extends AnyFunSuite with GlobalStateFixture {
         assert(r.resolution == "exact")
     }
 
-    test("the store fails: one failure record, and the same exception reaches the handler") {
+    /** A body that reaches the store, then throws `e` (what a utility does). */
+    private def storeFails(e: Throwable): Nothing = {
+        StoreTouch.reached()
+        throw e
+    }
+
+    test("the store fails after it was reached: one failure record, and the same exception reaches the handler") {
         activate(env())
         capture()
         val boom = new RuntimeException("store down")
-        val thrown = intercept[RuntimeException](AccessLedgerCall.read(objectStoreRequest(), access)(countRows)(throw boom))
+        val thrown = intercept[RuntimeException](AccessLedgerCall.read(objectStoreRequest(), access)(countRows)(storeFails(boom)))
         assert(thrown eq boom)
         assert(captured.map(_.outcome) == List("failure"))
         assert(captured.head.rowCount.isEmpty)
     }
 
-    test("a refusal the utility makes before reading is not a read: not recorded, still rethrown") {
+    test("a throw before the store was reached is not a read: not recorded, rethrown unchanged") {
         activate(env())
         capture()
-        val refusal = new DatrisException("Only SELECT queries are allowed (WITH/CTE is also permitted)")
-        val thrown = intercept[DatrisException](
-            AccessLedgerCall.read(objectStoreRequest(), AccessLedgerRoutes.unresolved(), AccessLedgerCall.PlatformRefusal)(countRows)(throw refusal)
-        )
-        assert(thrown eq refusal)
+        // validation, an unknown pipeline, a missing prefixKey, a missing secret, the embedding call
+        Seq(
+            new DatrisException("Only SELECT queries are allowed (WITH/CTE is also permitted)"),
+            new DatrisException("Pipeline not found: orders"),
+            new DatrisException("Pipeline 'orders' objectStore is missing prefixKey"),
+            new DatrisException("Chroma secret not found: oss/chroma"),
+            new java.io.IOException("embedding provider unreachable"),
+            new ai.datris.util.MongoDBQueryUtil.DatabaseNotAvailableException
+        ).foreach { e =>
+            val thrown = intercept[Exception](AccessLedgerCall.read(objectStoreRequest(), access)(countRows)(throw e))
+            assert(thrown eq e)
+        }
+        assert(captured.isEmpty, captured)
+    }
+
+    test("Chroma and Weaviate failures after the store call are recorded, whatever the exception type") {
+        activate(env())
+        capture()
+        val search = AccessLedgerRoutes.search("chroma", "docs", None, Nil)
+        Seq(
+            new DatrisException("Chroma query failed (HTTP 500): internal error"),
+            new DatrisException("Chroma collection not found: docs"),
+            new DatrisException("Failed to get Weaviate class schema: no such class"),
+            new DatrisException("Weaviate search failed: timeout"),
+            new ai.datris.util.MongoDBQueryUtil.QueryTimeLimitException(30),
+            new ai.datris.util.MongoDBQueryUtil.ResultTooLargeException(1024L)
+        ).foreach { e =>
+            val thrown = intercept[Exception](AccessLedgerCall.read(request("POST", "/api/v1/search/chroma", key = key("a")), search)(countRows)(storeFails(e)))
+            assert(thrown eq e)
+        }
+        assert(captured.map(_.outcome) == List.fill(6)("failure"), captured)
+    }
+
+    test("the utilities signal the store just before their store call, and the Chroma and Weaviate failures come after it") {
+        val util = mainScala.resolve("util")
+        def after(file: String, marker: String, messages: Seq[String]): Unit = {
+            val src = read(util.resolve(file))
+            val at = src.indexOf("ai.datris.ledger.StoreTouch.reached()")
+            assert(at >= 0, file + " never signals the store")
+            messages.foreach(m => assert(src.indexOf(m) > at, file + ": '" + m + "' is thrown before the store signal"))
+            assert(src.indexOf(marker) > at, file + ": " + marker + " runs before the store signal")
+        }
+        after("ChromaSearchUtil.scala", "httpClient.execute(", Seq("Chroma query failed", "Chroma collection not found"))
+        after("WeaviateSearchUtil.scala", "classGetter()", Seq("Failed to get Weaviate class schema", "Weaviate search failed"))
+        after("QdrantSearchUtil.scala", "searchAsync(", Nil)
+        after("MilvusSearchUtil.scala", "new MilvusClientV2(", Nil)
+        after("PGVectorSearchUtil.scala", "DriverManager.getConnection(", Nil)
+        after("MongoDBQueryUtil.scala", "coll.find(", Nil)
+        after("ObjectStoreQueryUtil.scala", "readFuture", Nil)
+        after("SnowflakeQueryUtil.scala", "SnowflakeConnectionUtil.withConnection(", Nil)
+        after("SqlServerQueryUtil.scala", "SqlServerConnectionUtil.withConnection(", Nil)
+        after("DatabricksQueryUtil.scala", "DatabricksConnectionUtil.withConnection(db, pipelineName", Nil)
+        after("PostgresQueryUtil.scala", "PostgresPool.withEvictableConnection(", Nil)
+        // Embedding and the secret come first: their failures are not reads.
+        Seq("QdrantSearchUtil.scala", "MilvusSearchUtil.scala", "WeaviateSearchUtil.scala", "ChromaSearchUtil.scala", "PGVectorSearchUtil.scala").foreach { f =>
+            val src = read(util.resolve(f))
+            assert(src.indexOf("EmbeddingUtil.generateVectors") < src.indexOf("ai.datris.ledger.StoreTouch.reached()"), f)
+        }
+    }
+
+    test("a refusal after the store was contacted (the pgvector dimension pre-check) is not recorded") {
+        activate(env())
+        capture()
+        val e = new DatrisException("Vector dimension mismatch on public.kb: collection stores 1024-dim vectors")
+        intercept[DatrisException](AccessLedgerCall.read(objectStoreRequest(), access)(countRows) {
+            StoreTouch.reached()
+            StoreTouch.refused()
+            throw e
+        })
         assert(captured.isEmpty)
-        // A driver failure wrapped in a DatrisException is the store's: recorded.
-        val driver = new DatrisException("query failed")
-        driver.initCause(new java.sql.SQLException("connection reset"))
-        intercept[DatrisException](
-            AccessLedgerCall.read(objectStoreRequest(), AccessLedgerRoutes.unresolved(), AccessLedgerCall.PlatformRefusal)(countRows)(throw driver)
-        )
-        assert(captured.map(_.outcome) == List("failure"))
+        val src = read(mainScala.resolve("util/PGVectorSearchUtil.scala"))
+        assert(src.indexOf("ai.datris.ledger.StoreTouch.refused()") < src.indexOf("Vector dimension mismatch"))
     }
 
-    test("MongoRefusal: the two bounds are the store's, other platform refusals are not reads") {
-        assert(!AccessLedgerCall.MongoRefusal(new ai.datris.util.MongoDBQueryUtil.QueryTimeLimitException(30)))
-        assert(!AccessLedgerCall.MongoRefusal(new ai.datris.util.MongoDBQueryUtil.ResultTooLargeException(1024L)))
-        assert(AccessLedgerCall.MongoRefusal(new ai.datris.util.MongoDBQueryUtil.DatabaseNotAvailableException))
-        assert(AccessLedgerCall.MongoRefusal(new DatrisException("MongoDB filter contains blocked operator: $where")))
-        assert(!AccessLedgerCall.MongoRefusal(new RuntimeException("socket closed")))
+    test("the store signal outside a recorded read does nothing and does not leak into the next read") {
+        StoreTouch.reached() // no read running: a no-op
+        activate(env())
+        capture()
+        intercept[DatrisException](AccessLedgerCall.read(objectStoreRequest(), access)(countRows)(throw new DatrisException("refused")))
+        assert(captured.isEmpty)
+        // nested: the inner read's signal is its own
+        AccessLedgerCall.read(objectStoreRequest(), access)(countRows) {
+            intercept[RuntimeException](AccessLedgerCall.read(objectStoreRequest(), access)(countRows)(storeFails(new RuntimeException("inner"))))
+            rows3
+        }
+        assert(captured.map(_.outcome) == List("failure", "success"))
     }
 
-    test("a pipeline the config list does not know: a failure is not recorded, a success is recorded flagged") {
+    test("a pipeline the config list does not know: a success is recorded flagged, a refusal is not") {
         activate(env())
         capture()
         val unknown = AccessLedgerRoutes.objectStore("missing", configs)
         assert(unknown.unresolvedReason.contains(AccessLedgerRoutes.NoDataset))
         intercept[DatrisException](AccessLedgerCall.read(objectStoreRequest(), unknown)(countRows)(throw new DatrisException("Pipeline not found: missing")))
-        assert(captured.isEmpty, "the utility refused an unknown pipeline before reading")
+        assert(captured.isEmpty, "the utility refused an unknown pipeline before reaching the store")
         AccessLedgerCall.read(objectStoreRequest(), unknown)(countRows)(rows3)
         assert(captured.size == 1 && captured.head.flagged && captured.head.pipeline.contains("missing"))
+    }
+
+    test("the config list could not be read: the read is still recorded, unresolved, success and store failure alike") {
+        activate(env())
+        capture()
+        val unreadable = AccessLedgerRoutes.configListUnreadable(AccessLedgerRoutes.Rows, Some("orders"))
+        assert(unreadable.unresolvedReason.contains("config-list-unreadable") && unreadable.flagged)
+        AccessLedgerCall.read(objectStoreRequest(), unreadable)(countRows)(rows3)
+        intercept[RuntimeException](AccessLedgerCall.read(objectStoreRequest(), unreadable)(countRows)(storeFails(new RuntimeException("down"))))
+        assert(captured.map(_.outcome) == List("success", "failure"))
+        assert(captured.forall(r => r.unresolvedReason.contains("config-list-unreadable") && r.pipeline.contains("orders")))
+    }
+
+    // ------------------------------------------------------------ PipelineListCache
+
+    test("PipelineListCache: cached for the TTL, a read error is never cached, a list that lacks the name is re-read after a few seconds") {
+        var clock = 0L
+        var reads = 0
+        var fail = false
+        var stored = Seq(objectStorePipeline("orders"))
+        val cache = new PipelineListCache(
+            _ => {
+                reads += 1
+                if (fail) throw new IllegalStateException("config store down")
+                stored
+            },
+            ttlMs = 60000L,
+            refreshAfterMs = 5000L,
+            now = () => clock
+        )
+        def names(r: Either[String, Seq[ai.datris.model.PipelineConfig]]) = r.map(_.map(_.name))
+        val hasOrders: Seq[ai.datris.model.PipelineConfig] => Boolean = _.exists(_.name == "orders")
+        assert(names(cache.get("t", hasOrders)) == Right(Seq("orders")) && reads == 1)
+        clock = 30000L
+        assert(cache.get("t", hasOrders).isRight && reads == 1, "within the TTL: cached")
+        // a pipeline created a moment ago
+        stored = stored :+ objectStorePipeline("fresh")
+        val hasFresh: Seq[ai.datris.model.PipelineConfig] => Boolean = _.exists(_.name == "fresh")
+        assert(names(cache.get("t", hasFresh)).exists(_.contains("fresh")) && reads == 2, "re-read: the cached list did not name it")
+        clock = 31000L
+        assert(names(cache.get("t", _.exists(_.name == "nope"))).isRight && reads == 2, "an unknown name re-reads at most every few seconds")
+        // a read error: Left, and not cached as an empty list
+        clock = 200000L
+        fail = true
+        assert(cache.get("t", hasOrders).isLeft)
+        assert(cache.get("t", hasOrders).isLeft && reads == 4, "the error was not cached: tried again")
+        fail = false
+        assert(names(cache.get("t", hasOrders)).exists(_.contains("orders")))
+    }
+
+    // ------------------------------------------------------------ bounded not-datris id
+
+    test("an oversized searched container: datasetId keeps a prefix and a hash, at most 255 characters, still not-datris") {
+        val huge = "c" * (1024 * 1024)
+        val r = AccessLedgerRoutes.search("qdrant", huge, None, Seq(qdrantPipeline("docs", "docs_chunks")))
+        assert(r.resolution == "not-datris" && r.flagged)
+        val id = r.datasets.head.datasetId.get
+        assert(id.length == AccessLedgerRoutes.MaxRequestDatasetIdLength, id.length)
+        assert(id.startsWith("dataset:qdrant:ccc"))
+        assert(id.contains("~sha256:"))
+        // identical oversized names correlate; different ones do not
+        assert(AccessLedgerRoutes.search("qdrant", huge, None, Nil).datasets.head.datasetId.contains(id))
+        assert(!AccessLedgerRoutes.search("qdrant", huge + "d", None, Nil).datasets.head.datasetId.contains(id))
+        // a pgvector schema counts toward the same bound
+        val pg = AccessLedgerRoutes.search("pgvector", "t", Some("s" * 5000), Nil).datasets.head.datasetId.get
+        assert(pg.length == 255 && pg.startsWith("dataset:pgvector:sss"))
+        // short names are untouched
+        assert(AccessLedgerRoutes.search("qdrant", "short", None, Nil).datasets.head.datasetId.contains("dataset:qdrant:short"))
+        assert(AccessLedgerRoutes.boundedDatasetId("x" * 255) == "x" * 255)
+        // the match is made on the full name: a pipeline's own long container stays exact with its stored id
+        val longName = "k" * 300
+        val p = qdrantPipeline("long", longName)
+        val exact = AccessLedgerRoutes.search("qdrant", longName, None, Seq(p))
+        assert(exact.resolution == "exact" && exact.datasets.head.datasetId.contains("dataset:qdrant:" + longName))
     }
 
     test("resolving access or completing it throws: recorded unresolved or as resolved, never a throw into the handler") {

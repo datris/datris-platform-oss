@@ -51,7 +51,7 @@ class QueryAPIController {
 
             // Access ledger: caller SQL names no pipeline, so the read is
             // recorded unresolved (story 3 resolves it); never the SQL text.
-            val results = AccessLedgerCall.read(AccessLedgerCall.currentRequest, AccessLedgerRoutes.unresolved(), AccessLedgerCall.PlatformRefusal)(
+            val results = AccessLedgerCall.read(AccessLedgerCall.currentRequest, AccessLedgerRoutes.unresolved())(
                 AccessLedgerCall.rows[java.util.List[java.util.Map[String, Any]]](_.size())
             )(PostgresQueryUtil.query(sql, database, limit))
 
@@ -96,8 +96,9 @@ class QueryAPIController {
             // does not read before any client is created.
             val database = Option(body.get("database")).map(_.toString).orNull
             // Access ledger: a named collection, not a pipeline: unresolved
-            // (story 3). A database the route refuses is not a read.
-            val results = AccessLedgerCall.read(AccessLedgerCall.currentRequest, AccessLedgerRoutes.unresolved(), AccessLedgerCall.MongoRefusal)(
+            // (story 3). A database the route refuses is not a read (it is
+            // refused before MongoDBQueryUtil reaches the store).
+            val results = AccessLedgerCall.read(AccessLedgerCall.currentRequest, AccessLedgerRoutes.unresolved())(
                 AccessLedgerCall.rows[java.util.List[String]](_.size())
             )(MongoDBQueryUtil.query(collection, filter, projection, limit, database))
 
@@ -154,7 +155,7 @@ class QueryAPIController {
             val limit = QueryAPIController.parseLimit(body.get("limit"), 100)
 
             // Access ledger: the pipeline's object-store dataset, exact.
-            val result = AccessLedgerCall.read(request, AccessLedgerRoutes.objectStore(pipelineName, AccessLedgerCall.configs()))(
+            val result = AccessLedgerCall.read(request, AccessLedgerCall.forPipeline(pipelineName)(AccessLedgerRoutes.objectStore(pipelineName, _)))(
                 AccessLedgerCall.rows[ObjectStoreQueryUtil.QueryResult](r => if (r == null || r.rows == null) 0 else r.rows.size())
             )(QueryAPIController.restrictedObjectStoreResult(request, ObjectStoreQueryUtil.query(pipelineName, limit)))
             new ResponseEntity[String](QueryAPIController.objectStoreResponseJson(pipelineName, result), HttpStatus.OK)
@@ -197,8 +198,7 @@ class QueryAPIController {
             // is exact; caller SQL is recorded unresolved, never its text.
             val (result, rows) = AccessLedgerCall.read(
                 request,
-                AccessLedgerRoutes.warehouse("snowflake", pipelineName, sql, AccessLedgerCall.configs()),
-                AccessLedgerCall.PlatformRefusal
+                AccessLedgerCall.forPipeline(pipelineName)(AccessLedgerRoutes.warehouse("snowflake", pipelineName, sql, _))
             )(AccessLedgerCall.rows[(SnowflakeQueryUtil.SnowflakeQueryResult, java.util.List[java.util.Map[String, Any]])](_._2.size())) {
                 val r = SnowflakeQueryUtil.query(pipelineName, sql, limit)
                 (r, QueryAPIController.restrictedRows(request, r.results))
@@ -256,8 +256,7 @@ class QueryAPIController {
             // is exact; caller SQL is recorded unresolved, never its text.
             val (result, rows) = AccessLedgerCall.read(
                 request,
-                AccessLedgerRoutes.warehouse("sqlserver", pipelineName, sql, AccessLedgerCall.configs()),
-                AccessLedgerCall.PlatformRefusal
+                AccessLedgerCall.forPipeline(pipelineName)(AccessLedgerRoutes.warehouse("sqlserver", pipelineName, sql, _))
             )(AccessLedgerCall.rows[(SqlServerQueryUtil.SqlServerQueryResult, java.util.List[java.util.Map[String, Any]])](_._2.size())) {
                 val r = SqlServerQueryUtil.query(pipelineName, sql, limit)
                 (r, QueryAPIController.restrictedRows(request, r.results))
@@ -313,8 +312,7 @@ class QueryAPIController {
             // is exact; caller SQL is recorded unresolved, never its text.
             val (result, rows) = AccessLedgerCall.read(
                 request,
-                AccessLedgerRoutes.warehouse("databricks", pipelineName, sql, AccessLedgerCall.configs()),
-                AccessLedgerCall.PlatformRefusal
+                AccessLedgerCall.forPipeline(pipelineName)(AccessLedgerRoutes.warehouse("databricks", pipelineName, sql, _))
             )(AccessLedgerCall.rows[(DatabricksQueryUtil.DatabricksQueryResult, java.util.List[java.util.Map[String, Any]])](_._2.size())) {
                 val r = DatabricksQueryUtil.query(pipelineName, sql, limit)
                 (r, QueryAPIController.restrictedRows(request, r.results))
@@ -394,7 +392,7 @@ class QueryAPIController {
 
             // Step 3: Execute the generated SQL. Access ledger: AI-written SQL
             // is recorded unresolved (story 3), never its text.
-            val results = AccessLedgerCall.read(AccessLedgerCall.currentRequest, AccessLedgerRoutes.unresolved(), AccessLedgerCall.PlatformRefusal)(
+            val results = AccessLedgerCall.read(AccessLedgerCall.currentRequest, AccessLedgerRoutes.unresolved())(
                 AccessLedgerCall.rows[java.util.List[java.util.Map[String, Any]]](_.size())
             )(PostgresQueryUtil.query(sql, database, limit))
 

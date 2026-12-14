@@ -165,6 +165,8 @@ object MongoDBQueryUtil {
         logger.info("Querying MongoDB collection: " + collection + " with limit: " + limitApplied.map(_.toString).getOrElse("unlimited"))
 
         val seconds = timeoutSeconds(limit)
+        // Access ledger: from here the read reaches the store (StoreTouch).
+        ai.datris.ledger.StoreTouch.reached()
         val client = newClient(seconds)
 
         try {

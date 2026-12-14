@@ -5,17 +5,18 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.model.{DatrisEnvironment, PipelineConfig}
 import jakarta.servlet.http.HttpServletRequest
 import org.springframework.web.context.request.{RequestContextHolder, ServletRequestAttributes}
 
 import scala.util.control.NonFatal
 
 /** How a read handler records its read (plans/stories/access-ledger-store-exact-reads.md,
-  * Decision 5): wrap the store call, and only the store call, in [[read]].
-  * Every check that refuses a request (missing parameter, scope refusal)
-  * stays before it, so a refusal is never recorded. The handler's result,
-  * response body and status are untouched, and nothing here throws into the
-  * handler: the read's own exception is rethrown as it was. */
+  * Decision 5): wrap the store call in [[read]]. Every check that refuses a
+  * request (missing parameter, scope refusal) stays before it, so a refusal
+  * is never recorded. The handler's result, response body and status are
+  * untouched, and nothing here throws into the handler: the read's own
+  * exception is rethrown as it was. */
 object AccessLedgerCall {
 
     /** Runs `body` (the store read). With the ledger not enabled: `body` and
@@ -24,30 +25,25 @@ object AccessLedgerCall {
       * (a throw there becomes [[AccessLedgerRoutes.unresolved]]), then:
       *   - `body` returns: one `success` record of `complete(access, result)`
       *     (the row count, or for find the hits' datasets) with the duration;
-      *   - `body` throws: one `failure` record of `access`, unless
-      *     `notARead(e)` (a refusal the store utility makes before it reads
-      *     anything) or `access` names no dataset
-      *     ([[AccessLedgerRoutes.NoDataset]]: the utility refuses an unknown
-      *     pipeline before reading); then the exception is rethrown. */
-    def read[T](
-        request: HttpServletRequest,
-        access: => ResolvedAccess,
-        notARead: Throwable => Boolean = _ => false
-    )(complete: (ResolvedAccess, T) => ResolvedAccess)(body: => T): T = {
+      *   - `body` throws after the utility signalled [[StoreTouch.reached]]:
+      *     one `failure` record of `access`. A throw before that signal (a
+      *     refusal the utility makes without touching the store: validation,
+      *     an unknown pipeline, a missing secret, the embedding call) or after
+      *     [[StoreTouch.refused]] is not a read and is not recorded.
+      * Either way the exception is rethrown unchanged. */
+    def read[T](request: HttpServletRequest, access: => ResolvedAccess)(complete: (ResolvedAccess, T) => ResolvedAccess)(body: => T): T = {
         if (request == null || !AccessLedger.enabled) return body
         val resolved =
             try Option(access).getOrElse(AccessLedgerRoutes.unresolved())
             catch { case NonFatal(_) => AccessLedgerRoutes.unresolved() }
         val t0 = System.nanoTime()
         def ms: Option[Long] = Some((System.nanoTime() - t0) / 1000000L)
+        val reached = Array(false)
         val result =
-            try body
+            try StoreTouch.watching(reached)(body)
             catch {
                 case NonFatal(e) =>
-                    val skip =
-                        try notARead(e) || resolved.unresolvedReason.contains(AccessLedgerRoutes.NoDataset)
-                        catch { case NonFatal(_) => false }
-                    if (!skip) AccessLedger.record(request, resolved, "failure", ms)
+                    if (reached(0)) AccessLedger.record(request, resolved, "failure", ms)
                     throw e
             }
         val done =
@@ -55,26 +51,6 @@ object AccessLedgerCall {
             catch { case NonFatal(_) => resolved }
         AccessLedger.record(request, done, "success", ms)
         result
-    }
-
-    /** `notARead` for the SQL and search utilities: their own refusals are
-      * [[ai.datris.model.DatrisException]]s thrown before anything is read
-      * (query validation, an unknown pipeline or destination, a blocked
-      * operator, a vector-dimension pre-check). A driver failure
-      * ([[java.sql.SQLException]] anywhere in the cause chain) is the store's
-      * and is recorded. */
-    val PlatformRefusal: Throwable => Boolean = {
-        case e: ai.datris.model.DatrisException =>
-            !Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).take(32).exists(_.isInstanceOf[java.sql.SQLException])
-        case _ => false
-    }
-
-    /** `notARead` for `POST /query/mongodb`: [[PlatformRefusal]], except the
-      * two bounds (time limit, result size), which the store hit while reading. */
-    val MongoRefusal: Throwable => Boolean = {
-        case _: ai.datris.util.MongoDBQueryUtil.QueryTimeLimitException => false
-        case _: ai.datris.util.MongoDBQueryUtil.ResultTooLargeException => false
-        case e => PlatformRefusal(e)
     }
 
     /** `complete` for a rows read: the number of rows the caller got. */
@@ -90,7 +66,31 @@ object AccessLedgerCall {
             }
         catch { case NonFatal(_) => null }
 
-    /** The pipeline configs dataset resolution reads: the cached list
-      * (`LineageService.pipelines()`), so a read does not read every config. */
-    def configs(): Seq[ai.datris.model.PipelineConfig] = ai.datris.util.LineageService.pipelines()
+    // ------------------------------------------------------------ config list
+
+    /** The pipeline configs dataset resolution reads: a pipelines-only cached
+      * list per environment ([[PipelineListCache]]), so a read does not read
+      * every config and a read error is never cached as "no pipelines". */
+    private val pipelineLists = new PipelineListCache(table => ai.datris.util.PipelineConfigIO.readAll(table))
+
+    private def configs(satisfied: Seq[PipelineConfig] => Boolean): Either[String, Seq[PipelineConfig]] =
+        pipelineLists.get(DatrisEnvironment.current.pipelineTableName, satisfied)
+
+    /** A route that names `pipeline`: `f` on the config list (re-read when it
+      * does not name the pipeline and is a few seconds old); unresolved
+      * ([[AccessLedgerRoutes.ConfigListUnreadable]]) when the list cannot be read. */
+    def forPipeline(pipeline: String)(f: Seq[PipelineConfig] => ResolvedAccess): ResolvedAccess =
+        configs(_.exists(c => c.name == pipeline)) match {
+            case Right(c) => f(c)
+            case Left(_) => AccessLedgerRoutes.configListUnreadable(AccessLedgerRoutes.Rows, Option(pipeline))
+        }
+
+    /** `POST /search/{store}`: [[AccessLedgerRoutes.search]] on the config
+      * list (re-read when no pipeline names the container and it is a few
+      * seconds old); unresolved when the list cannot be read. */
+    def forSearch(store: String, container: String, schema: Option[String]): ResolvedAccess =
+        configs(c => ai.datris.util.VectorSearchRegistry.pipelinesForContainer(store, container, c, schema).nonEmpty) match {
+            case Right(c) => AccessLedgerRoutes.search(store, container, schema, c)
+            case Left(_) => AccessLedgerRoutes.configListUnreadable(AccessLedgerRoutes.Search, None)
+        }
 }

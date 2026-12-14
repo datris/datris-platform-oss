@@ -91,6 +91,8 @@ object ObjectStoreQueryUtil {
 
         val spark = SparkSessionManager.getOrCreate()
         ObjectStoreSpark.applyPerBucketConfig(spark, bucket, objectStore)
+        // Access ledger: from here the read reaches the store (StoreTouch).
+        ai.datris.ledger.StoreTouch.reached()
 
         // Group the Spark jobs we're about to launch so we can cancel them
         // cleanly if the timeout fires. Without a job group, an orphaned read

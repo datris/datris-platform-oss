@@ -54,6 +54,8 @@ object QdrantSearchUtil extends VectorSearchUtility {
 
         logger.info("Searching Qdrant collection: " + collection + " at " + host + ":" + port)
 
+        // Access ledger: from here the search reaches the store (StoreTouch).
+        ai.datris.ledger.StoreTouch.reached()
         val grpcClientBuilder = QdrantGrpcClient.newBuilder(host, port, false)
         if (apiKey.nonEmpty) grpcClientBuilder.withApiKey(apiKey)
         val client = new QdrantClient(grpcClientBuilder.build())

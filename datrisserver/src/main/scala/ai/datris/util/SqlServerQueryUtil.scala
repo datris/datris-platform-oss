@@ -158,6 +158,8 @@ object SqlServerQueryUtil {
 
         logger.info("Executing read-only SQL Server query for pipeline '" + pipelineName + "': " + finalSql)
 
+        // Access ledger: from here the read reaches the store (StoreTouch).
+        ai.datris.ledger.StoreTouch.reached()
         SqlServerConnectionUtil.withConnection(db) { conn =>
             try run(conn, finalSql, unlimited, effectiveLimit)
             catch {
