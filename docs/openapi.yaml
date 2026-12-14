@@ -8274,7 +8274,8 @@ paths:
         newest first, one page at a time. Sessions need the admin role; API
         keys need `access-ledger:read` (full-access and legacy keys hold it).
         Answers 200 `{"enabled": false, "entries": []}` while the ledger is
-        off. Reading the ledger is neither recorded in the ledger nor audited.
+        off. Reading the ledger is never a ledger record, and is audited (as
+        `access-ledger` / `read`) only with `AUDIT_LOG_READS=true`.
       parameters:
         - name: since
           in: query
@@ -8413,7 +8414,8 @@ paths:
       summary: Data access ledger filter values (admin)
       description: >-
         Admin-only. Distinct callers, caller types, key owners, key teams and
-        pipelines seen in the last 30 days, for filter lists. Not cached.
+        pipelines seen in the last 30 days, for filter lists. Cached for 60
+        seconds per tenant.
         200 `{"enabled": false, ...}` while the ledger is off.
       responses:
         '200':
@@ -8516,8 +8518,11 @@ paths:
         `GET /api/v1/access-ledger` (no `limit`/`cursor`), newest first, one
         row per dataset a record touched (one row for a record with none),
         at most 50,000 rows and never part of a record. Streamed. Cells a
-        spreadsheet would read as a formula are prefixed with `'`. The export
-        is recorded in the audit log (`access-ledger` / `export`).
+        spreadsheet would read as a formula are prefixed with `'`. An export
+        cut short by the row cap or a failed read ends with a line starting
+        `# truncated:`. The export is one audit log entry (`access-ledger` /
+        `export`), with `truncated` and `truncatedReason` (`row-cap`,
+        `read-error`, `client-disconnected`) when it stopped short.
         `Content-Disposition` is `attachment; filename="datris-access-ledger.csv"`.
       parameters:
         - name: since

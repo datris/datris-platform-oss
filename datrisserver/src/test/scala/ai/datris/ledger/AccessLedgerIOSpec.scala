@@ -209,6 +209,17 @@ class AccessLedgerIOSpec extends AnyFunSuite with BeforeAndAfterEach with Global
         assert(run(AccessLedgerIO.Query(dataset = Some(".*"))).isEmpty)
     }
 
+    // Review round 1, finding 1: a not-datris entry has a table and no datasetId.
+    test("text matches a not-datris table name") {
+        seed()
+        assert(run(AccessLedgerIO.Query(dataset = Some("hr_salaries"))) == newestFirst("r4"))
+        assert(run(AccessLedgerIO.Query(dataset = Some("datris.public.hr_salaries"))) == newestFirst("r4"))
+        assert(run(AccessLedgerIO.Query(dataset = Some("HR_SALARIES"))) == newestFirst("r4"), "case-insensitive")
+        assert(run(AccessLedgerIO.Query(dataset = Some("public.hr.salaries"))).isEmpty, "literal, not a pattern")
+        // an id-shaped value still compares datasetId only
+        assert(run(AccessLedgerIO.Query(dataset = Some("dataset:postgres:datris.public.hr_salaries"))).isEmpty)
+    }
+
     test("pipeline: the pipeline the read named") {
         seed()
         assert(run(AccessLedgerIO.Query(pipeline = Some("sales_orders"))) == newestFirst("r1"))

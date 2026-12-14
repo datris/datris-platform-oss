@@ -176,28 +176,46 @@ class AccessLedgerAPIController {
         val w = response.getWriter
         w.write(AccessLedgerAPIController.CsvHeader + "\n")
         var rows = 0
-        val records =
-            try
-                AccessLedgerIO.foreachWhile(q, AccessLedgerIO.ExportMaxRows) { d =>
-                    val lines = AccessLedgerAPIController.csvRows(d)
-                    if (rows + lines.size > AccessLedgerIO.ExportMaxRows) false
-                    else {
-                        lines.foreach { l => w.write(l); w.write("\n") }
-                        rows += lines.size
-                        true
-                    }
+        // Why the export stopped short, if it did (review round 1, finding 2).
+        var stopped: Option[String] = None
+        try
+            AccessLedgerIO.foreachWhile(q, AccessLedgerIO.ExportMaxRows + 1) { d =>
+                val lines = AccessLedgerAPIController.csvRows(d)
+                if (rows + lines.size > AccessLedgerIO.ExportMaxRows) {
+                    stopped = Some(AccessLedgerAPIController.StopRowCap)
+                    false
+                } else {
+                    val before = rows
+                    lines.foreach { l => w.write(l); w.write("\n") }
+                    rows += lines.size
+                    // A PrintWriter swallows IOExceptions: check now and then, and stop
+                    // reading once the client has gone.
+                    if (rows / AccessLedgerAPIController.CheckEveryRows != before / AccessLedgerAPIController.CheckEveryRows && w.checkError()) {
+                        stopped = Some(AccessLedgerAPIController.StopDisconnected)
+                        false
+                    } else true
                 }
-            catch {
-                case e: Exception =>
-                    // The header is already sent: the CSV ends where the read stopped.
-                    logger.warn("Access ledger export stopped after " + rows + " rows: " + e.getClass.getSimpleName)
-                    -1
             }
+        catch {
+            case e: Exception =>
+                // The header is already sent: the marker line below says the file is cut short.
+                logger.warn("Access ledger export stopped after " + rows + " rows: " + e.getClass.getSimpleName)
+                stopped = Some(AccessLedgerAPIController.StopReadError)
+        }
+        stopped.foreach {
+            case AccessLedgerAPIController.StopDisconnected => // nobody to tell
+            case why => w.write(AccessLedgerAPIController.truncatedMarker(why) + "\n")
+        }
         w.flush()
+        val delivered = !w.checkError()
 
         val md = new JsonObject()
         md.addProperty("rows", rows)
-        if (records < 0) md.addProperty("truncated", true)
+        stopped.foreach { why =>
+            md.addProperty("truncated", true)
+            md.addProperty("truncatedReason", why)
+        }
+        if (!delivered) md.addProperty("delivered", false)
         Seq(
             "since" -> since,
             "until" -> until,
@@ -268,6 +286,22 @@ object AccessLedgerAPIController {
     )
 
     val CsvHeader: String = CsvColumns.mkString(",")
+
+    /** Why an export stopped short: the 50,000-row cap, a failed or timed-out
+      * read, or a client that went away. */
+    val StopRowCap = "row-cap"
+    val StopReadError = "read-error"
+    val StopDisconnected = "client-disconnected"
+
+    /** How often (rows) the export checks the writer for a gone client. */
+    private[api] val CheckEveryRows = 1000
+
+    /** The last line of an export that stopped short (documented): a CSV
+      * consumer sees it as a one-field row starting with `#`. */
+    def truncatedMarker(why: String): String =
+        if (why == StopRowCap)
+            "# truncated: more records match than the 50,000-row export limit; narrow the filter (for example a later since) and export again"
+        else "# truncated: the export stopped early because the ledger could not be read in time; narrow the filter and export again"
 
     private def opt(s: String): Option[String] = Option(s).map(_.trim).filter(_.nonEmpty)
 

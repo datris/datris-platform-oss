@@ -2,7 +2,7 @@
   <div class="header">
     <div>
       <h3>Data Access</h3>
-      <p class="hint">Who read which data: every query, vector search and discovery call over pipeline data, by caller, with the datasets each read touched. Viewing this list is not recorded.</p>
+      <p class="hint">Who read which data: every query, vector search and discovery call over pipeline data, by caller, with the datasets each read touched. Viewing this list is not a ledger record.</p>
     </div>
     <div class="header-actions" *ngIf="enabled">
       <button class="btn-secondary" (click)="reload()" [disabled]="loading" title="Refresh">Refresh</button>
@@ -13,6 +13,7 @@
   </div>
 
   <p class="error" role="alert" *ngIf="error">{{ error }}</p>
+  <p class="drop-warning" role="status" *ngIf="exportNotice">{{ exportNotice }}</p>
 
   <!-- Disabled state -->
   <div class="disabled-card" *ngIf="status && !enabled">
@@ -38,26 +39,17 @@
         <input type="datetime-local" [(ngModel)]="customUntil" name="customUntil" (change)="reload()" aria-label="To" title="To" />
       </div>
 
-      <select [(ngModel)]="filter.actorType" name="actorType" (change)="reload()" aria-label="Caller type" title="Caller type">
-        <option value="">All caller types</option>
-        <option *ngFor="let t of facets?.actorTypes" [value]="t">{{ t }}</option>
-      </select>
-      <select [(ngModel)]="filter.actor" name="actor" (change)="reload()" aria-label="Caller" title="Caller">
-        <option value="">All callers</option>
-        <option *ngFor="let a of facets?.actors" [value]="a">{{ a }}</option>
-      </select>
-      <select [(ngModel)]="filter.keyOwner" name="keyOwner" (change)="reload()" aria-label="Key owner" title="Key owner">
-        <option value="">Any key owner</option>
-        <option *ngFor="let o of facets?.keyOwners" [value]="o">{{ o }}</option>
-      </select>
-      <select [(ngModel)]="filter.keyTeam" name="keyTeam" (change)="reload()" aria-label="Key team" title="Key team">
-        <option value="">Any key team</option>
-        <option *ngFor="let t of facets?.keyTeams" [value]="t">{{ t }}</option>
-      </select>
-      <select [(ngModel)]="filter.pipeline" name="pipeline" (change)="reload()" aria-label="Pipeline" title="Pipeline">
-        <option value="">Any pipeline</option>
-        <option *ngFor="let p of facets?.pipelines" [value]="p">{{ p }}</option>
-      </select>
+      <!-- Free text with suggestions from /facets; still usable when the facets cannot be read. -->
+      <input type="text" list="da-actor-types" placeholder="Caller type…" [(ngModel)]="filter.actorType" (ngModelChange)="onTextInput()" name="actorType" aria-label="Caller type" title="Caller type" />
+      <datalist id="da-actor-types"><option *ngFor="let t of facets?.actorTypes" [value]="t"></option></datalist>
+      <input type="text" list="da-actors" placeholder="Caller…" [(ngModel)]="filter.actor" (ngModelChange)="onTextInput()" name="actor" aria-label="Caller" title="Caller" />
+      <datalist id="da-actors"><option *ngFor="let a of facets?.actors" [value]="a"></option></datalist>
+      <input type="text" list="da-key-owners" placeholder="Key owner…" [(ngModel)]="filter.keyOwner" (ngModelChange)="onTextInput()" name="keyOwner" aria-label="Key owner" title="Key owner" />
+      <datalist id="da-key-owners"><option *ngFor="let o of facets?.keyOwners" [value]="o"></option></datalist>
+      <input type="text" list="da-key-teams" placeholder="Key team…" [(ngModel)]="filter.keyTeam" (ngModelChange)="onTextInput()" name="keyTeam" aria-label="Key team" title="Key team" />
+      <datalist id="da-key-teams"><option *ngFor="let t of facets?.keyTeams" [value]="t"></option></datalist>
+      <input type="text" list="da-pipelines" placeholder="Pipeline…" [(ngModel)]="filter.pipeline" (ngModelChange)="onTextInput()" name="pipeline" aria-label="Pipeline" title="Pipeline" />
+      <datalist id="da-pipelines"><option *ngFor="let p of facets?.pipelines" [value]="p"></option></datalist>
       <select [(ngModel)]="filter.resolution" name="resolution" (change)="reload()" aria-label="Resolution" title="Resolution">
         <option value="">Any resolution</option>
         <option value="exact">exact</option>

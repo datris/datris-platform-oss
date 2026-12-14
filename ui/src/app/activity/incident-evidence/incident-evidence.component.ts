@@ -108,11 +108,15 @@ export class IncidentEvidenceComponent implements OnChanges {
       if (ds > 0) parts.push(plural(ds, 'dataset'));
       this.blastLine = 'feeds ' + parts.join(', ');
       const agents = br.agentsThatQueriedLast7d;
-      // readersSource: 'access-ledger' (the data access ledger, when on) or 'audit-log' (audited reads).
+      // readersSource: 'access-ledger', 'audit-log', or both while the ledger is younger than a week.
       const from = br.readersSource === 'access-ledger' ? ' (from the access ledger)'
-        : br.readersSource === 'audit-log' ? ' (from the audit log)' : '';
+        : br.readersSource === 'audit-log' ? ' (from the audit log)'
+        : br.readersSource === 'access-ledger+audit-log' ? ' (from the access ledger and the audit log)' : '';
       if (agents === undefined || agents === null) {
-        this.readersLine = 'downstream readers unknown — the access ledger is off and reads are not audited';
+        // The cause when the server knows it; otherwise (and on evidence stored before the ledger) as before.
+        this.readersLine = br.readersUnknown === 'access-ledger-unreadable'
+          ? 'downstream readers unknown — the access ledger could not be read'
+          : 'downstream readers unknown — reads are not audited';
       } else if (agents.length === 0) {
         this.readersLine = 'no agent reads this week' + from;
       } else {

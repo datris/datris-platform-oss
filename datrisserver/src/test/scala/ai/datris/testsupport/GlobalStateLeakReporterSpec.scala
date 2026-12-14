@@ -131,6 +131,22 @@ class GlobalStateLeakReporterSpec extends AnyFunSuite {
         }
     }
 
+    test("a suite that leaves the access ledger's facets cache filled is named with that state; restore empties it") {
+        clean {
+            val report = runSuite("LeavesLedgerFacetsSuite") {
+                ai.datris.ledger.AccessLedgerIO.facetCache
+                    .put("test|leak", ai.datris.ledger.AccessLedgerIO.CachedFacets(new com.google.gson.JsonObject(), Long.MaxValue))
+            }
+            assertNamed(report, "LeavesLedgerFacetsSuite", "AccessLedgerIO.facetCache holds 1")
+            val empty = GlobalStateSnapshot.take()
+            ai.datris.ledger.AccessLedgerIO.facetCache
+                .put("test|leak", ai.datris.ledger.AccessLedgerIO.CachedFacets(new com.google.gson.JsonObject(), Long.MaxValue))
+            assert(GlobalStateSnapshot.take().differencesFrom(empty).exists(_.startsWith("AccessLedgerIO.facetCache")))
+            GlobalStateSnapshot.restore(empty)
+            assert(ai.datris.ledger.AccessLedgerIO.facetCache.isEmpty)
+        }
+    }
+
     test("a suite that leaves the MongoDB loader's client seam set is named with that seam") {
         clean {
             val report = runSuite("LeavesMongoLoaderClientSuite") {

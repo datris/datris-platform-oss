@@ -57,7 +57,9 @@ final case class GlobalStateSnapshot(
     // The ledger's config-list seam and how many pipeline lists it holds
     // (story 1 review follow-up).
     ledgerConfigList: AnyRef = ai.datris.ledger.AccessLedgerCall.configListOverride,
-    ledgerCachedLists: Int = ai.datris.ledger.AccessLedgerCall.pipelineLists.size
+    ledgerCachedLists: Int = ai.datris.ledger.AccessLedgerCall.pipelineLists.size,
+    // The ledger's facets cache (plans/stories/access-ledger-api-mcp-ui.md, review round 1).
+    ledgerCachedFacets: Int = ai.datris.ledger.AccessLedgerIO.facetCache.size
 ) {
 
     /** Human-readable differences from `other`, empty when none. */
@@ -88,6 +90,9 @@ final case class GlobalStateSnapshot(
             if (ledgerCachedLists != other.ledgerCachedLists)
                 Some("AccessLedgerCall.pipelineLists (" + ledgerCachedLists + " vs " + other.ledgerCachedLists + " held)")
             else None,
+            if (ledgerCachedFacets != other.ledgerCachedFacets)
+                Some("AccessLedgerIO.facetCache (" + ledgerCachedFacets + " vs " + other.ledgerCachedFacets + " held)")
+            else None,
             if (datrisProperties != other.datrisProperties) Some("datris.* system properties " + datrisProperties + " vs " + other.datrisProperties) else None
         ).flatten
     }
@@ -117,7 +122,8 @@ object GlobalStateSnapshot {
         ai.datris.ledger.AccessLedger.active,
         ai.datris.ledger.AccessLedger.sqlResolveTimeoutMsOverride,
         ai.datris.ledger.AccessLedgerCall.configListOverride,
-        ai.datris.ledger.AccessLedgerCall.pipelineLists.size
+        ai.datris.ledger.AccessLedgerCall.pipelineLists.size,
+        ai.datris.ledger.AccessLedgerIO.facetCache.size
     )
 
     def datrisProperties(): Map[String, String] =
@@ -150,6 +156,7 @@ object GlobalStateSnapshot {
         ai.datris.ledger.AccessLedger.sqlResolveTimeoutMsOverride = s.ledgerSqlResolveTimeoutMs
         ai.datris.ledger.AccessLedgerCall.configListOverride = s.ledgerConfigList.asInstanceOf[String => Seq[ai.datris.model.PipelineConfig]]
         if (s.ledgerCachedLists == 0) ai.datris.ledger.AccessLedgerCall.pipelineLists.clear()
+        if (s.ledgerCachedFacets == 0) ai.datris.ledger.AccessLedgerIO.facetCache.clear()
         val now = datrisProperties()
         (now.keySet -- s.datrisProperties.keySet).foreach(System.clearProperty)
         s.datrisProperties.foreach { case (k, v) => System.setProperty(k, v) }

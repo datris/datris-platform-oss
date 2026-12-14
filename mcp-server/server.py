@@ -3939,7 +3939,7 @@ def _base_tools():
                 "how each was resolved (exact | not-datris | unresolved, with the reason when unresolved), the row count, "
                 "the outcome, and whether the read was flagged (any read not resolved exact: a table no pipeline writes, or one that could not be determined). "
                 "Every filter is optional and compared as data. Pages are at most `limit` records (default 100, max 1000); "
-                "pass the returned `nextCursor` as `cursor` for the next page. Reading the ledger is not itself recorded. "
+                "pass the returned `nextCursor` as `cursor` for the next page. Reading the ledger is not itself a ledger record. "
                 "Needs the access-ledger:read capability (administrators); a key limited to a catalog or to what it created "
                 "is refused. Returns {enabled:false, entries:[]} when the ledger is off."
             ),

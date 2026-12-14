@@ -28,7 +28,7 @@ Each record holds:
 
 Records hold no row values and no SQL text. For caller SQL the record keeps the statement's SHA-256 (`sqlSha256`) and length (`sqlLength`) so identical statements can be matched. Responses and permissions are the same whether the ledger is on or off.
 
-Reading the ledger (the page, facets and status, in the UI or over REST) is not itself recorded, in the ledger or the audit log. The CSV export is recorded in the audit log.
+Reading the ledger (the page, facets and status, in the UI or over REST) is never a ledger record. It is not in the audit log either, unless `AUDIT_LOG_READS=true`: then each page, facets and status read is an `access-ledger` / `read` entry, like any other audited read. The CSV export is always one audit log entry (below).
 
 ## Turning it on and off
 
@@ -92,7 +92,7 @@ All routes are `GET`, need an administrator session or a key with `access-ledger
 | Route | Returns |
 |-------|---------|
 | `GET /api/v1/access-ledger` | A page of records, newest first: `{"enabled": true, "entries": [...], "nextCursor": "..."}` |
-| `GET /api/v1/access-ledger/facets` | The callers, caller types, key owners, key teams and pipelines seen in the last 30 days |
+| `GET /api/v1/access-ledger/facets` | The callers, caller types, key owners, key teams and pipelines seen in the last 30 days, cached for 60 seconds |
 | `GET /api/v1/access-ledger/status` | Whether it is on, retention, strict mode, and the dropped, unrecorded and queue counters |
 | `GET /api/v1/access-ledger/export` | CSV of the filter (below) |
 
@@ -128,11 +128,20 @@ A read that takes longer than 15 seconds (a text `dataset` filter over a large l
 ts,actorType,actor,keyOwner,keyTeam,onBehalfOf,agentSession,reason,route,access,accessType,pipeline,datasetId,table,resolution,flagged,rowCount,outcome
 ```
 
-`onBehalfOf` is the signed-in person for Assistant records. Cells that a spreadsheet would read as a formula are prefixed with `'`. Each export writes one audit log entry (`access-ledger` / `export`, with the row count and filters) when the audit log is on.
+`onBehalfOf` is the signed-in person for Assistant records. Cells that a spreadsheet would read as a formula are prefixed with `'`.
+
+An export that stops short ends with a line starting `# truncated:`, so a cut-short file never looks complete:
+
+- `# truncated: more records match than the 50,000-row export limit; ...` when more records match than fit. Narrow the filter (a later `since`, for example) and export again.
+- `# truncated: the export stopped early because the ledger could not be read in time; ...` when the read failed or ran past its two-minute limit after the file had started.
+
+A spreadsheet shows the marker as a last row with one cell. Each export writes one audit log entry (`access-ledger` / `export`, with the row count and filters) when the audit log is on, `AUDIT_LOG_READS` or not. A cut-short export's entry carries `truncated: true` and `truncatedReason` (`row-cap`, `read-error`, or `client-disconnected` when the download was abandoned, with `delivered: false`; the export then stops reading).
 
 ## Incident evidence
 
-When the ledger is on, an incident's [blast radius](/incidents) names the agent identities (API keys and the Assistant) that read the affected data in the last 7 days, from the ledger: reads whose dataset is one the failing resource feeds, or that named one of its downstream pipelines. People's own reads and reads refused by policy are not counted. With the ledger off the evidence falls back to the audit log when `AUDIT_LOG_READS=true`, as before; otherwise readers are unknown. The evidence's `readersSource` says which answered.
+When the ledger is on, an incident's [blast radius](/incidents) names the agent identities (API keys and the Assistant) that read the affected data in the last 7 days, from the ledger: reads whose dataset is one the failing resource feeds, or that named one of its downstream pipelines. People's own reads and reads refused by policy are not counted. With the ledger off the evidence falls back to the audit log when `AUDIT_LOG_READS=true`, as before; otherwise readers are unknown. If the ledger is on but cannot be read, the audit log stands in when `AUDIT_LOG_READS=true`; otherwise readers are unknown and the evidence says the ledger could not be read (`readersUnknown`). The evidence's `readersSource` says which answered: `access-ledger`, `audit-log`, or `access-ledger+audit-log`.
+
+**After an upgrade.** The ledger holds only reads made since it was turned on, so for its first week it cannot cover the whole 7-day window. On an install with `AUDIT_LOG_READS=true`, while the ledger's oldest record is younger than 7 days (or it holds none), the readers are both the ledger's and the audit log's, and `readersSource` is `access-ledger+audit-log`. After that the ledger alone answers. Without `AUDIT_LOG_READS`, new incidents in that first week name only the agents whose reads the ledger has seen so far.
 
 ## Doctor
 

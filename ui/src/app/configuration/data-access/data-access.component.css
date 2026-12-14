@@ -116,7 +116,7 @@
   font-size: 0.8rem;
 }
 
-.filters input[type="text"] { min-width: 180px; }
+.filters input[type="text"] { min-width: 140px; }
 
 /* ---- table + detail ---- */
 

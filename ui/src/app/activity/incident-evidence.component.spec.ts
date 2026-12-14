@@ -224,6 +224,19 @@ describe('IncidentEvidenceComponent', () => {
     expect(t).not.toContain('(from the');
   });
 
+  // access-ledger-api-mcp-ui.md review round 1, findings 5 and 6
+  it('names both sources, and says the ledger could not be read when that is why readers are unknown', () => {
+    const both = evidence();
+    both.blastRadius.readersSource = 'access-ledger+audit-log';
+    expect(text(render(both))).toContain('read them this week (from the access ledger and the audit log)');
+    const failed = evidence();
+    failed.blastRadius.agentsThatQueriedLast7d = null;
+    failed.blastRadius.readersUnknown = 'access-ledger-unreadable';
+    const t = text(render(failed));
+    expect(t).toContain('the access ledger could not be read');
+    expect(t).not.toContain('not audited');
+  });
+
   // self-healing-5: a pipeline incident compares the regenerated stored script's versions.
   it('offers "Compare script versions" for a pipeline incident only when evidence.scriptVersions is present', () => {
     const none = render(evidence(), 'pipeline');

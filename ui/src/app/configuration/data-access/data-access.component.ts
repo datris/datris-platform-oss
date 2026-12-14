@@ -24,6 +24,8 @@ export class DataAccessComponent implements OnInit, OnDestroy {
   loadingMore = false;
   exporting = false;
   error = '';
+  /** Set when the last export ended with the server's `# truncated` marker line. */
+  exportNotice = '';
 
   range: Range = '24h';
   customSince = '';
@@ -44,7 +46,7 @@ export class DataAccessComponent implements OnInit, OnDestroy {
       next: (s) => {
         this.status = s;
         if (s.enabled) {
-          this.svc.facets().subscribe({ next: (f) => (this.facets = f), error: () => { /* the lists fall back to free text */ } });
+          this.svc.facets().subscribe({ next: (f) => (this.facets = f), error: () => { this.facets = null; /* the filters stay free text, with no suggestions */ } });
           this.reload();
         }
       },
@@ -141,8 +143,10 @@ export class DataAccessComponent implements OnInit, OnDestroy {
   exportCsv(): void {
     this.exporting = true;
     this.error = '';
+    this.exportNotice = '';
     this.svc.exportCsv(this.effectiveFilter()).subscribe({
       next: (blob) => {
+        this.checkTruncated(blob);
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
@@ -156,6 +160,18 @@ export class DataAccessComponent implements OnInit, OnDestroy {
         this.exporting = false;
       }
     });
+  }
+
+  /** The server ends a cut-short export with a `# truncated: ...` line; look at the
+   *  file's tail only (cheap) and say so beside the button. */
+  private checkTruncated(blob: Blob): void {
+    if (!blob || typeof blob.slice !== 'function') return;
+    const tail = blob.slice(Math.max(0, blob.size - 512));
+    if (typeof (tail as any).text !== 'function') return;
+    (tail as any).text().then((t: string) => {
+      const i = t.lastIndexOf('# truncated:');
+      if (i >= 0) this.exportNotice = 'The downloaded file was cut short: ' + t.substring(i + '# truncated:'.length).trim();
+    }).catch(() => { /* the file itself still says so */ });
   }
 
   /** The server's `error` text; a blob error body (the export) is shown generically. */

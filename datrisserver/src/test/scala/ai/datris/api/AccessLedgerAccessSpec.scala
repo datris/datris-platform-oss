@@ -522,7 +522,11 @@ class AccessLedgerAccessSpec extends AnyFunSuite with BeforeAndAfterEach with Gl
 
     test("the export is capped at 50,000 rows, newest first") {
         (0 to 50000).foreach(i => store.add(record(T0.plusSeconds(i.toLong), keyActor("bulk-" + (i % 7)), Seq(exact("dataset:objectstore:datris.bulk")))))
-        val (_, rows) = exportRows()
+        val (_, all) = exportRows()
+        // Story 4 review round 1, finding 2 (lead): a capped export ends with a `# truncated` marker line,
+        // so the file never looks complete; exactly 50,000 data rows before it.
+        assert(all.last.values.headOption.exists(_.startsWith("# truncated")), all.last)
+        val rows = all.init
         assert(rows.size == 50000, rows.size)
         assert(rows.head("ts") == T0.plusSeconds(50000L).toString, rows.head)
         assert(!rows.exists(_("ts") == T0.toString), "the oldest record is the one left out")

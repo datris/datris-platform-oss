@@ -22,7 +22,7 @@ import java.nio.charset.StandardCharsets
   * `DatrisEnvironment.values` not null, an `AuditLog` test seam set,
   * `AuditLog.queueDepth` above 0, a failing path left in `KeyCheckReadLog`, an `AccessLedger` test seam set
   * or the ledger left active, `AccessLedger.queueDepth` or
-  * `AccessLedger.pendingSqlResolutions` above 0,
+  * `AccessLedger.pendingSqlResolutions` above 0, `AccessLedgerIO.facetCache` left filled,
   * a `datris.*` system property that differs from the baseline.
   *
   * ScalaTest delivers events on its own dispatch thread, so this cannot see
@@ -78,6 +78,9 @@ class GlobalStateLeakReporter(out: File) extends Reporter {
             if (ai.datris.ledger.AccessLedgerCall.configListOverride != null) Some("AccessLedgerCall.configListOverride is set") else None,
             if (ai.datris.ledger.AccessLedgerCall.pipelineLists.size > 0)
                 Some("AccessLedgerCall.pipelineLists holds " + ai.datris.ledger.AccessLedgerCall.pipelineLists.size + " list(s)")
+            else None,
+            if (ai.datris.ledger.AccessLedgerIO.facetCache.size > 0)
+                Some("AccessLedgerIO.facetCache holds " + ai.datris.ledger.AccessLedgerIO.facetCache.size + " entr(ies)")
             else None,
             Some(ai.datris.ledger.AccessLedger.queueDepth).filter(_ > 0).map(d => "AccessLedger.queueDepth is " + d),
             Some(ai.datris.ledger.AccessLedger.pendingSqlResolutions).filter(_ > 0).map(d => "AccessLedger.pendingSqlResolutions is " + d),

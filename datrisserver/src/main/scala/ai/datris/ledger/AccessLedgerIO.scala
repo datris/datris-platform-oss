@@ -98,7 +98,11 @@ object AccessLedgerIO {
         q.keyTeam.foreach(t => parts += Filters.eq("keyTeam", t))
         q.dataset.foreach { d =>
             if (d.startsWith("dataset:")) parts += Filters.eq("datasets.datasetId", d)
-            else parts += Filters.regex("datasets.datasetId", java.util.regex.Pattern.quote(d), "i")
+            else {
+                // Text matches a dataset id or the table name of a not-datris entry (review round 1, finding 1).
+                val quoted = java.util.regex.Pattern.quote(d)
+                parts += Filters.or(Filters.regex("datasets.datasetId", quoted, "i"), Filters.regex("datasets.table", quoted, "i"))
+            }
         }
         q.pipeline.foreach(p => parts += Filters.or(Filters.eq("pipeline", p), Filters.eq("datasets.pipelines", p)))
         q.resolution.foreach(r => parts += Filters.eq("resolution", r))
@@ -165,11 +169,35 @@ object AccessLedgerIO {
         obj
     }
 
+    private[datris] final case class CachedFacets(json: JsonObject, expiresAt: Long)
+
+    /** Facets for 60 seconds, per tenant environment and collection
+      * (review round 1, finding 4; as `AuditLogIO.facets`). Process-wide:
+      * `GlobalStateSnapshot` records its size and `GlobalStateLeakReporter`
+      * reports one left filled. */
+    private[datris] val facetCache = new java.util.concurrent.ConcurrentHashMap[String, CachedFacets]()
+    private val FacetTtlMs = 60000L
+
+    private def facetKey: String = {
+        val env = DatrisEnvironment.current
+        String.valueOf(env.environment) + "|" + String.valueOf(env.accessLedgerTableName)
+    }
+
     /** Distinct values seen in the last [[FacetWindowDays]] days, for the
       * UI's filter lists: actors, actor types, key owners and teams,
-      * pipelines. Not cached (no process-wide state); each list is a
-      * bounded distinct. */
+      * pipelines; cached 60 seconds. Each list is a bounded distinct. A
+      * failed read is not cached. */
     def facets(): JsonObject = {
+        val key = facetKey
+        val now = System.currentTimeMillis()
+        val hit = facetCache.get(key)
+        if (hit != null && hit.expiresAt > now) return hit.json.deepCopy()
+        val fresh = readFacets()
+        facetCache.put(key, CachedFacets(fresh.deepCopy(), now + FacetTtlMs))
+        fresh
+    }
+
+    private def readFacets(): JsonObject = {
         val out = new JsonObject()
         val fields = Seq("actors" -> "actor.label", "actorTypes" -> "actor.type", "keyOwners" -> "keyOwner", "keyTeams" -> "keyTeam", "pipelines" -> "pipeline")
         collection() match {
@@ -203,6 +231,16 @@ object AccessLedgerIO {
       * person, a tap or the platform) with a read since `since`, success or
       * store failure, of a dataset in `datasetIds` (exact ids) or naming a
       * pipeline in `pipelines`. Empty when there is nothing to look for. */
+    /** When the oldest record still stored was made (`_id` order, one
+      * indexed read); None when there is none or the store is not Mongo. */
+    def oldestRecordAt(): Option[Instant] = {
+        val coll = collection().getOrElse(return None)
+        Option(coll.find(new Document()).sort(Sorts.ascending("_id")).limit(1).maxTime(QueryMaxTimeMs, TimeUnit.MILLISECONDS).first()).flatMap { d =>
+            Option(d.get("tsDate")).collect { case dt: java.util.Date => dt.toInstant }
+                .orElse(Option(d.getString("ts")).flatMap(t => scala.util.Try(Instant.parse(t)).toOption))
+        }
+    }
+
     def agentsThatRead(datasetIds: Seq[String], pipelines: Seq[String], since: Instant): List[String] = {
         val ids = Option(datasetIds).getOrElse(Nil).filter(_ != null).distinct
         val ps = Option(pipelines).getOrElse(Nil).filter(_ != null).distinct
