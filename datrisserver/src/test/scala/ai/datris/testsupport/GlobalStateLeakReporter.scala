@@ -20,7 +20,8 @@ import java.nio.charset.StandardCharsets
   * properties as the baseline. After each suite (completed or aborted) it
   * appends one line per piece of process-wide state the suite left behind:
   * `DatrisEnvironment.values` not null, an `AuditLog` test seam set,
-  * `AuditLog.queueDepth` above 0, a failing path left in `KeyCheckReadLog`,
+  * `AuditLog.queueDepth` above 0, a failing path left in `KeyCheckReadLog`, an `AccessLedger` test seam set
+  * or the ledger left active, `AccessLedger.queueDepth` above 0,
   * a `datris.*` system property that differs from the baseline.
   *
   * ScalaTest delivers events on its own dispatch thread, so this cannot see
@@ -66,6 +67,13 @@ class GlobalStateLeakReporter(out: File) extends Reporter {
             if (ai.datris.util.MongoDBLoader.clientFactoryOverride != null) Some("MongoDBLoader.clientFactoryOverride is set") else None,
             if (ai.datris.api.PipelineAPIController.saveStoredReadOverride != null) Some("PipelineAPIController.saveStoredReadOverride is set") else None,
             if (ai.datris.api.PipelineAPIController.saveDefaultsObserver != null) Some("PipelineAPIController.saveDefaultsObserver is set") else None,
+            if (ai.datris.ledger.AccessLedger.sinkOverride != null) Some("AccessLedger.sinkOverride is set") else None,
+            if (ai.datris.ledger.AccessLedger.persistOverride != null) Some("AccessLedger.persistOverride is set") else None,
+            if (ai.datris.ledger.AccessLedger.acceptingWritesOverride != null) Some("AccessLedger.acceptingWritesOverride is set") else None,
+            if (ai.datris.ledger.AccessLedger.retryDelayMsOverride != -1L) Some("AccessLedger.retryDelayMsOverride is set") else None,
+            if (ai.datris.ledger.AccessLedger.collectionOverride != null) Some("AccessLedger.collectionOverride is set") else None,
+            if (ai.datris.ledger.AccessLedger.active) Some("AccessLedger.active is true (start() ran and was not put back)") else None,
+            Some(ai.datris.ledger.AccessLedger.queueDepth).filter(_ > 0).map(d => "AccessLedger.queueDepth is " + d),
             if (ai.datris.util.ServerReadiness.starting) Some("ServerReadiness is starting (the /api/ gate is shut)") else None,
             Some(ai.datris.util.KeyCheckReadLog.state.keys.toSeq.sorted).filter(_.nonEmpty).map(p => "KeyCheckReadLog has failing paths: " + p.mkString(", "))
         ).flatten ++ changedProps.map(k => "system property " + k + " changed: " + baseline.get(k) + " -> " + props.get(k))

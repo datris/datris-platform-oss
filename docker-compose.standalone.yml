@@ -374,6 +374,16 @@ services:
       # rows (XML sources are exempt and load unstamped).
       AUDITLOG_STRICT: "${AUDIT_LOG_STRICT:-false}"
       PROVENANCE_STRICT: "${PROVENANCE_STRICT:-false}"
+      # Data access ledger: one durable record per read of pipeline data (who,
+      # which dataset, which route, how many rows; never row values or SQL
+      # text) in the {env}-access-ledger collection. ON by default; set
+      # USE_ACCESS_LEDGER=false to turn it off. ACCESSLEDGER_RETENTIONDAYS maps
+      # to accessLedger.retentionDays (0 = never expire). ACCESSLEDGER_STRICT
+      # maps to accessLedger.strict: a recorded read gets 503 instead of its
+      # record being dropped when the config store cannot keep up.
+      USEACCESSLEDGER: "${USE_ACCESS_LEDGER:-true}"
+      ACCESSLEDGER_RETENTIONDAYS: "${ACCESS_LEDGER_RETENTION_DAYS:-0}"
+      ACCESSLEDGER_STRICT: "${ACCESS_LEDGER_STRICT:-false}"
       # Agent policy: lets an admin mark agent actions auto / approve / deny and
       # approve queued ones under Activity → Approvals. Off by default; when on
       # with no policy saved, behavior is unchanged until a rule is set.

@@ -119,6 +119,19 @@ object DoctorService {
     /** What the staging-area probe saw (plans/stories/streaming-pipeline-phase5.md,
       * Step 7): the resolved root, whether it exists, whether a write+delete
       * probe succeeded, and the usable bytes on its file store. */
+    /** What [[AccessLedgerSizeCheck]] reports. `size`: Right((records,
+      * dataBytes, storageBytes)) or Left(why it could not be read). */
+    case class AccessLedgerState(
+        on: Boolean,
+        active: Boolean,
+        strict: Boolean,
+        acceptingWrites: Boolean,
+        retentionDays: Int,
+        collection: String,
+        size: Either[String, (Long, Long, Long)],
+        dropped: Long = 0L
+    )
+
     case class StagingAreaState(root: String, exists: Boolean, writable: Boolean, usableBytes: Long)
 
     /** Everything a check touches outside the JVM, so specs can fake it. */
@@ -231,6 +244,10 @@ object DoctorService {
 
         /** PROVENANCE_STRICT (DatrisEnvironment.provenanceStrict). */
         def provenanceStrict(): Boolean = false
+
+        /** The data access ledger's state and collection size
+          * ([[AccessLedgerSizeCheck]]); None = not reported (no row). */
+        def accessLedger(): Option[AccessLedgerState] = None
 
         /** Names of pipelines with provenance.stamp on and an XML source.
           * Throws when the pipeline configs cannot be read. */
@@ -1360,6 +1377,56 @@ object DoctorService {
         }
     }
 
+    /** The data access ledger (USE_ACCESS_LEDGER, on by default) and the size
+      * of its `{env}-access-ledger` collection (owner ruling 2026-12-14: no
+      * expiry by default, so the doctor reports how large it has grown). ok
+      * when off, and when on with its record count and size; warn when on
+      * but it did not start (reads are not recorded); error when strict and
+      * recorded reads are being refused. Not startup-safe: it reads the store.
+      * No row when the probe reports nothing. */
+    class AccessLedgerSizeCheck(probes: Probes) extends Check {
+        val id = "access_ledger.size"
+        val startupSafe = false
+
+        override def runIfApplies(): Option[CheckResult] = {
+            val state =
+                try probes.accessLedger()
+                catch { case e: Exception => return Some(skip("the access ledger's state could not be read: " + e.getClass.getSimpleName)) }
+            state.map(report)
+        }
+
+        def run(): CheckResult = runIfApplies().getOrElse(skip("the access ledger's state is not reported"))
+
+        private def mb(bytes: Long): String = f"${bytes / 1048576.0}%.1f MB"
+
+        private def report(st: AccessLedgerState): CheckResult = {
+            if (!st.on) return ok("access ledger off (USE_ACCESS_LEDGER=false): reads of pipeline data are not recorded")
+            if (!st.active)
+                return warn(
+                    "USE_ACCESS_LEDGER is on but the access ledger did not start: reads of pipeline data are not being recorded",
+                    "The server could not create the " + st.collection + " collection or its index at startup. Check `docker compose logs datris` " +
+                        "for the 'Access ledger could not create' warning and `docker compose ps mongodb`, then recreate datris (`docker compose up -d datris`)."
+                )
+            if (st.strict && !st.acceptingWrites)
+                return error(
+                    "ACCESS_LEDGER_STRICT is on and the access ledger is not accepting records: recorded reads are refused with 503",
+                    "The config store (MongoDB) is not taking access ledger writes. Check `docker compose ps mongodb` and `docker compose logs datris`; " +
+                        "queued records are written in order once it recovers."
+                )
+            val expiry =
+                if (st.retentionDays > 0) "records expire after " + st.retentionDays + " days"
+                else "records never expire (ACCESS_LEDGER_RETENTION_DAYS=0; set it to a number of days to bound the collection)"
+            val mode = if (st.strict) "strict" else "best effort" + (if (st.dropped > 0) ", " + st.dropped + " dropped since startup" else "")
+            st.size match {
+                case Right((count, data, storage)) =>
+                    ok("access ledger on: " + count + " record" + (if (count == 1) "" else "s") + ", " + mb(data) + " of data (" + mb(storage) +
+                        " on disk) in " + st.collection + "; " + expiry + "; " + mode)
+                case Left(why) =>
+                    ok("access ledger on (" + st.collection + "); its size could not be read: " + why + "; " + expiry + "; " + mode)
+            }
+        }
+    }
+
     /** Which hardening env vars reached the JVM. Always ok — evidence for the
       * CLI's `env.not_forwarded` check, and a line in the report so a
       * documented-but-unforwarded var is visible without shelling in. */
@@ -1662,6 +1729,22 @@ object DoctorService {
         }
     }
 
+    object AccessLedgerSizeCheck {
+
+        /** (records, data bytes, storage bytes incl. indexes) of `coll`, from
+          * `$collStats` storageStats; the record count falls back to the
+          * estimated document count when the stage gives none. */
+        def sizeOf(coll: com.mongodb.client.MongoCollection[org.bson.Document]): (Long, Long, Long) = {
+            def num(d: org.bson.Document, k: String): Long = Option(d).flatMap(x => Option(x.get(k))).collect { case n: Number => n.longValue() }.getOrElse(0L)
+            val stats = Option(
+                coll.aggregate(java.util.Arrays.asList(new org.bson.Document("$collStats", new org.bson.Document("storageStats", new org.bson.Document()))))
+                    .first()
+            ).map(_.get("storageStats", classOf[org.bson.Document])).orNull
+            val count = if (stats != null && stats.containsKey("count")) num(stats, "count") else coll.estimatedDocumentCount()
+            (count, num(stats, "size"), num(stats, "storageSize") + num(stats, "totalIndexSize"))
+        }
+    }
+
     object MongoDestinationDatabaseCheck {
 
         /** Pipelines named per group before "and N more". */
@@ -1702,6 +1785,7 @@ object DoctorService {
             new PolicyInertOverridesCheck(probes),
             new AuditStrictCheck(probes),
             new ProvenanceStrictCheck(probes),
+            new AccessLedgerSizeCheck(probes),
             new VersionSkewCheck(serverVersion, clients),
             new EnvSeenCheck(probes),
             new EnvLabelCheck,
@@ -1988,6 +2072,31 @@ object DoctorService {
         override def auditAcceptingWrites(): Boolean = ai.datris.audit.AuditLog.acceptingWrites
 
         override def provenanceStrict(): Boolean = DatrisEnvironment.values.provenanceStrict
+
+        override def accessLedger(): Option[AccessLedgerState] = {
+            val env = DatrisEnvironment.values
+            if (env == null) return None
+            val active = ai.datris.ledger.AccessLedger.enabled
+            val size: Either[String, (Long, Long, Long)] =
+                if (!env.useAccessLedger || !active) Left("the ledger is not running")
+                else
+                    try {
+                        NoSQLDbUtil match {
+                            case m: MongoDBUtil => Right(AccessLedgerSizeCheck.sizeOf(m.collection(env.accessLedgerTableName)))
+                            case _ => Left("the config store is not MongoDB")
+                        }
+                    } catch { case e: Exception => Left(e.getClass.getSimpleName + ": " + String.valueOf(e.getMessage).take(200)) }
+            Some(AccessLedgerState(
+                on = env.useAccessLedger,
+                active = active,
+                strict = ai.datris.ledger.AccessLedger.strict,
+                acceptingWrites = ai.datris.ledger.AccessLedger.acceptingWrites,
+                retentionDays = env.accessLedgerRetentionDays,
+                collection = env.accessLedgerTableName,
+                size = size,
+                dropped = ai.datris.ledger.AccessLedger.droppedCount
+            ))
+        }
 
         override def xmlStampingPipelines(): List[String] =
             PipelineConfigIO.readAll(DatrisEnvironment.values.pipelineTableName)

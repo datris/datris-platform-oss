@@ -43,7 +43,15 @@ final case class GlobalStateSnapshot(
     mongoLoaderClient: AnyRef = ai.datris.util.MongoDBLoader.clientFactoryOverride,
     // The save path's stored-config read and defaults observer (same story, review round 2).
     saveStoredRead: AnyRef = ai.datris.api.PipelineAPIController.saveStoredReadOverride,
-    saveDefaultsObserver: AnyRef = ai.datris.api.PipelineAPIController.saveDefaultsObserver
+    saveDefaultsObserver: AnyRef = ai.datris.api.PipelineAPIController.saveDefaultsObserver,
+    // The access ledger's five test seams and the `active` flag start() sets
+    // (plans/stories/access-ledger-store-exact-reads.md, Decision 11).
+    ledgerSink: AnyRef = ai.datris.ledger.AccessLedger.sinkOverride,
+    ledgerPersist: AnyRef = ai.datris.ledger.AccessLedger.persistOverride,
+    ledgerAcceptingWrites: java.lang.Boolean = ai.datris.ledger.AccessLedger.acceptingWritesOverride,
+    ledgerRetryDelayMs: Long = ai.datris.ledger.AccessLedger.retryDelayMsOverride,
+    ledgerCollection: AnyRef = ai.datris.ledger.AccessLedger.collectionOverride,
+    ledgerActive: Boolean = ai.datris.ledger.AccessLedger.active
 ) {
 
     /** Human-readable differences from `other`, empty when none. */
@@ -63,6 +71,12 @@ final case class GlobalStateSnapshot(
             if (!same(mongoLoaderClient, other.mongoLoaderClient)) Some("MongoDBLoader.clientFactoryOverride") else None,
             if (!same(saveStoredRead, other.saveStoredRead)) Some("PipelineAPIController.saveStoredReadOverride") else None,
             if (!same(saveDefaultsObserver, other.saveDefaultsObserver)) Some("PipelineAPIController.saveDefaultsObserver") else None,
+            if (!same(ledgerSink, other.ledgerSink)) Some("AccessLedger.sinkOverride") else None,
+            if (!same(ledgerPersist, other.ledgerPersist)) Some("AccessLedger.persistOverride") else None,
+            if (ledgerAcceptingWrites != other.ledgerAcceptingWrites) Some("AccessLedger.acceptingWritesOverride") else None,
+            if (ledgerRetryDelayMs != other.ledgerRetryDelayMs) Some("AccessLedger.retryDelayMsOverride") else None,
+            if (!same(ledgerCollection, other.ledgerCollection)) Some("AccessLedger.collectionOverride") else None,
+            if (ledgerActive != other.ledgerActive) Some("AccessLedger.active") else None,
             if (datrisProperties != other.datrisProperties) Some("datris.* system properties " + datrisProperties + " vs " + other.datrisProperties) else None
         ).flatten
     }
@@ -83,7 +97,13 @@ object GlobalStateSnapshot {
         ai.datris.util.KeyCheckReadLog.state,
         ai.datris.util.MongoDBLoader.clientFactoryOverride,
         ai.datris.api.PipelineAPIController.saveStoredReadOverride,
-        ai.datris.api.PipelineAPIController.saveDefaultsObserver
+        ai.datris.api.PipelineAPIController.saveDefaultsObserver,
+        ai.datris.ledger.AccessLedger.sinkOverride,
+        ai.datris.ledger.AccessLedger.persistOverride,
+        ai.datris.ledger.AccessLedger.acceptingWritesOverride,
+        ai.datris.ledger.AccessLedger.retryDelayMsOverride,
+        ai.datris.ledger.AccessLedger.collectionOverride,
+        ai.datris.ledger.AccessLedger.active
     )
 
     def datrisProperties(): Map[String, String] =
@@ -107,6 +127,12 @@ object GlobalStateSnapshot {
         ai.datris.util.MongoDBLoader.clientFactoryOverride = s.mongoLoaderClient.asInstanceOf[() => com.mongodb.client.MongoClient]
         ai.datris.api.PipelineAPIController.saveStoredReadOverride = s.saveStoredRead.asInstanceOf[String => ai.datris.model.PipelineConfig]
         ai.datris.api.PipelineAPIController.saveDefaultsObserver = s.saveDefaultsObserver.asInstanceOf[ai.datris.model.PipelineConfig => Unit]
+        ai.datris.ledger.AccessLedger.sinkOverride = s.ledgerSink.asInstanceOf[ai.datris.ledger.AccessRecord => Unit]
+        ai.datris.ledger.AccessLedger.persistOverride = s.ledgerPersist.asInstanceOf[ai.datris.ledger.AccessRecord => Unit]
+        ai.datris.ledger.AccessLedger.acceptingWritesOverride = s.ledgerAcceptingWrites
+        ai.datris.ledger.AccessLedger.retryDelayMsOverride = s.ledgerRetryDelayMs
+        ai.datris.ledger.AccessLedger.collectionOverride = s.ledgerCollection.asInstanceOf[String => com.mongodb.client.MongoCollection[org.bson.Document]]
+        ai.datris.ledger.AccessLedger.active = s.ledgerActive
         val now = datrisProperties()
         (now.keySet -- s.datrisProperties.keySet).foreach(System.clearProperty)
         s.datrisProperties.foreach { case (k, v) => System.setProperty(k, v) }

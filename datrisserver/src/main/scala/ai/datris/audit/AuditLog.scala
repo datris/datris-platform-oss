@@ -119,7 +119,7 @@ object AuditLog {
     /** Strict: how long the shutdown flush keeps retrying before giving up. */
     private val ShutdownFlushMs = 10000L
 
-    private val queue = new AuditQueue(QueueCapacity)
+    private val queue = new AuditQueue[AuditEntry](QueueCapacity)
     private val started = new AtomicBoolean(false)
     private val dropped = new AtomicLong(0)
     private val unrecorded = new AtomicLong(0)
@@ -688,8 +688,8 @@ object AuditLog {
         Option(DatrisEnvironment.values).forall(_.auditLogEmitLogLine)
 
     // Registered once; micrometer warns on re-registration.
-    private lazy val queueDepthGauge: AuditQueue =
-        Metrics.gauge("datris_audit_queue_depth", queue, (q: AuditQueue) => q.size.toDouble)
+    private lazy val queueDepthGauge: AuditQueue[AuditEntry] =
+        Metrics.gauge("datris_audit_queue_depth", queue, (q: AuditQueue[AuditEntry]) => q.size.toDouble)
 
     private def warnIfNearlyFull(): Unit = {
         val depth = queueDepthGauge.size

@@ -28,7 +28,8 @@ object PlatformCollectionFixtures {
             auditLogTableName = p + "audit-log",
             agentPolicyTableName = p + "agent-policy",
             pendingActionTableName = p + "pending-action",
-            incidentTableName = p + "incident"
+            incidentTableName = p + "incident",
+            accessLedgerTableName = p + "access-ledger"
         )
     }
 }

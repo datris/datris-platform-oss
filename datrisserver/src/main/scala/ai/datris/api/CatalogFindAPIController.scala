@@ -8,6 +8,7 @@ Copyright (C) 2026 Datris (https://datris.ai)
 import ai.datris.auth.CapabilityCheck
 import ai.datris.model.{DatrisEnvironment, PipelineConfig, TapConfig}
 import ai.datris.util.{CatalogFind, PipelineConfigIO, TapConfigIO, UnityCatalogDiscovery, UnityCatalogResults, UcHit}
+import ai.datris.ledger.{AccessLedgerCall, AccessLedgerRoutes, ResolvedAccess}
 import com.google.common.base.Throwables
 import com.google.gson.Gson
 import jakarta.servlet.http.HttpServletRequest
@@ -56,15 +57,21 @@ class CatalogFindAPIController {
                 () => searchUnityCatalog(query.trim, pipelines, request)
             )
 
-            val result = CatalogFind.find(
-                query.trim,
-                if (limit != null) limit.intValue() else CatalogFind.DefaultLimit,
-                ai != null && ai.booleanValue(),
-                visible,
-                taps.filter(t => t != null && CapabilityCheck.grants(request, "tap", "read", tapScopeContext(t))),
-                unityCatalog,
-                CatalogFindAPIController.recordsShown(request, pipelines, visible)
-            )
+            // Access ledger: one discovery record listing each returned
+            // Datris hit's datasets; rowCount is the hit count.
+            val result = AccessLedgerCall.read(request, ResolvedAccess(AccessLedgerRoutes.Discovery, Nil))((_, r: com.google.gson.JsonObject) =>
+                AccessLedgerRoutes.find(r, pipelines)
+            ) {
+                CatalogFind.find(
+                    query.trim,
+                    if (limit != null) limit.intValue() else CatalogFind.DefaultLimit,
+                    ai != null && ai.booleanValue(),
+                    visible,
+                    taps.filter(t => t != null && CapabilityCheck.grants(request, "tap", "read", tapScopeContext(t))),
+                    unityCatalog,
+                    CatalogFindAPIController.recordsShown(request, pipelines, visible)
+                )
+            }
             new ResponseEntity[String](gson.toJson(result), HttpStatus.OK)
         } catch {
             case e: Exception =>

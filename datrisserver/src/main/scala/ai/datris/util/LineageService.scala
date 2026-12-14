@@ -146,6 +146,19 @@ object LineageService {
         }
     }
 
+    /** The dataset a vector store container is, from the store key
+      * (`qdrant`, `weaviate`, `pgvector`, `milvus`, `chroma`), the container
+      * name as the destination or a search request names it, and (pgvector
+      * only) its schema, `public` when None. [[datasets]] builds every vector
+      * destination's ref through this, so a search request that names a
+      * container no pipeline writes (the access ledger's `not-datris`) gets
+      * the id a pipeline writing it would store. */
+    def vectorDatasetRef(store: String, container: String, schema: Option[String]): DatasetRef =
+        store match {
+            case "pgvector" => DatasetRef("pgvector", List("schema" -> schema.filter(_ != null).getOrElse("public"), "table" -> container))
+            case other => DatasetRef(other, List("collection" -> container))
+        }
+
     /** The datasets a pipeline lands into, from its destination section alone. */
     def datasets(p: PipelineConfig): List[DatasetRef] = {
         if (p == null || p.destination == null) return Nil
@@ -178,12 +191,11 @@ object LineageService {
         }
         if (d.kafka != null) out += DatasetRef("kafka", List("topic" -> d.kafka.topic))
         if (d.activeMQ != null) out += DatasetRef("activemq", List("queue" -> d.activeMQ.queueName))
-        if (d.qdrant != null) out += DatasetRef("qdrant", List("collection" -> d.qdrant.collectionName))
-        if (d.weaviate != null) out += DatasetRef("weaviate", List("collection" -> d.weaviate.className))
-        if (d.pgvector != null)
-            out += DatasetRef("pgvector", List("schema" -> Option(d.pgvector.schemaName).getOrElse("public"), "table" -> d.pgvector.tableName))
-        if (d.milvus != null) out += DatasetRef("milvus", List("collection" -> d.milvus.collectionName))
-        if (d.chroma != null) out += DatasetRef("chroma", List("collection" -> d.chroma.collectionName))
+        if (d.qdrant != null) out += vectorDatasetRef("qdrant", d.qdrant.collectionName, None)
+        if (d.weaviate != null) out += vectorDatasetRef("weaviate", d.weaviate.className, None)
+        if (d.pgvector != null) out += vectorDatasetRef("pgvector", d.pgvector.tableName, Option(d.pgvector.schemaName))
+        if (d.milvus != null) out += vectorDatasetRef("milvus", d.milvus.collectionName, None)
+        if (d.chroma != null) out += vectorDatasetRef("chroma", d.chroma.collectionName, None)
         // `d.scratch` is deliberately NOT a dataset: a scratch result is a
         // throwaway JSON-lines object under `_scratch/<pipeline>/` that expires,
         // is never catalogued and is never queryable later. Giving it a node

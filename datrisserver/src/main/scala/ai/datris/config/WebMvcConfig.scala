@@ -36,6 +36,10 @@ class WebMvcConfig extends WebMvcConfigurer {
     /** 503 for every `/api/` request until startup has finished. */
     private val startupGate = new StartupGateInterceptor
 
+    /** 503 for a recorded read while ACCESS_LEDGER_STRICT is on and the
+      * access ledger cannot take its record. */
+    private val accessLedgerInterceptor = new AccessLedgerInterceptor
+
     override def addInterceptors(registry: InterceptorRegistry): Unit = {
         // Order matters:
         //   0. StartupGateInterceptor — MUST stay first: until StartupRunner
@@ -60,6 +64,11 @@ class WebMvcConfig extends WebMvcConfigurer {
         //      UserContext / TenantContext / the ResolvedKey before the
         //      earlier interceptors clear them. Denials upstream never reach
         //      it; those interceptors call AuditLog.denied themselves.
+        //   7. AccessLedgerInterceptor — after the audit interceptor: its
+        //      strict 503 refuses a read before the handler runs, and that
+        //      refusal stays the audit log's business (the audit interceptor
+        //      has started its entry). It has no afterCompletion, so the
+        //      audit interceptor's reverse-order position is unchanged.
         registry.addInterceptor(startupGate)
             .addPathPatterns("/api/**")
             .excludePathPatterns("/minio-events")
@@ -79,6 +88,9 @@ class WebMvcConfig extends WebMvcConfigurer {
             .addPathPatterns("/api/**")
             .excludePathPatterns("/minio-events")
         registry.addInterceptor(auditInterceptor)
+            .addPathPatterns("/api/**")
+            .excludePathPatterns("/minio-events")
+        registry.addInterceptor(accessLedgerInterceptor)
             .addPathPatterns("/api/**")
             .excludePathPatterns("/minio-events")
     }
