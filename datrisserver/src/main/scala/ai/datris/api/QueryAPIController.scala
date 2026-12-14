@@ -222,7 +222,8 @@ class QueryAPIController {
                     AccessLedgerCall.readSql(
                         request,
                         callerSql,
-                        s => AccessLedgerCall.forPipeline(pipelineName)(AccessLedgerRoutes.warehouse("snowflake", pipelineName, Some(s), _))
+                        s => AccessLedgerCall.forPipeline(pipelineName)(AccessLedgerRoutes.warehouse("snowflake", pipelineName, Some(s), _)),
+                        AccessLedgerCall.pipelineFallback(pipelineName)
                     )(countRows)(run())
                 case None =>
                     AccessLedgerCall.read(request, AccessLedgerCall.forPipeline(pipelineName)(AccessLedgerRoutes.warehouse("snowflake", pipelineName, sql, _)))(
@@ -291,7 +292,8 @@ class QueryAPIController {
                     AccessLedgerCall.readSql(
                         request,
                         callerSql,
-                        s => AccessLedgerCall.forPipeline(pipelineName)(AccessLedgerRoutes.warehouse("sqlserver", pipelineName, Some(s), _))
+                        s => AccessLedgerCall.forPipeline(pipelineName)(AccessLedgerRoutes.warehouse("sqlserver", pipelineName, Some(s), _)),
+                        AccessLedgerCall.pipelineFallback(pipelineName)
                     )(countRows)(run())
                 case None =>
                     AccessLedgerCall.read(request, AccessLedgerCall.forPipeline(pipelineName)(AccessLedgerRoutes.warehouse("sqlserver", pipelineName, sql, _)))(
@@ -358,7 +360,8 @@ class QueryAPIController {
                     AccessLedgerCall.readSql(
                         request,
                         callerSql,
-                        s => AccessLedgerCall.forPipeline(pipelineName)(AccessLedgerRoutes.warehouse("databricks", pipelineName, Some(s), _))
+                        s => AccessLedgerCall.forPipeline(pipelineName)(AccessLedgerRoutes.warehouse("databricks", pipelineName, Some(s), _)),
+                        AccessLedgerCall.pipelineFallback(pipelineName)
                     )(countRows)(run())
                 case None =>
                     AccessLedgerCall.read(

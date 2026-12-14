@@ -310,17 +310,25 @@ object AccessLedger {
         resolve: String => ResolvedAccess,
         rowCount: Option[Long],
         outcome: String,
-        durationMs: Option[Long]
+        durationMs: Option[Long],
+        fallback: ResolvedAccess = null
     ): Boolean = {
         if (!enabled) return false
         try {
             if (request == null || sql == null || resolve == null) return false
             val base = capture(request, outcome, durationMs)
+            val fb = Option(fallback)
+            // An answer without the route's pipeline (and catalog) takes them from the fallback.
+            def withRoute(a: ResolvedAccess): ResolvedAccess = fb match {
+                case Some(f) if a.pipeline.isEmpty && f.pipeline.isDefined => a.copy(pipeline = f.pipeline, catalog = a.catalog.orElse(f.catalog))
+                case _ => a
+            }
             // Over the parse cap the answer is known now: the record is taken
             // at once and the text (up to the routes' 1,000,000 characters)
             // is not held in the resolver's queue.
             if (sql.length > SqlTables.MaxLength) {
-                val tooLong = AccessLedgerRoutes.withFingerprint(AccessLedgerRoutes.unresolved(reason = SqlTables.TooLong), sql).copy(rowCount = rowCount)
+                val tooLong =
+                    AccessLedgerRoutes.withFingerprint(withRoute(AccessLedgerRoutes.unresolved(reason = SqlTables.TooLong)), sql).copy(rowCount = rowCount)
                 return submit(withAccess(base, tooLong))
             }
             val tenant = ai.datris.model.TenantContext.get()
@@ -330,7 +338,7 @@ object AccessLedger {
                 sqlResolveTimeoutMs,
                 tenant,
                 a => {
-                    val done = AccessLedgerRoutes.withFingerprint(a, sql).copy(rowCount = rowCount)
+                    val done = AccessLedgerRoutes.withFingerprint(withRoute(a), sql).copy(rowCount = rowCount)
                     try submit(withAccess(base, done))
                     catch {
                         case NonFatal(e) =>
@@ -467,6 +475,10 @@ object AccessLedger {
     /** Pending caller-SQL resolutions are delivered first (each within its
       * time bound), then the queue is flushed, then the resolver's threads
       * are stopped. */
+    /** Delivers unresolved / `parse-timeout` for every caller-SQL resolution
+      * still pending (the shutdown step; a seam for specs). */
+    private[ledger] def expirePendingSql(): Unit = Option(resolverRef).foreach(_.expirePending())
+
     private[datris] def shutdownFlush(): Unit = {
         val r = resolverRef
         if (r != null)

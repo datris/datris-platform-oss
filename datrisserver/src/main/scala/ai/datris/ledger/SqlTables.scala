@@ -113,13 +113,30 @@ object SqlTables {
 
     // ------------------------------------------------------------ the walk
 
+    /** An identifier with a non-ASCII character whose case mapping changes
+      * its length or lands on an ASCII character (`ſ` -> `S`, `ı` -> `I`, the
+      * Kelvin sign -> `k`, `ß` -> `SS`): an engine or a collation may fold
+      * it to a different, ASCII name than the one recorded (review round 2,
+      * finding 4, lead ruling). Ordinary non-ASCII names (`données`) pass. */
+    private[datris] def foldsOddly(identifier: String): Boolean =
+        identifier != null && identifier.codePoints().anyMatch { cp =>
+            cp > 0x7f && {
+                val ch = new String(Character.toChars(cp))
+                Seq(ch.toUpperCase(Locale.ROOT), ch.toLowerCase(Locale.ROOT)).exists(m =>
+                    m.codePointCount(0, m.length) != 1 || m.codePoints().anyMatch(_ <= 0x7f)
+                )
+            }
+        }
+
     private final class Acc(val engine: String) {
         val seen = new java.util.LinkedHashSet[Seq[String]]()
 
         /** CTE names whose own body is being walked (SQL Server, Snowflake). */
         var selfNames: Set[String] = Set.empty
-        def add(parts: Seq[String]): Unit =
+        def add(parts: Seq[String]): Unit = {
+            if (parts.exists(foldsOddly)) abort(UnrecognisedSource)
             if (seen.add(parts) && seen.size > MaxTables) abort(TooManyTables)
+        }
         def result: Seq[Seq[String]] = {
             val b = Seq.newBuilder[Seq[String]]
             val it = seen.iterator()
@@ -217,7 +234,10 @@ object SqlTables {
         case t: RelationTimeTravel =>
             t.relation match {
                 case r: UnresolvedRelation if r.multipartIdentifier.nonEmpty =>
-                    if (!(r.multipartIdentifier.size == 1 && ctes.contains(lower(r.multipartIdentifier.head)))) acc.add(r.multipartIdentifier)
+                    val parts = r.multipartIdentifier
+                    // A CTE body naming itself, as for a plain relation (review round 2, finding 3).
+                    if (parts.size == 1 && acc.selfNames.contains(lower(parts.head))) abort(UnrecognisedSource)
+                    if (!(parts.size == 1 && ctes.contains(lower(parts.head)))) acc.add(parts)
                 case _ => abort(UnrecognisedSource)
             }
             expressions(node, ctes, acc)
@@ -363,11 +383,15 @@ object SqlTables {
             } else if (c == '`') {
                 return true
             } else if (c == '-' && i + 1 < n && sql.charAt(i + 1) == '-') {
-                while (i < n && sql.charAt(i) != '\n') {
+                // Spark ends a `--` comment at `\r` or `\n` (review round 2, finding 2).
+                while (i < n && sql.charAt(i) != '\n' && sql.charAt(i) != '\r') {
                     if (sql.charAt(i) == '\\' && i + 1 < n && (sql.charAt(i + 1) == '\n' || sql.charAt(i + 1) == '\r')) return true
                     i += 1
                 }
             } else if (c == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
+                // `/*+` is a hint to Spark, its body tokenised; to the engine it is a
+                // comment (review round 2, finding 2).
+                if (i + 2 < n && sql.charAt(i + 2) == '+') return true
                 var open = 1
                 i += 2
                 while (i < n && open > 0) {
@@ -414,7 +438,7 @@ object SqlTables {
                 while (i < n && sql.charAt(i) != '`') i += 1
                 i += 1
             } else if (c == '-' && i + 1 < n && sql.charAt(i + 1) == '-') {
-                while (i < n && sql.charAt(i) != '\n') i += 1
+                while (i < n && sql.charAt(i) != '\n' && sql.charAt(i) != '\r') i += 1
             } else if (c == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
                 var open = 1
                 i += 2

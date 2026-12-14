@@ -99,4 +99,48 @@ class LedgerLexicalMismatchSpec extends AnyFunSuite {
         for (engine <- Seq("sqlserver", "postgres", "snowflake")) assert(SqlTables.tablesRead(continued, engine) == Unrecognised, engine)
         assert(SqlTables.tablesRead(continued, "databricks") == SqlTables.tablesRead(continued))
     }
+
+    // Review round 2, finding 2. Every validator refuses `--` and `/*` today, but the
+    // validators are a separate layer and are NOT the guard here: tablesRead must be right
+    // on its own, so these are checked without the validator.
+    test("a /*+ hint and a -- comment ended by \\r: Spark and the engine disagree, so unresolved (validators not the guard)") {
+        val hint = "SELECT /*+ h(' */ id FROM secret -- ') */ 1"
+        val crPg = "SELECT 1 -- c\r , 'a" + B + "' FROM secret --'"
+        val crMs = "SELECT id -- c\r [ '], name FROM hr.salaries AS [ ' ]"
+        for (engine <- Seq("sqlserver", "postgres", "snowflake")) {
+            assert(SqlTables.tablesRead(hint, engine) == Unrecognised, engine + ": " + hint)
+        }
+        assert(SqlTables.tablesRead(crPg, "postgres") == Unrecognised, crPg)
+        assert(SqlTables.tablesRead(crMs, "sqlserver") == Unrecognised, crMs)
+        // Databricks runs Spark itself: a hint stays a hint.
+        assert(SqlTables.tablesRead(hint, "databricks") == SqlTables.tablesRead(hint))
+        // An ordinary comment ended by \r still reads as before.
+        assert(SqlTables.tablesRead("SELECT a -- note\rFROM t", "postgres") == Right(Seq(Seq("t"))))
+    }
+
+    // Review round 2, finding 3.
+    test("time travel inside a CTE that names itself is unresolved on SQL Server, as a plain self-reference is") {
+        val sql = "WITH t AS (SELECT * FROM t FOR SYSTEM_TIME AS OF '2024-01-01') SELECT * FROM t"
+        assert(SqlTables.tablesRead(sql, "sqlserver") == Unrecognised, sql)
+    }
+
+    // Review round 2, finding 4 (lead ruling: only identifiers whose case mapping is odd).
+    test("an identifier that case-folds to a different ASCII name is unresolved; an ordinary non-ASCII name resolves") {
+        for (c <- Seq("\u017f", "\u0131", "\u212a"); engine <- Seq("sqlserver", "postgres", "snowflake", "databricks")) {
+            val sql = "SELECT 1 FROM hr." + c + "alaries"
+            val r = SqlTables.tablesRead(sql, engine)
+            // ſ and ı lex as letters and reach the folding check; Spark's lexer refuses the Kelvin sign
+            // outright (parse-failed). Either way the read is unresolved, never a clean table name.
+            if (c == "\u212a") assert(r.isLeft, engine + ": U+212a " + r)
+            else assert(r == Unrecognised, engine + ": U+" + Integer.toHexString(c.charAt(0).toInt))
+        }
+        // An ordinary non-ASCII name is not refused by this rule. Spark's lexer takes only ASCII letters
+        // in a bare name (it upper-cases the stream, which is how ſ and ı get through as S and I), so a
+        // bare `données` was parse-failed on every engine before this rule and still is; quoted, on
+        // Databricks (backticks are Spark's own quotes there), it resolves.
+        assert(SqlTables.tablesRead("SELECT 1 FROM ventes.`donn\u00e9es`", "databricks") == Right(Seq(Seq("ventes", "donn\u00e9es"))))
+        assert(SqlTables.tablesRead("SELECT 1 FROM ventes.donn\u00e9es", "postgres") == Left("parse-failed"), "unchanged by this rule")
+        assert(!SqlTables.foldsOddly("donn\u00e9es") && !SqlTables.foldsOddly("orders"))
+        assert(SqlTables.foldsOddly("\u017fecret") && SqlTables.foldsOddly("\u0131d") && SqlTables.foldsOddly("\u212aey"))
+    }
 }

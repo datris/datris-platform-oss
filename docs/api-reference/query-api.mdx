@@ -466,7 +466,7 @@ The SQL is read with Spark SQL's parser, which covers plain `SELECT` with joins,
 | Snowflake | `QUALIFY`, `:` path access (`v:customer.name`), `$1` columns and `$$...$$` strings (any `$`), stages (`@my_stage`), `AT(...)` / `BEFORE(...)` time travel, `SAMPLE`, `//` comments, a backslash before a quote inside a double-quoted name, backticks, a CTE that refers to itself | `LATERAL FLATTEN(...)`, `TABLE(FLATTEN(...))` (these read no table) |
 | Databricks | Syntax newer than Spark 3.5 (`QUALIFY`, pipe syntax `\|>`), `IDENTIFIER('...')`, reading files (`read_files(...)`, ``delta.`/path` ``), `FROM STREAM orders` | Time travel (`VERSION AS OF`, `TIMESTAMP AS OF`) |
 
-Constructs where the engine and the parser could disagree about where a string, a quoted name or a comment ends (the bracket, backslash, `$`, `//` and backtick rows above) are recorded as unresolved even when the statement itself is harmless, so a table is never hidden from the record by quoting.
+Constructs where the engine and the parser could disagree about where a string, a quoted name or a comment ends (the bracket, backslash, `$`, `//` and backtick rows above, and on SQL Server, PostgreSQL and Snowflake a `/*+ ... */` hint, which the parser reads as a hint and the engine as a comment) are recorded as unresolved even when the statement itself is harmless, so a table is never hidden from the record by quoting. A table name with a character whose upper or lower case is a different ASCII letter or more than one letter (`ſ`, `ı`, the Kelvin sign `K`, `ß`) is recorded as unresolved too, since the engine may read it as a different, plain name.
 
 The `unresolvedReason` of an unresolved record is one of:
 

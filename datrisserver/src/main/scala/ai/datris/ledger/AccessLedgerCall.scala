@@ -65,8 +65,15 @@ object AccessLedgerCall {
       * kept only as its fingerprint. Exactly one record per read, `success`
       * or (the store reached, [[StoreTouch]]) `failure`, as [[read]]. `body`'s
       * result or exception is returned as it is, at once. Only the row count
-      * is taken from `complete`. */
-    def readSql[T](request: HttpServletRequest, sql: String, resolve: String => ResolvedAccess)(
+      * is taken from `complete`.
+      *
+      * `fallback` (defaulted; story 3 review round 2): what the route knows
+      * on the request thread, the named pipeline at least. Every unresolved
+      * record of this read that is not the resolver's own answer (too-long,
+      * parse-timeout, parse-busy, resolve-failed, expired at shutdown) is built
+      * from it, and an answer without a pipeline takes its pipeline, so a
+      * pipeline-bound read is always found by its pipeline. */
+    def readSql[T](request: HttpServletRequest, sql: String, resolve: String => ResolvedAccess, fallback: ResolvedAccess = null)(
         complete: (ResolvedAccess, T) => ResolvedAccess
     )(body: => T): T = {
         if (request == null || !AccessLedger.enabled) return body
@@ -77,15 +84,19 @@ object AccessLedgerCall {
             try StoreTouch.watching(reached)(body)
             catch {
                 case NonFatal(e) =>
-                    if (reached(0)) AccessLedger.recordSql(request, sql, resolve, None, "failure", ms)
+                    if (reached(0)) AccessLedger.recordSql(request, sql, resolve, None, "failure", ms, fallback)
                     throw e
             }
         val rowCount =
             try Option(complete(AccessLedgerRoutes.unresolved(), result)).flatMap(_.rowCount)
             catch { case NonFatal(_) => None }
-        AccessLedger.recordSql(request, sql, resolve, rowCount, "success", ms)
+        AccessLedger.recordSql(request, sql, resolve, rowCount, "success", ms, fallback)
         result
     }
+
+    /** The `fallback` of a pipeline-bound caller-SQL read: the pipeline it names. */
+    def pipelineFallback(pipeline: String): ResolvedAccess =
+        ResolvedAccess(AccessLedgerRoutes.Rows, Nil, pipeline = Option(pipeline).map(_.trim).filter(_.nonEmpty))
 
     /** `complete` for a rows read: the number of rows the caller got. */
     def rows[T](count: T => Int): (ResolvedAccess, T) => ResolvedAccess =
