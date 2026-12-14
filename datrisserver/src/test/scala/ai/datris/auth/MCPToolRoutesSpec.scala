@@ -417,4 +417,56 @@ class MCPToolRoutesSpec extends AnyFunSuite {
         ).foreach(k => assert(!MCPToolRoutes.allowedTools(k).contains("upload_config"), k.capabilities.map(_.raw)))
         assert(MCPToolRoutes.allowedTools(legacyKey).contains("upload_config"))
     }
+
+    // Story: Data access ledger 4 (plans/stories/access-ledger-api-mcp-ui.md),
+    // Decision 5 and owner ruling 2026-12-14 on Decision 3: list_data_access
+    // relays GET /api/v1/access-ledger (access-ledger:read); every caller the
+    // gate refuses (no capability, or limited to a catalog or to what it
+    // created, or a restricted user) does not see it.
+    test("list_data_access is visible to a key holding access-ledger:read, hidden from a limited key and from a key without it") {
+        assert(MCPToolRoutes.tools.toMap.get("list_data_access") == Some(MCPToolRoutes.Mapped("GET", "/api/v1/access-ledger")))
+        assert(CapabilityRoutes.lookup("GET", "/api/v1/access-ledger") == RouteCheck.Require("access-ledger", "read"))
+
+        def stored(label: String, raw: String*): ResolvedKey = {
+            val (kept, inert) = CapabilityScopes.partition(Capability.parseList(raw))
+            ResolvedKey(None, label, kept, isLegacyFullAccess = false, inertCapabilities = inert)
+        }
+        // visible
+        Seq(
+            key("access-ledger:read"),
+            key("access-ledger:read", "pipeline:read"),
+            stored("star-agent", "*:*"),
+            legacyKey,
+            APIKeyValidator.resolveFromSession(User("rhea", "h", User.RoleAdmin, null, null, null))
+        ).foreach(k => assert(MCPToolRoutes.allowedTools(k).contains("list_data_access"), k.label))
+        // hidden: no capability
+        Seq(
+            key("audit:read"),
+            key("pipeline:read", "metadata:read", "query:postgres", "config:read"),
+            ragBuilder,
+            APIKeyValidator.resolveFromSession(User("ed", "h", User.RoleEditor, null, null, null)),
+            APIKeyValidator.resolveFromSession(User("vic", "h", User.RoleViewer, null, null, null))
+        ).foreach(k => assert(!MCPToolRoutes.allowedTools(k).contains("list_data_access"), k.label))
+        // hidden: limited callers that hold it (install-wide refusal)
+        val bob = APIKeyValidator.resolveFromSession(
+            User("bob", "h", User.RoleEditor, null, null, null, restricted = true, catalogGrants = grants("Sales" -> "edit"))
+        )
+        Seq(
+            stored("cat-sales-reader", "pipeline:read:catalog=Sales", "access-ledger:read"),
+            stored("own-self-reader", "tap:read:owner=self", "access-ledger:read"),
+            stored("wide-sales-reader", "*:*:catalog=Sales", "access-ledger:read"),
+            bob,
+            bob.copy(capabilities = bob.capabilities :+ Capability.parse("access-ledger:read"))
+        ).foreach { k =>
+            assert(!MCPToolRoutes.allowedTools(k).contains("list_data_access"), k.label)
+            assert(CapabilityRoutes.scopeRefusal(k, "GET", "/api/v1/access-ledger").isDefined, k.label)
+        }
+        // the ui key acting for a restricted user
+        val ui = ResolvedKey(None, "ui", Seq(Capability.FullAccess), isLegacyFullAccess = true)
+        val forBob = ai.datris.config.TenantInterceptor.onBehalfOfIdentity(
+            ui,
+            User("bob", "h", User.RoleEditor, null, null, null, restricted = true, catalogGrants = grants("Sales" -> "edit"))
+        )
+        assert(!MCPToolRoutes.allowedTools(forBob).contains("list_data_access"))
+    }
 }
