@@ -16,7 +16,8 @@
 import { ComponentFixture, TestBed, fakeAsync, tick } from '@angular/core/testing';
 import { CUSTOM_ELEMENTS_SCHEMA, NO_ERRORS_SCHEMA } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { HttpErrorResponse } from '@angular/common/http';
+import { HttpErrorResponse, provideHttpClient } from '@angular/common/http';
+import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { of, Subject, throwError } from 'rxjs';
 
 import { KeysComponent } from './keys.component';
@@ -129,4 +130,214 @@ describe('KeysComponent — scopes the platform does not apply', () => {
     expect(err).withContext('wizard error shown').not.toBeNull();
     expect((err?.textContent || '').trim()).toBe(issueMessage);
   }));
+});
+
+/**
+ * Story: Data access ledger 2, every API key can name the person and team it
+ * works for (plans/stories/api-key-owner-team.md), Acceptance,
+ * keys.component.spec.ts.
+ *
+ * Contract pinned here (members are reached through `any` so this file
+ * compiles before they exist; keep the names or update this spec):
+ *  - `KeyRow.owner?: string`, `KeyRow.team?: string` from GET /keys;
+ *    `IssueKeyResponse.owner?` / `team?`.
+ *  - `KeysService.issue(label, capabilities, ownerTeam?: { owner?: string; team?: string })`
+ *    POSTs `{label, capabilities}` plus `owner` / `team` only when given.
+ *  - `KeysService.update(label, body: { owner?: string; team?: string })`
+ *    PATCHes `/api/v1/keys/{encodeURIComponent(label)}` with `body` as is
+ *    (`''` clears a field, an absent field is left alone).
+ *  - Issue dialog, step 1: `input.wizard-owner` and `input.wizard-team`
+ *    (ngModel on `wizardOwner` / `wizardTeam`, both reset by `openWizard()`).
+ *    `submitIssue()` calls `issue(label, caps)` with exactly two arguments
+ *    when both are blank after trim, else a third argument holding only the
+ *    filled ones, trimmed.
+ *  - Table: `td.cell-owner` and `td.cell-team` per row, showing the values.
+ *  - Edit: `button.btn-edit` in each row (disabled for revoked and legacy
+ *    rows, which the server answers 409). Clicking it runs `openEdit(row)`:
+ *    `editTarget = row`, `editOwner = row.owner ?? ''`,
+ *    `editTeam = row.team ?? ''`, and a modal with `input.edit-owner` and
+ *    `input.edit-team`. `saveEdit()` calls `update(label, changes)` with only
+ *    the fields whose trimmed value changed (a cleared field sends `''`),
+ *    then closes the modal (`editTarget = null`) and reloads the list.
+ */
+describe('KeysComponent — owner and team', () => {
+  let fixture: ComponentFixture<KeysComponent>;
+  let component: any;
+  let el: HTMLElement;
+  let rows: any[];
+  let keysService: any;
+
+  beforeEach(async () => {
+    rows = [];
+    keysService = {
+      list: jasmine.createSpy('list').and.callFake(() => of({ keys: rows })),
+      issue: jasmine.createSpy('issue').and.callFake((label: string, capabilities: string[]) =>
+        of({ label, value: 'v'.repeat(64), keyId: 'k_1', capabilities, createdAt: '', createdBy: 'ops-lead' })),
+      update: jasmine.createSpy('update').and.callFake(() => of({})),
+      revoke: jasmine.createSpy('revoke').and.returnValue(of({ status: 'revoked' })),
+      rotate: jasmine.createSpy('rotate').and.returnValue(of({ label: 'x', value: 'v', rotatedAt: '' })),
+      capabilities: () => of({ resources: [] }),
+      templates: () => of({ templates: [] })
+    };
+
+    await TestBed.configureTestingModule({
+      declarations: [KeysComponent],
+      imports: [FormsModule],
+      schemas: [CUSTOM_ELEMENTS_SCHEMA, NO_ERRORS_SCHEMA],
+      providers: [
+        { provide: KeysService, useValue: keysService },
+        { provide: ConfigAssistantStateService, useValue: { changed$: new Subject<any>() } }
+      ]
+    }).compileComponents();
+  });
+
+  function create(): void {
+    fixture = TestBed.createComponent(KeysComponent);
+    component = fixture.componentInstance;
+    el = fixture.nativeElement as HTMLElement;
+    fixture.detectChanges();
+    tick();
+    fixture.detectChanges();
+  }
+
+  function rowEl(label: string): HTMLElement {
+    const trs = Array.from(el.querySelectorAll('tbody tr')) as HTMLElement[];
+    const r = trs.find(x => ((x.querySelector('td')?.textContent) || '').trim() === label);
+    expect(r).withContext('row for ' + label).toBeDefined();
+    return r!;
+  }
+
+  function type(selector: string, value: string): void {
+    const input = el.querySelector(selector) as HTMLInputElement | null;
+    expect(input).withContext(selector + ' is rendered').not.toBeNull();
+    input!.value = value;
+    input!.dispatchEvent(new Event('input'));
+    fixture.detectChanges();
+    tick();
+  }
+
+  function issueWith(label: string, owner: string, team: string): void {
+    component.openWizard();
+    fixture.detectChanges();
+    tick();
+    component.wizardLabel = label;
+    type('input.wizard-owner', owner);
+    type('input.wizard-team', team);
+    component.wizardCapabilities = ['pipeline:read'];
+    component.goToReview();
+    fixture.detectChanges();
+    expect(component.wizardStep).toBe(2);
+    component.submitIssue();
+    tick();
+    fixture.detectChanges();
+  }
+
+  it('the issue dialog sends owner and team only when filled', fakeAsync(() => {
+    create();
+
+    issueWith('both-set', 'dana-quant', '  research ');
+    expect(component.wizardOwner).toBeDefined();
+    expect(keysService.issue.calls.mostRecent().args)
+      .toEqual(['both-set', ['pipeline:read'], { owner: 'dana-quant', team: 'research' }]);
+    component.dismissShownKey();
+
+    issueWith('team-only', '   ', 'risk');
+    expect(keysService.issue.calls.mostRecent().args).toEqual(['team-only', ['pipeline:read'], { team: 'risk' }]);
+    component.dismissShownKey();
+
+    issueWith('neither-set', '', '');
+    expect(keysService.issue.calls.mostRecent().args)
+      .withContext('neither filled: the call is exactly as before the story')
+      .toEqual(['neither-set', ['pipeline:read']]);
+
+    component.openWizard();
+    expect(component.wizardOwner).withContext('openWizard resets the owner').toBe('');
+    expect(component.wizardTeam).withContext('openWizard resets the team').toBe('');
+  }));
+
+  it('the table shows them and an edit saves through PATCH', fakeAsync(() => {
+    rows = [
+      { label: 'quant-agent', capabilities: ['pipeline:read'], inertCapabilities: [], isLegacyFullAccess: false,
+        revoked: false, owner: 'dana-quant', team: 'research' },
+      { label: 'plain-agent', capabilities: ['pipeline:read'], inertCapabilities: [], isLegacyFullAccess: false, revoked: false },
+      { label: 'gone-agent', capabilities: ['pipeline:read'], inertCapabilities: [], isLegacyFullAccess: false, revoked: true },
+      { label: 'legacy', capabilities: [], inertCapabilities: [], isLegacyFullAccess: true, revoked: false }
+    ];
+    create();
+
+    const quant = rowEl('quant-agent');
+    expect((quant.querySelector('td.cell-owner')?.textContent || '').trim()).toBe('dana-quant');
+    expect((quant.querySelector('td.cell-team')?.textContent || '').trim()).toBe('research');
+    const plain = rowEl('plain-agent');
+    expect(plain.querySelector('td.cell-owner')).withContext('owner cell on every row').not.toBeNull();
+    expect((plain.querySelector('td.cell-owner')?.textContent || '')).not.toContain('dana-quant');
+
+    const disabled = (label: string) => (rowEl(label).querySelector('button.btn-edit') as HTMLButtonElement | null)?.disabled;
+    expect(disabled('gone-agent')).withContext('revoked row: edit disabled').toBeTrue();
+    expect(disabled('legacy')).withContext('legacy row: edit disabled').toBeTrue();
+
+    const edit = quant.querySelector('button.btn-edit') as HTMLButtonElement | null;
+    expect(edit).withContext('edit action on the row').not.toBeNull();
+    expect(edit!.disabled).toBeFalse();
+    edit!.click();
+    fixture.detectChanges();
+    tick();
+    expect(component.editTarget?.label).toBe('quant-agent');
+    expect(component.editOwner).toBe('dana-quant');
+    expect(component.editTeam).toBe('research');
+    expect(el.querySelector('input.edit-owner')).withContext('edit modal owner input').not.toBeNull();
+
+    type('input.edit-team', 'risk');
+    const listCalls = keysService.list.calls.count();
+    component.saveEdit();
+    tick();
+    fixture.detectChanges();
+    expect(keysService.update).toHaveBeenCalledWith('quant-agent', { team: 'risk' });
+    expect(component.editTarget).withContext('the modal closes').toBeNull();
+    expect(keysService.list.calls.count()).withContext('the list reloads').toBeGreaterThan(listCalls);
+
+    // Clearing a field sends '' for it.
+    component.openEdit(rows[0]);
+    fixture.detectChanges();
+    tick();
+    type('input.edit-owner', '');
+    component.saveEdit();
+    tick();
+    expect(keysService.update.calls.mostRecent().args).toEqual(['quant-agent', { owner: '' }]);
+  }));
+});
+
+describe('KeysService — owner and team', () => {
+  let service: any;
+  let http: HttpTestingController;
+
+  beforeEach(() => {
+    TestBed.configureTestingModule({ providers: [provideHttpClient(), provideHttpClientTesting()] });
+    service = TestBed.inject(KeysService);
+    http = TestBed.inject(HttpTestingController);
+  });
+
+  afterEach(() => http.verify());
+
+  it('issue sends owner and team only when given', () => {
+    service.issue('both-set', ['pipeline:read'], { owner: 'dana-quant', team: 'research' }).subscribe();
+    const a = http.expectOne('/api/v1/keys');
+    expect(a.request.method).toBe('POST');
+    expect(a.request.body).toEqual({ label: 'both-set', capabilities: ['pipeline:read'], owner: 'dana-quant', team: 'research' });
+    a.flush({});
+
+    service.issue('neither-set', ['pipeline:read']).subscribe();
+    const b = http.expectOne('/api/v1/keys');
+    expect(b.request.body).toEqual({ label: 'neither-set', capabilities: ['pipeline:read'] });
+    b.flush({});
+  });
+
+  it('update PATCHes /api/v1/keys/{label} with the changes', () => {
+    expect(typeof service.update).withContext('KeysService.update exists').toBe('function');
+    service.update('quant agent', { team: 'risk', owner: '' }).subscribe();
+    const r = http.expectOne('/api/v1/keys/quant%20agent');
+    expect(r.request.method).toBe('PATCH');
+    expect(r.request.body).toEqual({ team: 'risk', owner: '' });
+    r.flush({});
+  });
 });
