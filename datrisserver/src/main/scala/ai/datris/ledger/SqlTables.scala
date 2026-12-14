@@ -32,7 +32,15 @@ import scala.util.control.NonFatal
   * distinct name once, in first-seen order. A CTE name is not a table: a
   * one-part reference to a CTE in scope is left out (case-insensitively); a
   * CTE body sees the CTEs defined before it, not itself, so `WITH orders AS
-  * (SELECT * FROM orders)` reads the table `orders`. */
+  * (SELECT * FROM orders)` reads the table `orders` (PostgreSQL, Spark). On
+  * SQL Server and Snowflake a CTE may refer to itself without RECURSIVE, so
+  * there such a reference is `unrecognised-source`.
+  *
+  * The parser reads Spark's lexical rules; each store has its own. Where the
+  * two could split the text differently, so that a FROM clause the store
+  * reads sits inside what Catalyst takes for a string, a quoted name or a
+  * comment, [[tablesRead]] with an engine checks the raw text first
+  * ([[lexicalMismatch]]) and answers `unrecognised-source`. */
 object SqlTables {
 
     /** Longest statement parsed, in characters as received. */
@@ -60,6 +68,15 @@ object SqlTables {
     val NoTableFunctions: Set[String] =
         Set("range", "explode", "explode_outer", "posexplode", "inline", "stack", "generate_series", "flatten", "json_tuple")
 
+    /** Engines whose SQL this object is asked about (the ledger's query routes). */
+    val Postgres = "postgres"
+    val Snowflake = "snowflake"
+    val SqlServer = "sqlserver"
+    val Databricks = "databricks"
+
+    /** Engines on which a CTE may refer to itself without RECURSIVE. */
+    private val SelfReferencingCtes: Set[String] = Set(SqlServer, Snowflake)
+
     private final class Abort(val reason: String) extends RuntimeException(reason, null, false, false)
 
     private def abort(reason: String): Nothing = throw new Abort(reason)
@@ -67,10 +84,18 @@ object SqlTables {
     /** Left(reason) or the distinct multi-part names `sql` reads. Reasons:
       * [[ParseFailed]] (also null, blank, several statements), [[TooLong]],
       * [[TooDeep]], [[TooManyTables]], [[UnrecognisedSource]], [[NotAQuery]]. */
-    def tablesRead(sql: String): Either[String, Seq[Seq[String]]] =
+    def tablesRead(sql: String): Either[String, Seq[Seq[String]]] = tablesRead(sql, null)
+
+    /** [[tablesRead]] for SQL a given store runs (`postgres`, `snowflake`,
+      * `sqlserver`, `databricks`; null = Spark's own rules): the raw text is
+      * first checked for constructs the store and Catalyst tokenise
+      * differently ([[lexicalMismatch]]), and the store's CTE scoping is
+      * applied. */
+    def tablesRead(sql: String, engine: String): Either[String, Seq[Seq[String]]] =
         try {
             if (sql == null || sql.trim.isEmpty) Left(ParseFailed)
             else if (sql.length > MaxLength) Left(TooLong)
+            else if (lexicalMismatch(sql, engine)) Left(UnrecognisedSource)
             else if (nesting(sql) > MaxNesting) Left(TooDeep)
             else {
                 val plan =
@@ -79,7 +104,7 @@ object SqlTables {
                         case _: StackOverflowError => Left(TooDeep)
                         case NonFatal(_) => Left(ParseFailed)
                     }
-                plan.flatMap(walkStatement)
+                plan.flatMap(walkStatement(_, engine))
             }
         } catch {
             case _: StackOverflowError => Left(TooDeep)
@@ -88,8 +113,11 @@ object SqlTables {
 
     // ------------------------------------------------------------ the walk
 
-    private final class Acc {
+    private final class Acc(val engine: String) {
         val seen = new java.util.LinkedHashSet[Seq[String]]()
+
+        /** CTE names whose own body is being walked (SQL Server, Snowflake). */
+        var selfNames: Set[String] = Set.empty
         def add(parts: Seq[String]): Unit =
             if (seen.add(parts) && seen.size > MaxTables) abort(TooManyTables)
         def result: Seq[Seq[String]] = {
@@ -100,11 +128,11 @@ object SqlTables {
         }
     }
 
-    private def walkStatement(plan: LogicalPlan): Either[String, Seq[Seq[String]]] =
+    private def walkStatement(plan: LogicalPlan, engine: String): Either[String, Seq[Seq[String]]] =
         try {
             if (!isQuery(plan)) Left(NotAQuery)
             else {
-                val acc = new Acc
+                val acc = new Acc(engine)
                 walk(plan, Set.empty, acc)
                 Right(acc.result)
             }
@@ -118,21 +146,51 @@ object SqlTables {
 
     /** Operators the walk passes through: their children and the subqueries
       * in their expressions are walked. */
-    private def isOperator(p: LogicalPlan): Boolean = p match {
-        case _: Project | _: Filter | _: Aggregate | _: Join | _: Union | _: Intersect | _: Except | _: Distinct | _: Sort | _: GlobalLimit |
-            _: LocalLimit | _: Offset | _: Tail | _: SubqueryAlias | _: UnresolvedHint | _: WithWindowDefinition | _: UnresolvedHaving | _: Pivot |
-            _: Unpivot | _: Sample | _: LateralJoin | _: Deduplicate | _: RepartitionByExpression | _: Repartition |
-            _: UnresolvedSubqueryColumnAliases | _: UnresolvedTVFAliases | _: Generate | _: UnresolvedWith =>
-            true
-        case _ => false
-    }
+    private def isOperator(p: LogicalPlan): Boolean = Operators.exists(_.isInstance(p))
 
-    private def isSource(p: LogicalPlan): Boolean = p match {
-        case _: UnresolvedRelation | _: RelationTimeTravel | _: UnresolvedInlineTable | _: OneRowRelation | _: LocalRelation |
-            _: UnresolvedTableValuedFunction =>
-            true
-        case _ => false
-    }
+    /** The operator classes the walk passes through. */
+    private[ledger] val Operators: Seq[Class[_ <: LogicalPlan]] = Seq(
+        classOf[Project],
+        classOf[Filter],
+        classOf[Aggregate],
+        classOf[Join],
+        classOf[Union],
+        classOf[Intersect],
+        classOf[Except],
+        classOf[Distinct],
+        classOf[Sort],
+        classOf[GlobalLimit],
+        classOf[LocalLimit],
+        classOf[Offset],
+        classOf[Tail],
+        classOf[SubqueryAlias],
+        classOf[UnresolvedHint],
+        classOf[WithWindowDefinition],
+        classOf[UnresolvedHaving],
+        classOf[Pivot],
+        classOf[Unpivot],
+        classOf[Sample],
+        classOf[LateralJoin],
+        classOf[Deduplicate],
+        classOf[RepartitionByExpression],
+        classOf[Repartition],
+        classOf[UnresolvedSubqueryColumnAliases],
+        classOf[UnresolvedTVFAliases],
+        classOf[Generate],
+        classOf[UnresolvedWith]
+    )
+
+    /** The source classes (leaves) the walk understands. */
+    private[ledger] val Sources: Seq[Class[_ <: LogicalPlan]] = Seq(
+        classOf[UnresolvedRelation],
+        classOf[RelationTimeTravel],
+        classOf[UnresolvedInlineTable],
+        classOf[OneRowRelation],
+        classOf[LocalRelation],
+        classOf[UnresolvedTableValuedFunction]
+    )
+
+    private def isSource(p: LogicalPlan): Boolean = Sources.exists(_.isInstance(p))
 
     private def lower(s: String): String = s.toLowerCase(Locale.ROOT)
 
@@ -142,17 +200,24 @@ object SqlTables {
             // statement under the list sees them all.
             var visible = ctes
             w.cteRelations.foreach { case (name, body) =>
-                walk(body, visible, acc)
+                val saved = acc.selfNames
+                if (SelfReferencingCtes.contains(acc.engine)) acc.selfNames = saved + lower(name)
+                try walk(body, visible, acc)
+                finally acc.selfNames = saved
                 visible = visible + lower(name)
             }
             walk(w.child, visible, acc)
         case r: UnresolvedRelation =>
             val parts = r.multipartIdentifier
             if (parts.isEmpty || isFilePath(parts)) abort(UnrecognisedSource)
+            // SQL Server and Snowflake: a CTE's body naming the CTE itself
+            // refers to the CTE (recursion), not to a table.
+            if (parts.size == 1 && acc.selfNames.contains(lower(parts.head))) abort(UnrecognisedSource)
             if (!(parts.size == 1 && ctes.contains(lower(parts.head)))) acc.add(parts)
         case t: RelationTimeTravel =>
             t.relation match {
-                case r: UnresolvedRelation if r.multipartIdentifier.nonEmpty => acc.add(r.multipartIdentifier)
+                case r: UnresolvedRelation if r.multipartIdentifier.nonEmpty =>
+                    if (!(r.multipartIdentifier.size == 1 && ctes.contains(lower(r.multipartIdentifier.head)))) acc.add(r.multipartIdentifier)
                 case _ => abort(UnrecognisedSource)
             }
             expressions(node, ctes, acc)
@@ -168,10 +233,11 @@ object SqlTables {
             }
             children(node, ctes, acc)
         case a: SubqueryAlias =>
-            // PostgreSQL's `FROM ONLY orders` parses as a table named `only`
-            // aliased `orders`: the wrong table, so not resolved.
+            // PostgreSQL's `FROM ONLY orders` and Databricks' `FROM STREAM
+            // orders` parse as a table named `only` / `stream` aliased
+            // `orders`: the wrong table, so not resolved.
             a.child match {
-                case r: UnresolvedRelation if r.multipartIdentifier.size == 1 && lower(r.multipartIdentifier.head) == "only" =>
+                case r: UnresolvedRelation if r.multipartIdentifier.size == 1 && AliasedKeywords.contains(lower(r.multipartIdentifier.head)) =>
                     abort(UnrecognisedSource)
                 case _ => ()
             }
@@ -180,20 +246,43 @@ object SqlTables {
         case _ => abort(UnrecognisedSource)
     }
 
+    /** A one-part relation with an alias that is really a keyword before the table. */
+    private val AliasedKeywords: Set[String] = Set("only", "stream")
+
     private def children(node: LogicalPlan, ctes: Set[String], acc: Acc): Unit = {
         node.children.foreach(walk(_, ctes, acc))
         expressions(node, ctes, acc)
     }
 
     /** Subqueries anywhere in the node's expressions (WHERE, select list,
-      * LATERAL, a table function's arguments, inline rows). */
+      * LATERAL, a table function's arguments, inline rows, a named WINDOW). */
     private def expressions(node: LogicalPlan, ctes: Set[String], acc: Acc): Unit =
-        node.expressions.foreach((e: Expression) =>
+        expressionsOf(node).foreach((e: Expression) =>
             e.foreach {
                 case s: SubqueryExpression => walk(s.plan, ctes, acc)
                 case _ => ()
             }
         )
+
+    /** Every expression held in the node's fields, through any container:
+      * `QueryPlan.expressions` looks into Seq and Option but not into a Map
+      * (`WithWindowDefinition.windowDefinitions`) or a tuple, so a subquery
+      * there would be missed. Child plans are walked separately. */
+    private[ledger] def expressionsOf(node: LogicalPlan): Seq[Expression] = {
+        val out = Seq.newBuilder[Expression]
+        def visit(v: Any): Unit = v match {
+            case e: Expression => out += e
+            case _: LogicalPlan => ()
+            case m: scala.collection.Map[_, _] => m.foreach { case (k, x) => visit(k); visit(x) }
+            case o: Option[_] => o.foreach(visit)
+            case i: Iterable[_] => i.foreach(visit)
+            case a: Array[_] => a.foreach(visit)
+            case p: Product if p.getClass.getName.startsWith("scala.Tuple") => p.productIterator.foreach(visit)
+            case _ => ()
+        }
+        node.productIterator.foreach(visit)
+        out.result()
+    }
 
     /** Spark's query-on-files form, `` format.`path` `` (`` delta.`/mnt/x` ``,
       * `` parquet.`s3://b/p` ``): files, not a table. */
@@ -215,6 +304,89 @@ object SqlTables {
                 }
             case _ => false
         }
+
+    // ------------------------------------------------------------ lexical mismatch
+
+    /** True when `engine` may split `sql` into strings, quoted names and
+      * comments differently from Spark's lexer, so that text the store reads
+      * as SQL (a FROM clause) could be inside what Catalyst takes for a
+      * string, a quoted name or a comment, or the reverse. Scanned with
+      * Spark's rules (`'...'` and `"..."` strings with backslash escapes,
+      * `r'...'` raw strings, `` `...` `` names, `--` comments continued by a
+      * backslash before the newline, nested `/* */`):
+      *   - SQL Server: a `[` outside strings and comments (a bracketed name
+      *     may hold a quote); a backslash escaping a quote in `'...'` or
+      *     `"..."` (T-SQL has no backslash escape); a backtick.
+      *   - PostgreSQL: a backslash escaping a quote in `'...'` or `"..."`
+      *     (standard strings and quoted names have no backslash escape); a
+      *     `$` outside strings (dollar quoting); a backtick.
+      *   - Snowflake: a backslash escaping `"` in `"..."` (a quoted name has
+      *     no backslash escape) or a quote in a raw `r'...'` (Snowflake reads
+      *     `r` as a name and escapes the quote); a `$` outside strings (`$$`
+      *     strings); `//` outside strings (a line comment); a comment opened inside a comment
+      *     (Snowflake comments do not nest); a backtick.
+      *   - Every store but Databricks: a line comment continued by a
+      *     backslash before the newline (only Spark continues it).
+      * Databricks runs Spark SQL: nothing. Over-refusing is the safe
+      * direction: the record is unresolved, never a wrong exact. */
+    private[ledger] def lexicalMismatch(sql: String, engine: String): Boolean = {
+        if (engine == null || engine == Databricks) return false
+        val tsql = engine == SqlServer
+        val pg = engine == Postgres
+        val sf = engine == Snowflake
+        val n = sql.length
+        def identChar(c: Char): Boolean = Character.isLetterOrDigit(c) || c == '_'
+        var i = 0
+        while (i < n) {
+            val c = sql.charAt(i)
+            val raw = (c == 'r' || c == 'R') && i + 1 < n && (sql.charAt(i + 1) == '\'' || sql.charAt(i + 1) == '"') &&
+                (i == 0 || !identChar(sql.charAt(i - 1)))
+            if (raw) {
+                val q = sql.charAt(i + 1)
+                i += 2
+                while (i < n && sql.charAt(i) != q) {
+                    if (sf && q == '\'' && sql.charAt(i) == '\\') return true
+                    i += 1
+                }
+                i += 1
+            } else if (c == '\'' || c == '"') {
+                i += 1
+                while (i < n && sql.charAt(i) != c) {
+                    if (sql.charAt(i) == '\\') {
+                        val next = if (i + 1 < n) sql.charAt(i + 1) else ' '
+                        if (next == c && (tsql || pg || (sf && c == '"'))) return true
+                        i += 1
+                    }
+                    i += 1
+                }
+                i += 1
+            } else if (c == '`') {
+                return true
+            } else if (c == '-' && i + 1 < n && sql.charAt(i + 1) == '-') {
+                while (i < n && sql.charAt(i) != '\n') {
+                    if (sql.charAt(i) == '\\' && i + 1 < n && (sql.charAt(i + 1) == '\n' || sql.charAt(i + 1) == '\r')) return true
+                    i += 1
+                }
+            } else if (c == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
+                var open = 1
+                i += 2
+                while (i < n && open > 0) {
+                    if (sql.charAt(i) == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
+                        if (sf) return true
+                        open += 1
+                        i += 2
+                    } else if (sql.charAt(i) == '*' && i + 1 < n && sql.charAt(i + 1) == '/') { open -= 1; i += 2 }
+                    else i += 1
+                }
+            } else {
+                if (tsql && c == '[') return true
+                if ((pg || sf) && c == '$') return true
+                if (sf && c == '/' && i + 1 < n && sql.charAt(i + 1) == '/') return true
+                i += 1
+            }
+        }
+        false
+    }
 
     // ------------------------------------------------------------ nesting pre-check
 

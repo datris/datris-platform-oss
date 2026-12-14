@@ -180,8 +180,10 @@ object AccessLedgerRoutes {
       * carries the fingerprint ([[fingerprint]]), never the text. */
     def sqlRead(sql: String, ctx: DatasetResolver.Context, configs: Seq[PipelineConfig], env: SharedDatasets.Env): ResolvedAccess =
         withFingerprint(
-            SqlTables.tablesRead(sql) match {
+            SqlTables.tablesRead(sql, ctx.engine) match {
                 case Left(reason) => ResolvedAccess(Rows, Nil, unresolvedReason = Some(reason))
+                case Right(tables) if DatasetResolver.schemaUnknown(ctx, tables) =>
+                    ResolvedAccess(Rows, Nil, unresolvedReason = Some(DatasetResolver.SchemaUnknown))
                 case Right(tables) =>
                     val entries = tables.flatMap(t => DatasetResolver.resolve(ctx, t, configs, env))
                     // A table named twice (`orders`, `public.orders`) is one entry.

@@ -64,6 +64,10 @@ private[ledger] final class SqlResolver(threads: Int, queueCapacity: Int, stackB
 
     private val pendingCount = new AtomicInteger(0)
 
+    /** The delivery of each pending resolution, keyed by itself: fired with
+      * `parse-timeout` by [[expirePending]]. */
+    private val inflight = ConcurrentHashMap.newKeySet[Runnable]()
+
     /** Resolutions handed over and not yet delivered. */
     def pending: Int = pendingCount.get()
 
@@ -81,6 +85,7 @@ private[ledger] final class SqlResolver(threads: Int, queueCapacity: Int, stackB
     ): Unit = {
         val claimed = new AtomicBoolean(false)
         val timeout = new AtomicReference[ScheduledFuture[_]](null)
+        val queued = new AtomicReference[Runnable](null)
         pendingCount.incrementAndGet()
 
         def once(answer: => ResolvedAccess): Unit =
@@ -88,15 +93,25 @@ private[ledger] final class SqlResolver(threads: Int, queueCapacity: Int, stackB
                 try {
                     val f = timeout.getAndSet(null)
                     if (f != null) f.cancel(false)
+                    // A task still waiting for a parse thread leaves the queue
+                    // (and lets go of its SQL) now.
+                    val t = queued.getAndSet(null)
+                    if (t != null) pool.remove(t)
                     val a =
                         try answer
                         catch { case t: Throwable => unresolved(AccessLedgerRoutes.ResolveFailed + ": " + t.getClass.getSimpleName) }
                     deliver(a)
                 } catch {
                     case t: Throwable => logger.warn("Access ledger SQL resolution not delivered: " + t.getClass.getSimpleName)
-                } finally pendingCount.decrementAndGet()
+                } finally {
+                    inflight.remove(expire)
+                    pendingCount.decrementAndGet()
+                }
 
-        val task: Runnable = () =>
+        lazy val expire: Runnable = () => once(unresolved(AccessLedgerRoutes.ParseTimeout))
+
+        val task: Runnable = () => {
+            queued.set(null)
             if (!claimed.get()) {
                 val answer =
                     try {
@@ -110,11 +125,14 @@ private[ledger] final class SqlResolver(threads: Int, queueCapacity: Int, stackB
                     } finally TenantContext.clear()
                 once(answer)
             }
+        }
 
         try {
-            timeout.set(timer.schedule((() => once(unresolved(AccessLedgerRoutes.ParseTimeout))): Runnable, math.max(0L, timeoutMs), TimeUnit.MILLISECONDS))
+            inflight.add(expire)
+            timeout.set(timer.schedule(expire, math.max(0L, timeoutMs), TimeUnit.MILLISECONDS))
             // A resolution delivered before the timer was set must not leave it scheduled.
             if (claimed.get()) Option(timeout.getAndSet(null)).foreach(_.cancel(false))
+            queued.set(task)
             pool.execute(task)
         } catch {
             case _: RejectedExecutionException => once(unresolved(AccessLedgerRoutes.ParseBusy))
@@ -135,6 +153,18 @@ private[ledger] final class SqlResolver(threads: Int, queueCapacity: Int, stackB
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs)
         while (pendingCount.get() > 0 && System.nanoTime() < deadline) Thread.sleep(10)
         pendingCount.get() == 0
+    }
+
+    /** Delivers unresolved / `parse-timeout` for every resolution still
+      * pending (shutdown: nothing handed over is lost without a record). */
+    def expirePending(): Unit = {
+        val it = inflight.iterator()
+        val all = Seq.newBuilder[Runnable]
+        while (it.hasNext) all += it.next()
+        all.result().foreach(r =>
+            try r.run()
+            catch { case _: Throwable => }
+        )
     }
 
     def shutdownNow(): Unit = {

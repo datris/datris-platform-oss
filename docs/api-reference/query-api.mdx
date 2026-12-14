@@ -455,16 +455,18 @@ When the data access ledger is on (`USE_ACCESS_LEDGER`, the default; see the [co
 
 The table names are worked out after your results are returned, so your query is never slowed, refused or failed by this. The SQL text itself is never stored; the record keeps its SHA-256 (`sqlSha256`) and length (`sqlLength`), so identical statements can be matched.
 
-A short name is completed before it is matched: on `/query/postgres` and `/query/natural` with the request's `database` and schema `public`; on the warehouse routes with the pipeline's database and schema. A session `search_path`, `USE` or a synonym is not seen, so a short name outside that schema is recorded as not a Datris dataset. On the warehouse routes only pipelines that use the same credentials secret as the named pipeline are matched. For `/query/natural`, the SQL the AI wrote is what is matched; the `table` you named is not assumed.
+A short name is completed before it is matched: on `/query/postgres` and `/query/natural` with the request's `database` and schema `public`; on the warehouse routes with the pipeline's database and schema. A session `search_path`, `USE` or a synonym is not seen, so a short name outside that schema is recorded as not a Datris dataset. On SQL Server the connection does not set a schema, so the server looks a short name up in the login's default schema: for a pipeline whose schema is `dbo` a short name is matched in `dbo` (a login whose default schema is something else can make that wrong), and for a pipeline in any other schema a short name is recorded as unresolved (`schema-unknown`); qualify the name (`sales.orders`) to have it matched. On the warehouse routes only pipelines that use the same credentials secret as the named pipeline are matched. For `/query/natural`, the SQL the AI wrote is what is matched; the `table` you named is not assumed. Only tables are seen: a statement that reads data through a view or a function (`SELECT my_function(1)`) is recorded as reading the view (not a Datris dataset) or, for a function, as reading no dataset, unflagged.
 
 The SQL is read with Spark SQL's parser, which covers plain `SELECT` with joins, subqueries, CTEs and set operations on all four engines. Dialect syntax it does not cover is recorded as unresolved:
 
 | Engine | Recorded as unresolved | Read correctly |
 |--------|------------------------|----------------|
-| SQL Server | Bracketed names (`[dbo].[orders]`), `TOP 10` without brackets, `#temp` tables, `CROSS APPLY`, `OFFSET ... FETCH`, a table hint after an alias (`orders AS o WITH (NOLOCK)`) or after a qualified name (`dbo.orders (NOLOCK)`), the old hint form `orders (NOLOCK)` | `TOP (10)`, `dbo.orders WITH (NOLOCK)` |
-| PostgreSQL | `::` casts, double-quoted table names (`"Orders"`), dollar quoting (`$$...$$`), `FROM ONLY orders` | `DISTINCT ON (...)`, double-quoted column names |
-| Snowflake | `QUALIFY`, `:` path access (`v:customer.name`), `$1` columns, stages (`@my_stage`), `AT(...)` / `BEFORE(...)` time travel, `SAMPLE` | `LATERAL FLATTEN(...)`, `TABLE(FLATTEN(...))` (these read no table) |
-| Databricks | Syntax newer than Spark 3.5 (`QUALIFY`, pipe syntax `\|>`), `IDENTIFIER('...')`, reading files (`read_files(...)`, ``delta.`/path` ``) | Time travel (`VERSION AS OF`, `TIMESTAMP AS OF`) |
+| SQL Server | Bracketed names (`[dbo].[orders]`, any `[`), a backslash before a quote inside a string or quoted name, backticks, a CTE that refers to itself, `TOP 10` without brackets, `#temp` tables, `CROSS APPLY`, `OFFSET ... FETCH`, a table hint after an alias (`orders AS o WITH (NOLOCK)`) or after a qualified name (`dbo.orders (NOLOCK)`), the old hint form `orders (NOLOCK)` | `TOP (10)`, `dbo.orders WITH (NOLOCK)` |
+| PostgreSQL | `::` casts, double-quoted table names (`"Orders"`), dollar quoting (`$$...$$`, any `$`), a backslash before a quote inside a string or quoted name (`E'...'` strings included), backticks, `FROM ONLY orders` | `DISTINCT ON (...)`, double-quoted column names |
+| Snowflake | `QUALIFY`, `:` path access (`v:customer.name`), `$1` columns and `$$...$$` strings (any `$`), stages (`@my_stage`), `AT(...)` / `BEFORE(...)` time travel, `SAMPLE`, `//` comments, a backslash before a quote inside a double-quoted name, backticks, a CTE that refers to itself | `LATERAL FLATTEN(...)`, `TABLE(FLATTEN(...))` (these read no table) |
+| Databricks | Syntax newer than Spark 3.5 (`QUALIFY`, pipe syntax `\|>`), `IDENTIFIER('...')`, reading files (`read_files(...)`, ``delta.`/path` ``), `FROM STREAM orders` | Time travel (`VERSION AS OF`, `TIMESTAMP AS OF`) |
+
+Constructs where the engine and the parser could disagree about where a string, a quoted name or a comment ends (the bracket, backslash, `$`, `//` and backtick rows above) are recorded as unresolved even when the statement itself is harmless, so a table is never hidden from the record by quoting.
 
 The `unresolvedReason` of an unresolved record is one of:
 
@@ -474,11 +476,12 @@ The `unresolvedReason` of an unresolved record is one of:
 | `too-long` | The SQL is longer than 100,000 characters |
 | `too-deep` | Brackets are nested more than 128 deep, or the statement is too deeply nested to read |
 | `too-many-tables` | The SQL reads more than 50 different tables |
-| `unrecognised-source` | The SQL reads from something other than a table, `VALUES` or a known table function (for example `IDENTIFIER(...)`, `read_files(...)`, a query on files, or a hint the parser takes for a function call) |
+| `unrecognised-source` | The SQL reads from something other than a table, `VALUES` or a known table function (for example `IDENTIFIER(...)`, `read_files(...)`, a query on files, or a hint the parser takes for a function call), or contains quoting the engine and the parser could read differently; it can end with `: <error name>` when reading the statement failed unexpectedly |
 | `not-a-query` | The statement is not a query (a write, `DESCRIBE`, `SHOW`, `USE`, a command) |
 | `parse-timeout` | Working out the tables took longer than 5 seconds |
 | `parse-busy` | Too many statements were waiting to be read at once; the read is recorded straight away rather than delayed |
 | `resolve-failed` | Working out the tables failed unexpectedly; the reason ends with the error's name |
+| `schema-unknown` | SQL Server: a short table name in a pipeline whose schema is not `dbo` (the server's default schema for the login is not known) |
 | `config-list-unreadable` | The pipeline list could not be read, so no table could be matched |
 
 ---

@@ -407,6 +407,15 @@ describe('KeysComponent — owner and team edit edges', () => {
     expect(component.editDisabledTitle(row)).toBeNull();
   });
 
+  // Review of stories 1-2: a label that names an Object.prototype member is an ordinary key.
+  it('keys labelled constructor, __proto__ or toString can be edited', () => {
+    for (const label of ['constructor', '__proto__', 'tostring', 'hasownproperty']) {
+      const r = { ...row, label };
+      expect(component.canEdit(r)).withContext(label).toBeTrue();
+      expect(component.editDisabledTitle(r)).withContext(label).toBeNull();
+    }
+  });
+
   it('closing the dialog is ignored while a save is in flight; a late answer does not close another key\'s dialog', () => {
     const answer = new Subject<any>();
     keysService.update.and.returnValue(answer);

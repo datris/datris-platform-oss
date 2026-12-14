@@ -132,4 +132,73 @@ class SqlTablesAllowlistSpec extends AnyFunSuite {
         assert(out == Right(Seq(Seq("t"))) || out.isLeft, out)
         assert(read("SELECT * FROM after") == Right(Seq(Seq("after"))))
     }
+
+    // ------------------------------------------------------------ review round 1
+
+    test("a subquery in a named WINDOW clause is walked (ORDER BY and PARTITION BY)") {
+        assert(read("SELECT sum(x) OVER w FROM a WINDOW w AS (ORDER BY (SELECT max(y) FROM secret))") == Right(Seq(Seq("a"), Seq("secret"))))
+        assert(read("SELECT sum(x) OVER w FROM a WINDOW w AS (PARTITION BY (SELECT max(y) FROM secret))") == Right(Seq(Seq("a"), Seq("secret"))))
+        // the inline form, as before
+        assert(read("SELECT sum(x) OVER (ORDER BY (SELECT max(y) FROM secret)) FROM a") == Right(Seq(Seq("a"), Seq("secret"))))
+    }
+
+    test("no allowlisted operator holds expressions in a container the walk does not open") {
+        // QueryPlan.expressions opens Seq and Option only; SqlTables.expressionsOf
+        // also opens Maps and tuples. Every constructor field of an allowlisted
+        // node whose type holds a Map, a tuple or an untyped value is listed
+        // here, so a Spark upgrade that adds one fails this case until the walk
+        // is checked against it.
+        def mentions(t: java.lang.reflect.Type): Boolean = t match {
+            case p: java.lang.reflect.ParameterizedType => mentions(p.getRawType) || p.getActualTypeArguments.exists(mentions)
+            case c: Class[_] =>
+                classOf[scala.collection.Map[_, _]].isAssignableFrom(c) || c.getName.startsWith("scala.Tuple") || c == classOf[Object]
+            case _: java.lang.reflect.WildcardType | _: java.lang.reflect.TypeVariable[_] => true
+            case _ => false
+        }
+        val found = (SqlTables.Operators ++ SqlTables.Sources).flatMap { c =>
+            val ctor = c.getConstructors.maxBy(_.getParameterCount)
+            ctor.getGenericParameterTypes.zipWithIndex.collect { case (t, i) if mentions(t) => c.getSimpleName + "#" + i }
+        }.toSet
+        assert(
+            found == Set(
+                "WithWindowDefinition#0", // Map[String, WindowSpecDefinition]: opened by expressionsOf
+                "UnresolvedWith#1", // Seq[(String, SubqueryAlias)]: the CTE bodies, walked as plans
+                "UnresolvedHint#1", // Seq[Any] hint parameters: opened by expressionsOf
+                "Generate#1", // Seq[Int] unrequiredChildIndex: no expression
+                "RepartitionByExpression#2", // Option[Int] optNumPartitions: no expression
+                "RepartitionByExpression#3" // Option[Long] optAdvisoryPartitionSize: no expression
+            ),
+            "fields to check against expressionsOf: " + found
+        )
+        // and expressionsOf reaches into each of them
+        val w = org.apache.spark.sql.catalyst.parser.CatalystSqlParser
+            .parsePlan("SELECT sum(x) OVER w FROM a WINDOW w AS (ORDER BY (SELECT 1 FROM s))")
+            .collectFirst { case n: org.apache.spark.sql.catalyst.plans.logical.WithWindowDefinition => n }
+            .get
+        assert(w.expressions.isEmpty || !w.expressions.exists(_.exists(_.isInstanceOf[org.apache.spark.sql.catalyst.expressions.SubqueryExpression])))
+        assert(SqlTables.expressionsOf(w).exists(_.exists(_.isInstanceOf[org.apache.spark.sql.catalyst.expressions.SubqueryExpression])))
+    }
+
+    test("SQL Server and Snowflake: a CTE whose body names itself is unrecognised-source; PostgreSQL and Spark read the table") {
+        val sql = "WITH orders AS (SELECT 1 AS n UNION ALL SELECT n+1 FROM orders WHERE n<5) SELECT * FROM orders"
+        assert(SqlTables.tablesRead(sql, "sqlserver") == Left("unrecognised-source"))
+        assert(SqlTables.tablesRead(sql, "snowflake") == Left("unrecognised-source"))
+        assert(SqlTables.tablesRead(sql, "postgres") == Right(Seq(Seq("orders"))))
+        assert(SqlTables.tablesRead(sql, "databricks") == Right(Seq(Seq("orders"))))
+        // Case-insensitive, and only the CTE's own name: an earlier CTE is still a CTE.
+        assert(SqlTables.tablesRead("WITH a AS (SELECT * FROM t), b AS (SELECT * FROM a) SELECT * FROM b", "sqlserver") == Right(Seq(Seq("t"))))
+        assert(SqlTables.tablesRead("WITH Orders AS (SELECT * FROM ORDERS) SELECT * FROM orders", "sqlserver") == Left("unrecognised-source"))
+        // A qualified name in the body is a table.
+        assert(SqlTables.tablesRead("WITH orders AS (SELECT * FROM dbo.orders) SELECT * FROM orders", "sqlserver") == Right(Seq(Seq("dbo", "orders"))))
+    }
+
+    test("Databricks FROM STREAM is unrecognised-source (it parses as a table named stream)") {
+        assert(read("SELECT * FROM STREAM orders") == Left("unrecognised-source"))
+        assert(read("SELECT * FROM stream") == Right(Seq(Seq("stream"))))
+    }
+
+    test("time travel on a CTE name is not a table") {
+        assert(read("WITH t AS (SELECT 1) SELECT * FROM t VERSION AS OF 1") == Right(Nil))
+        assert(read("SELECT * FROM t VERSION AS OF 1") == Right(Seq(Seq("t"))))
+    }
 }

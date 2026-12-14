@@ -71,6 +71,22 @@ object DatasetResolver {
             case Some(secret) => c.destination.database != null && clean(c.destination.database.credentialsSecret) == secret
         })
 
+    /** `unresolvedReason` of a SQL Server read with an unqualified name in a
+      * pipeline whose schema is not `dbo`: the connection does not set a
+      * session schema, so SQL Server resolves the name in the login's
+      * default schema, which the platform does not know. */
+    val SchemaUnknown: String = "schema-unknown"
+
+    /** True on SQL Server when some name has one part and the pipeline's
+      * schema is not `dbo` (a one-part name there is taken to be in `dbo`,
+      * the usual default schema of a login). */
+    def schemaUnknown(ctx: Context, tables: Seq[Seq[String]]): Boolean =
+        ctx != null && ctx.engine == "sqlserver" && Option(tables).getOrElse(Nil).exists(_.size == 1) && {
+            val schema =
+                clean(ctx.schema).map(_.toLowerCase(Locale.ROOT)).getOrElse(ai.datris.util.SqlServerConnectionUtil.DefaultSchema.toLowerCase(Locale.ROOT))
+            schema != ai.datris.util.SqlServerConnectionUtil.DefaultSchema.toLowerCase(Locale.ROOT)
+        }
+
     /** One table name (`SqlTables.tablesRead` parts) to its entries. */
     def resolve(ctx: Context, parts: Seq[String], configs: Seq[PipelineConfig], env: SharedDatasets.Env): Seq[AccessDataset] = {
         val engine = ctx.engine

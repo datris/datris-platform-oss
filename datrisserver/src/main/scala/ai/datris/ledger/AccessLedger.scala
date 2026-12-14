@@ -310,6 +310,13 @@ object AccessLedger {
         try {
             if (request == null || sql == null || resolve == null) return false
             val base = capture(request, outcome, durationMs)
+            // Over the parse cap the answer is known now: the record is taken
+            // at once and the text (up to the routes' 1,000,000 characters)
+            // is not held in the resolver's queue.
+            if (sql.length > SqlTables.MaxLength) {
+                val tooLong = AccessLedgerRoutes.withFingerprint(AccessLedgerRoutes.unresolved(reason = SqlTables.TooLong), sql).copy(rowCount = rowCount)
+                return submit(withAccess(base, tooLong))
+            }
             val tenant = ai.datris.model.TenantContext.get()
             sqlResolver().submit(
                 sql,
@@ -457,8 +464,12 @@ object AccessLedger {
     private[datris] def shutdownFlush(): Unit = {
         val r = resolverRef
         if (r != null)
-            try r.awaitIdle(math.min(sqlResolveTimeoutMs + 1000L, ShutdownFlushMs / 2))
-            catch { case _: Throwable => }
+            try {
+                r.awaitIdle(math.min(sqlResolveTimeoutMs + 1000L, ShutdownFlushMs / 2))
+                // Whatever is still pending is recorded now, unresolved /
+                // parse-timeout, before the threads are stopped.
+                r.expirePending()
+            } catch { case _: Throwable => }
         try if (writerStarted.get() && flushed.compareAndSet(false, true)) flushOnShutdown(ShutdownFlushMs)
         finally
             if (r != null) {

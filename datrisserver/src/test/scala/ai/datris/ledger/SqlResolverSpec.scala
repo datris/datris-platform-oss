@@ -98,4 +98,39 @@ class SqlResolverSpec extends AnyFunSuite {
             assert(seen.poll(10, TimeUnit.SECONDS) == "none", "a tenant is not carried over to the next resolution")
         }
     }
+
+    test("a timed-out resolution still waiting for a parse thread leaves the queue; its resolver never runs") {
+        withResolver(1, 4) { r =>
+            val release = new CountDownLatch(1)
+            val out = new LinkedBlockingQueue[ResolvedAccess]()
+            val ran = new java.util.concurrent.atomic.AtomicInteger(0)
+            try {
+                r.submit("a", s => { release.await(30, TimeUnit.SECONDS); ok(s) }, 30000L, None, out.add(_))
+                r.submit("b", s => { ran.incrementAndGet(); ok(s) }, 50L, None, out.add(_))
+                val b = out.poll(10, TimeUnit.SECONDS)
+                assert(b != null && b.unresolvedReason.contains("parse-timeout"), b)
+            } finally release.countDown()
+            assert(out.poll(10, TimeUnit.SECONDS).unresolvedReason.isEmpty, "a's own answer")
+            assert(r.awaitIdle(5000L))
+            r.submit("c", ok, 10000L, None, out.add(_))
+            assert(out.poll(10, TimeUnit.SECONDS) != null)
+            assert(ran.get == 0, "the removed task did not run")
+        }
+    }
+
+    test("expirePending: every resolution still pending is delivered parse-timeout at once") {
+        withResolver(1, 4) { r =>
+            val release = new CountDownLatch(1)
+            val out = new LinkedBlockingQueue[ResolvedAccess]()
+            try {
+                r.submit("a", s => { release.await(30, TimeUnit.SECONDS); ok(s) }, 60000L, None, out.add(_))
+                r.submit("b", ok, 60000L, None, out.add(_))
+                r.expirePending()
+                val got = Seq(out.poll(5, TimeUnit.SECONDS), out.poll(5, TimeUnit.SECONDS))
+                assert(got.forall(a => a != null && a.unresolvedReason.contains("parse-timeout")), got)
+                assert(r.pending == 0)
+            } finally release.countDown()
+            assert(out.poll(300, TimeUnit.MILLISECONDS) == null, "no second delivery")
+        }
+    }
 }

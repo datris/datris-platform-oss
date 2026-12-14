@@ -210,15 +210,15 @@ export class KeysComponent implements OnInit, OnDestroy {
   /** Keys that take no owner or team (the server answers 400): `ui` acts
    *  for whoever is signed in, the recovery agent's key (RecoveryKey.Label
    *  on the server) for the platform. */
-  static readonly ReservedOwnerTeamLabels: { [label: string]: string } = {
-    'ui': 'This key acts for whoever is signed in',
-    'recovery-agent': 'This key acts for the platform'
-  };
+  static readonly ReservedOwnerTeamLabels: ReadonlyMap<string, string> = new Map([
+    ['ui', 'This key acts for whoever is signed in'],
+    ['recovery-agent', 'This key acts for the platform']
+  ]);
 
   /** Revoked keys and legacy keys (no metadata) cannot be given an owner or
    *  team (the server answers 409), nor the reserved keys (400). */
   canEdit(row: KeyRow): boolean {
-    return !row.revoked && !row.isLegacyFullAccess && !(row.label in KeysComponent.ReservedOwnerTeamLabels);
+    return !row.revoked && !row.isLegacyFullAccess && !KeysComponent.ReservedOwnerTeamLabels.has(row.label);
   }
 
   /** Why Edit is disabled on `row`, or null when it is enabled. */
@@ -226,7 +226,7 @@ export class KeysComponent implements OnInit, OnDestroy {
     if (this.canEdit(row)) return null;
     if (row.revoked) return 'A revoked key cannot be edited';
     if (row.isLegacyFullAccess) return 'A legacy key has no metadata: issue a scoped replacement to give it an owner or team';
-    return KeysComponent.ReservedOwnerTeamLabels[row.label];
+    return KeysComponent.ReservedOwnerTeamLabels.get(row.label) ?? null;
   }
 
   /** Owner and team as the server stores them: NFC, edge spaces removed
