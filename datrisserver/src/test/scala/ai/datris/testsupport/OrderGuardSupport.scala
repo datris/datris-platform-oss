@@ -68,8 +68,8 @@ final case class GlobalStateSnapshot(
     ledgerPostgresLoginRead: AnyRef = ai.datris.ledger.AccessLedgerCall.postgresLoginReadOverride,
     // The pipeline config table seam (a saved or deleted pipeline is seen by the next record).
     pipelineConfigDb: AnyRef = ai.datris.util.PipelineConfigIO.dbOverride,
-    // The ledger's list-wait observer seam (single-flight list reads).
-    ledgerListWaitObserver: AnyRef = ai.datris.ledger.AccessLedgerCall.listWaitObserver
+    // The ledger's list-wait seam (single-flight list reads).
+    ledgerListAwait: AnyRef = ai.datris.ledger.AccessLedgerCall.listAwaitOverride
 ) {
 
     /** Human-readable differences from `other`, empty when none. */
@@ -112,7 +112,7 @@ final case class GlobalStateSnapshot(
             else None,
             if (!same(ledgerPostgresLoginRead, other.ledgerPostgresLoginRead)) Some("AccessLedgerCall.postgresLoginReadOverride") else None,
             if (!same(pipelineConfigDb, other.pipelineConfigDb)) Some("PipelineConfigIO.dbOverride") else None,
-            if (!same(ledgerListWaitObserver, other.ledgerListWaitObserver)) Some("AccessLedgerCall.listWaitObserver") else None,
+            if (!same(ledgerListAwait, other.ledgerListAwait)) Some("AccessLedgerCall.listAwaitOverride") else None,
             if (datrisProperties != other.datrisProperties) Some("datris.* system properties " + datrisProperties + " vs " + other.datrisProperties) else None
         ).flatten
     }
@@ -149,7 +149,7 @@ object GlobalStateSnapshot {
         ai.datris.ledger.AccessLedgerCall.postgresLogins.size,
         ai.datris.ledger.AccessLedgerCall.postgresLoginReadOverride,
         ai.datris.util.PipelineConfigIO.dbOverride,
-        ai.datris.ledger.AccessLedgerCall.listWaitObserver
+        ai.datris.ledger.AccessLedgerCall.listAwaitOverride
     )
 
     def datrisProperties(): Map[String, String] =
@@ -189,7 +189,11 @@ object GlobalStateSnapshot {
         if (s.ledgerPostgresLogins == 0) ai.datris.ledger.AccessLedgerCall.postgresLogins.clear()
         ai.datris.ledger.AccessLedgerCall.postgresLoginReadOverride = s.ledgerPostgresLoginRead.asInstanceOf[String => scala.util.Try[Set[String]]]
         ai.datris.util.PipelineConfigIO.dbOverride = s.pipelineConfigDb.asInstanceOf[ai.datris.util.NoSQLDbUtility]
-        ai.datris.ledger.AccessLedgerCall.listWaitObserver = s.ledgerListWaitObserver.asInstanceOf[Long => Unit]
+        ai.datris.ledger.AccessLedgerCall.listAwaitOverride = s.ledgerListAwait.asInstanceOf[
+            (java.util.concurrent.CompletableFuture[Either[String, Seq[ai.datris.model.PipelineConfig]]], Long) => Option[
+                Either[String, Seq[ai.datris.model.PipelineConfig]]
+            ]
+        ]
         val now = datrisProperties()
         (now.keySet -- s.datrisProperties.keySet).foreach(System.clearProperty)
         s.datrisProperties.foreach { case (k, v) => System.setProperty(k, v) }

@@ -25,7 +25,7 @@ class MongoDBUtil(database: MongoDatabase) extends NoSQLDbUtility with SessionDa
       * writer that reaches the table another way is still seen. */
     private def writing[A](tableName: String)(body: => A): A =
         try body
-        finally MongoDBUtil.wrote(tableName)
+        finally MongoDBUtil.wrote(database, tableName)
 
     override def getItemsKeysByKeyName(tableName: String, keyName: String): List[String] = {
         val collection = database.getCollection(tableName)
@@ -345,12 +345,19 @@ class MongoDBUtil(database: MongoDatabase) extends NoSQLDbUtility with SessionDa
 
 object MongoDBUtil {
 
-    /** After a write to `tableName`: the pipeline config table of the current
-      * environment drops the access ledger's held list. Never throws. */
-    private[datris] def wrote(tableName: String): Unit =
+    /** After a write to `tableName` in `database`: the pipeline config table
+      * of the current environment (its table name, in its platform database)
+      * drops the access ledger's held list. A write before the environment is
+      * set, or to a user database, is a plain no-op (no throw and catch per
+      * write). Never throws. */
+    private[datris] def wrote(database: MongoDatabase, tableName: String): Unit =
         try {
-            val table = DatrisEnvironment.current.pipelineTableName
-            if (table != null && table == tableName) PipelineConfigIO.configsChanged(tableName)
+            val env = DatrisEnvironment.current
+            if (env != null && tableName != null && tableName == env.pipelineTableName) {
+                val config = env.mongoDbConfig
+                if (config != null && database != null && database.getName == config.internalDatabase)
+                    PipelineConfigIO.configsChanged(tableName)
+            }
         } catch { case scala.util.control.NonFatal(_) => () }
 
     /** The upsert's match on `keyFields`, taken from `doc`: one

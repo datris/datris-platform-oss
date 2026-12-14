@@ -195,12 +195,103 @@ class AccessLedgerConfigWriteSpec extends AnyFunSuite with GlobalStateFixture {
         assert(cache.get("t", _ => true).map(_.map(_.name)) == Right(Seq("after")) && reads.get == 2)
     }
 
-    test("writes during both of the owner's reads: the answer goes to the caller but is not kept") {
+    test("writes during both of the owner's reads: the answer goes to the owner (it arrived before both) but is not kept") {
         val reads = new AtomicInteger(0)
         var cache: PipelineListCache = null
         cache = new PipelineListCache(_ => { reads.incrementAndGet(); cache.invalidate("t"); list("moving") })
         assert(cache.get("t", _ => true).map(_.map(_.name)) == Right(Seq("moving")))
         assert(reads.get == 2 && cache.size == 0, "two reads at most, nothing kept")
+    }
+
+    test("a waiter that arrived after a write during the owner's second read is not handed that read: it reads once more itself") {
+        val reads = new AtomicInteger(0)
+        val inSecond = new CountDownLatch(1)
+        val releaseSecond = new CountDownLatch(1)
+        val waiting = new CountDownLatch(1)
+        var cache: PipelineListCache = null
+        cache = new PipelineListCache(
+            _ =>
+                reads.incrementAndGet() match {
+                    case 1 => cache.invalidate("t"); list("moving")
+                    case 2 =>
+                        cache.invalidate("t") // the write the waiter arrives after
+                        inSecond.countDown()
+                        releaseSecond.await(60, TimeUnit.SECONDS)
+                        list("moving")
+                    case _ => list("fresh")
+                },
+            await = (f, ms) => { waiting.countDown(); PipelineListCache.awaitFor(f, ms) }
+        )
+        @volatile var ownerGot: Either[String, Seq[PipelineConfig]] = null
+        val owner = new Thread(() => { ownerGot = cache.get("t", _ => true, 60000L); () })
+        owner.start()
+        assert(inSecond.await(60, TimeUnit.SECONDS))
+        @volatile var waiterGot: Either[String, Seq[PipelineConfig]] = null
+        val waiter = new Thread(() => { waiterGot = cache.get("t", _ => true, 60000L); () })
+        waiter.start()
+        assert(waiting.await(60, TimeUnit.SECONDS), "the waiter did not wait on the owner's read")
+        releaseSecond.countDown()
+        owner.join(60000L)
+        waiter.join(60000L)
+        assert(ownerGot.map(_.map(_.name)) == Right(Seq("moving")), ownerGot)
+        assert(waiterGot.map(_.map(_.name)) == Right(Seq("fresh")), "a list read before the waiter's invalidation was served: " + waiterGot)
+        assert(reads.get == 3 && cache.peek("t").map(_.map(_.name)).contains(Seq("fresh")), reads.get)
+    }
+
+    // Review of 43cef0f2, finding 1: the keep decision uses the generation the
+    // read started under. An invalidation after the read's stability check and
+    // before its store (driven by the `beforeKeep` seam, no timing) keeps nothing.
+    test("an invalidation between the read's stability check and its store keeps nothing") {
+        val reads = new AtomicInteger(0)
+        @volatile var armed = true
+        var cache: PipelineListCache = null
+        cache = new PipelineListCache(
+            _ => { reads.incrementAndGet(); list("old") },
+            beforeKeep = t => if (armed) { armed = false; cache.invalidate(t) }
+        )
+        assert(cache.get("t", _ => true).map(_.map(_.name)) == Right(Seq("old")), "the owner arrived before the change")
+        assert(reads.get == 1)
+        assert(cache.peek("t").isEmpty && cache.size == 0, "a list read before the invalidation was kept")
+        assert(cache.get("t", _ => true).isRight && reads.get == 2, "the next caller did not read again")
+        assert(cache.size == 1)
+    }
+
+    // Review of 43cef0f2, finding 6: a fatal throwable in the owner's read still
+    // answers the waiters (unreadable) and frees the table for the next read.
+    test("an owner read that ends in a fatal throwable answers its waiters at once and leaves no flight behind") {
+        val inRead = new CountDownLatch(1)
+        val release = new CountDownLatch(1)
+        val waiting = new CountDownLatch(1)
+        val reads = new AtomicInteger(0)
+        val cache = new PipelineListCache(
+            _ =>
+                if (reads.incrementAndGet() == 1) {
+                    inRead.countDown()
+                    release.await(60, TimeUnit.SECONDS)
+                    throw new LinkageError("fatal in the read")
+                } else list("fresh"),
+            await = (f, ms) => { waiting.countDown(); PipelineListCache.awaitFor(f, ms) }
+        )
+        @volatile var ownerThrew: Throwable = null
+        val owner = new Thread(() =>
+            try { cache.get("t", _ => true); () }
+            catch { case e: Throwable => ownerThrew = e }
+        )
+        owner.start()
+        assert(inRead.await(60, TimeUnit.SECONDS))
+        @volatile var waiterGot: Either[String, Seq[PipelineConfig]] = null
+        val waiter = new Thread(() => { waiterGot = cache.get("t", _ => true, 60000L); () })
+        waiter.start()
+        assert(waiting.await(60, TimeUnit.SECONDS))
+        val t0 = System.nanoTime()
+        release.countDown()
+        owner.join(60000L)
+        waiter.join(60000L)
+        assert(ownerThrew.isInstanceOf[LinkageError], ownerThrew)
+        assert(waiterGot == Left(PipelineListCache.ReadAbandoned), waiterGot)
+        assert(System.nanoTime() - t0 < 30000000000L, "the waiter ran out its bound instead of being answered")
+        assert(cache.size == 0, "the abandoned read's flight is still there")
+        assert(cache.get("t", _ => true).map(_.map(_.name)) == Right(Seq("fresh")) && reads.get == 2)
     }
 
     test("nothing from before an invalidation is served: a waiter that runs out records unreadable, and so does a failed read") {
@@ -231,7 +322,7 @@ class AccessLedgerConfigWriteSpec extends AnyFunSuite with GlobalStateFixture {
         assert(cache.get("t", _ => true).isLeft, "a failed read after an invalidation served the old list")
     }
 
-    test("a blocked read: a request-thread caller records unreadable after 250 ms, a resolver-thread caller after 2 s") {
+    test("a blocked read: a request-thread caller waits at most 250 ms, a resolver-thread caller at most 2 s, then records unreadable") {
         setUp(ledgerOn = true)
         val entered = new CountDownLatch(1)
         val release = new CountDownLatch(1)
@@ -245,7 +336,9 @@ class AccessLedgerConfigWriteSpec extends AnyFunSuite with GlobalStateFixture {
         blocking.rows.put("orders", new com.google.gson.Gson().toJson(pg("orders", "orders")))
         PipelineConfigIO.dbOverride = blocking
         val bounds = new java.util.concurrent.ConcurrentLinkedQueue[Long]()
-        AccessLedgerCall.listWaitObserver = (ms: Long) => { bounds.add(ms); () }
+        // Review of 43cef0f2, finding 8: the bound each wait is given is asserted, and
+        // the wait itself runs out at once (no 250 ms + 2 s of real waiting).
+        AccessLedgerCall.listAwaitOverride = (_, ms) => { bounds.add(ms); None }
         val owner = new Thread(() => { record("SELECT * FROM orders"); () })
         owner.start()
         try {
@@ -264,39 +357,52 @@ class AccessLedgerConfigWriteSpec extends AnyFunSuite with GlobalStateFixture {
 
     // ------------------------------------------------------------ runtime guard under the write layer
 
-    test("runtime guard: every MongoDBUtil write to the pipeline config table drops the held list; other tables do not") {
+    test("runtime guard: every MongoDBUtil write to the pipeline config table drops the held list; other tables and databases do not") {
         activate(env().copy(pipelineTableName = Table))
         import org.mockito.Mockito.{mock, when, RETURNS_DEEP_STUBS}
         val database = mock(classOf[com.mongodb.client.MongoDatabase], RETURNS_DEEP_STUBS)
+        when(database.getName).thenReturn("datris") // the environment's platform (internal) database
         val util = new ai.datris.util.MongoDBUtil(database)
+        // The same table name in a user database is not the pipeline config table.
+        val userDatabase = mock(classOf[com.mongodb.client.MongoDatabase], RETURNS_DEEP_STUBS)
+        when(userDatabase.getName).thenReturn("customer_data")
+        val userUtil = new ai.datris.util.MongoDBUtil(userDatabase)
         val session = mock(classOf[com.mongodb.client.ClientSession])
         val json = "{\"name\":\"x\"}"
         val keys = java.util.Collections.singletonList("name")
-        val writes: Seq[(String, String => Unit)] = Seq(
-            "putItemJSON" -> (t => util.putItemJSON(t, "name", "x", "value", json)),
-            "updateItemJSON" -> (t => util.updateItemJSON(t, "name", "x", "value", json)),
-            "deleteItemJSON" -> (t => util.deleteItemJSON(t, "name", "x")),
-            "insertJSON" -> (t => util.insertJSON(t, json)),
-            "insertJSON(session)" -> (t => util.insertJSON(t, json, session)),
-            "deleteAll" -> (t => { util.deleteAll(t); () }),
-            "deleteAll(session)" -> (t => { util.deleteAll(t, session); () }),
-            "upsertJSON" -> (t => util.upsertJSON(t, keys, json)),
-            "upsertJSON(session)" -> (t => util.upsertJSON(t, keys, json, session)),
-            "setItemNameValue" -> (t => util.setItemNameValue(t, "name", "x", "value", "v")),
-            "insertWithDateField" -> (t => util.insertWithDateField(t, json, "at", 0L)),
-            "replaceWithDateField" -> (t => { util.replaceWithDateField(t, "name", "x", json, "at", 0L); () })
+        val writes: Seq[(String, (ai.datris.util.MongoDBUtil, String) => Unit)] = Seq(
+            "putItemJSON" -> ((u, t) => u.putItemJSON(t, "name", "x", "value", json)),
+            "updateItemJSON" -> ((u, t) => u.updateItemJSON(t, "name", "x", "value", json)),
+            "deleteItemJSON" -> ((u, t) => u.deleteItemJSON(t, "name", "x")),
+            "insertJSON" -> ((u, t) => u.insertJSON(t, json)),
+            "insertJSON(session)" -> ((u, t) => u.insertJSON(t, json, session)),
+            "deleteAll" -> ((u, t) => { u.deleteAll(t); () }),
+            "deleteAll(session)" -> ((u, t) => { u.deleteAll(t, session); () }),
+            "upsertJSON" -> ((u, t) => u.upsertJSON(t, keys, json)),
+            "upsertJSON(session)" -> ((u, t) => u.upsertJSON(t, keys, json, session)),
+            "setItemNameValue" -> ((u, t) => u.setItemNameValue(t, "name", "x", "value", "v")),
+            "insertWithDateField" -> ((u, t) => u.insertWithDateField(t, json, "at", 0L)),
+            "replaceWithDateField" -> ((u, t) => { u.replaceWithDateField(t, "name", "x", json, "at", 0L); () })
         )
         val lists = AccessLedgerCall.pipelineLists
         writes.foreach { case (name, w) =>
             val before = lists.invalidations
-            try w(Table)
+            try w(util, Table)
             catch { case scala.util.control.NonFatal(_) => () } // a mock result; the guard runs either way
             assert(lists.invalidations > before, name + " on the pipeline table did not drop the held list")
             val other = lists.invalidations
-            try w("test-pipeline-version")
+            try w(util, "test-pipeline-version")
             catch { case scala.util.control.NonFatal(_) => () }
             assert(lists.invalidations == other, name + " on another table dropped the held list")
+            try w(userUtil, Table)
+            catch { case scala.util.control.NonFatal(_) => () }
+            assert(lists.invalidations == other, name + " on the same table name in a user database dropped the held list")
         }
+        // Before the environment is set: a plain no-op (review of 43cef0f2, finding 7).
+        val noEnv = lists.invalidations
+        ai.datris.model.DatrisEnvironment.values = null
+        ai.datris.util.MongoDBUtil.wrote(database, Table)
+        assert(lists.invalidations == noEnv)
     }
 
     // Lead ruling: a writer added later must not bypass the hook.
@@ -327,5 +433,21 @@ class AccessLedgerConfigWriteSpec extends AnyFunSuite with GlobalStateFixture {
             )
         val ioWrites = writeCall.findAllMatchIn(io).map(_.group(1)).toList
         assert(ioWrites.sorted == List("deleteItemJSON", "putItemJSON"), ioWrites)
+
+        // Review of 43cef0f2, finding 4: every MongoDBUtil method that calls a
+        // driver write is wrapped in `writing(`, so a write method added later
+        // without the runtime guard fails here. Split on `def`: each piece is one
+        // method; the wrapper must open before the first driver write.
+        val util = read(root.resolve("util/MongoDBUtil.scala"))
+        val driverWrite =
+            """\.\s*(insertOne|insertMany|replaceOne|updateOne|updateMany|deleteOne|deleteMany|bulkWrite|findOneAnd\w*)\s*\(""".r
+        val methods = """(?=\bdef\s)""".r.split(util).toList.filter(_.startsWith("def"))
+        val writers = methods.filter(m => driverWrite.findFirstIn(m).isDefined)
+        val unwrapped = writers.filterNot { m =>
+            val before = m.substring(0, driverWrite.findFirstMatchIn(m).get.start)
+            """=\s*writing\s*\(""".r.findFirstIn(before).isDefined
+        }
+        assert(writers.size >= 12, "expected the 12 known write methods, found " + writers.size)
+        assert(unwrapped.isEmpty, "MongoDBUtil write methods without writing(...): " + unwrapped.map(_.takeWhile(_ != '(')).mkString("; "))
     }
 }

@@ -133,9 +133,8 @@ object AccessLedgerCall {
     private[datris] val pipelineLists = new PipelineListCache(
         table => ai.datris.util.PipelineConfigIO.readAll(table),
         await = (f, waitMs) => {
-            val o = listWaitObserver
-            if (o != null) o(waitMs)
-            PipelineListCache.awaitFor(f, waitMs)
+            val o = listAwaitOverride
+            if (o != null) o(f, waitMs) else PipelineListCache.awaitFor(f, waitMs)
         }
     )
 
@@ -148,8 +147,12 @@ object AccessLedgerCall {
     val RequestListWaitMs: Long = 250L
     val ResolverListWaitMs: Long = 2000L
 
-    /** Test seam: when set, told the bound of every wait for another caller's list read. */
-    @volatile private[datris] var listWaitObserver: Long => Unit = null
+    /** Test seam: when set, does every wait for another caller's list read
+      * (given the read's answer and the wait's bound) instead of waiting. */
+    @volatile private[datris] var listAwaitOverride: (
+        java.util.concurrent.CompletableFuture[Either[String, Seq[PipelineConfig]]],
+        Long
+    ) => Option[Either[String, Seq[PipelineConfig]]] = null
 
     /** A pipeline config was saved or deleted through this server
       * (`PipelineConfigIO.write` / `delete`): the list held for `table` is

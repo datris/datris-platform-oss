@@ -183,12 +183,13 @@ class GlobalStateLeakReporterSpec extends AnyFunSuite {
         }
     }
 
-    test("a suite that leaves the ledger's list-wait observer set is named with that seam") {
+    test("a suite that leaves the ledger's list-wait seam set is named with that seam") {
         clean {
-            val report = runSuite("LeavesListWaitObserverSuite") {
-                ai.datris.ledger.AccessLedgerCall.listWaitObserver = (_: Long) => ()
+            val report = runSuite("LeavesListAwaitOverrideSuite") {
+                ai.datris.ledger.AccessLedgerCall.listAwaitOverride =
+                    (_: java.util.concurrent.CompletableFuture[Either[String, Seq[ai.datris.model.PipelineConfig]]], _: Long) => None
             }
-            assertNamed(report, "LeavesListWaitObserverSuite", "AccessLedgerCall.listWaitObserver is set")
+            assertNamed(report, "LeavesListAwaitOverrideSuite", "AccessLedgerCall.listAwaitOverride is set")
         }
     }
 
