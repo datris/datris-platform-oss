@@ -20,16 +20,27 @@ import scala.util.{Failure, Success, Try}
   *   - a read that fails keeps the value held, if any, and serves it for
   *     another `retryAfterMs`; with none held it stores a failed entry that
   *     answers Unknown for `retryAfterMs`. So an unhealthy store costs at most
-  *     one read per key per `retryAfterMs`. */
+  *     one read per key per `retryAfterMs`;
+  *   - a value last read successfully more than `maxStaleMs` ago is never
+  *     served (Unknown instead), so a store that keeps failing cannot keep an
+  *     old value alive indefinitely. */
 final class LedgerValueCache[V](
     ttlMs: Long = 60000L,
     retryAfterMs: Long = 5000L,
-    now: () => Long = () => System.currentTimeMillis()
+    now: () => Long = () => System.currentTimeMillis(),
+    maxStaleMs: Long = -1L
 ) {
     import LedgerValueCache._
 
-    /** `value` None: a failed read with nothing held. `untilMs`: when a re-read is due. */
-    private final case class Entry(value: Option[V], untilMs: Long)
+    /** `value` None: a failed read with nothing held. `untilMs`: when a re-read
+      * is due. `readAtMs`: when `value` was read successfully (kept through a
+      * failed re-read). */
+    private final case class Entry(value: Option[V], untilMs: Long, readAtMs: Long)
+
+    /** 5 × `ttlMs` unless given. */
+    private val staleLimitMs: Long = if (maxStaleMs > 0) maxStaleMs else ttlMs * 5
+
+    private def usable(e: Entry): Option[V] = if (e == null) None else e.value.filter(_ => now() - e.readAtMs <= staleLimitMs)
 
     private val entries = new ConcurrentHashMap[String, Entry]()
     private val inflight = ConcurrentHashMap.newKeySet[String]()
@@ -42,7 +53,7 @@ final class LedgerValueCache[V](
         inflight.clear()
     }
 
-    private def answer(e: Entry): Lookup[V] = if (e == null) Unknown else e.value.fold[Lookup[V]](Unknown)(Known(_))
+    private def answer(e: Entry): Lookup[V] = usable(e).fold[Lookup[V]](Unknown)(Known(_))
 
     def get(key: String)(read: => Try[V]): Lookup[V] = {
         val held = entries.get(key)
@@ -55,11 +66,12 @@ final class LedgerValueCache[V](
                 else
                     Try(read).flatten match {
                         case Success(v) =>
-                            entries.put(key, Entry(Some(v), now() + ttlMs))
+                            val t = now()
+                            entries.put(key, Entry(Some(v), t + ttlMs, t))
                             Known(v)
                         case Failure(_) =>
-                            val kept = Option(again).flatMap(_.value)
-                            entries.put(key, Entry(kept, now() + retryAfterMs))
+                            val kept = usable(again)
+                            entries.put(key, Entry(kept, now() + retryAfterMs, if (kept.isDefined) again.readAtMs else 0L))
                             kept.fold[Lookup[V]](Unknown)(Known(_))
                     }
             } finally inflight.remove(key)

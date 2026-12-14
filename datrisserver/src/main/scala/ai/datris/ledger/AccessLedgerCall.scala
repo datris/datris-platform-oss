@@ -248,9 +248,15 @@ object AccessLedgerCall {
         val o = postgresLoginReadOverride
         if (o != null) o(name)
         else
-            scala.util.Try {
-                val s = ai.datris.util.SecretsRetrieverUtil.postgresSecrets()
-                (Seq(s.username) ++ Option(s.queryUsername).toSeq).filter(u => u != null && u.trim.nonEmpty).map(_.toLowerCase(java.util.Locale.ROOT)).toSet
+            // tryGetSecretMap: a failed read is a Failure without a stack trace in the log. An
+            // absent secret, or one with no username, is not an answer: Unknown (the fallback rule).
+            scala.util.Try(ai.datris.util.SecretsUtil).flatMap(_.tryGetSecretMap(name)).flatMap {
+                case Some(m) =>
+                    val users =
+                        Seq(m.get("username"), m.get("queryUsername")).filter(u => u != null && u.trim.nonEmpty).map(_.toLowerCase(java.util.Locale.ROOT))
+                    if (Option(m.get("username")).exists(_.trim.nonEmpty)) scala.util.Success(users.toSet)
+                    else scala.util.Failure(new IllegalStateException("the Postgres secret has no username"))
+                case None => scala.util.Failure(new IllegalStateException("the Postgres secret is absent"))
             }
     }
 

@@ -149,6 +149,40 @@ class AccessLedgerE2eFindingsSpec extends AnyFunSuite with BeforeAndAfterEach wi
         assert(cache.get("k") { reads.incrementAndGet(); Success(Some("vectors")) } == Known(Some("vectors")) && reads.get == 3)
     }
 
+    // Final follow-ups, finding 1.
+    test("A2 a value is never served past its maximum age while re-reads keep failing") {
+        var t = 0L
+        val reads = new AtomicInteger(0)
+        val cache = new LedgerValueCache[Option[String]](ttlMs = 60000L, retryAfterMs = 5000L, now = () => t)
+        assert(cache.get("k")(Success(Some("vectors"))) == Known(Some("vectors")))
+        def failing = cache.get("k") { reads.incrementAndGet(); Failure(new IllegalStateException("vault sealed")) }
+        // Failures every 5 s up to the maximum age (5 x TTL = 300 s): the old value is served.
+        (60000L to 300000L by 5000L).foreach { at =>
+            t = at
+            assert(failing == Known(Some("vectors")), "at " + at)
+        }
+        t = 300001L
+        assert(failing == Unknown, "past the maximum age the value is not served")
+        t = 305001L
+        assert(failing == Unknown)
+        // An explicit maximum age, and a hanging re-read: the caller in the in-flight branch
+        // gets Unknown once the held value is too old.
+        val short = new LedgerValueCache[Option[String]](ttlMs = 1000L, now = () => t, maxStaleMs = 2000L)
+        t = 0L
+        assert(short.get("k")(Success(Some("v"))) == Known(Some("v")))
+        t = 1500L
+        val entered = new CountDownLatch(1)
+        val release = new CountDownLatch(1)
+        val th = new Thread(() => { short.get("k") { entered.countDown(); release.await(60, TimeUnit.SECONDS); Success(Some("w")) }; () })
+        th.start()
+        assert(entered.await(60, TimeUnit.SECONDS))
+        assert(short.get("k")(Success(Some("unused"))) == Known(Some("v")))
+        t = 2001L
+        assert(short.get("k")(Success(Some("unused"))) == Unknown)
+        release.countDown()
+        th.join(60000L)
+    }
+
     test("A2 a failed re-read past the TTL serves the value held, re-stamped for 5 s") {
         var t = 0L
         val reads = new AtomicInteger(0)
@@ -216,6 +250,10 @@ class AccessLedgerE2eFindingsSpec extends AnyFunSuite with BeforeAndAfterEach wi
 
     test("A2 2,000 caller-SQL reads from 16 threads with a pgvector pipeline all resolve, the secret read once") {
         activate(env().copy(pgvectorSecretName = "oss/pgvector"))
+        // No time bound in play: the parse bound (which counts queue wait) far above any wave,
+        // and Catalyst's parser loaded before the first record (final follow-ups, finding 2).
+        AccessLedger.sqlResolveTimeoutMsOverride = 120000L
+        assert(SqlTables.tablesRead("SELECT * FROM t", "postgres").isRight)
         val sunk = new ConcurrentLinkedQueue[AccessRecord]()
         AccessLedger.sinkOverride = (r: AccessRecord) => { sunk.add(r); () }
         AccessLedgerCall.configListOverride = (_: String) => Seq(postgresPipeline("orders"), pgvectorPipeline("kb", "kb_docs", "public"))
