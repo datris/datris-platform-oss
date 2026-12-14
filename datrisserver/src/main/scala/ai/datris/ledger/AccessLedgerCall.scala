@@ -163,32 +163,89 @@ object AccessLedgerCall {
             case Left(_) => AccessLedgerRoutes.configListUnreadable(AccessLedgerRoutes.Search, None)
         }
 
-    /** A route that names no pipeline (caller SQL on `/query/postgres` and
-      * `/query/natural`, a MongoDB collection): `f` on the config list;
-      * unresolved ([[AccessLedgerRoutes.ConfigListUnreadable]]) when it
-      * cannot be read. */
+    /** A route that names no pipeline (a MongoDB collection): `f` on the
+      * config list; unresolved ([[AccessLedgerRoutes.ConfigListUnreadable]])
+      * when it cannot be read. */
     def forConfigs(f: Seq[PipelineConfig] => ResolvedAccess): ResolvedAccess =
         configs(_ => true) match {
             case Right(c) => f(c)
             case Left(_) => AccessLedgerRoutes.configListUnreadable(AccessLedgerRoutes.Rows, None)
         }
 
+    /** Caller SQL on `/query/postgres` and `/query/natural`: [[forConfigs]],
+      * except that an answer naming a table no pipeline writes (not-datris)
+      * takes the list's single-flight re-read when the list is a few seconds
+      * old, and is resolved again on the fresh list, so a pipeline saved a
+      * moment ago is seen (Docker E2E finding A3). Runs on the resolver
+      * thread. At most one list read per refresh interval in total, however
+      * many such records arrive ([[PipelineListCache]]). */
+    def forCallerSql(f: Seq[PipelineConfig] => ResolvedAccess): ResolvedAccess =
+        resolveUntilMatched(configs, f, _ => true, AccessLedgerRoutes.configListUnreadable(AccessLedgerRoutes.Rows, None))
+
+    /** Caller SQL on a warehouse route: [[forPipeline]], re-read as
+      * [[forCallerSql]] says when a table the SQL reads matches no pipeline. */
+    def forPipelineSql(pipeline: String)(f: Seq[PipelineConfig] => ResolvedAccess): ResolvedAccess =
+        resolveUntilMatched(
+            configs,
+            f,
+            _.exists(c => c.name == pipeline),
+            AccessLedgerRoutes.configListUnreadable(AccessLedgerRoutes.Rows, Option(pipeline))
+        )
+
+    /** Whether `a` names no table outside Datris (nothing a fresher list could match). */
+    private[ledger] def allMatched(a: ResolvedAccess): Boolean =
+        a == null || !a.datasets.exists(d => d.datasetId.isEmpty && d.resolution == ResolvedAccess.NotDatris)
+
+    /** `f` on the list `get` answers, where the list counts as satisfying the
+      * caller only when it satisfies `base` and `f`'s answer on it is
+      * [[allMatched]]; `f` runs at most once per list `get` hands over. */
+    private[ledger] def resolveUntilMatched(
+        get: (Seq[PipelineConfig] => Boolean) => Either[String, Seq[PipelineConfig]],
+        f: Seq[PipelineConfig] => ResolvedAccess,
+        base: Seq[PipelineConfig] => Boolean,
+        unreadable: => ResolvedAccess
+    ): ResolvedAccess = {
+        var memo: (Seq[PipelineConfig], ResolvedAccess) = null
+        def on(c: Seq[PipelineConfig]): ResolvedAccess =
+            if (memo != null && (memo._1 eq c)) memo._2
+            else {
+                val r = f(c)
+                memo = (c, r)
+                r
+            }
+        get(c => base(c) && allMatched(on(c))) match {
+            case Right(c) => on(c)
+            case Left(_) => unreadable
+        }
+    }
+
+    // ------------------------------------------------------------ pgvector database
+
+    /** The pgvector secret's database, per environment and secret name, for
+      * 60 s (Docker E2E finding A2: no secret-store read per record). */
+    private[datris] val pgvectorDatabases = new SecretDatabaseCache(name => {
+        val o = pgvectorSecretReadOverride
+        if (o != null) o(name) else scala.util.Try(ai.datris.util.SecretsUtil).flatMap(_.tryGetSecretMap(name))
+    })
+
+    /** Test seam: when set, the pgvector secret is read through it (still cached). */
+    @volatile private[datris] var pgvectorSecretReadOverride: String => scala.util.Try[Option[java.util.Map[String, String]]] = null
+
     /** The key inputs a Postgres table match needs: the pgvector secret's
-      * database, read only when a pgvector pipeline is among `configs`
-      * (unknown, the over-matching direction, when it cannot be read). Runs
-      * on the resolver thread, never on the request thread. */
+      * database, looked up only when a pgvector pipeline is among `configs`
+      * (unknown, the over-matching direction, when it cannot be read), from
+      * [[pgvectorDatabases]]. Runs on the resolver thread, never on the
+      * request thread. */
     def postgresDatasetEnv(configs: Seq[PipelineConfig]): ai.datris.util.SharedDatasets.Env = {
         val anyPgvector = Option(configs).getOrElse(Nil).exists(c => c != null && c.destination != null && c.destination.pgvector != null)
         val pgvectorDatabase =
             if (!anyPgvector) None
             else
                 scala.util
-                    .Try(DatrisEnvironment.current.pgvectorSecretName)
+                    .Try(DatrisEnvironment.current)
                     .toOption
-                    .filter(_ != null)
-                    .flatMap(name => scala.util.Try(ai.datris.util.SecretsUtil.getSecretMap(name)).toOption.flatten)
-                    .flatMap(m => Option(m.get("jdbcUrl")))
-                    .flatMap(ai.datris.util.SharedDatasets.databaseOfJdbcUrl)
+                    .filter(e => e != null && e.pgvectorSecretName != null)
+                    .flatMap(e => pgvectorDatabases.get(String.valueOf(e.environment) + "|" + e.pgvectorSecretName, e.pgvectorSecretName))
         ai.datris.util.SharedDatasets.Env("", pgvectorDatabase)
     }
 }

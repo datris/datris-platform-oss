@@ -147,6 +147,25 @@ class GlobalStateLeakReporterSpec extends AnyFunSuite {
         }
     }
 
+    test("a suite that leaves the ledger's pgvector-database cache filled or its secret seam set is named with that state; restore empties it") {
+        clean {
+            val cache = ai.datris.ledger.AccessLedgerCall.pgvectorDatabases
+            val report = runSuite("LeavesLedgerPgvectorCacheSuite") {
+                ai.datris.ledger.AccessLedgerCall.pgvectorSecretReadOverride =
+                    (_: String) => scala.util.Success(Some(java.util.Collections.singletonMap("jdbcUrl", "jdbc:postgresql://pg:5432/vectors")))
+                cache.get("test|leak", "leak/pgvector")
+            }
+            assertNamed(report, "LeavesLedgerPgvectorCacheSuite", "AccessLedgerCall.pgvectorDatabases holds")
+            assertNamed(report, "LeavesLedgerPgvectorCacheSuite", "AccessLedgerCall.pgvectorSecretReadOverride is set")
+            val empty = GlobalStateSnapshot.take()
+            ai.datris.ledger.AccessLedgerCall.pgvectorSecretReadOverride = (_: String) => scala.util.Success(None)
+            cache.get("test|leak", "leak/pgvector")
+            assert(GlobalStateSnapshot.take().differencesFrom(empty).exists(_.startsWith("AccessLedgerCall.pgvectorDatabases")))
+            GlobalStateSnapshot.restore(empty)
+            assert(cache.size == 0 && ai.datris.ledger.AccessLedgerCall.pgvectorSecretReadOverride == null)
+        }
+    }
+
     test("a suite that leaves the MongoDB loader's client seam set is named with that seam") {
         clean {
             val report = runSuite("LeavesMongoLoaderClientSuite") {

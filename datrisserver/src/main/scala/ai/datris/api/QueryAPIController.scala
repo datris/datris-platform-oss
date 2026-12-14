@@ -54,7 +54,7 @@ class QueryAPIController {
             val results = AccessLedgerCall.readSql(
                 AccessLedgerCall.currentRequest,
                 sql,
-                s => AccessLedgerCall.forConfigs(cs => AccessLedgerRoutes.postgres(s, database, cs, AccessLedgerCall.postgresDatasetEnv(cs)))
+                s => AccessLedgerCall.forCallerSql(cs => AccessLedgerRoutes.postgres(s, database, cs, AccessLedgerCall.postgresDatasetEnv(cs)))
             )(
                 AccessLedgerCall.rows[java.util.List[java.util.Map[String, Any]]](_.size())
             )(PostgresQueryUtil.query(sql, database, limit))
@@ -222,7 +222,7 @@ class QueryAPIController {
                     AccessLedgerCall.readSql(
                         request,
                         callerSql,
-                        s => AccessLedgerCall.forPipeline(pipelineName)(AccessLedgerRoutes.warehouse("snowflake", pipelineName, Some(s), _)),
+                        s => AccessLedgerCall.forPipelineSql(pipelineName)(AccessLedgerRoutes.warehouse("snowflake", pipelineName, Some(s), _)),
                         AccessLedgerCall.pipelineFallback(pipelineName)
                     )(countRows)(run())
                 case None =>
@@ -292,7 +292,7 @@ class QueryAPIController {
                     AccessLedgerCall.readSql(
                         request,
                         callerSql,
-                        s => AccessLedgerCall.forPipeline(pipelineName)(AccessLedgerRoutes.warehouse("sqlserver", pipelineName, Some(s), _)),
+                        s => AccessLedgerCall.forPipelineSql(pipelineName)(AccessLedgerRoutes.warehouse("sqlserver", pipelineName, Some(s), _)),
                         AccessLedgerCall.pipelineFallback(pipelineName)
                     )(countRows)(run())
                 case None =>
@@ -360,7 +360,7 @@ class QueryAPIController {
                     AccessLedgerCall.readSql(
                         request,
                         callerSql,
-                        s => AccessLedgerCall.forPipeline(pipelineName)(AccessLedgerRoutes.warehouse("databricks", pipelineName, Some(s), _)),
+                        s => AccessLedgerCall.forPipelineSql(pipelineName)(AccessLedgerRoutes.warehouse("databricks", pipelineName, Some(s), _)),
                         AccessLedgerCall.pipelineFallback(pipelineName)
                     )(countRows)(run())
                 case None =>
@@ -451,7 +451,7 @@ class QueryAPIController {
                 AccessLedgerCall.currentRequest,
                 sql,
                 s =>
-                    AccessLedgerCall.forConfigs(cs =>
+                    AccessLedgerCall.forCallerSql(cs =>
                         AccessLedgerRoutes.natural(table, schema, s, database, cs, AccessLedgerCall.postgresDatasetEnv(cs))
                     )
             )(

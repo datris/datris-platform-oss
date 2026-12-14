@@ -71,20 +71,35 @@ object DatasetResolver {
             case Some(secret) => c.destination.database != null && clean(c.destination.database.credentialsSecret) == secret
         })
 
-    /** `unresolvedReason` of a SQL Server read with an unqualified name in a
-      * pipeline whose schema is not `dbo`: the connection does not set a
-      * session schema, so SQL Server resolves the name in the login's
-      * default schema, which the platform does not know. */
+    /** `unresolvedReason` of a read whose unqualified name the store may
+      * look up in a schema the platform cannot tell:
+      *   - SQL Server, a pipeline whose schema is not `dbo`: the connection
+      *     does not set a session schema, so SQL Server resolves the name in
+      *     the login's default schema, which the platform does not know;
+      *   - SQL Server, a name starting with `sys` (any case): the `sys`
+      *     catalog and the compatibility views (`sysobjects`, `syscolumns`)
+      *     resolve from every database and schema;
+      *   - PostgreSQL (`/query/postgres`, `/query/natural`), a name starting
+      *     with `pg_` (any case): PostgreSQL searches `pg_catalog` before
+      *     `public`, so the name is the system relation when one of that
+      *     name exists and the `public` table otherwise; the ledger cannot
+      *     ask the store which (Docker E2E finding A1). */
     val SchemaUnknown: String = "schema-unknown"
 
-    /** True on SQL Server when some name has one part and the pipeline's
-      * schema is not `dbo` (a one-part name there is taken to be in `dbo`,
-      * the usual default schema of a login). */
+    /** True when some one-part name is one [[SchemaUnknown]] describes. A
+      * qualified name is matched as usual. */
     def schemaUnknown(ctx: Context, tables: Seq[Seq[String]]): Boolean =
-        ctx != null && ctx.engine == "sqlserver" && Option(tables).getOrElse(Nil).exists(_.size == 1) && {
-            val schema =
-                clean(ctx.schema).map(_.toLowerCase(Locale.ROOT)).getOrElse(ai.datris.util.SqlServerConnectionUtil.DefaultSchema.toLowerCase(Locale.ROOT))
-            schema != ai.datris.util.SqlServerConnectionUtil.DefaultSchema.toLowerCase(Locale.ROOT)
+        ctx != null && {
+            val short = Option(tables).getOrElse(Nil).filter(_.size == 1).map(t => orEmpty(t.head).toLowerCase(Locale.ROOT))
+            ctx.engine match {
+                case "postgres" => short.exists(_.startsWith("pg_"))
+                case "sqlserver" =>
+                    short.exists(_.startsWith("sys")) || short.nonEmpty && {
+                        val dbo = ai.datris.util.SqlServerConnectionUtil.DefaultSchema.toLowerCase(Locale.ROOT)
+                        clean(ctx.schema).map(_.toLowerCase(Locale.ROOT)).getOrElse(dbo) != dbo
+                    }
+                case _ => false
+            }
         }
 
     /** One table name (`SqlTables.tablesRead` parts) to its entries. */

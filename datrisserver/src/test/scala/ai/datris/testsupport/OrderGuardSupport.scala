@@ -59,7 +59,10 @@ final case class GlobalStateSnapshot(
     ledgerConfigList: AnyRef = ai.datris.ledger.AccessLedgerCall.configListOverride,
     ledgerCachedLists: Int = ai.datris.ledger.AccessLedgerCall.pipelineLists.size,
     // The ledger's facets cache (plans/stories/access-ledger-api-mcp-ui.md, review round 1).
-    ledgerCachedFacets: Int = ai.datris.ledger.AccessLedgerIO.facetCache.size
+    ledgerCachedFacets: Int = ai.datris.ledger.AccessLedgerIO.facetCache.size,
+    // The ledger's pgvector-database cache and its secret-read seam (Docker E2E finding A2).
+    ledgerPgvectorDatabases: Int = ai.datris.ledger.AccessLedgerCall.pgvectorDatabases.size,
+    ledgerPgvectorSecretRead: AnyRef = ai.datris.ledger.AccessLedgerCall.pgvectorSecretReadOverride
 ) {
 
     /** Human-readable differences from `other`, empty when none. */
@@ -93,6 +96,10 @@ final case class GlobalStateSnapshot(
             if (ledgerCachedFacets != other.ledgerCachedFacets)
                 Some("AccessLedgerIO.facetCache (" + ledgerCachedFacets + " vs " + other.ledgerCachedFacets + " held)")
             else None,
+            if (ledgerPgvectorDatabases != other.ledgerPgvectorDatabases)
+                Some("AccessLedgerCall.pgvectorDatabases (" + ledgerPgvectorDatabases + " vs " + other.ledgerPgvectorDatabases + " held)")
+            else None,
+            if (!same(ledgerPgvectorSecretRead, other.ledgerPgvectorSecretRead)) Some("AccessLedgerCall.pgvectorSecretReadOverride") else None,
             if (datrisProperties != other.datrisProperties) Some("datris.* system properties " + datrisProperties + " vs " + other.datrisProperties) else None
         ).flatten
     }
@@ -123,7 +130,9 @@ object GlobalStateSnapshot {
         ai.datris.ledger.AccessLedger.sqlResolveTimeoutMsOverride,
         ai.datris.ledger.AccessLedgerCall.configListOverride,
         ai.datris.ledger.AccessLedgerCall.pipelineLists.size,
-        ai.datris.ledger.AccessLedgerIO.facetCache.size
+        ai.datris.ledger.AccessLedgerIO.facetCache.size,
+        ai.datris.ledger.AccessLedgerCall.pgvectorDatabases.size,
+        ai.datris.ledger.AccessLedgerCall.pgvectorSecretReadOverride
     )
 
     def datrisProperties(): Map[String, String] =
@@ -157,6 +166,9 @@ object GlobalStateSnapshot {
         ai.datris.ledger.AccessLedgerCall.configListOverride = s.ledgerConfigList.asInstanceOf[String => Seq[ai.datris.model.PipelineConfig]]
         if (s.ledgerCachedLists == 0) ai.datris.ledger.AccessLedgerCall.pipelineLists.clear()
         if (s.ledgerCachedFacets == 0) ai.datris.ledger.AccessLedgerIO.facetCache.clear()
+        if (s.ledgerPgvectorDatabases == 0) ai.datris.ledger.AccessLedgerCall.pgvectorDatabases.clear()
+        ai.datris.ledger.AccessLedgerCall.pgvectorSecretReadOverride =
+            s.ledgerPgvectorSecretRead.asInstanceOf[String => scala.util.Try[Option[java.util.Map[String, String]]]]
         val now = datrisProperties()
         (now.keySet -- s.datrisProperties.keySet).foreach(System.clearProperty)
         s.datrisProperties.foreach { case (k, v) => System.setProperty(k, v) }
