@@ -306,8 +306,11 @@ class AccessLedgerCallSpec extends AnyFunSuite with GlobalStateFixture {
         slow.join(10000)
         assert(cache.size == 1)
 
-        // The merge keeps the newer list: with no list held yet, two reads
-        // run; the one that started first (older) lands last and is dropped.
+        // Cold start is single-flight too (review of 8bee1b16, finding 1): with no
+        // list held, a second caller waits (bounded; here at once) for the first
+        // read and never starts its own. A read older than guardMs no longer
+        // blocks a new one, and when it lands late it does not replace the list
+        // read after it began.
         val firstIn = new java.util.concurrent.CountDownLatch(1)
         val firstGo = new java.util.concurrent.CountDownLatch(1)
         val calls = new java.util.concurrent.atomic.AtomicInteger()
@@ -319,13 +322,16 @@ class AccessLedgerCallSpec extends AnyFunSuite with GlobalStateFixture {
                     firstGo.await(10, java.util.concurrent.TimeUnit.SECONDS)
                     Seq(objectStorePipeline("older"))
                 } else Seq(objectStorePipeline("newer")),
-            now = () => clock2
+            now = () => clock2,
+            guardMs = 1000L,
+            await = (_, _) => None
         )
         val first = new Thread(() => { c2.get("t", _ => true); () })
         first.start()
         assert(firstIn.await(10, java.util.concurrent.TimeUnit.SECONDS))
-        clock2 = 200L
-        assert(c2.get("t", _ => true).map(_.map(_.name)) == Right(Seq("newer")))
+        assert(c2.get("t", _ => true) == Left(PipelineListCache.WaitedOut) && calls.get == 1, "a second read started")
+        clock2 = 1200L // the first read is past the guard
+        assert(c2.get("t", _ => true).map(_.map(_.name)) == Right(Seq("newer")) && calls.get == 2)
         firstGo.countDown()
         first.join(10000)
         assert(c2.get("t", _ => true).map(_.map(_.name)) == Right(Seq("newer")), "the older read replaced the newer list")

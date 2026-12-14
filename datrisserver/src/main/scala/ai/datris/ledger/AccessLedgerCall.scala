@@ -130,11 +130,30 @@ object AccessLedgerCall {
     /** The pipeline configs dataset resolution reads: a pipelines-only cached
       * list per environment ([[PipelineListCache]]), so a read does not read
       * every config and a read error is never cached as "no pipelines". */
-    private[datris] val pipelineLists = new PipelineListCache(table => ai.datris.util.PipelineConfigIO.readAll(table))
+    private[datris] val pipelineLists = new PipelineListCache(
+        table => ai.datris.util.PipelineConfigIO.readAll(table),
+        await = (f, waitMs) => {
+            val o = listWaitObserver
+            if (o != null) o(waitMs)
+            PipelineListCache.awaitFor(f, waitMs)
+        }
+    )
+
+    /** How long a caller waits for another caller's pipeline-list read when
+      * no list is held (after a config change, or at start): a request thread
+      * at most 250 ms (the ledger never adds noticeable latency to a read), a
+      * resolver thread at most 2 s (inside the 5 s resolve bound). A wait that
+      * runs out records `config-list-unreadable`, flagged (the named pipeline
+      * still carried on pipeline-bound routes). */
+    val RequestListWaitMs: Long = 250L
+    val ResolverListWaitMs: Long = 2000L
+
+    /** Test seam: when set, told the bound of every wait for another caller's list read. */
+    @volatile private[datris] var listWaitObserver: Long => Unit = null
 
     /** A pipeline config was saved or deleted through this server
       * (`PipelineConfigIO.write` / `delete`): the list held for `table` is
-      * dropped and a re-read already in flight is not kept, so the next
+      * dropped and a read already in flight reads once more, so the next
       * record resolves on a fresh list. A no-op with the ledger off. */
     def pipelineConfigsChanged(table: String): Unit =
         if (AccessLedger.enabled) pipelineLists.invalidate(table)
@@ -143,13 +162,21 @@ object AccessLedgerCall {
       * (no cache is filled); a throw is a list that could not be read. */
     @volatile private[datris] var configListOverride: String => Seq[PipelineConfig] = null
 
-    private def configs(satisfied: Seq[PipelineConfig] => Boolean): Either[String, Seq[PipelineConfig]] = {
+    /** The config list, as a request thread waits for it ([[RequestListWaitMs]]). */
+    private def configs(satisfied: Seq[PipelineConfig] => Boolean): Either[String, Seq[PipelineConfig]] =
+        configsWaiting(RequestListWaitMs)(satisfied)
+
+    /** The config list, as a resolver thread waits for it ([[ResolverListWaitMs]]). */
+    private def resolverConfigs(satisfied: Seq[PipelineConfig] => Boolean): Either[String, Seq[PipelineConfig]] =
+        configsWaiting(ResolverListWaitMs)(satisfied)
+
+    private def configsWaiting(waitMs: Long)(satisfied: Seq[PipelineConfig] => Boolean): Either[String, Seq[PipelineConfig]] = {
         val table = DatrisEnvironment.current.pipelineTableName
         val o = configListOverride
         if (o != null)
             try Right(Option(o(table)).getOrElse(Nil).filter(_ != null))
             catch { case NonFatal(e) => Left(e.getClass.getSimpleName) }
-        else pipelineLists.get(table, satisfied)
+        else pipelineLists.get(table, satisfied, waitMs)
     }
 
     /** A route that names `pipeline`: `f` on the config list (re-read when it
@@ -187,13 +214,13 @@ object AccessLedgerCall {
       * thread. At most one list read per refresh interval in total, however
       * many such records arrive ([[PipelineListCache]]). */
     def forCallerSql(f: Seq[PipelineConfig] => ResolvedAccess): ResolvedAccess =
-        resolveUntilMatched(configs, f, _ => true, AccessLedgerRoutes.configListUnreadable(AccessLedgerRoutes.Rows, None))
+        resolveUntilMatched(resolverConfigs, f, _ => true, AccessLedgerRoutes.configListUnreadable(AccessLedgerRoutes.Rows, None))
 
     /** Caller SQL on a warehouse route: [[forPipeline]], re-read as
       * [[forCallerSql]] says when a table the SQL reads matches no pipeline. */
     def forPipelineSql(pipeline: String)(f: Seq[PipelineConfig] => ResolvedAccess): ResolvedAccess =
         resolveUntilMatched(
-            configs,
+            resolverConfigs,
             f,
             _.exists(c => c.name == pipeline),
             AccessLedgerRoutes.configListUnreadable(AccessLedgerRoutes.Rows, Option(pipeline))
