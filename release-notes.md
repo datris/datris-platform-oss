@@ -1,34 +1,30 @@
 # Release Notes
 
-## v1.67.0 — December 10, 2026
+## v1.68.0 — December 14, 2026
 
-**Scheduled runs of repository-stored taps outside the tap script area now stop, agent policy overrides apply everywhere an item can be acted on, a server that fails to start says so with its exit status, and the Assistant shows the destinations you have not set up yet.**
+**CSV rows with empty cells are no longer lost or rejected, row functions get the right cells on files with special delimiters, and a MongoDB pipeline's delete only ever touches the database the pipeline loads into.**
 
-- **Repository-stored taps outside the tap script area no longer run on schedule.** This is the change the previous release announced. The run fails before the script is read, with a message that names the fix. It is not retried and is not sent to the recovery agent. Viewing the script, its history, moving its storage and pulling from the repository keep working.
-- **A per-pipeline or per-tap agent policy override applies on every action that touches the item.** That includes delete, upload, stopping a run and revealing protected values, however the request names the item. A catalog-wide action follows the strictest rule among the items it touches. When a request does not say clearly which item it means, the strictest stored rule applies.
-- **A server that fails to start exits with status 1** and ends its log with one plain line naming the step that failed. `datris doctor` reports a stopped or restarting server container, and no longer suggests an upgrade for a server that is still starting.
-- **The Assistant shows the destinations that are not set up.** When it asks where data should land, the card lists the other supported destinations underneath the choices. Hover to see what is missing; click to open that destination's documentation. Users who can open Configuration get a "Set up a destination" link, and a destination set up meanwhile becomes a choice on the same card.
-- **A starting server says "Server is starting".** Requests during startup get a clear answer that says to retry in a second, instead of an error.
-- **An approval covers exactly the request that was approved.** The audit log shows who asked, who approved and whose access ran, and a change made through an approval records the requester as its author with the approver beside it.
-- **A pipeline renamed while a tap run or upload is under way.** The run follows the rename when the tap already points at the new name and says so; otherwise it fails in plain words. Nothing is dropped unseen.
-- **API key and secret changes are safer when the secret store is unreachable.** A change is refused instead of being made against a store that could not be read, two changes at the same moment both survive, and requests during an outage are told the key could not be checked instead of being told the key is wrong. The server log stays readable during an outage.
-- **`All` and `Uncataloged` are reserved catalog names.** Existing items and grants keep working; new assignments of these names are refused.
-- **Security hardening.** Several fixes tighten what agent keys can do under the agent policy and how approvals are carried out. We recommend upgrading.
+- **Rows with empty cells pass through row functions.** A row whose last cells are empty, or whose cells are all empty, no longer fails a JavaScript or REST row function. The function receives an empty string for each of those cells.
+- **Row functions get the real cells on files delimited by `|` and other special characters.** Files delimited by `|`, `.`, `*`, `+`, `?`, `^` or `$` used to hand row functions shifted or broken-up values.
+- **One-column files keep their empty rows.** A row whose only value is a quoted empty value (or, with trimming on, only spaces) is loaded as a row with no value. Before, such rows could disappear, and a load that keeps one column of a wider file lost the rows where that column was empty. A blank line in a file is still not a row.
+- **The reported record count equals the rows loaded.** In the cases above the count used to be higher than what the destination received. Row-count and AI data-quality rules now see the true rows.
+- **MongoDB destination: one answer to "which database".** Loading, deleting, resetting and the sharing checks now agree on the database a pipeline uses. Deleting or resetting a pipeline that was stored without a usable database name no longer removes a collection in a database it never wrote to; that step is skipped with a warning and the delete goes ahead.
+- **A MongoDB pipeline saved with a blank database name gets the configured MongoDB database.** Saving it again with a blank name keeps the database it already has. A name that could never work is refused when the pipeline is saved, and a load into such a name fails at once with a clear message.
+- **`datris doctor` lists MongoDB pipelines without a usable database name,** and pipelines that still hold the placeholder name.
+- **Deleting a pipeline with a Databricks destination answers within the stated 30 seconds** when the workspace host name cannot be looked up.
 
-**Before you upgrade,** on your current version:
+**Before you upgrade:**
 
-- **Run `datris doctor` and clear every tap it lists as stored outside the tap script area.** Move the script to built-in storage and back, or record the earlier path prefix. Otherwise the tap's schedule stops after the upgrade.
-- **Look for catalogs named `All` or `Uncataloged`** and rename them. A user whose only editable catalog has one of these names cannot add items to it until it is renamed.
-- **If agents work under the agent policy:** an agent that saves an existing pipeline or tap again is now judged by the stricter of the create and update rules, on every install, with or without overrides. Review the rules for both actions.
-- **Stop every old server before starting the new one.**
+- **One-column pipelines with a required, key or partition column.** Rows with an empty value used to vanish; they now fail the run so you can see them. Decide whether the column should allow empty values or the source should stop sending them.
+- **Row functions on `|`-delimited files (or the other delimiters listed above).** If a script works around shifted cells, remove the workaround.
+- **AI data-quality rules and AI transformations on one-column files.** Their scripts now see empty rows. A not-null or row-count rule can start failing, and a script that skipped empty rows now processes them. Review them.
+- **MongoDB pipelines.** After upgrading, run `datris doctor` and save again, with an explicit database name, every pipeline it lists under the MongoDB destination database check.
 
-**Upgrading:** update the CLI first (`pip install -U datris-mcp-server` or `brew upgrade datris`) and run `datris doctor --pre-upgrade`, then `docker compose pull && docker compose up -d`; the server, UI and MCP server images changed. Nothing is migrated. Things to check:
+**Upgrading:** update the CLI first (`pip install -U datris-mcp-server` or `brew upgrade datris`) and run `datris doctor --pre-upgrade`, then `docker compose pull && docker compose up -d`; only the server image changed. Nothing is migrated, moved or rewritten. Things to check:
 
-- **Supervisors and restart policies.** A failed start now exits 1 where it exited 0. With a restart policy of `on-failure`, a permanent misconfiguration becomes a restart loop.
-- **Clients and scripts during a restart or a secret store outage.** Requests answer "try again shortly" (503) where some answered an internal error or a rejected key. Treat it as retryable.
-- **`datris doctor` in scripts.** A server that is starting or failed to start exits 3 where it exited 2. Two new warnings can turn exit 0 into 1: a stored catalog with a reserved or unusual name, and a policy override that can never apply.
-- **Audit log exports.** Rows of an approved request gain columns at the end of the CSV; a reader that checks the exact header or column count needs updating. Rows for stopping a run, revealing values and catalog actions name the pipeline or catalog they acted on, so saved filters on the old values stop matching new rows.
-- **Log alerts.** The line for a rejected API key now ends with the route and address, and key-check failures during a secret store outage are logged once and then at most once a minute.
-- **Agents under the agent policy.** More requests are refused or held for approval when a per-pipeline or per-tap override exists. An agent that was relying on a route the override did not reach will now be stopped there.
-
-Agents using the published skill get the updated guidance with skill 1.7.45.
+- **Tables loaded by truncate-and-load grow** on the next run by the rows that used to be lost. Tables loaded by append are not backfilled.
+- **A one-column AI transformation that outputs an empty quoted value** now loads it as no value where it loaded an empty string. A required text column that accepted the empty string now fails.
+- **New MongoDB pipelines saved with a blank database name** land in the configured MongoDB database where they landed in the database named in the Postgres settings. On a default install both are `datris`, so nothing changes. Existing pipelines keep their stored name.
+- **`datris doctor` in scripts.** The new MongoDB check can turn exit 0 into 1.
+- **A Databricks delete on a slow name lookup** has less of the 30 seconds left for the connection and can report the table as not removed. Run the delete again; no data is touched.
+- **One-column loads to the object store** read the staged file once more, so very large one-column files load slightly slower.
