@@ -112,4 +112,30 @@ class AccessLedgerSqlPipelineFallbackSpec extends AnyFunSuite with BeforeAndAfte
         val r = next()
         assert(r.unresolvedReason.exists(_.startsWith(AccessLedgerRoutes.ResolveFailed)) && r.pipeline.isEmpty, r)
     }
+
+    // Review round 3, finding 4 (lead: the catalog only from a list already held, no store read).
+    test("the fallback carries the catalog when the config list is held in memory; none read, none invented") {
+        AccessLedgerCall.configListOverride = (_: String) => Seq(warehousePipeline("orders", "snowflake", catalog = "Sales"))
+        try {
+            val f = AccessLedgerCall.pipelineFallback("orders")
+            assert(f.pipeline.contains("orders") && f.catalog.contains("Sales"), f)
+            assert(AccessLedgerCall.pipelineFallback("other").catalog.isEmpty, "a pipeline the list does not name gets no catalog")
+            read(SqlTablesTooLong, (_: String) => fail("no hand-off"), f)
+            val r = next()
+            assert(r.pipeline.contains("orders") && r.catalog.contains("Sales"), r)
+        } finally AccessLedgerCall.configListOverride = null
+        AccessLedgerCall.configListOverride = (_: String) => throw new IllegalStateException("config store down")
+        try assert(AccessLedgerCall.pipelineFallback("orders").catalog.isEmpty)
+        finally AccessLedgerCall.configListOverride = null
+        // The cache is only peeked: nothing held means no catalog and no read.
+        var reads = 0
+        val cache = new PipelineListCache(_ => { reads += 1; Seq(warehousePipeline("orders", "snowflake")) })
+        assert(cache.peek("t").isEmpty && reads == 0)
+        assert(cache.get("t", _ => true).isRight && reads == 1)
+        assert(cache.peek("t").exists(_.exists(_.name == "orders")) && reads == 1)
+        assert(AccessLedgerCall.pipelineLists.size == 0)
+        assert(AccessLedgerCall.pipelineFallback("orders").catalog.isEmpty, "no list held: catalog left empty")
+    }
+
+    private def SqlTablesTooLong: String = "SELECT * FROM orders" + (" " * (SqlTables.MaxLength + 1))
 }

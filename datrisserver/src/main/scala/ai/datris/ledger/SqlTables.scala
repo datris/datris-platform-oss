@@ -95,6 +95,7 @@ object SqlTables {
         try {
             if (sql == null || sql.trim.isEmpty) Left(ParseFailed)
             else if (sql.length > MaxLength) Left(TooLong)
+            else if (foldsToKeyword(sql)) Left(UnrecognisedSource)
             else if (lexicalMismatch(sql, engine)) Left(UnrecognisedSource)
             else if (nesting(sql) > MaxNesting) Left(TooDeep)
             else {
@@ -127,6 +128,21 @@ object SqlTables {
                 )
             }
         }
+
+    /** Characters Spark's upper-casing lexer reads as ASCII letters (`ſ` ->
+      * `S`, `ı` -> `I`, the Kelvin sign -> `K`): they can turn an ordinary
+      * word into a keyword (`valueſ` is `VALUES`), so text holding one
+      * anywhere is not resolved, on every engine (review round 3, finding 2). */
+    private[datris] val KeywordFolders: Set[Char] = Set('\u017f', '\u0131', '\u212a')
+
+    private[datris] def foldsToKeyword(sql: String): Boolean = {
+        var i = 0
+        while (i < sql.length) {
+            if (KeywordFolders.contains(sql.charAt(i))) return true
+            i += 1
+        }
+        false
+    }
 
     private final class Acc(val engine: String) {
         val seen = new java.util.LinkedHashSet[Seq[String]]()
@@ -217,6 +233,9 @@ object SqlTables {
             // statement under the list sees them all.
             var visible = ctes
             w.cteRelations.foreach { case (name, body) =>
+                // A CTE name that folds oddly may not be the name a reference
+                // matches (review round 3, finding 3).
+                if (foldsOddly(name)) abort(UnrecognisedSource)
                 val saved = acc.selfNames
                 if (SelfReferencingCtes.contains(acc.engine)) acc.selfNames = saved + lower(name)
                 try walk(body, visible, acc)
@@ -229,6 +248,7 @@ object SqlTables {
             if (parts.isEmpty || isFilePath(parts)) abort(UnrecognisedSource)
             // SQL Server and Snowflake: a CTE's body naming the CTE itself
             // refers to the CTE (recursion), not to a table.
+            if (parts.exists(foldsOddly)) abort(UnrecognisedSource)
             if (parts.size == 1 && acc.selfNames.contains(lower(parts.head))) abort(UnrecognisedSource)
             if (!(parts.size == 1 && ctes.contains(lower(parts.head)))) acc.add(parts)
         case t: RelationTimeTravel =>
@@ -236,6 +256,7 @@ object SqlTables {
                 case r: UnresolvedRelation if r.multipartIdentifier.nonEmpty =>
                     val parts = r.multipartIdentifier
                     // A CTE body naming itself, as for a plain relation (review round 2, finding 3).
+                    if (parts.exists(foldsOddly)) abort(UnrecognisedSource)
                     if (parts.size == 1 && acc.selfNames.contains(lower(parts.head))) abort(UnrecognisedSource)
                     if (!(parts.size == 1 && ctes.contains(lower(parts.head)))) acc.add(parts)
                 case _ => abort(UnrecognisedSource)
@@ -396,7 +417,9 @@ object SqlTables {
                 i += 2
                 while (i < n && open > 0) {
                     if (sql.charAt(i) == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
-                        if (sf) return true
+                        // Spark does not nest a `/*+` (it closes at the first `*/`);
+                        // PostgreSQL and SQL Server do (review round 3, finding 1).
+                        if (sf || (i + 2 < n && sql.charAt(i + 2) == '+')) return true
                         open += 1
                         i += 2
                     } else if (sql.charAt(i) == '*' && i + 1 < n && sql.charAt(i + 1) == '/') { open -= 1; i += 2 }

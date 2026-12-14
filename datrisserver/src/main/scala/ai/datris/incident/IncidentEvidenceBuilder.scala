@@ -253,7 +253,7 @@ object IncidentEvidenceBuilder {
             attempt("access ledger reads")(ai.datris.ledger.AccessLedgerIO.agentsThatRead(ids, downstreamPipelines, since)) match {
                 case Some(a) if logReads && ledgerYoungerThan(since) =>
                     fromAudit match {
-                        case Some(b) => (Some((a ++ b).distinct), Some(IncidentEvidence.SourceBoth))
+                        case Some(b) => (Some((a ++ b).distinct.sorted), Some(IncidentEvidence.SourceBoth))
                         case None => (Some(a), Some(IncidentEvidence.SourceAccessLedger))
                     }
                 case Some(a) => (Some(a), Some(IncidentEvidence.SourceAccessLedger))

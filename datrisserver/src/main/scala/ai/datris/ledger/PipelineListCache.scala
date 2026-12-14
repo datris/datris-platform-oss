@@ -38,6 +38,14 @@ final class PipelineListCache(
 
     def clear(): Unit = entries.clear()
 
+    /** The list held for `table` when it is younger than `ttlMs`; never reads
+      * the store (a caller that must not wait on one, such as a record's
+      * fallback built on the request thread). */
+    def peek(table: String): Option[Seq[PipelineConfig]] = {
+        val cached = entries.get(String.valueOf(table))
+        if (cached != null && now() - cached._1 < ttlMs) Some(cached._2) else None
+    }
+
     def get(table: String, satisfied: Seq[PipelineConfig] => Boolean): Either[String, Seq[PipelineConfig]] = {
         val key = String.valueOf(table)
         val t = now()

@@ -163,14 +163,19 @@ export class DataAccessComponent implements OnInit, OnDestroy {
   }
 
   /** The server ends a cut-short export with a `# truncated: ...` line; look at the
-   *  file's tail only (cheap) and say so beside the button. */
+   *  file's tail only (cheap) and say so beside the button.
+   *  Only the last line counts, and only when it holds no double quote: the server's
+   *  marker never does, while a data cell holding a line break is always quoted, so
+   *  a `# truncated:` line from inside a cell is followed by that cell's closing quote
+   *  on the same, last line (the row then ends with its outcome cell). */
   private checkTruncated(blob: Blob): void {
     if (!blob || typeof blob.slice !== 'function') return;
-    const tail = blob.slice(Math.max(0, blob.size - 512));
+    const start = Math.max(0, blob.size - 512);
+    const tail = blob.slice(start);
     if (typeof (tail as any).text !== 'function') return;
     (tail as any).text().then((t: string) => {
-      const i = t.lastIndexOf('# truncated:');
-      if (i >= 0) this.exportNotice = 'The downloaded file was cut short: ' + t.substring(i + '# truncated:'.length).trim();
+      const m = truncatedMarker(t, start === 0);
+      if (m !== null) this.exportNotice = 'The downloaded file was cut short: ' + m;
     }).catch(() => { /* the file itself still says so */ });
   }
 
@@ -232,4 +237,13 @@ export class DataAccessComponent implements OnInit, OnDestroy {
   trackById(_i: number, e: AccessEntry): string {
     return e.id;
   }
+}
+
+/** The text after `# truncated:` when the export's last line is the server's marker
+ *  (see `checkTruncated`), else null. `fromStart` is false when `tail` is a slice that
+ *  may begin inside a line: the marker must then follow a line break in the slice. */
+export function truncatedMarker(tail: string, fromStart = true): string | null {
+  const re = fromStart ? /(?:^|\n)# truncated:([^"\n]*)\n?$/ : /\n# truncated:([^"\n]*)\n?$/;
+  const m = re.exec(tail ?? '');
+  return m ? m[1].trim() : null;
 }

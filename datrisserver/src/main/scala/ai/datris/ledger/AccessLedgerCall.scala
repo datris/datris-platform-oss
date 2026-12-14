@@ -94,9 +94,23 @@ object AccessLedgerCall {
         result
     }
 
-    /** The `fallback` of a pipeline-bound caller-SQL read: the pipeline it names. */
-    def pipelineFallback(pipeline: String): ResolvedAccess =
-        ResolvedAccess(AccessLedgerRoutes.Rows, Nil, pipeline = Option(pipeline).map(_.trim).filter(_.nonEmpty))
+    /** The `fallback` of a pipeline-bound caller-SQL read: the pipeline it
+      * names, and its catalog when the config list is already held in memory
+      * (never a store read on the request thread; with no list held the
+      * catalog is left empty). */
+    def pipelineFallback(pipeline: String): ResolvedAccess = {
+        val name = Option(pipeline).map(_.trim).filter(_.nonEmpty)
+        val catalog = name.flatMap { n =>
+            val held =
+                try {
+                    val o = configListOverride
+                    if (o != null) Option(o(DatrisEnvironment.current.pipelineTableName)).map(_.filter(_ != null))
+                    else pipelineLists.peek(DatrisEnvironment.current.pipelineTableName)
+                } catch { case NonFatal(_) => None }
+            held.flatMap(_.find(_.name == n)).flatMap(c => Option(c.catalog)).map(_.trim).filter(_.nonEmpty)
+        }
+        ResolvedAccess(AccessLedgerRoutes.Rows, Nil, pipeline = name, catalog = catalog)
+    }
 
     /** `complete` for a rows read: the number of rows the caller got. */
     def rows[T](count: T => Int): (ResolvedAccess, T) => ResolvedAccess =

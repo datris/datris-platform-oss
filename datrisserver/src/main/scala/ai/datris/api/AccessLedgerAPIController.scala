@@ -200,7 +200,10 @@ class AccessLedgerAPIController {
             case e: Exception =>
                 // The header is already sent: the marker line below says the file is cut short.
                 logger.warn("Access ledger export stopped after " + rows + " rows: " + e.getClass.getSimpleName)
-                stopped = Some(AccessLedgerAPIController.StopReadError)
+                stopped = Some(e match {
+                    case _: MongoExecutionTimeoutException => AccessLedgerAPIController.StopReadTimeout
+                    case _ => AccessLedgerAPIController.StopReadError
+                })
         }
         stopped.foreach {
             case AccessLedgerAPIController.StopDisconnected => // nobody to tell
@@ -287,9 +290,11 @@ object AccessLedgerAPIController {
 
     val CsvHeader: String = CsvColumns.mkString(",")
 
-    /** Why an export stopped short: the 50,000-row cap, a failed or timed-out
-      * read, or a client that went away. */
+    /** Why an export stopped short: the 50,000-row cap, a read past its time
+      * limit, any other error (a failed read, a record that could not be
+      * written), or a client that went away. */
     val StopRowCap = "row-cap"
+    val StopReadTimeout = "read-timeout"
     val StopReadError = "read-error"
     val StopDisconnected = "client-disconnected"
 
@@ -297,11 +302,15 @@ object AccessLedgerAPIController {
     private[api] val CheckEveryRows = 1000
 
     /** The last line of an export that stopped short (documented): a CSV
-      * consumer sees it as a one-field row starting with `#`. */
-    def truncatedMarker(why: String): String =
-        if (why == StopRowCap)
+      * consumer sees it as a one-field row starting with `#`. It never holds a
+      * double quote, which is how the UI tells it from a data cell. */
+    def truncatedMarker(why: String): String = why match {
+        case StopRowCap =>
             "# truncated: more records match than the 50,000-row export limit; narrow the filter (for example a later since) and export again"
-        else "# truncated: the export stopped early because the ledger could not be read in time; narrow the filter and export again"
+        case StopReadTimeout =>
+            "# truncated: the export stopped early because the ledger could not be read in time; narrow the filter and export again"
+        case _ => "# truncated: the export stopped early because of an error; try the export again"
+    }
 
     private def opt(s: String): Option[String] = Option(s).map(_.trim).filter(_.nonEmpty)
 

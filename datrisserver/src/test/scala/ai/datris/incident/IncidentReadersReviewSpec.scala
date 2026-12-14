@@ -73,7 +73,8 @@ class IncidentReadersReviewSpec extends AnyFunSuite with GlobalStateFixture {
         val (agents, source) = withStores(logReads = true, ledger.collection, auditWithQuery("audit-agent")) {
             IncidentEvidenceBuilder.readersOf(DownPipelines, DownDatasets)
         }
-        assert(agents.get.toSet == Set("ledger-agent", "audit-agent"), agents)
+        // Sorted, so the card's order does not depend on which source named whom (review round 2, finding 5).
+        assert(agents.contains(List("audit-agent", "ledger-agent")), agents)
         assert(source.contains("access-ledger+audit-log"), source)
     }
 

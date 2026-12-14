@@ -143,4 +143,31 @@ class LedgerLexicalMismatchSpec extends AnyFunSuite {
         assert(!SqlTables.foldsOddly("donn\u00e9es") && !SqlTables.foldsOddly("orders"))
         assert(SqlTables.foldsOddly("\u017fecret") && SqlTables.foldsOddly("\u0131d") && SqlTables.foldsOddly("\u212aey"))
     }
+
+    // Review round 3, finding 1: Spark does not nest a `/*+`; PostgreSQL and SQL Server do.
+    test("a /*+ inside a block comment is unresolved on the engines that nest comments") {
+        val sql = "SELECT 1 /* /*+ */ , ' */ FROM secret -- '"
+        for (engine <- Seq("postgres", "sqlserver", "snowflake")) assert(SqlTables.tablesRead(sql, engine) == Unrecognised, engine + ": " + sql)
+        // A nested ordinary comment on PostgreSQL still reads as before.
+        assert(SqlTables.tablesRead("SELECT 1 /* a /* b */ c */ FROM t", "postgres") == Right(Seq(Seq("t"))))
+    }
+
+    // Review round 3, finding 2: ſ, ı and the Kelvin sign can turn a word into a keyword.
+    test("text holding a character Spark folds to an ASCII letter is unresolved on every engine") {
+        for (c <- Seq("\u017f", "\u0131", "\u212a"); engine <- Seq(null, "sqlserver", "postgres", "snowflake", "databricks")) {
+            val sql = "SELECT * FROM value" + c + " (1)"
+            assert(SqlTables.tablesRead(sql, engine) == Unrecognised, engine + ": U+" + Integer.toHexString(c.charAt(0).toInt))
+            assert(SqlTables.tablesRead("SELECT 'a" + c + "' FROM t", engine) == Unrecognised, "anywhere in the text: " + engine)
+        }
+        assert(SqlTables.tablesRead("SELECT * FROM values (1)", "postgres") == Right(Nil), "the plain keyword is unchanged")
+    }
+
+    // Review round 3, finding 3: CTE names are checked, and before a reference is skipped as a CTE.
+    test("a CTE name that folds oddly is unresolved") {
+        val longS = "WITH `\u017f` AS (SELECT 1) SELECT * FROM s"
+        val kelvin = "WITH k AS (SELECT 1) SELECT * FROM `\u212a`"
+        val sharpS = "WITH `\u00df` AS (SELECT 1) SELECT * FROM ss"
+        for (sql <- Seq(longS, kelvin, sharpS)) assert(SqlTables.tablesRead(sql, "databricks") == Unrecognised, sql)
+        assert(SqlTables.tablesRead("WITH `donn\u00e9es` AS (SELECT 1) SELECT * FROM `donn\u00e9es`", "databricks") == Right(Nil))
+    }
 }

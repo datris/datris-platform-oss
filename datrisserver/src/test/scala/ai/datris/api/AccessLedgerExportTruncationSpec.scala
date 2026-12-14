@@ -107,23 +107,43 @@ class AccessLedgerExportTruncationSpec extends AnyFunSuite with BeforeAndAfterEa
         assert(md.get("truncated").getAsBoolean && md.get("truncatedReason").getAsString == "row-cap", md)
     }
 
-    test("a read that fails after the header was sent ends with the marker and marks the audit row") {
-        val failing = Proxy
+    private def failingCollection(e: => Exception): MongoCollection[Document] =
+        Proxy
             .newProxyInstance(
                 getClass.getClassLoader,
                 Array(classOf[MongoCollection[_]]),
                 new InvocationHandler {
                     override def invoke(proxy: Any, m: Method, args: Array[AnyRef]): AnyRef =
-                        if (m.getName == "toString") "failing collection" else throw new MongoExecutionTimeoutException(50, "operation exceeded time limit")
+                        if (m.getName == "toString") "failing collection" else throw e
                 }
             )
             .asInstanceOf[MongoCollection[Document]]
-        AccessLedger.collectionOverride = (_: String) => failing
+
+    test("a read that times out after the header was sent ends with the marker and marks the audit row") {
+        AccessLedger.collectionOverride = (_: String) => failingCollection(new MongoExecutionTimeoutException(50, "operation exceeded time limit"))
         val ls = lines(exportBody())
         assert(ls.head == AccessLedgerAPIController.CsvHeader, ls)
+        assert(ls.last == AccessLedgerAPIController.truncatedMarker(AccessLedgerAPIController.StopReadTimeout), ls)
+        assert(ls.last.contains("could not be read in time"), ls.last)
+        val md = exportAudit
+        assert(md.get("truncated").getAsBoolean && md.get("truncatedReason").getAsString == "read-timeout", md)
+    }
+
+    // Review round 2, finding 4: an error that is not a timeout does not claim one.
+    test("any other error ends with a neutral marker, not the timeout text") {
+        AccessLedger.collectionOverride = (_: String) => failingCollection(new IllegalStateException("malformed record"))
+        val ls = lines(exportBody())
         assert(ls.last == AccessLedgerAPIController.truncatedMarker(AccessLedgerAPIController.StopReadError), ls)
+        assert(ls.last.startsWith("# truncated: the export stopped early") && !ls.last.contains("in time"), ls.last)
         val md = exportAudit
         assert(md.get("truncated").getAsBoolean && md.get("truncatedReason").getAsString == "read-error", md)
+    }
+
+    test("no marker holds a double quote (the UI tells the marker from a quoted data cell by it)") {
+        for (why <- Seq(AccessLedgerAPIController.StopRowCap, AccessLedgerAPIController.StopReadTimeout, AccessLedgerAPIController.StopReadError)) {
+            val m = AccessLedgerAPIController.truncatedMarker(why)
+            assert(m.startsWith("# truncated:") && !m.contains("\"") && !m.contains("\n"), m)
+        }
     }
 
     test("a client that went away stops the read; the audit row says the file was not delivered") {

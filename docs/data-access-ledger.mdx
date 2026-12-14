@@ -133,9 +133,12 @@ ts,actorType,actor,keyOwner,keyTeam,onBehalfOf,agentSession,reason,route,access,
 An export that stops short ends with a line starting `# truncated:`, so a cut-short file never looks complete:
 
 - `# truncated: more records match than the 50,000-row export limit; ...` when more records match than fit. Narrow the filter (a later `since`, for example) and export again.
-- `# truncated: the export stopped early because the ledger could not be read in time; ...` when the read failed or ran past its two-minute limit after the file had started.
+- `# truncated: the export stopped early because the ledger could not be read in time; ...` when the read ran past its two-minute limit after the file had started.
+- `# truncated: the export stopped early because of an error; ...` when the read failed for another reason after the file had started.
 
-A spreadsheet shows the marker as a last row with one cell. Each export writes one audit log entry (`access-ledger` / `export`, with the row count and filters) when the audit log is on, `AUDIT_LOG_READS` or not. A cut-short export's entry carries `truncated: true` and `truncatedReason` (`row-cap`, `read-error`, or `client-disconnected` when the download was abandoned, with `delivered: false`; the export then stops reading).
+Only the file's last line is the marker; it never holds a double quote, so text inside a data cell (always quoted when it holds a line break) is never mistaken for it.
+
+A spreadsheet shows the marker as a last row with one cell. Each export writes one audit log entry (`access-ledger` / `export`, with the row count and filters) when the audit log is on, `AUDIT_LOG_READS` or not. A cut-short export's entry carries `truncated: true` and `truncatedReason` (`row-cap`, `read-timeout`, `read-error`, or `client-disconnected` when the download was abandoned, with `delivered: false`; the export then stops reading).
 
 ## Incident evidence
 

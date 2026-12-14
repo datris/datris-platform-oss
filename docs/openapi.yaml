@@ -838,9 +838,30 @@ components:
               type: string
             agentsThatQueriedLast7d:
               type: array
-              description: Absent when unknown (reads are not audited)
+              description: >-
+                Agents (API key labels) that read a downstream pipeline in the
+                seven days before the incident, sorted. Absent when unknown:
+                the access ledger is off and reads are not audited, or the
+                ledger could not be read and reads are not audited (see
+                `readersUnknown`).
               items:
                 type: string
+            readersSource:
+              type: string
+              enum: [access-ledger, audit-log, access-ledger+audit-log]
+              description: >-
+                Where `agentsThatQueriedLast7d` came from: the access ledger;
+                the audit log (`AUDIT_LOG_READS=true`, the ledger off or
+                unreadable); or both, merged, while the ledger is younger than
+                the seven-day window and reads are audited. Absent when the
+                readers are unknown.
+            readersUnknown:
+              type: string
+              enum: [access-ledger-unreadable]
+              description: >-
+                Why the readers are unknown when the ledger is on: it could not
+                be read and reads are not audited. Absent otherwise (including
+                when the ledger is off and reads are not audited).
             secretName:
               type: string
               description: The tap's secret name (never its value); the card shows it as the secret to check on credential incidents
@@ -8519,10 +8540,11 @@ paths:
         row per dataset a record touched (one row for a record with none),
         at most 50,000 rows and never part of a record. Streamed. Cells a
         spreadsheet would read as a formula are prefixed with `'`. An export
-        cut short by the row cap or a failed read ends with a line starting
-        `# truncated:`. The export is one audit log entry (`access-ledger` /
+        cut short by the row cap, a read past its time limit or another error
+        ends with a line starting `# truncated:` (it never holds a double
+        quote). The export is one audit log entry (`access-ledger` /
         `export`), with `truncated` and `truncatedReason` (`row-cap`,
-        `read-error`, `client-disconnected`) when it stopped short.
+        `read-timeout`, `read-error`, `client-disconnected`) when it stopped short.
         `Content-Disposition` is `attachment; filename="datris-access-ledger.csv"`.
       parameters:
         - name: since
