@@ -1008,7 +1008,7 @@ class PipelineAPIController {
                     // Under the old name's lock (the new name's lock is not held
                     // here): a run's schema change of the old name cannot write the
                     // row back after it is deleted.
-                    PipelineConfigIO.withPipelineLock(name)(NoSQLDbUtil.deleteItemJSON(table, "name", name))
+                    PipelineConfigIO.delete(table, name)
 
                     logger.info("Pipeline renamed " + name + " -> " + newName + " (version " + renamed.version + ") by " + actor)
                     val out = PipelineAPIController.renameResponseBody(request, renamed, name, moved, visibleFailed, warnings.result())
@@ -1200,7 +1200,7 @@ class PipelineAPIController {
                 dataRemoved = dataRemoved,
                 // Under the pipeline's lock: a run's schema change cannot write
                 // the row back after it is deleted.
-                () => PipelineConfigIO.withPipelineLock(pipeline)(NoSQLDbUtil.deleteItemJSON(DatrisEnvironment.current.pipelineTableName, "name", pipeline))
+                () => PipelineConfigIO.delete(DatrisEnvironment.current.pipelineTableName, pipeline)
             )
             // Hard-delete all definition-version snapshots for this pipeline
             // (snapshots pin no scripts; the stored CodeGen scripts are removed below).

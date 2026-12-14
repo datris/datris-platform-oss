@@ -48,6 +48,19 @@ final class PipelineListCache(
         failedAt.clear()
     }
 
+    /** Bumped by [[invalidate]]: a read that started before it is not kept. */
+    private val generation = new java.util.concurrent.atomic.AtomicLong(0L)
+
+    /** Drops the list held for `table` (a config was saved or deleted through
+      * this server); a re-read in flight when this is called is answered to
+      * its caller but not kept. Cheap; never reads. */
+    def invalidate(table: String): Unit = {
+        val key = String.valueOf(table)
+        generation.incrementAndGet()
+        entries.remove(key)
+        failedAt.remove(key)
+    }
+
     /** The list held for `table` when it is younger than `ttlMs`; never reads
       * the store (a caller that must not wait on one, such as a record's
       * fallback built on the request thread). */
@@ -72,9 +85,14 @@ final class PipelineListCache(
             if (!owns && cached != null) Right(cached._2)
             else
                 try {
+                    val g = generation.get()
                     val list = Option(read(table)).getOrElse(Nil).filter(_ != null)
-                    entries.merge(key, (t, list), (held, fresh) => if (held._1 > fresh._1) held else fresh)
-                    failedAt.remove(key)
+                    if (generation.get() == g) {
+                        entries.merge(key, (t, list), (held, fresh) => if (held._1 > fresh._1) held else fresh)
+                        failedAt.remove(key)
+                        // A change between the check and the merge drops what was just kept.
+                        if (generation.get() != g) entries.remove(key)
+                    }
                     Right(list)
                 } catch {
                     // A list still within its TTL is served when a re-read fails, and the

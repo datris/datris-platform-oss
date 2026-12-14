@@ -132,6 +132,13 @@ object AccessLedgerCall {
       * every config and a read error is never cached as "no pipelines". */
     private[datris] val pipelineLists = new PipelineListCache(table => ai.datris.util.PipelineConfigIO.readAll(table))
 
+    /** A pipeline config was saved or deleted through this server
+      * (`PipelineConfigIO.write` / `delete`): the list held for `table` is
+      * dropped and a re-read already in flight is not kept, so the next
+      * record resolves on a fresh list. A no-op with the ledger off. */
+    def pipelineConfigsChanged(table: String): Unit =
+        if (AccessLedger.enabled) pipelineLists.invalidate(table)
+
     /** Test seam: when set, the config list is read through it on every call
       * (no cache is filled); a throw is a list that could not be read. */
     @volatile private[datris] var configListOverride: String => Seq[PipelineConfig] = null

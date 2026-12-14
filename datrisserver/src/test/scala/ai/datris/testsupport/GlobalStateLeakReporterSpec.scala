@@ -183,6 +183,15 @@ class GlobalStateLeakReporterSpec extends AnyFunSuite {
         }
     }
 
+    test("a suite that leaves the pipeline config table seam set is named with that seam") {
+        clean {
+            val report = runSuite("LeavesPipelineConfigDbSuite") {
+                ai.datris.util.PipelineConfigIO.dbOverride = new ai.datris.util.InMemoryUserDb
+            }
+            assertNamed(report, "LeavesPipelineConfigDbSuite", "PipelineConfigIO.dbOverride is set")
+        }
+    }
+
     test("a suite that leaves the MongoDB loader's client seam set is named with that seam") {
         clean {
             val report = runSuite("LeavesMongoLoaderClientSuite") {
