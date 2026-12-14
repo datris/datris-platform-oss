@@ -21,7 +21,8 @@ import java.nio.charset.StandardCharsets
   * appends one line per piece of process-wide state the suite left behind:
   * `DatrisEnvironment.values` not null, an `AuditLog` test seam set,
   * `AuditLog.queueDepth` above 0, a failing path left in `KeyCheckReadLog`, an `AccessLedger` test seam set
-  * or the ledger left active, `AccessLedger.queueDepth` above 0,
+  * or the ledger left active, `AccessLedger.queueDepth` or
+  * `AccessLedger.pendingSqlResolutions` above 0,
   * a `datris.*` system property that differs from the baseline.
   *
   * ScalaTest delivers events on its own dispatch thread, so this cannot see
@@ -79,6 +80,7 @@ class GlobalStateLeakReporter(out: File) extends Reporter {
                 Some("AccessLedgerCall.pipelineLists holds " + ai.datris.ledger.AccessLedgerCall.pipelineLists.size + " list(s)")
             else None,
             Some(ai.datris.ledger.AccessLedger.queueDepth).filter(_ > 0).map(d => "AccessLedger.queueDepth is " + d),
+            Some(ai.datris.ledger.AccessLedger.pendingSqlResolutions).filter(_ > 0).map(d => "AccessLedger.pendingSqlResolutions is " + d),
             if (ai.datris.util.ServerReadiness.starting) Some("ServerReadiness is starting (the /api/ gate is shut)") else None,
             Some(ai.datris.util.KeyCheckReadLog.state.keys.toSeq.sorted).filter(_.nonEmpty).map(p => "KeyCheckReadLog has failing paths: " + p.mkString(", "))
         ).flatten ++ changedProps.map(k => "system property " + k + " changed: " + baseline.get(k) + " -> " + props.get(k))

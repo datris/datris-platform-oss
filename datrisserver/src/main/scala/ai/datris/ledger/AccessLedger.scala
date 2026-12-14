@@ -70,6 +70,15 @@ object AccessLedger {
     /** How long the shutdown flush keeps writing before giving up. */
     private val ShutdownFlushMs = 10000L
 
+    /** Caller-SQL resolution (plans/stories/access-ledger-sql-tables.md,
+      * Decision 3): the per-statement time bound, the parse threads, how
+      * many resolutions may wait for one (more: `parse-busy` at once), and
+      * each parse thread's stack. */
+    private val SqlResolveTimeoutMs = 5000L
+    private val SqlParseThreads = 2
+    private val SqlPendingCapacity = 256
+    private val SqlParseStackBytes = 16L * 1024 * 1024
+
     private val queue = new AuditQueue[AccessRecord](QueueCapacity)
     private val writerStarted = new AtomicBoolean(false)
     private val dropped = new AtomicLong(0)
@@ -101,6 +110,10 @@ object AccessLedger {
     /** Test seam: fixed delay between strict retries; < 0 = the real backoff. */
     @volatile private[datris] var retryDelayMsOverride: Long = -1L
 
+    /** Test seam: the per-statement time bound of a caller-SQL resolution
+      * ([[SqlResolver]]), in ms; < 0 = the real bound. */
+    @volatile private[datris] var sqlResolveTimeoutMsOverride: Long = -1L
+
     /** `useAccessLedger` on and [[start]] succeeded in this process. */
     def enabled: Boolean = {
         val v = DatrisEnvironment.values
@@ -114,8 +127,52 @@ object AccessLedger {
       * recorded routes are then refused. Always true otherwise. */
     def acceptingWrites: Boolean = {
         val o = acceptingWritesOverride
-        if (o != null) o.booleanValue() else !strict || queue.hasRoom(Headroom)
+        if (o != null) o.booleanValue() else !strict || queue.hasRoom(Headroom + pendingSqlResolutions)
     }
+
+    /** Caller-SQL reads whose record waits for its resolution
+      * ([[AccessLedgerCall.readSql]]); under strict they count against the
+      * queue's headroom, so each still finds room when it is delivered. */
+    def pendingSqlResolutions: Int = {
+        val r = resolverRef
+        if (r == null) 0 else r.pending
+    }
+
+    /** The time bound of one caller-SQL resolution, in ms. */
+    private[ledger] def sqlResolveTimeoutMs: Long = {
+        val o = sqlResolveTimeoutMsOverride
+        if (o >= 0) o else SqlResolveTimeoutMs
+    }
+
+    @volatile private var resolverRef: SqlResolver = null
+
+    /** The caller-SQL resolver, created on first use (by [[start]] or by the
+      * first caller-SQL read), so no thread starts in a process that never
+      * starts the ledger. */
+    private def sqlResolver(): SqlResolver = {
+        val r = resolverRef
+        if (r != null) r
+        else
+            synchronized {
+                if (resolverRef == null) resolverRef = new SqlResolver(SqlParseThreads, SqlPendingCapacity, SqlParseStackBytes, "access-ledger-sql")
+                resolverRef
+            }
+    }
+
+    private val parserWarmed = new AtomicBoolean(false)
+
+    /** Catalyst's first parse sets up its lexer and parser (about 250 ms):
+      * done once, at start, on a parse thread, so the first caller-SQL read
+      * is not timed against it and every class is initialised before any
+      * caller statement reaches the parser. */
+    private def warmSqlParser(): Unit =
+        if (parserWarmed.compareAndSet(false, true)) {
+            val ok = sqlResolver().runAndWait(() => { SqlTables.tablesRead("SELECT 1 FROM t"); () }, 30000L)
+            if (!ok) {
+                parserWarmed.set(false)
+                logger.warn("Access ledger: the SQL parser did not warm up; caller SQL is still resolved on first use")
+            }
+        }
 
     def queueDepth: Int = queue.size
     def droppedCount: Long = dropped.get()
@@ -146,6 +203,7 @@ object AccessLedger {
             if (table == null) throw new IllegalStateException("no access ledger collection name")
             val coll = collectionFor(table)
             ensureIndexes(coll, v.accessLedgerRetentionDays)
+            warmSqlParser()
             active = true
             logger.info(startupMessage(on = true, table, v.accessLedgerRetentionDays, v.accessLedgerStrict))
             true
@@ -226,40 +284,98 @@ object AccessLedger {
         if (!enabled) return false
         try {
             if (request == null || access == null) return false
-            val method = RequestPaths.method(request)
-            val path = RequestPaths.path(request)
-            val actor = AuditActor.resolve(request)
-            // Owner and team from the key as it is now (read time): only for
-            // a key acting for itself, never lent to the Assistant's record.
-            val key =
-                if (actor != null && actor.actorType == "api-key") ai.datris.auth.ResolvedKeyAccess.fromRequest(request)
-                else None
-            submit(AccessRecord(
-                ts = Instant.now(),
-                actor = actor,
-                route = Seq(Option(method), Option(path)).flatten.mkString(" "),
-                access = capabilityKey(method, path),
-                accessType = access.accessType,
-                datasets = Option(access.datasets).getOrElse(Nil),
-                outcome = Option(outcome).getOrElse("unknown"),
-                agentSession = header(request, AuditActor.HeaderAgentSession, 64),
-                reason = header(request, AuditActor.HeaderReason, 500),
-                incident = AuditActor.incidentOf(request),
-                pipeline = access.pipeline,
-                catalog = access.catalog,
-                unresolvedReason = access.unresolvedReason,
-                rowCount = access.rowCount,
-                durationMs = Option(durationMs).flatten,
-                tableName = DatrisEnvironment.current.accessLedgerTableName,
-                keyOwner = key.flatMap(_.owner),
-                keyTeam = key.flatMap(_.team)
-            ))
+            submit(withAccess(capture(request, outcome, durationMs), access))
         } catch {
             case NonFatal(e) =>
                 logger.warn("Access ledger record not taken: " + e.getClass.getSimpleName + ": " + String.valueOf(e.getMessage))
                 false
         }
     }
+
+    /** A caller-SQL read ([[AccessLedgerCall.readSql]]): the request's part of
+      * the record is taken now, on the request thread; `resolve(sql)` runs
+      * afterwards on a parse thread ([[SqlResolver]], bounded by
+      * [[sqlResolveTimeoutMs]]) and its answer, with `rowCount` and the SQL's
+      * fingerprint, completes the one record. Returns at once; false when the
+      * ledger is not [[enabled]] or the record was not taken; never throws. */
+    private[ledger] def recordSql(
+        request: HttpServletRequest,
+        sql: String,
+        resolve: String => ResolvedAccess,
+        rowCount: Option[Long],
+        outcome: String,
+        durationMs: Option[Long]
+    ): Boolean = {
+        if (!enabled) return false
+        try {
+            if (request == null || sql == null || resolve == null) return false
+            val base = capture(request, outcome, durationMs)
+            val tenant = ai.datris.model.TenantContext.get()
+            sqlResolver().submit(
+                sql,
+                resolve,
+                sqlResolveTimeoutMs,
+                tenant,
+                a => {
+                    val done = AccessLedgerRoutes.withFingerprint(a, sql).copy(rowCount = rowCount)
+                    try submit(withAccess(base, done))
+                    catch {
+                        case NonFatal(e) =>
+                            logger.warn("Access ledger record not taken: " + e.getClass.getSimpleName + ": " + String.valueOf(e.getMessage))
+                    }
+                    ()
+                }
+            )
+            true
+        } catch {
+            case NonFatal(e) =>
+                logger.warn("Access ledger record not taken: " + e.getClass.getSimpleName + ": " + String.valueOf(e.getMessage))
+                false
+        }
+    }
+
+    /** The request's part of a record (who, which route, the identity
+      * headers, the key's owner and team, the collection), read on the
+      * request thread: a container may recycle the request once the response
+      * is written. The access fields are filled by [[withAccess]]. */
+    private def capture(request: HttpServletRequest, outcome: String, durationMs: Option[Long]): AccessRecord = {
+        val method = RequestPaths.method(request)
+        val path = RequestPaths.path(request)
+        val actor = AuditActor.resolve(request)
+        // Owner and team from the key as it is now (read time): only for
+        // a key acting for itself, never lent to the Assistant's record.
+        val key =
+            if (actor != null && actor.actorType == "api-key") ai.datris.auth.ResolvedKeyAccess.fromRequest(request)
+            else None
+        AccessRecord(
+            ts = Instant.now(),
+            actor = actor,
+            route = Seq(Option(method), Option(path)).flatten.mkString(" "),
+            access = capabilityKey(method, path),
+            accessType = AccessLedgerRoutes.Rows,
+            datasets = Nil,
+            outcome = Option(outcome).getOrElse("unknown"),
+            agentSession = header(request, AuditActor.HeaderAgentSession, 64),
+            reason = header(request, AuditActor.HeaderReason, 500),
+            incident = AuditActor.incidentOf(request),
+            durationMs = Option(durationMs).flatten,
+            tableName = DatrisEnvironment.current.accessLedgerTableName,
+            keyOwner = key.flatMap(_.owner),
+            keyTeam = key.flatMap(_.team)
+        )
+    }
+
+    private def withAccess(base: AccessRecord, access: ResolvedAccess): AccessRecord =
+        base.copy(
+            accessType = access.accessType,
+            datasets = Option(access.datasets).getOrElse(Nil),
+            pipeline = access.pipeline,
+            catalog = access.catalog,
+            unresolvedReason = access.unresolvedReason,
+            rowCount = access.rowCount,
+            sqlSha256 = access.sqlSha256,
+            sqlLength = access.sqlLength
+        )
 
     /** Enqueue a record. Never blocks in default mode; under strict it waits
       * (bounded) for room instead of evicting an older record. */
@@ -335,8 +451,21 @@ object AccessLedger {
 
     private val flushed = new AtomicBoolean(false)
 
-    private[datris] def shutdownFlush(): Unit =
-        if (writerStarted.get() && flushed.compareAndSet(false, true)) flushOnShutdown(ShutdownFlushMs)
+    /** Pending caller-SQL resolutions are delivered first (each within its
+      * time bound), then the queue is flushed, then the resolver's threads
+      * are stopped. */
+    private[datris] def shutdownFlush(): Unit = {
+        val r = resolverRef
+        if (r != null)
+            try r.awaitIdle(math.min(sqlResolveTimeoutMs + 1000L, ShutdownFlushMs / 2))
+            catch { case _: Throwable => }
+        try if (writerStarted.get() && flushed.compareAndSet(false, true)) flushOnShutdown(ShutdownFlushMs)
+        finally
+            if (r != null) {
+                synchronized { if (resolverRef eq r) resolverRef = null }
+                r.shutdownNow()
+            }
+    }
 
     private def jvmShutdownHook(): Unit = if (!lifecycleManaged) shutdownFlush()
 

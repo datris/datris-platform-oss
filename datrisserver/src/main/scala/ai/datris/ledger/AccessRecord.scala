@@ -17,8 +17,11 @@ import java.time.Instant
   *     no id can be built.
   *   - `kind`: the `DatasetRef.kind` (`objectstore`, `snowflake`, `qdrant`, ...).
   *   - `pipelines`: every pipeline that writes it (empty for `not-datris`).
-  *   - `resolution`: `exact` | `not-datris` | `unresolved`. */
-final case class AccessDataset(datasetId: Option[String], kind: String, pipelines: Seq[String], resolution: String) {
+  *   - `resolution`: `exact` | `not-datris` | `unresolved`.
+  *   - `table`: a table named in caller SQL that no pipeline writes, as
+  *     resolved ("database.schema.table", "database.collection" for MongoDB;
+  *     plans/stories/access-ledger-sql-tables.md, Decision 8); None otherwise. */
+final case class AccessDataset(datasetId: Option[String], kind: String, pipelines: Seq[String], resolution: String, table: Option[String] = None) {
     def toJson: JsonObject = {
         val o = new JsonObject()
         datasetId.foreach(o.addProperty("datasetId", _))
@@ -27,20 +30,26 @@ final case class AccessDataset(datasetId: Option[String], kind: String, pipeline
         Option(pipelines).getOrElse(Nil).foreach(arr.add)
         o.add("pipelines", arr)
         o.addProperty("resolution", resolution)
+        Option(table).flatten.foreach(o.addProperty("table", _))
         o
     }
 }
 
-/** What a recorded read touched, resolved on the request thread from the
-  * route and the config list ([[AccessLedgerRoutes]]). Holds no SQL text and
-  * nothing from the result but its size (`rowCount`). */
+/** What a recorded read touched, resolved from the route and the config list
+  * ([[AccessLedgerRoutes]]): on the request thread, or for caller SQL after
+  * the read returned ([[AccessLedgerCall.readSql]]). Holds no SQL text and
+  * nothing from the result but its size (`rowCount`); caller SQL is kept only
+  * as `sqlSha256` (lower-case hex SHA-256 of its UTF-8 bytes as received) and
+  * `sqlLength` (its length in characters). */
 final case class ResolvedAccess(
     accessType: String, // rows | search | discovery
     datasets: Seq[AccessDataset],
     pipeline: Option[String] = None, // when the route names one pipeline
     catalog: Option[String] = None, // that pipeline's catalog
     unresolvedReason: Option[String] = None,
-    rowCount: Option[Long] = None
+    rowCount: Option[Long] = None,
+    sqlSha256: Option[String] = None,
+    sqlLength: Option[Int] = None
 ) {
 
     /** `unresolved` when [[unresolvedReason]] is set, else the worst of the
@@ -94,7 +103,11 @@ final case class AccessRecord(
       * `api-key` actor, never for the Assistant (its person is
       * `actor.username`). Labels for records, never an access decision. */
     keyOwner: Option[String] = None,
-    keyTeam: Option[String] = None
+    keyTeam: Option[String] = None,
+    /** Caller SQL's fingerprint, never its text (plans/stories/access-ledger-sql-tables.md,
+      * Decision 11): see [[ResolvedAccess]]. */
+    sqlSha256: Option[String] = None,
+    sqlLength: Option[Int] = None
 ) {
 
     def resolution: String = ResolvedAccess.resolutionOf(datasets, unresolvedReason)
@@ -121,6 +134,8 @@ final case class AccessRecord(
         o.addProperty("flagged", flagged)
         unresolvedReason.foreach(o.addProperty("unresolvedReason", _))
         rowCount.foreach(n => o.addProperty("rowCount", n))
+        sqlSha256.foreach(o.addProperty("sqlSha256", _))
+        sqlLength.foreach(n => o.addProperty("sqlLength", n))
         o.addProperty("outcome", outcome)
         durationMs.foreach(d => o.addProperty("durationMs", d))
         o

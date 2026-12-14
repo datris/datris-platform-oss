@@ -53,6 +53,40 @@ object AccessLedgerCall {
         result
     }
 
+    /** [[read]] for a route that runs caller SQL
+      * (plans/stories/access-ledger-sql-tables.md, Decision 3): nothing about
+      * the SQL is worked out before or while the read runs. With the ledger
+      * not enabled (or no request): `body` and nothing else, `resolve` never
+      * called. Otherwise the request's part of the record is taken on this
+      * thread after `body` (and `complete`, for the row count) and the record
+      * is completed later, off this thread: `resolve(sql)` on a parse thread
+      * under the time bound (over it: unresolved / `parse-timeout`; a throw of
+      * any kind: unresolved / `resolve-failed: <exception class>`), the SQL
+      * kept only as its fingerprint. Exactly one record per read, `success`
+      * or (the store reached, [[StoreTouch]]) `failure`, as [[read]]. `body`'s
+      * result or exception is returned as it is, at once. Only the row count
+      * is taken from `complete`. */
+    def readSql[T](request: HttpServletRequest, sql: String, resolve: String => ResolvedAccess)(
+        complete: (ResolvedAccess, T) => ResolvedAccess
+    )(body: => T): T = {
+        if (request == null || !AccessLedger.enabled) return body
+        val t0 = System.nanoTime()
+        def ms: Option[Long] = Some((System.nanoTime() - t0) / 1000000L)
+        val reached = Array(false)
+        val result =
+            try StoreTouch.watching(reached)(body)
+            catch {
+                case NonFatal(e) =>
+                    if (reached(0)) AccessLedger.recordSql(request, sql, resolve, None, "failure", ms)
+                    throw e
+            }
+        val rowCount =
+            try Option(complete(AccessLedgerRoutes.unresolved(), result)).flatMap(_.rowCount)
+            catch { case NonFatal(_) => None }
+        AccessLedger.recordSql(request, sql, resolve, rowCount, "success", ms)
+        result
+    }
+
     /** `complete` for a rows read: the number of rows the caller got. */
     def rows[T](count: T => Int): (ResolvedAccess, T) => ResolvedAccess =
         (a, r) => a.copy(rowCount = Some(count(r).toLong))
@@ -103,4 +137,33 @@ object AccessLedgerCall {
             case Right(c) => AccessLedgerRoutes.search(store, container, schema, c)
             case Left(_) => AccessLedgerRoutes.configListUnreadable(AccessLedgerRoutes.Search, None)
         }
+
+    /** A route that names no pipeline (caller SQL on `/query/postgres` and
+      * `/query/natural`, a MongoDB collection): `f` on the config list;
+      * unresolved ([[AccessLedgerRoutes.ConfigListUnreadable]]) when it
+      * cannot be read. */
+    def forConfigs(f: Seq[PipelineConfig] => ResolvedAccess): ResolvedAccess =
+        configs(_ => true) match {
+            case Right(c) => f(c)
+            case Left(_) => AccessLedgerRoutes.configListUnreadable(AccessLedgerRoutes.Rows, None)
+        }
+
+    /** The key inputs a Postgres table match needs: the pgvector secret's
+      * database, read only when a pgvector pipeline is among `configs`
+      * (unknown, the over-matching direction, when it cannot be read). Runs
+      * on the resolver thread, never on the request thread. */
+    def postgresDatasetEnv(configs: Seq[PipelineConfig]): ai.datris.util.SharedDatasets.Env = {
+        val anyPgvector = Option(configs).getOrElse(Nil).exists(c => c != null && c.destination != null && c.destination.pgvector != null)
+        val pgvectorDatabase =
+            if (!anyPgvector) None
+            else
+                scala.util
+                    .Try(DatrisEnvironment.current.pgvectorSecretName)
+                    .toOption
+                    .filter(_ != null)
+                    .flatMap(name => scala.util.Try(ai.datris.util.SecretsUtil.getSecretMap(name)).toOption.flatten)
+                    .flatMap(m => Option(m.get("jdbcUrl")))
+                    .flatMap(ai.datris.util.SharedDatasets.databaseOfJdbcUrl)
+        ai.datris.util.SharedDatasets.Env("", pgvectorDatabase)
+    }
 }

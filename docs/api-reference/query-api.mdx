@@ -449,6 +449,40 @@ Returns `502 Bad Gateway` when SQL Server fails for a reason outside the query.
 
 ---
 
+## What the access ledger records for your SQL
+
+When the data access ledger is on (`USE_ACCESS_LEDGER`, the default; see the [configuration reference](/configuration-reference)), a query that sends its own SQL (`/query/postgres`, and `/query/snowflake`, `/query/sqlserver` and `/query/databricks` with `sql`) or that runs AI-written SQL (`/query/natural`) is recorded under the tables that SQL reads, not only under the route. Each table a pipeline writes is recorded under that pipeline's dataset, with every pipeline that writes it. A table no pipeline writes (a system catalog, a view, a table loaded outside Datris) is recorded as not a Datris dataset, with its full name (`database.schema.table`), and the record is flagged. SQL the platform cannot read is recorded as unresolved, with a reason, and flagged. A `/query/mongodb` read is recorded under the collection it names in the same way.
+
+The table names are worked out after your results are returned, so your query is never slowed, refused or failed by this. The SQL text itself is never stored; the record keeps its SHA-256 (`sqlSha256`) and length (`sqlLength`), so identical statements can be matched.
+
+A short name is completed before it is matched: on `/query/postgres` and `/query/natural` with the request's `database` and schema `public`; on the warehouse routes with the pipeline's database and schema. A session `search_path`, `USE` or a synonym is not seen, so a short name outside that schema is recorded as not a Datris dataset. On the warehouse routes only pipelines that use the same credentials secret as the named pipeline are matched. For `/query/natural`, the SQL the AI wrote is what is matched; the `table` you named is not assumed.
+
+The SQL is read with Spark SQL's parser, which covers plain `SELECT` with joins, subqueries, CTEs and set operations on all four engines. Dialect syntax it does not cover is recorded as unresolved:
+
+| Engine | Recorded as unresolved | Read correctly |
+|--------|------------------------|----------------|
+| SQL Server | Bracketed names (`[dbo].[orders]`), `TOP 10` without brackets, `#temp` tables, `CROSS APPLY`, `OFFSET ... FETCH`, a table hint after an alias (`orders AS o WITH (NOLOCK)`) or after a qualified name (`dbo.orders (NOLOCK)`), the old hint form `orders (NOLOCK)` | `TOP (10)`, `dbo.orders WITH (NOLOCK)` |
+| PostgreSQL | `::` casts, double-quoted table names (`"Orders"`), dollar quoting (`$$...$$`), `FROM ONLY orders` | `DISTINCT ON (...)`, double-quoted column names |
+| Snowflake | `QUALIFY`, `:` path access (`v:customer.name`), `$1` columns, stages (`@my_stage`), `AT(...)` / `BEFORE(...)` time travel, `SAMPLE` | `LATERAL FLATTEN(...)`, `TABLE(FLATTEN(...))` (these read no table) |
+| Databricks | Syntax newer than Spark 3.5 (`QUALIFY`, pipe syntax `\|>`), `IDENTIFIER('...')`, reading files (`read_files(...)`, ``delta.`/path` ``) | Time travel (`VERSION AS OF`, `TIMESTAMP AS OF`) |
+
+The `unresolvedReason` of an unresolved record is one of:
+
+| Reason | Meaning |
+|--------|---------|
+| `parse-failed` | The SQL does not parse as Spark SQL (dialect syntax above, or more than one statement) |
+| `too-long` | The SQL is longer than 100,000 characters |
+| `too-deep` | Brackets are nested more than 128 deep, or the statement is too deeply nested to read |
+| `too-many-tables` | The SQL reads more than 50 different tables |
+| `unrecognised-source` | The SQL reads from something other than a table, `VALUES` or a known table function (for example `IDENTIFIER(...)`, `read_files(...)`, a query on files, or a hint the parser takes for a function call) |
+| `not-a-query` | The statement is not a query (a write, `DESCRIBE`, `SHOW`, `USE`, a command) |
+| `parse-timeout` | Working out the tables took longer than 5 seconds |
+| `parse-busy` | Too many statements were waiting to be read at once; the read is recorded straight away rather than delayed |
+| `resolve-failed` | Working out the tables failed unexpectedly; the reason ends with the error's name |
+| `config-list-unreadable` | The pipeline list could not be read, so no table could be matched |
+
+---
+
 ## Kill Job
 
 Kill a running pipeline job by its pipeline token. The job thread is interrupted and the job is marked as cancelled.

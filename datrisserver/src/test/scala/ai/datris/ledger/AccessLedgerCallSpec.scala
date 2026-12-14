@@ -465,8 +465,12 @@ class AccessLedgerCallSpec extends AnyFunSuite with GlobalStateFixture {
     test("every recorded handler wraps its store call in AccessLedgerCall.read") {
         val api = mainScala.resolve("api")
         def count(file: String): Int = "AccessLedgerCall\\.read\\(".r.findAllMatchIn(read(api.resolve(file))).size
-        // postgres, mongodb, objectstore, snowflake, sqlserver, databricks, natural
-        assert(count("QueryAPIController.scala") == 7)
+        def countSql(file: String): Int = "AccessLedgerCall\\.readSql\\(".r.findAllMatchIn(read(api.resolve(file))).size
+        // mongodb, objectstore, and the snowflake, sqlserver and databricks
+        // previews; caller SQL (postgres, natural and the three warehouse
+        // routes) goes through readSql (plans/stories/access-ledger-sql-tables.md).
+        assert(count("QueryAPIController.scala") == 5)
+        assert(countSql("QueryAPIController.scala") == 5)
         assert(count("SearchAPIController.scala") == 1)
         assert(count("CatalogFindAPIController.scala") == 1)
         val query = read(api.resolve("QueryAPIController.scala"))

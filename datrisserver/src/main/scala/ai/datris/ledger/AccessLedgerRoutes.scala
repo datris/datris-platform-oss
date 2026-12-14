@@ -7,7 +7,7 @@ Copyright (C) 2026 Datris (https://datris.ai)
 
 import ai.datris.auth.RequestPaths
 import ai.datris.model.PipelineConfig
-import ai.datris.util.{LineageService, VectorSearchRegistry}
+import ai.datris.util.{LineageService, SharedDatasets, VectorSearchRegistry}
 import com.google.gson.JsonObject
 
 import scala.collection.JavaConverters._
@@ -19,10 +19,20 @@ import scala.collection.JavaConverters._
   * Nothing here keeps SQL text or anything from a result. */
 object AccessLedgerRoutes {
 
-    /** `unresolvedReason` of a read this story cannot name (Decision 6):
-      * caller SQL on the warehouse routes, and every call of
-      * `/query/postgres`, `/query/mongodb`, `/query/natural`. */
-    val NotResolvedYet: String = "not-resolved-yet"
+    /** `unresolvedReason` when resolving the read's datasets itself failed
+      * (an exception from the resolution, or no answer); a resolver that
+      * threw adds `: <exception class>`. */
+    val ResolveFailed: String = "resolve-failed"
+
+    /** `unresolvedReason` when the caller-SQL resolution did not answer
+      * within its time bound (plans/stories/access-ledger-sql-tables.md,
+      * Decision 3); the late answer is discarded. */
+    val ParseTimeout: String = "parse-timeout"
+
+    /** `unresolvedReason` when every caller-SQL resolver was busy and the
+      * pending queue was full: the read is recorded at once, unresolved,
+      * rather than waited on or dropped. */
+    val ParseBusy: String = "parse-busy"
 
     /** `unresolvedReason` when the named pipeline is not in the config list
       * or lands no dataset of the route's kind. The query utilities refuse
@@ -119,13 +129,84 @@ object AccessLedgerRoutes {
     /** `POST /query/{snowflake|sqlserver|databricks}`: without caller SQL
       * (`QueryAPIController.callerSqlPresent` false) the server-built preview
       * of the pipeline's table, exact. With caller SQL the pipeline only picks
-      * the connection and the SQL may read any table: unresolved
-      * ([[NotResolvedYet]]), the pipeline named, no dataset claimed and no
-      * SQL text kept. */
+      * the connection and the SQL may read any table: the tables it reads
+      * ([[sqlRead]]), short names filled in from the pipeline's database and
+      * schema, only pipelines on the pipeline's credentials secret as
+      * candidates (plans/stories/access-ledger-sql-tables.md, Decisions 6
+      * and 7); the pipeline and its catalog named; the SQL kept only as its
+      * fingerprint. Pure; the controller runs it after the read returned
+      * ([[AccessLedgerCall.readSql]]). */
     def warehouse(engine: String, pipeline: String, sql: Option[String], configs: Seq[PipelineConfig]): ResolvedAccess =
-        if (ai.datris.api.QueryAPIController.callerSqlPresent(Option(sql).flatten))
-            unresolved(Option(pipeline)).copy(catalog = configNamed(pipeline, configs).flatMap(catalogOf))
-        else pipelineRead(engine, pipeline, configs)
+        Option(sql).flatten.filter(s => ai.datris.api.QueryAPIController.callerSqlPresent(Some(s))) match {
+            case Some(callerSql) =>
+                val named = configNamed(pipeline, configs)
+                sqlRead(callerSql, DatasetResolver.pipelineBound(engine, named.orNull), configs, WarehouseEnv)
+                    .copy(pipeline = Option(pipeline), catalog = named.flatMap(catalogOf))
+            case None => pipelineRead(engine, pipeline, configs)
+        }
+
+    /** The warehouse families' keys depend on nothing outside the config. */
+    private val WarehouseEnv = SharedDatasets.Env("", None)
+
+    /** `POST /query/postgres`: the tables `sql` reads in `database` (the
+      * request's or the default), schema `public` for a short name, every
+      * Postgres and pgvector pipeline a candidate. Pure. */
+    def postgres(sql: String, database: String, configs: Seq[PipelineConfig], env: SharedDatasets.Env): ResolvedAccess =
+        sqlRead(sql, DatasetResolver.postgres(database), configs, env)
+
+    /** `POST /query/natural` (Decision 10): the AI-written `generatedSql` is
+      * resolved like caller SQL on `/query/postgres`; the `table` and
+      * `schema` the caller named are not assumed to be what was read (SQL
+      * that does not parse is unresolved, not the named table). Pure. */
+    def natural(
+        table: String,
+        schema: String,
+        generatedSql: String,
+        database: String,
+        configs: Seq[PipelineConfig],
+        env: SharedDatasets.Env
+    ): ResolvedAccess = postgres(generatedSql, database, configs, env)
+
+    /** `POST /query/mongodb` (Decision 9): the collection in `database` (as
+      * `MongoDBQueryUtil.resolveQueryDatabase` resolves it). No SQL, so no
+      * fingerprint. Pure. */
+    def mongodb(database: String, collection: String, configs: Seq[PipelineConfig], env: SharedDatasets.Env): ResolvedAccess =
+        ResolvedAccess(Rows, DatasetResolver.mongodb(database, collection, configs, env))
+
+    /** Caller SQL to the datasets it reads: each table `SqlTables.tablesRead`
+      * names, through [[DatasetResolver.resolve]], one entry per distinct
+      * dataset or not-datris table. SQL that is not resolved
+      * (`SqlTables`' reason) is unresolved with no dataset claimed. Always
+      * carries the fingerprint ([[fingerprint]]), never the text. */
+    def sqlRead(sql: String, ctx: DatasetResolver.Context, configs: Seq[PipelineConfig], env: SharedDatasets.Env): ResolvedAccess =
+        withFingerprint(
+            SqlTables.tablesRead(sql) match {
+                case Left(reason) => ResolvedAccess(Rows, Nil, unresolvedReason = Some(reason))
+                case Right(tables) =>
+                    val entries = tables.flatMap(t => DatasetResolver.resolve(ctx, t, configs, env))
+                    // A table named twice (`orders`, `public.orders`) is one entry.
+                    def same(a: AccessDataset, b: AccessDataset): Boolean =
+                        if (b.datasetId.isDefined) a.datasetId == b.datasetId else a.datasetId.isEmpty && a.kind == b.kind && a.table == b.table
+                    val distinct = entries.foldLeft(Vector.empty[AccessDataset])((acc, d) => if (acc.exists(same(_, d))) acc else acc :+ d)
+                    ResolvedAccess(Rows, distinct)
+            },
+            sql
+        )
+
+    /** `access` with the fingerprint of `sql` when it has none. */
+    def withFingerprint(access: ResolvedAccess, sql: String): ResolvedAccess =
+        if (access == null || sql == null || access.sqlSha256.isDefined) access
+        else {
+            val (sha, length) = fingerprint(sql)
+            access.copy(sqlSha256 = Some(sha), sqlLength = Some(length))
+        }
+
+    /** Lower-case hex SHA-256 of the UTF-8 bytes of `sql` as received, and
+      * its length in characters (Decision 11). */
+    def fingerprint(sql: String): (String, Int) = {
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(sql.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+        (digest.map(b => f"${b & 0xff}%02x").mkString, sql.length)
+    }
 
     /** `POST /search/{store}`: the container the request names. Pipelines
       * that write it (`VectorSearchRegistry.pipelinesForContainer`): one
@@ -172,8 +253,9 @@ object AccessLedgerRoutes {
         ResolvedAccess(Discovery, ordered, rowCount = Some(names.size.toLong))
     }
 
-    /** A read this story cannot name (Decision 6): unresolved,
-      * [[NotResolvedYet]], the named pipeline when there is one. */
-    def unresolved(pipeline: Option[String] = None): ResolvedAccess =
-        ResolvedAccess(Rows, Nil, pipeline = pipeline, unresolvedReason = Some(NotResolvedYet))
+    /** A read whose datasets could not be resolved: unresolved with
+      * `reason` ([[ResolveFailed]] by default), the named pipeline when there
+      * is one. */
+    def unresolved(pipeline: Option[String] = None, reason: String = ResolveFailed): ResolvedAccess =
+        ResolvedAccess(Rows, Nil, pipeline = pipeline, unresolvedReason = Some(reason))
 }

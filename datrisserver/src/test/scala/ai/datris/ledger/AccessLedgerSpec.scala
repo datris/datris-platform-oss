@@ -316,7 +316,10 @@ class AccessLedgerSpec extends AnyFunSuite with BeforeAndAfterEach with Eventual
                 assert(!text.contains("\"" + k + "\""), "row key " + k + " in " + text)
                 assert(!text.contains(v), "row value " + v + " in " + text)
             }
-            assert(!text.contains("PAYROLL") && !text.contains("SELECT"), "no SQL text: " + text)
+            // The table name itself may be recorded (a not-datris entry's
+            // `table`, plans/stories/access-ledger-sql-tables.md Decision 8);
+            // the statement's text never is.
+            assert(!text.contains("SELECT"), "no SQL text: " + text)
             // and the JSON form too
             val json = JsonParser.parseString(rec.toJson.toString).getAsJsonObject
             assert((jsonKeys(json) -- allowedTop).isEmpty, jsonKeys(json))

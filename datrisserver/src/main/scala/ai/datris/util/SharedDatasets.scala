@@ -62,6 +62,27 @@ object SharedDatasets {
             else Option(afterProtocol.substring(slash + 1).split('/').lastOption.getOrElse("")).map(_.trim).filter(_.nonEmpty)
         }
 
+    /** The key of one table (collection for `mongodb`) of a structured
+      * destination engine from its raw coordinates, normalised as that engine
+      * resolves the name: `postgres` as given (the loader quotes names) with
+      * schema `public` when blank; `snowflake` and `databricks` through the
+      * connection utilities' `effectiveName`; `sqlserver` lower-cased with the
+      * default schema when blank; `mongodb` (database, collection) as given,
+      * `schema` unused. [[keysOf]] builds its table keys with this, and the
+      * access ledger builds the key of a table named in caller SQL with it,
+      * so the two cannot drift. Throws IllegalArgumentException for another
+      * engine. */
+    def tableKey(engine: String, database: String, schema: String, table: String): Key = engine match {
+        case "postgres" => Key("pgtable", "postgres", Seq(orEmpty(database), if (blank(schema)) "public" else schema, orEmpty(table)))
+        case "mongodb" => Key("mongodb", "mongodb", Seq(orEmpty(database), orEmpty(table)))
+        case "snowflake" => Key("snowflake", "snowflake", Seq(database, schema, table).map(s => SnowflakeConnectionUtil.effectiveName(orEmpty(s))))
+        case "databricks" => Key("databricks", "databricks", Seq(database, schema, table).map(s => DatabricksConnectionUtil.effectiveName(orEmpty(s))))
+        case "sqlserver" =>
+            val sc = if (blank(schema)) SqlServerConnectionUtil.DefaultSchema else schema.trim
+            Key("sqlserver", "sqlserver", Seq(lower(database), lower(sc), lower(table)))
+        case other => throw new IllegalArgumentException("no table key for engine " + other)
+    }
+
     /** Every shared-dataset key the config's destination names.
       * `withScratch` adds a scratch destination's folder
       * (`_scratch/<name>` in the default bucket); only a hidden pipeline's
@@ -72,31 +93,14 @@ object SharedDatasets {
         val out = Seq.newBuilder[Key]
         if (d.database != null) {
             val db = d.database
-            if (db.usePostgres && !blank(db.table)) {
-                val database = orEmpty(db.dbName)
-                val schema = if (blank(db.schema)) "public" else db.schema
-                out += Key("pgtable", "postgres", Seq(database, schema, db.table))
-            }
+            if (db.usePostgres && !blank(db.table)) out += tableKey("postgres", db.dbName, db.schema, db.table)
             // The database the loader writes to, exactly as stored; none (no
             // key) when the stored name is unusable: such a config loads nothing.
             if (db.useMongoDB && !blank(db.table))
-                MongoReservedNames.storedDatabase(db).foreach(database => out += Key("mongodb", "mongodb", Seq(database, db.table)))
-            if (db.useSnowflake && !blank(db.table))
-                out += Key(
-                    "snowflake",
-                    "snowflake",
-                    Seq(db.dbName, db.schema, db.table).map(s => SnowflakeConnectionUtil.effectiveName(orEmpty(s)))
-                )
-            if (db.useDatabricks && !blank(db.table))
-                out += Key(
-                    "databricks",
-                    "databricks",
-                    Seq(db.dbName, db.schema, db.table).map(s => DatabricksConnectionUtil.effectiveName(orEmpty(s)))
-                )
-            if (db.useSqlServer && !blank(db.table)) {
-                val schema = if (blank(db.schema)) SqlServerConnectionUtil.DefaultSchema else db.schema.trim
-                out += Key("sqlserver", "sqlserver", Seq(lower(db.dbName), lower(schema), lower(db.table)))
-            }
+                MongoReservedNames.storedDatabase(db).foreach(database => out += tableKey("mongodb", database, null, db.table))
+            if (db.useSnowflake && !blank(db.table)) out += tableKey("snowflake", db.dbName, db.schema, db.table)
+            if (db.useDatabricks && !blank(db.table)) out += tableKey("databricks", db.dbName, db.schema, db.table)
+            if (db.useSqlServer && !blank(db.table)) out += tableKey("sqlserver", db.dbName, db.schema, db.table)
         }
         if (d.objectStore != null) {
             val os = d.objectStore
