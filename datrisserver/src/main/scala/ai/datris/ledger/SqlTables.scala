@@ -496,7 +496,8 @@ object SqlTables {
       * backtick, a control character (NUL, newline, tab, ...), a Unicode
       * line or paragraph separator, a quoted name of only spaces, a number
       * with a name character straight after it (`1FROM`, which PostgreSQL 15+
-      * refuses and Spark reads as one name), or text holding [[QuotedMarker]]
+      * refuses and Spark reads as one name), a number with `_` separators
+      * (`1_000`: a name to Spark, a number to PostgreSQL 16), or text holding [[QuotedMarker]]
       * (`unrecognised-source`). */
     private val LineSeparator: Char = 0x2028.toChar
     private val ParagraphSeparator: Char = 0x2029.toChar
@@ -568,6 +569,10 @@ object SqlTables {
                 // the next word as its alias, hiding the table (`SELECT 1FROM secret`).
                 val j = numericEnd(sql, i)
                 if (j < n && identChar(sql.charAt(j))) return Left(UnrecognisedSource)
+                // A number with `_` separators (`1_000`, `0x1_F`, `1.0_5`, `1e1_0`): Spark reads
+                // the digits-and-underscores as a name, PostgreSQL 16 as a number, so the two never
+                // agree on it (`SELECT 1_000. FROM secret` hides the table from Spark).
+                if (sql.substring(i, j).indexOf('_') >= 0) return Left(UnrecognisedSource)
                 out.append(sql, i, j)
                 i = j
             } else {

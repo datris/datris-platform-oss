@@ -251,6 +251,38 @@ class PostgresQuotedNamesSpec extends AnyFunSuite {
         assert(SqlTables.tablesRead("SELECT 1FROM secret") == Right(Nil), "Spark's own rules unchanged")
     }
 
+    // Review of 3ab5c422: Spark reads digits with `_` as a name, PostgreSQL 16 as a number.
+    test("a number with _ separators is unresolved wherever it stands; names with digits and underscores still resolve") {
+        for (
+            sql <- Seq(
+                "SELECT 1_000. FROM secret",
+                "SELECT 1_0.\nFROM secret",
+                "SELECT 1_0./**/FROM secret",
+                "SELECT 1_0.--x\nFROM secret",
+                "SELECT x, 1_0. FROM secret",
+                "SELECT 1_0. FROM \"secret\"",
+                "SELECT 1_0. FROM secret, other",
+                "SELECT 1_0. FROM secret WHERE a = 1",
+                "SELECT 1_0. FROM secret UNION SELECT 2 FROM other",
+                "SELECT a FROM t WHERE x IN (SELECT 1_0. FROM secret)",
+                "SELECT 1_000 FROM t",
+                "SELECT 0x1_F FROM t",
+                "SELECT 0o1_7 FROM t",
+                "SELECT 0b1_0 FROM t",
+                "SELECT 1.0_5 FROM t",
+                "SELECT 1e1_0 FROM t",
+                "SELECT .5_0 FROM t",
+                "SELECT a FROM t WHERE b = 1_0"
+            )
+        ) assert(SqlTables.tablesRead(sql, SqlTables.Postgres) == Unrecognised, sql)
+        assert(SqlTables.tablesRead("SELECT t_1, _1, a1_0, b_2_c FROM t_1", SqlTables.Postgres) == Right(Seq(Seq("t_1"))))
+        assert(SqlTables.tablesRead("SELECT 1 FROM _1 JOIN a1_0 ON true", SqlTables.Postgres) == Right(Seq(Seq("_1"), Seq("a1_0"))))
+        assert(SqlTables.tablesRead("SELECT '1_000', \"1_0\" FROM t -- 1_0\n", SqlTables.Postgres) == Right(Seq(Seq("t"))))
+        // Spark's own rules and the other engines are unchanged.
+        for (engine <- Seq(null, SqlTables.Snowflake, SqlTables.SqlServer, SqlTables.Databricks))
+            assert(SqlTables.tablesRead("SELECT 1_000 FROM t", engine) != Unrecognised, String.valueOf(engine))
+    }
+
     // Review of e470fb31, note 4: the not-datris table label is bounded as a dataset id is.
     test("a not-datris table label longer than 255 characters is cut with the hash of the whole name") {
         val huge = "z" * 99000
