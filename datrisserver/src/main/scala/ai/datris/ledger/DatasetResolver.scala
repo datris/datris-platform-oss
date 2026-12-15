@@ -52,11 +52,11 @@ object DatasetResolver {
 
     /** The (database, schema, table) a name means in `ctx`, before the
       * engine's normalisation; None for a name of four or more parts. */
-    private def filled(ctx: Context, parts: Seq[String]): Option[(String, String, String)] = {
-        // PostgreSQL folds an unquoted name to lower case, and every name
-        // Catalyst hands over was unquoted (it cannot parse a double-quoted
-        // table name).
-        val ps = if (ctx.engine == "postgres") parts.map(p => orEmpty(p).toLowerCase(Locale.ROOT)) else parts.map(orEmpty)
+    private def filled(ctx: Context, parts: Seq[String], fold: Boolean): Option[(String, String, String)] = {
+        // PostgreSQL folds an unquoted name to lower case; [[resolve]] takes
+        // every name as unquoted, [[resolveAsStored]] takes names already as
+        // PostgreSQL keeps them (a quoted name exactly, an unquoted one folded).
+        val ps = if (fold && ctx.engine == "postgres") parts.map(p => orEmpty(p).toLowerCase(Locale.ROOT)) else parts.map(orEmpty)
         ps match {
             case Seq(t) => Some((ctx.database, ctx.schema, t))
             case Seq(s, t) => Some((ctx.database, s, t))
@@ -148,9 +148,26 @@ object DatasetResolver {
     val PgvectorDatabaseUnknown: String = "pgvector-database-unknown"
 
     /** One table name (`SqlTables.tablesRead` parts) to its entries. */
-    def resolve(ctx: Context, parts: Seq[String], configs: Seq[PipelineConfig], env: SharedDatasets.Env): Seq[AccessDataset] = {
+    def resolve(ctx: Context, parts: Seq[String], configs: Seq[PipelineConfig], env: SharedDatasets.Env): Seq[AccessDataset] =
+        resolve(ctx, parts, configs, env, fold = true)
+
+    /** [[resolve]] for a PostgreSQL name already as the store resolves it
+      * (`SqlTables.Part`s: a double-quoted part exactly as written, an
+      * unquoted one lower-cased), compared as given: `"Orders"` is only the
+      * table stored as `Orders` (the loader quotes the configured name), never
+      * a pipeline's `orders`. On other engines the same as [[resolve]]. */
+    def resolveAsStored(ctx: Context, parts: Seq[String], configs: Seq[PipelineConfig], env: SharedDatasets.Env): Seq[AccessDataset] =
+        resolve(ctx, parts, configs, env, fold = false)
+
+    /** The PostgreSQL name of `parts` as the store resolves it: a quoted part
+      * as written, an unquoted one lower-cased (unquoted names reaching here
+      * are ASCII: Spark's lexer takes no other letter in a bare name). */
+    def postgresStoredName(parts: Seq[SqlTables.Part]): Seq[String] =
+        Option(parts).getOrElse(Nil).map(p => if (p.quoted) orEmpty(p.name) else orEmpty(p.name).toLowerCase(Locale.ROOT))
+
+    private def resolve(ctx: Context, parts: Seq[String], configs: Seq[PipelineConfig], env: SharedDatasets.Env, fold: Boolean): Seq[AccessDataset] = {
         val engine = ctx.engine
-        filled(ctx, Option(parts).getOrElse(Nil)) match {
+        filled(ctx, Option(parts).getOrElse(Nil), fold) match {
             case None => Seq(notDatris(engine, Option(parts).getOrElse(Nil).map(orEmpty).mkString(".")))
             case Some((d, s, t)) =>
                 val key = SharedDatasets.tableKey(engine, d, s, t)

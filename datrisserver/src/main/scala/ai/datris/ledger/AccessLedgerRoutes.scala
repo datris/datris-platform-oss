@@ -216,14 +216,22 @@ object AccessLedgerRoutes {
         users: LedgerValueCache.Lookup[Set[String]]
     ): ResolvedAccess =
         withFingerprint(
-            SqlTables.tablesRead(sql, ctx.engine) match {
+            {
+                // PostgreSQL: each name as the store resolves it (a double-quoted part
+                // exactly, an unquoted one folded), compared as given.
+                val pg = ctx.engine == SqlTables.Postgres
+                val read =
+                    if (pg) SqlTables.tablesReadParts(sql, ctx.engine).map(_.map(DatasetResolver.postgresStoredName))
+                    else SqlTables.tablesRead(sql, ctx.engine)
+                read
+            } match {
                 case Left(reason) => ResolvedAccess(Rows, Nil, unresolvedReason = Some(reason))
                 case Right(tables) if DatasetResolver.schemaUnknown(ctx, tables, configs, users) =>
                     ResolvedAccess(Rows, Nil, unresolvedReason = Some(DatasetResolver.SchemaUnknown))
                 case Right(tables) =>
                     // DatasetResolver over-matches a pgvector table whose database is unknown; a
                     // caller-SQL record does not claim such a match exact (review round 1, finding 2).
-                    val entries = tables.flatMap(t => DatasetResolver.resolve(ctx, t, configs, env)).map(d =>
+                    val entries = tables.flatMap(t => resolveTable(ctx, t, configs, env)).map(d =>
                         if (d.kind == "pgvector" && env != null && env.pgvectorDatabase.isEmpty && d.resolution == ResolvedAccess.Exact)
                             d.copy(resolution = ResolvedAccess.Unresolved)
                         else d
@@ -237,6 +245,11 @@ object AccessLedgerRoutes {
             },
             sql
         )
+
+    /** One name from [[sqlRead]]'s table list: on PostgreSQL already as the
+      * store resolves it ([[DatasetResolver.postgresStoredName]]). */
+    private def resolveTable(ctx: DatasetResolver.Context, t: Seq[String], configs: Seq[PipelineConfig], env: SharedDatasets.Env): Seq[AccessDataset] =
+        if (ctx.engine == SqlTables.Postgres) DatasetResolver.resolveAsStored(ctx, t, configs, env) else DatasetResolver.resolve(ctx, t, configs, env)
 
     /** `access` with the fingerprint of `sql` when it has none. */
     def withFingerprint(access: ResolvedAccess, sql: String): ResolvedAccess =

@@ -40,7 +40,16 @@ import scala.util.control.NonFatal
   * two could split the text differently, so that a FROM clause the store
   * reads sits inside what Catalyst takes for a string, a quoted name or a
   * comment, [[tablesRead]] with an engine checks the raw text first
-  * ([[lexicalMismatch]]) and answers `unrecognised-source`. */
+  * ([[lexicalMismatch]]) and answers `unrecognised-source`.
+  *
+  * PostgreSQL double-quoted names (`"public"."Orders"`, what the UI's
+  * Search tab writes): Spark reads `"..."` as a string, so on the
+  * `postgres` engine a small scanner that knows strings, quoted names and
+  * comments first turns each quoted name into a Spark backquoted name
+  * ([[pgQuotedNames]]), marked so the walk and [[tablesReadParts]] know it
+  * was quoted: a quoted name is taken exactly as written (case kept, `""`
+  * is one `"`), an unquoted one is the store's to fold. A quoted name the
+  * two lexers could carry differently is not resolved. */
 object SqlTables {
 
     /** Longest statement parsed, in characters as received. */
@@ -92,25 +101,49 @@ object SqlTables {
       * differently ([[lexicalMismatch]]), and the store's CTE scoping is
       * applied. */
     def tablesRead(sql: String, engine: String): Either[String, Seq[Seq[String]]] =
+        tablesReadParts(sql, engine).map(_.map(_.map(_.name)))
+
+    /** One part of a table name read: the name (case kept; a quoted one
+      * exactly as PostgreSQL keeps it, `""` undoubled) and whether it was a
+      * PostgreSQL double-quoted name. Only the `postgres` engine has quoted
+      * parts; on every other engine `quoted` is false. */
+    final case class Part(name: String, quoted: Boolean)
+
+    /** [[tablesRead]] with each part's quoting. */
+    def tablesReadParts(sql: String, engine: String): Either[String, Seq[Seq[Part]]] =
         try {
             if (sql == null || sql.trim.isEmpty) Left(ParseFailed)
             else if (sql.length > MaxLength) Left(TooLong)
             else if (foldsToKeyword(sql)) Left(UnrecognisedSource)
             else if (lexicalMismatch(sql, engine)) Left(UnrecognisedSource)
-            else if (nesting(sql) > MaxNesting) Left(TooDeep)
             else {
-                val plan =
-                    try Right(CatalystSqlParser.parsePlan(sql))
-                    catch {
-                        case _: StackOverflowError => Left(TooDeep)
-                        case NonFatal(_) => Left(ParseFailed)
+                val text = if (engine == Postgres) pgQuotedNames(sql) else Right(sql)
+                text.flatMap { t =>
+                    if (nesting(t) > MaxNesting) Left(TooDeep)
+                    else {
+                        val plan =
+                            try Right(CatalystSqlParser.parsePlan(t))
+                            catch {
+                                case _: StackOverflowError => Left(TooDeep)
+                                case NonFatal(_) => Left(ParseFailed)
+                            }
+                        plan.flatMap(walkStatement(_, engine)).map(_.map(_.map(partOf(_, engine))))
                     }
-                plan.flatMap(walkStatement(_, engine))
+                }
             }
         } catch {
             case _: StackOverflowError => Left(TooDeep)
             case t: Throwable => Left(UnrecognisedSource + ": " + t.getClass.getSimpleName)
         }
+
+    /** Starts the backquoted name [[pgQuotedNames]] writes for a PostgreSQL
+      * quoted name (a private-use character; text holding one is refused). */
+    private[ledger] val QuotedMarker: Char = 0xe000.toChar
+
+    private def isMarked(s: String): Boolean = s != null && s.nonEmpty && s.charAt(0) == QuotedMarker
+
+    private def partOf(s: String, engine: String): Part =
+        if (engine == Postgres && isMarked(s)) Part(s.substring(1), quoted = true) else Part(s, quoted = false)
 
     // ------------------------------------------------------------ the walk
 
@@ -227,6 +260,12 @@ object SqlTables {
 
     private def lower(s: String): String = s.toLowerCase(Locale.ROOT)
 
+    /** How a CTE name and a one-part reference are compared: case-folded, as
+      * before; on PostgreSQL a quoted name exactly (`WITH "Orders" AS (...)`
+      * is not what an unquoted `orders` refers to). */
+    private def nameKey(s: String, engine: String): String =
+        if (engine == Postgres && isMarked(s)) s.substring(1) else lower(s)
+
     private def walk(node: LogicalPlan, ctes: Set[String], acc: Acc): Unit = node match {
         case w: UnresolvedWith =>
             // Each CTE body sees the CTEs defined before it (not itself); the
@@ -237,10 +276,10 @@ object SqlTables {
                 // matches (review round 3, finding 3).
                 if (foldsOddly(name)) abort(UnrecognisedSource)
                 val saved = acc.selfNames
-                if (SelfReferencingCtes.contains(acc.engine)) acc.selfNames = saved + lower(name)
+                if (SelfReferencingCtes.contains(acc.engine)) acc.selfNames = saved + nameKey(name, acc.engine)
                 try walk(body, visible, acc)
                 finally acc.selfNames = saved
-                visible = visible + lower(name)
+                visible = visible + nameKey(name, acc.engine)
             }
             walk(w.child, visible, acc)
         case r: UnresolvedRelation =>
@@ -249,16 +288,16 @@ object SqlTables {
             // SQL Server and Snowflake: a CTE's body naming the CTE itself
             // refers to the CTE (recursion), not to a table.
             if (parts.exists(foldsOddly)) abort(UnrecognisedSource)
-            if (parts.size == 1 && acc.selfNames.contains(lower(parts.head))) abort(UnrecognisedSource)
-            if (!(parts.size == 1 && ctes.contains(lower(parts.head)))) acc.add(parts)
+            if (parts.size == 1 && acc.selfNames.contains(nameKey(parts.head, acc.engine))) abort(UnrecognisedSource)
+            if (!(parts.size == 1 && ctes.contains(nameKey(parts.head, acc.engine)))) acc.add(parts)
         case t: RelationTimeTravel =>
             t.relation match {
                 case r: UnresolvedRelation if r.multipartIdentifier.nonEmpty =>
                     val parts = r.multipartIdentifier
                     // A CTE body naming itself, as for a plain relation (review round 2, finding 3).
                     if (parts.exists(foldsOddly)) abort(UnrecognisedSource)
-                    if (parts.size == 1 && acc.selfNames.contains(lower(parts.head))) abort(UnrecognisedSource)
-                    if (!(parts.size == 1 && ctes.contains(lower(parts.head)))) acc.add(parts)
+                    if (parts.size == 1 && acc.selfNames.contains(nameKey(parts.head, acc.engine))) abort(UnrecognisedSource)
+                    if (!(parts.size == 1 && ctes.contains(nameKey(parts.head, acc.engine)))) acc.add(parts)
                 case _ => abort(UnrecognisedSource)
             }
             expressions(node, ctes, acc)
@@ -433,6 +472,89 @@ object SqlTables {
             }
         }
         false
+    }
+
+    // ------------------------------------------------------------ PostgreSQL quoted names
+
+    /** `sql` with each PostgreSQL double-quoted name written as a Spark
+      * backquoted name starting with [[QuotedMarker]] (`"a""b"` ->
+      * `` `<marker>a"b` ``), everything else copied unchanged. Called after
+      * [[lexicalMismatch]] (no backtick, no `$` outside strings, no
+      * backslash before a quote, no hint comment, no continued `--`), so strings and
+      * comments end where both lexers end them. A scanner, not a replace:
+      *   - `'...'` (also `E'...'`) is a string, `''` inside it two adjacent
+      *     quotes; copied as is, a `"` inside it stays in the string;
+      *   - `--` to the end of the line and nested `/* */` are comments,
+      *     copied as is;
+      *   - `"..."` is one name: case kept, `""` is one `"`, a `.` is part of
+      *     the name.
+      * Left (never a guess) for: an unterminated quoted name or an empty one
+      * (`parse-failed`, as PostgreSQL refuses them); `U&"..."` or `U&'...'`
+      * (Unicode escapes the parser cannot apply), a quoted name holding a
+      * backtick, a control character (NUL, newline, tab, ...), a Unicode
+      * line or paragraph separator, or text holding [[QuotedMarker]]
+      * (`unrecognised-source`). */
+    private val LineSeparator: Char = 0x2028.toChar
+    private val ParagraphSeparator: Char = 0x2029.toChar
+
+    private[ledger] def pgQuotedNames(sql: String): Either[String, String] = {
+        val n = sql.length
+        val out = new java.lang.StringBuilder(n + 16)
+        def identChar(c: Char): Boolean = Character.isLetterOrDigit(c) || c == '_' || c == '$'
+        var i = 0
+        while (i < n) {
+            val c = sql.charAt(i)
+            if (c == QuotedMarker) return Left(UnrecognisedSource)
+            if (
+                (c == 'u' || c == 'U') && i + 2 < n && sql.charAt(i + 1) == '&' && (sql.charAt(i + 2) == '"' || sql.charAt(i + 2) == '\'') &&
+                (i == 0 || !identChar(sql.charAt(i - 1)))
+            )
+                return Left(UnrecognisedSource)
+            if (c == '\'') {
+                val close = sql.indexOf('\'', i + 1)
+                val end = if (close < 0) n else close + 1
+                out.append(sql, i, end)
+                i = end
+            } else if (c == '"') {
+                val name = new java.lang.StringBuilder()
+                var j = i + 1
+                var closed = false
+                while (j < n && !closed) {
+                    val d = sql.charAt(j)
+                    if (d == '"') {
+                        if (j + 1 < n && sql.charAt(j + 1) == '"') { name.append('"'); j += 2 }
+                        else { closed = true; j += 1 }
+                    } else {
+                        if (d == '`' || d == QuotedMarker || Character.isISOControl(d) || d == LineSeparator || d == ParagraphSeparator)
+                            return Left(UnrecognisedSource)
+                        name.append(d)
+                        j += 1
+                    }
+                }
+                if (!closed || name.length == 0) return Left(ParseFailed)
+                out.append('`').append(QuotedMarker).append(name).append('`')
+                i = j
+            } else if (c == '-' && i + 1 < n && sql.charAt(i + 1) == '-') {
+                var j = i
+                while (j < n && sql.charAt(j) != '\n' && sql.charAt(j) != '\r') j += 1
+                out.append(sql, i, j)
+                i = j
+            } else if (c == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
+                var open = 1
+                var j = i + 2
+                while (j < n && open > 0) {
+                    if (sql.charAt(j) == '/' && j + 1 < n && sql.charAt(j + 1) == '*') { open += 1; j += 2 }
+                    else if (sql.charAt(j) == '*' && j + 1 < n && sql.charAt(j + 1) == '/') { open -= 1; j += 2 }
+                    else j += 1
+                }
+                out.append(sql, i, j)
+                i = j
+            } else {
+                out.append(c)
+                i += 1
+            }
+        }
+        Right(out.toString)
     }
 
     // ------------------------------------------------------------ nesting pre-check
