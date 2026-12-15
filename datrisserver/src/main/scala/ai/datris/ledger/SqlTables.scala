@@ -262,9 +262,11 @@ object SqlTables {
 
     /** How a CTE name and a one-part reference are compared: case-folded, as
       * before; on PostgreSQL a quoted name exactly (`WITH "Orders" AS (...)`
-      * is not what an unquoted `orders` refers to). */
+      * is not what an unquoted `orders` refers to), both cut to the 63 bytes
+      * PostgreSQL keeps, as it compares them. */
     private def nameKey(s: String, engine: String): String =
-        if (engine == Postgres && isMarked(s)) s.substring(1) else lower(s)
+        if (engine == Postgres) ai.datris.util.PgIdentifier.kept(if (isMarked(s)) s.substring(1) else lower(s))
+        else lower(s)
 
     private def walk(node: LogicalPlan, ctes: Set[String], acc: Acc): Unit = node match {
         case w: UnresolvedWith =>
@@ -492,7 +494,9 @@ object SqlTables {
       * (`parse-failed`, as PostgreSQL refuses them); `U&"..."` or `U&'...'`
       * (Unicode escapes the parser cannot apply), a quoted name holding a
       * backtick, a control character (NUL, newline, tab, ...), a Unicode
-      * line or paragraph separator, or text holding [[QuotedMarker]]
+      * line or paragraph separator, a quoted name of only spaces, a number
+      * with a name character straight after it (`1FROM`, which PostgreSQL 15+
+      * refuses and Spark reads as one name), or text holding [[QuotedMarker]]
       * (`unrecognised-source`). */
     private val LineSeparator: Char = 0x2028.toChar
     private val ParagraphSeparator: Char = 0x2029.toChar
@@ -532,6 +536,9 @@ object SqlTables {
                     }
                 }
                 if (!closed || name.length == 0) return Left(ParseFailed)
+                // Only spaces: PostgreSQL's name of spaces, which a blank check downstream
+                // would take for "no name" (a schema of spaces became `public`).
+                if (name.toString.trim.isEmpty) return Left(UnrecognisedSource)
                 out.append('`').append(QuotedMarker).append(name).append('`')
                 i = j
             } else if (c == '-' && i + 1 < n && sql.charAt(i + 1) == '-') {
@@ -549,12 +556,58 @@ object SqlTables {
                 }
                 out.append(sql, i, j)
                 i = j
+            } else if (Character.isLetter(c) || c == '_') {
+                // A whole name, so a digit inside it (`t1`, `a1b`) is never taken for a number.
+                var j = i + 1
+                while (j < n && identChar(sql.charAt(j))) j += 1
+                out.append(sql, i, j)
+                i = j
+            } else if (Character.isDigit(c) || (c == '.' && i + 1 < n && Character.isDigit(sql.charAt(i + 1)) && (i == 0 || !identChar(sql.charAt(i - 1))))) {
+                // PostgreSQL 15+ refuses a number with a name character straight after it
+                // ("trailing junk after numeric literal"); Spark reads `1FROM` as one name and
+                // the next word as its alias, hiding the table (`SELECT 1FROM secret`).
+                val j = numericEnd(sql, i)
+                if (j < n && identChar(sql.charAt(j))) return Left(UnrecognisedSource)
+                out.append(sql, i, j)
+                i = j
             } else {
                 out.append(c)
                 i += 1
             }
         }
         Right(out.toString)
+    }
+
+    /** Where the PostgreSQL numeric literal starting at `i` ends: `0x`/`0o`/`0b`
+      * integers, else digits with an optional fraction and exponent (`1`,
+      * `1.5`, `.5`, `1.`, `1e5`, `1.5e-3`), `_` separators allowed. An `e`
+      * with no digits after it is not part of the number. */
+    private def numericEnd(sql: String, i: Int): Int = {
+        val n = sql.length
+        def digits(from: Int, ok: Char => Boolean): Int = {
+            var j = from
+            while (j < n && (ok(sql.charAt(j)) || sql.charAt(j) == '_')) j += 1
+            j
+        }
+        val c = sql.charAt(i)
+        if (c == '0' && i + 1 < n && "xXoObB".indexOf(sql.charAt(i + 1).toInt) >= 0) {
+            val radix = Character.toLowerCase(sql.charAt(i + 1)) match {
+                case 'x' => 16
+                case 'o' => 8
+                case _ => 2
+            }
+            digits(i + 2, d => Character.digit(d, radix) >= 0 && d < 0x80)
+        } else {
+            val dec = (d: Char) => d >= '0' && d <= '9'
+            var j = digits(i, dec)
+            if (j < n && sql.charAt(j) == '.' && !(j + 1 < n && sql.charAt(j + 1) == '.')) j = digits(j + 1, dec)
+            if (j < n && (sql.charAt(j) == 'e' || sql.charAt(j) == 'E')) {
+                var k = j + 1
+                if (k < n && (sql.charAt(k) == '+' || sql.charAt(k) == '-')) k += 1
+                if (k < n && dec(sql.charAt(k))) j = digits(k, dec)
+            }
+            j
+        }
     }
 
     // ------------------------------------------------------------ nesting pre-check

@@ -184,8 +184,11 @@ object DatasetResolver {
         if (found.nonEmpty) found else Seq(notDatris("mongodb", key.parts.mkString(".")))
     }
 
+    /** The table label is bounded as a dataset id is
+      * (`AccessLedgerRoutes.boundedDatasetId`: at most 255 characters, a
+      * longer one cut with `~sha256:` and the hash of the whole name). */
     private def notDatris(kind: String, table: String): AccessDataset =
-        AccessDataset(None, kind, Nil, ResolvedAccess.NotDatris, table = Some(table))
+        AccessDataset(None, kind, Nil, ResolvedAccess.NotDatris, table = Some(AccessLedgerRoutes.boundedDatasetId(table)))
 
     /** One exact entry per distinct DatasetRef.id the key overlaps, in
       * config order, each listing every pipeline writing it. */

@@ -186,6 +186,90 @@ class PostgresQuotedNamesSpec extends AnyFunSuite {
         ) assert(SqlTables.tablesRead(sql, SqlTables.Postgres) == Unrecognised, sql)
     }
 
+    // Review of e470fb31, finding 1: a schema of spaces is not "no schema".
+    test("refused: a quoted name of only spaces, in any part (never read as no name)") {
+        val pub = pg("p_t", "t")
+        for (sql <- Seq("SELECT * FROM \" \".\"t\"", "SELECT * FROM \"  \".t", "SELECT * FROM \" \"", "SELECT * FROM \" \".public.t")) {
+            assert(SqlTables.tablesRead(sql, SqlTables.Postgres) == Unrecognised, sql)
+            val r = record(sql, pub)
+            assert(r.datasets.isEmpty && r.unresolvedReason.contains(SqlTables.UnrecognisedSource) && r.flagged, sql + ": " + r)
+        }
+        // Spaces around other characters are part of the name, compared as written.
+        val padded = record("SELECT * FROM \" public\".\"t \"", pub)
+        assert(exact(padded).isEmpty && notDatris(padded) == Seq("datris. public.t "), padded)
+    }
+
+    // Review of e470fb31, finding 2: PostgreSQL compares names after its 63-byte cut.
+    test("a CTE name and a reference are compared after PostgreSQL's 63-byte cut") {
+        val a63 = "a" * 63
+        val a64 = "a" * 64
+        val long = pg("p_long", a63)
+        for (
+            sql <- Seq(
+                "WITH \"" + a63 + "\" AS (SELECT 1) SELECT * FROM \"" + a64 + "\"",
+                "WITH " + a64 + " AS (SELECT 1) SELECT * FROM " + a63,
+                "WITH \"" + a64 + "x\" AS (SELECT 1) SELECT * FROM " + a63 + "y"
+            )
+        ) {
+            assert(parts(sql) == Nil, sql)
+            assert(record(sql, long).datasets.isEmpty, sql)
+        }
+        // Different within the first 63 bytes: a table.
+        assert(parts("WITH \"" + a63 + "\" AS (SELECT 1) SELECT * FROM \"b" + a63 + "\"") == Seq(Seq(q("b" + a63))))
+        // A table whose name is cut matches the pipeline as before.
+        assert(exact(record("SELECT * FROM \"" + a64 + "\"", long)) == Seq(Seq("p_long")))
+    }
+
+    // Review of e470fb31, note 3: PostgreSQL 15+ refuses `1FROM`; Spark reads it as a name.
+    test("a number with a name character straight after it is unresolved; ordinary numbers and names are not") {
+        for (
+            sql <- Seq(
+                "SELECT 1FROM\"secret\"",
+                "SELECT 1FROM secret",
+                "SELECT 1.FROM secret",
+                "SELECT .5FROM secret",
+                "SELECT 1e5FROM secret",
+                "SELECT 1eFROM secret",
+                "SELECT 0x1FFROM secret",
+                "SELECT 0b12 FROM t",
+                "SELECT 1_000abc FROM t"
+            )
+        ) assert(SqlTables.tablesRead(sql, SqlTables.Postgres) == Unrecognised, sql)
+        for (
+            sql <- Seq(
+                "SELECT 1 FROM t",
+                "SELECT 1e5 FROM t",
+                "SELECT 1.5e-3, 2.5E+2, .5, 1. FROM t",
+                "SELECT 0x1F FROM t",
+                "SELECT t1, a1b, _x9 FROM t",
+                "SELECT '1a', \"1a\" FROM t",
+                "SELECT 1 FROM t -- 1a\n",
+                "SELECT 1 FROM t /* 2b */",
+                "SELECT (1)+2 FROM t WHERE x IN (1,2)"
+            )
+        ) assert(SqlTables.tablesRead(sql, SqlTables.Postgres) == Right(Seq(Seq("t"))), sql)
+        assert(SqlTables.tablesRead("SELECT 1FROM secret") == Right(Nil), "Spark's own rules unchanged")
+    }
+
+    // Review of e470fb31, note 4: the not-datris table label is bounded as a dataset id is.
+    test("a not-datris table label longer than 255 characters is cut with the hash of the whole name") {
+        val huge = "z" * 99000
+        val r = record("SELECT * FROM \"" + huge + "\"", pg("p_t", "t"))
+        val label = notDatris(r).head
+        val full = "datris.public." + huge
+        assert(label.length == AccessLedgerRoutes.MaxRequestDatasetIdLength && label == AccessLedgerRoutes.boundedDatasetId(full), label.length)
+        assert(label.contains("~sha256:"))
+        // Two long names that share the first 255 characters stay two entries.
+        val longer = "z" * 1000
+        val two = record("SELECT * FROM \"" + longer + "1\", \"" + longer + "2\"", pg("p_t", "t"))
+        assert(notDatris(two).distinct.size == 2, two)
+        // A short label is unchanged, on every engine.
+        assert(notDatris(record("SELECT * FROM public.nope", pg("p_t", "t"))) == Seq("datris.public.nope"))
+        val bound = DatasetResolver.pipelineBound("sqlserver", LedgerFixtures.warehousePipeline("w", "sqlserver"))
+        val ms = DatasetResolver.resolve(bound, Seq("dbo", "q" * 400), Nil, env).head
+        assert(ms.table.exists(t => t.length == AccessLedgerRoutes.MaxRequestDatasetIdLength && t.contains("~sha256:")), ms)
+    }
+
     // ------------------------------------------------------------ special cases on the resolved name
 
     test("the pg_ prefix, the \"$user\" schema and an unknown pgvector database still apply to quoted names") {
