@@ -16,17 +16,21 @@ import java.util.concurrent.locks.ReentrantLock
   *
   * Strict (AUDIT_LOG_STRICT): `offerBlocking` never evicts; it waits for room
   * (signalled by `poll` / `drain`) up to a timeout. `hasRoom` lets the request
-  * gate refuse new audited requests before the queue is actually full. */
-class AuditQueue(val capacity: Int) {
+  * gate refuse new audited requests before the queue is actually full.
+  *
+  * Generic in its element type so the access ledger
+  * ([[ai.datris.ledger.AccessLedger]]) reuses it; behaviour is the same for
+  * every `T`. */
+class AuditQueue[T](val capacity: Int) {
     require(capacity > 0, "AuditQueue capacity must be positive")
 
-    private val items = new java.util.ArrayDeque[AuditEntry](capacity)
+    private val items = new java.util.ArrayDeque[T](capacity)
     private val lock = new ReentrantLock()
     private val notEmpty = lock.newCondition()
     private val notFull = lock.newCondition()
 
     /** Enqueue; returns true if an older entry had to be evicted to make room. */
-    def offer(entry: AuditEntry): Boolean = {
+    def offer(entry: T): Boolean = {
         lock.lock()
         try {
             var dropped = false
@@ -42,7 +46,7 @@ class AuditQueue(val capacity: Int) {
 
     /** Enqueue without ever evicting: waits for room up to `timeoutMs`. True
       * when enqueued, false on timeout (the queue is unchanged). */
-    def offerBlocking(entry: AuditEntry, timeoutMs: Long): Boolean = {
+    def offerBlocking(entry: T, timeoutMs: Long): Boolean = {
         lock.lockInterruptibly()
         try {
             var remaining = TimeUnit.MILLISECONDS.toNanos(timeoutMs)
@@ -65,7 +69,7 @@ class AuditQueue(val capacity: Int) {
     }
 
     /** Block up to `timeoutMs` for the next entry; None on timeout. */
-    def poll(timeoutMs: Long): Option[AuditEntry] = {
+    def poll(timeoutMs: Long): Option[T] = {
         lock.lock()
         try {
             var remaining = TimeUnit.MILLISECONDS.toNanos(timeoutMs)
@@ -78,10 +82,10 @@ class AuditQueue(val capacity: Int) {
     }
 
     /** Drain everything currently queued (used by the shutdown flush). */
-    def drain(): List[AuditEntry] = {
+    def drain(): List[T] = {
         lock.lock()
         try {
-            val out = List.newBuilder[AuditEntry]
+            val out = List.newBuilder[T]
             while (!items.isEmpty) out += items.pollFirst()
             notFull.signalAll()
             out.result()

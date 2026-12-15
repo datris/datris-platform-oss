@@ -17,6 +17,16 @@ class MongoDBUtil(database: MongoDatabase) extends NoSQLDbUtility with SessionDa
 
     private val jsonSettings = JsonWriterSettings.builder().outputMode(JsonMode.RELAXED).build()
 
+    /** Every write method runs through this: after a write to the pipeline
+      * config table (`PipelineConfigIO`'s, or any writer that bypassed it),
+      * the access ledger's held pipeline list is dropped
+      * ([[PipelineConfigIO.configsChanged]]: cheap, never throws, a no-op
+      * with the ledger off). A runtime guard under the write layer, so a
+      * writer that reaches the table another way is still seen. */
+    private def writing[A](tableName: String)(body: => A): A =
+        try body
+        finally MongoDBUtil.wrote(database, tableName)
+
     override def getItemsKeysByKeyName(tableName: String, keyName: String): List[String] = {
         val collection = database.getCollection(tableName)
         collection.find()
@@ -34,7 +44,7 @@ class MongoDBUtil(database: MongoDatabase) extends NoSQLDbUtility with SessionDa
         doc.get(attributeName).asInstanceOf[T]
     }
 
-    override def setItemNameValue(tableName: String, keyName: String, key: String, valueName: String, value: String): Unit = {
+    override def setItemNameValue(tableName: String, keyName: String, key: String, valueName: String, value: String): Unit = writing(tableName) {
         val collection = database.getCollection(tableName)
         val doc = new Document(keyName, key).append(valueName, value)
         collection.replaceOne(
@@ -72,7 +82,7 @@ class MongoDBUtil(database: MongoDatabase) extends NoSQLDbUtility with SessionDa
         sortKeyName: String = null,
         sortKeyValue: Number = null,
         extraFields: java.util.Map[String, AnyRef] = null
-    ): Unit = {
+    ): Unit = writing(tableName) {
         val collection = database.getCollection(tableName)
         val valueDoc = Document.parse(value)
 
@@ -101,7 +111,7 @@ class MongoDBUtil(database: MongoDatabase) extends NoSQLDbUtility with SessionDa
         value: String,
         sortKeyName: String = null,
         sortKeyValue: Number = null
-    ): Unit = {
+    ): Unit = writing(tableName) {
         val collection = database.getCollection(tableName)
         val valueDoc = Document.parse(value)
 
@@ -113,10 +123,11 @@ class MongoDBUtil(database: MongoDatabase) extends NoSQLDbUtility with SessionDa
         )
     }
 
-    override def deleteItemJSON(tableName: String, keyName: String, key: String, sortKeyName: String = null, sortKeyValue: Number = null): Unit = {
-        val collection = database.getCollection(tableName)
-        collection.deleteOne(buildKeyFilter(keyName, key, sortKeyName, sortKeyValue))
-    }
+    override def deleteItemJSON(tableName: String, keyName: String, key: String, sortKeyName: String = null, sortKeyValue: Number = null): Unit =
+        writing(tableName) {
+            val collection = database.getCollection(tableName)
+            collection.deleteOne(buildKeyFilter(keyName, key, sortKeyName, sortKeyValue))
+        }
 
     override def queryJSONItemsByKey(tableName: String, keyName: String, key: String): List[String] = {
         val collection = database.getCollection(tableName)
@@ -223,29 +234,29 @@ class MongoDBUtil(database: MongoDatabase) extends NoSQLDbUtility with SessionDa
             .toList
     }
 
-    override def insertJSON(tableName: String, json: String): Unit = {
+    override def insertJSON(tableName: String, json: String): Unit = writing(tableName) {
         val collection = database.getCollection(tableName)
         val doc = Document.parse(json)
         collection.insertOne(doc)
     }
 
-    def insertJSON(tableName: String, json: String, session: ClientSession): Unit = {
+    def insertJSON(tableName: String, json: String, session: ClientSession): Unit = writing(tableName) {
         val collection = database.getCollection(tableName)
         val doc = Document.parse(json)
         collection.insertOne(session, doc)
     }
 
-    override def deleteAll(tableName: String): Long = {
+    override def deleteAll(tableName: String): Long = writing(tableName) {
         val collection = database.getCollection(tableName)
         collection.deleteMany(new Document()).getDeletedCount
     }
 
-    def deleteAll(tableName: String, session: ClientSession): Long = {
+    def deleteAll(tableName: String, session: ClientSession): Long = writing(tableName) {
         val collection = database.getCollection(tableName)
         collection.deleteMany(session, new Document()).getDeletedCount
     }
 
-    override def upsertJSON(tableName: String, keyFields: java.util.List[String], json: String): Unit = {
+    override def upsertJSON(tableName: String, keyFields: java.util.List[String], json: String): Unit = writing(tableName) {
         val collection = database.getCollection(tableName)
         val doc = Document.parse(json)
 
@@ -254,7 +265,7 @@ class MongoDBUtil(database: MongoDatabase) extends NoSQLDbUtility with SessionDa
         collection.replaceOne(filter, doc, new ReplaceOptions().upsert(true))
     }
 
-    def upsertJSON(tableName: String, keyFields: java.util.List[String], json: String, session: ClientSession): Unit = {
+    def upsertJSON(tableName: String, keyFields: java.util.List[String], json: String, session: ClientSession): Unit = writing(tableName) {
         val collection = database.getCollection(tableName)
         val doc = Document.parse(json)
 
@@ -280,7 +291,7 @@ class MongoDBUtil(database: MongoDatabase) extends NoSQLDbUtility with SessionDa
 
     /** Insert a session-style document with a BSON Date field (`expiresAt`) so the
       * TTL index on the same field can purge it. Used by SessionStore. */
-    def insertWithDateField(tableName: String, json: String, dateFieldName: String, dateValueEpochMillis: Long): Unit = {
+    def insertWithDateField(tableName: String, json: String, dateFieldName: String, dateValueEpochMillis: Long): Unit = writing(tableName) {
         val collection = database.getCollection(tableName)
         val doc = Document.parse(json)
         doc.put(dateFieldName, new java.util.Date(dateValueEpochMillis))
@@ -292,12 +303,13 @@ class MongoDBUtil(database: MongoDatabase) extends NoSQLDbUtility with SessionDa
       * its `_id`; fields absent from `json` are removed. True when a document
       * matched. Used by SessionStore (renew, and the rewrite of a session
       * stored in the earlier shape). */
-    def replaceWithDateField(tableName: String, keyName: String, key: String, json: String, dateFieldName: String, dateValueEpochMillis: Long): Boolean = {
-        val collection = database.getCollection(tableName)
-        val doc = Document.parse(json)
-        doc.put(dateFieldName, new java.util.Date(dateValueEpochMillis))
-        collection.replaceOne(Filters.eq(keyName, key), doc).getMatchedCount > 0
-    }
+    def replaceWithDateField(tableName: String, keyName: String, key: String, json: String, dateFieldName: String, dateValueEpochMillis: Long): Boolean =
+        writing(tableName) {
+            val collection = database.getCollection(tableName)
+            val doc = Document.parse(json)
+            doc.put(dateFieldName, new java.util.Date(dateValueEpochMillis))
+            collection.replaceOne(Filters.eq(keyName, key), doc).getMatchedCount > 0
+        }
 
     /** Create a unique index on `fieldName` over the documents that have the
       * field (a partial index), so documents without it never conflict.
@@ -332,6 +344,21 @@ class MongoDBUtil(database: MongoDatabase) extends NoSQLDbUtility with SessionDa
 }
 
 object MongoDBUtil {
+
+    /** After a write to `tableName` in `database`: the pipeline config table
+      * of the current environment (its table name, in its platform database)
+      * drops the access ledger's held list. A write before the environment is
+      * set, or to a user database, is a plain no-op (no throw and catch per
+      * write). Never throws. */
+    private[datris] def wrote(database: MongoDatabase, tableName: String): Unit =
+        try {
+            val env = DatrisEnvironment.current
+            if (env != null && tableName != null && tableName == env.pipelineTableName) {
+                val config = env.mongoDbConfig
+                if (config != null && database != null && database.getName == config.internalDatabase)
+                    PipelineConfigIO.configsChanged(tableName)
+            }
+        } catch { case scala.util.control.NonFatal(_) => () }
 
     /** The upsert's match on `keyFields`, taken from `doc`: one
       * `{field: {$eq: value}}` clause per key field (ANDed when there are

@@ -165,21 +165,20 @@ object MongoDBQueryUtil {
         logger.info("Querying MongoDB collection: " + collection + " with limit: " + limitApplied.map(_.toString).getOrElse("unlimited"))
 
         val seconds = timeoutSeconds(limit)
+        // Parsed before the client exists: a filter that does not parse is not
+        // a read that reached the store.
+        val filterDoc = if (filter != null && !filter.isEmpty) Document.parse(new com.google.gson.Gson().toJson(filter))
+        else new Document()
+        val projDoc = if (projection != null && !projection.isEmpty) Document.parse(new com.google.gson.Gson().toJson(projection)) else null
         val client = newClient(seconds)
 
         try {
             val db = client.getDatabase(dbName)
             val coll = db.getCollection(collection)
 
-            val filterDoc = if (filter != null && !filter.isEmpty) Document.parse(new com.google.gson.Gson().toJson(filter))
-            else new Document()
-
             var cursor = coll.find(filterDoc)
 
-            if (projection != null && !projection.isEmpty) {
-                val projDoc = Document.parse(new com.google.gson.Gson().toJson(projection))
-                cursor = cursor.projection(projDoc)
-            }
+            if (projDoc != null) cursor = cursor.projection(projDoc)
 
             limitApplied.foreach(l => cursor = cursor.limit(l))
 
@@ -261,10 +260,16 @@ object MongoDBQueryUtil {
       * unlimited read gets the longer one. The test seam ignores the limit. */
     private def newClient(timeLimitSeconds: Int): MongoClient = {
         val factory = clientFactoryOverride
-        if (factory != null) factory()
-        else {
+        if (factory != null) {
+            // Access ledger: the read reaches the store here (StoreTouch).
+            ai.datris.ledger.StoreTouch.reached()
+            factory()
+        } else {
             val secrets = SecretsRetrieverUtil.mongoDbSecrets()
             val settings = clientSettings(secrets.connectionString, timeLimitSeconds)
+            // Access ledger: after the secret lookup, before the client is
+            // created, the read reaches the store (StoreTouch).
+            ai.datris.ledger.StoreTouch.reached()
             com.mongodb.client.MongoClients.create(settings)
         }
     }

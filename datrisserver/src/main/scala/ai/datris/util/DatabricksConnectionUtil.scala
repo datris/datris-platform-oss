@@ -100,6 +100,9 @@ object DatabricksConnectionUtil {
             onInfo("Connecting — if the SQL warehouse is stopped it auto-starts now (serverless: seconds, classic: up to a few minutes)")
             conn =
                 try {
+                    // Access ledger: a read reaches the store here, after the credentials
+                    // were resolved (StoreTouch; a no-op outside a recorded read).
+                    ai.datris.ledger.StoreTouch.reached()
                     DriverManager.getConnection(jdbcUrl, properties)
                 } catch {
                     case e: Exception => throw translateConnectError(e, jdbcUrl, warehouse, creds)

@@ -234,13 +234,20 @@ class SearchAPIController {
             val secretName = util.tenantSecretName
             val topK = optInt(body, "topK", 5)
 
-            val results = SearchAPIController.hitsFor(
+            // Access ledger: the container's dataset (exact when a pipeline
+            // writes it, else not-datris); rowCount is the hits returned.
+            val results = ai.datris.ledger.AccessLedgerCall.read(
                 request,
-                util.searchStore(query, container, embeddingSecretName, secretName, topK, body),
-                writers,
-                n => TapConfigIO.read(DatrisEnvironment.current.tapTableName, n),
-                id => RunLineageIO.read(id)
-            )
+                ai.datris.ledger.AccessLedgerCall.forSearch(store, container, schema)
+            )(ai.datris.ledger.AccessLedgerCall.rows[java.util.List[java.util.Map[String, Any]]](_.size())) {
+                SearchAPIController.hitsFor(
+                    request,
+                    util.searchStore(query, container, embeddingSecretName, secretName, topK, body),
+                    writers,
+                    n => TapConfigIO.read(DatrisEnvironment.current.tapTableName, n),
+                    id => RunLineageIO.read(id)
+                )
+            }
             buildResponse(results)
         } catch {
             // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify

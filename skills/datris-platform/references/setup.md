@@ -44,7 +44,7 @@ Then recreate the Datris container:
 docker compose up -d --force-recreate datris
 ```
 
-Issue the agent its own key in Configuration, API-Keys, labelled after the agent. Prefer a scoped template (rag-builder, ops, reporting) over full-access. Set the policy so deletes and destination type migrations require approval. The recipe at https://docs.datris.ai/recipes/claude-code-postgres walks through all of this in about fifteen minutes.
+Issue the agent its own key in Configuration, API-Keys, labelled after the agent. If the agent works for a person or a team, fill in the key's Owner and Team rather than putting them in the label: the access ledger records them with every read the key makes, they can be edited later, and they never change what the key may do (`createdBy` is the administrator who issued the key, not its owner). Prefer a scoped template (rag-builder, ops, reporting) over full-access. Set the policy so deletes and destination type migrations require approval. The recipe at https://docs.datris.ai/recipes/claude-code-postgres walks through all of this in about fifteen minutes.
 
 ## Checks to run on first contact
 

@@ -74,6 +74,9 @@ object SnowflakeConnectionUtil {
             onInfo("jdbc url: " + LogRedactUtil.redactJdbcUrl(jdbcUrl))
             conn =
                 try {
+                    // Access ledger: a read reaches the store here, after the credentials
+                    // were resolved (StoreTouch; a no-op outside a recorded read).
+                    ai.datris.ledger.StoreTouch.reached()
                     DriverManager.getConnection(jdbcUrl, properties)
                 } catch {
                     // The driver reports a nonexistent account hostname as an opaque

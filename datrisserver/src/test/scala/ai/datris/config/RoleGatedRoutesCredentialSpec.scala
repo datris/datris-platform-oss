@@ -166,6 +166,7 @@ class RoleGatedRoutesCredentialSpec extends AnyFunSuite with BeforeAndAfterEach 
             "POST /api/v1/keys",
             "GET /api/v1/keys",
             "DELETE /api/v1/keys/{label}",
+            "PATCH /api/v1/keys/{label}",
             "POST /api/v1/auth/users",
             "GET /api/v1/auth/users",
             "DELETE /api/v1/auth/users/{username}",

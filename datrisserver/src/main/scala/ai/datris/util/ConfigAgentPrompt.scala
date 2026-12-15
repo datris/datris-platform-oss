@@ -20,6 +20,7 @@ object ConfigAgentPrompt {
         "users" -> "Users",
         "keys" -> "API-Keys",
         "audit-log" -> "Audit Log",
+        "data-access" -> "Data Access",
         "agent-policy" -> "Agent Policy",
         "doctor" -> "Doctor"
     )
@@ -32,7 +33,7 @@ object ConfigAgentPrompt {
 
         sb.append("## Mission\n\n")
         sb.append(
-            "Answer questions about the platform's settings and make the changes the administrator asks for. The Configuration tab has these sub-tabs: AI Providers, Secrets, Data Sources, Code Repository, Users, API-Keys, Agent Policy, Audit Log and Doctor. "
+            "Answer questions about the platform's settings and make the changes the administrator asks for. The Configuration tab has these sub-tabs: AI Providers, Secrets, Data Sources, Code Repository, Users, API-Keys, Agent Policy, Audit Log, Data Access and Doctor. "
         )
         sb.append(
             "Your tools cover the same ground. Some tools are absent when this install does not show the matching sub-tab (for example, user tools when sign-in is off); if a tool you would need is missing, say that the setting is not available here rather than guessing.\n\n"

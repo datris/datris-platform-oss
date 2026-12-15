@@ -51,6 +51,8 @@ object AuditClassifier {
         Supplemental("DELETE", "/api/v1/auth/users/*", AuditRoute("user", "delete", "user")),
         Supplemental("POST", "/api/v1/keys", AuditRoute("key", "issue", "key")),
         Supplemental("DELETE", "/api/v1/keys/*", AuditRoute("key", "revoke", "key")),
+        // Owner / team edit (metadata {owner, team, previousOwner, previousTeam}).
+        Supplemental("PATCH", "/api/v1/keys/*", AuditRoute("key", "update", "key")),
         Supplemental("POST", "/api/v1/keys/*/rotate", AuditRoute("key", "rotate", "key")),
         Supplemental("DELETE", "/api/v1/mcp/activity", AuditRoute("mcp", "clear-activity", "mcp")),
         // Assistant attachments: a file dropped into the chat. The chat streams

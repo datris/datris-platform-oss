@@ -31,7 +31,8 @@ import scala.collection.JavaConverters._
   * QueryCapabilityBundlesSpec does. */
 class CapabilityScopesSpec extends AnyFunSuite {
 
-    /** The 39 actions the platform knows: the catalogue's 37 plus code-repo. */
+    /** The 40 actions the platform knows: the catalogue's 37 plus code-repo
+      * and access-ledger:read (plans/stories/access-ledger-api-mcp-ui.md). */
     private val ExpectedVocabulary: Map[String, Set[String]] = Map(
         "pipeline" -> Set("read", "create", "update", "delete", "run"),
         "tap" -> Set("read", "create", "update", "delete", "run"),
@@ -44,6 +45,7 @@ class CapabilityScopesSpec extends AnyFunSuite {
         "config" -> Set("read", "write"),
         "mcp" -> Set("tool"),
         "audit" -> Set("read"),
+        "access-ledger" -> Set("read"),
         "policy" -> Set("read", "update"),
         "approval" -> Set("read", "decide"),
         "incident" -> Set("read", "abandon", "proceed"),
@@ -78,7 +80,7 @@ class CapabilityScopesSpec extends AnyFunSuite {
         "supported scopes: catalog and owner on every pipeline and tap action and on protect:reveal, _type on secret, collection on search:vector and document:upload, owner on approval:read, none elsewhere"
     ) {
         assert(vocabulary == ExpectedVocabulary, CapabilityScopes.Vocabulary)
-        assert(vocabulary.values.map(_.size).sum == 39)
+        assert(vocabulary.values.map(_.size).sum == 40)
         for ((r, actions) <- ExpectedVocabulary; a <- actions) {
             assert(CapabilityScopes.supported(r, a).toSet == expectedSupported(r, a), s"$r:$a")
             // every known pair is grantable unscoped
@@ -134,6 +136,7 @@ class CapabilityScopesSpec extends AnyFunSuite {
         check("config:read:catalog=Sales", "catalog", "config:read", "none")
         check("config:write:catalog=Sales", "catalog", "config:write", "none")
         check("audit:read:catalog=Sales", "catalog", "audit:read", "none")
+        check("access-ledger:read:catalog=Sales", "catalog", "access-ledger:read", "none")
         check("incident:read:catalog=Sales", "catalog", "incident:read", "none")
         assert(CapabilityScopes.issueProblem("protect:reveal:catalog=Sales").isEmpty, CapabilityScopes.issueProblem("protect:reveal:catalog=Sales"))
         check("protect:admin:catalog=Sales", "catalog", "protect:admin", "none")
@@ -141,8 +144,9 @@ class CapabilityScopesSpec extends AnyFunSuite {
         check("pipeline:read:database=x", "database", "pipeline:read", "catalog, owner")
         check("tap:run:collection=x", "collection", "tap:run", "catalog, owner")
         // every scope key on a resource that applies none
-        Seq("metadata:read", "config:read", "mcp:tool", "audit:read", "policy:read", "incident:read", "code-repo:read", "protect:admin").foreach { pair =>
-            AllScopeKeys.foreach(k => refused(pair + ":" + k + "=" + valueFor(k)))
+        Seq("metadata:read", "config:read", "mcp:tool", "audit:read", "access-ledger:read", "policy:read", "incident:read", "code-repo:read", "protect:admin").foreach {
+            pair =>
+                AllScopeKeys.foreach(k => refused(pair + ":" + k + "=" + valueFor(k)))
         }
     }
 

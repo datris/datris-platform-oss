@@ -77,6 +77,18 @@ class StartupRunner extends ApplicationRunner {
     @Value("${provenance.strict:false}")
     var provenanceStrict: Boolean = _
 
+    // Data access ledger: one durable record per read of landed data. ON by
+    // default (owner ruling 2026-12-10); USE_ACCESS_LEDGER=false opts out.
+    // Read once here; a change needs a restart, like the sibling flags.
+    @Value("${useAccessLedger:true}")
+    var useAccessLedger: Boolean = _
+
+    @Value("${accessLedger.retentionDays:0}")
+    var accessLedgerRetentionDays: Int = _
+
+    @Value("${accessLedger.strict:false}")
+    var accessLedgerStrict: Boolean = _
+
     // Agent policy — approval gate for agent-initiated actions. Off by
     // default; needs a restart to flip, like the sibling flags.
     @Value("${useAgentPolicy:false}")
@@ -359,6 +371,11 @@ class StartupRunner extends ApplicationRunner {
                 (if (auditLogStrict && !useAuditLog) " (AUDIT_LOG_STRICT is set but has no effect while USE_AUDIT_LOG is off)" else "") +
                 ", provenance " + (if (provenanceStrict) "strict (PROVENANCE_STRICT; XML sources exempt)" else "best effort")
         )
+        // Data access ledger: creates `{env}-access-ledger` and its index and
+        // logs whether reads are recorded and how to turn it off. A failure is
+        // a WARN and the ledger runs disabled; it never stops startup.
+        ai.datris.util.ServerReadiness.step("access ledger")
+        ai.datris.ledger.AccessLedger.start()
         ai.datris.util.ServerReadiness.step("user sign-in setup")
         initUserAuth()
         ai.datris.util.ServerReadiness.step("OIDC setup")
@@ -618,7 +635,11 @@ class StartupRunner extends ApplicationRunner {
             auditLogLogReads = auditLogLogReads,
             auditLogEmitLogLine = auditLogEmitLogLine,
             auditLogStrict = auditLogStrict,
-            provenanceStrict = provenanceStrict
+            provenanceStrict = provenanceStrict,
+            useAccessLedger = useAccessLedger,
+            accessLedgerTableName = environment + "-access-ledger",
+            accessLedgerRetentionDays = accessLedgerRetentionDays,
+            accessLedgerStrict = accessLedgerStrict
         )
 
         DatrisEnvironment.init(pipelineEnvironment)

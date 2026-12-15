@@ -240,7 +240,17 @@ case class DatrisEnvironment(
     // Off by default; requires useAgentPolicy for its approval flow.
     recoveryAgentEnabled: Boolean = false,
     incidentTableName: String = null,
-    incidentWebhookUrl: String = null
+    incidentWebhookUrl: String = null,
+    // Data access ledger (see ai.datris.ledger.AccessLedger): one durable
+    // record per read of landed data in `{env}-access-ledger`. ON by default
+    // (USE_ACCESS_LEDGER, owner ruling 2026-12-10); records are written only
+    // once AccessLedger.start() succeeded in this process. Retention 0 = never
+    // expire (ACCESS_LEDGER_RETENTION_DAYS); strict (ACCESS_LEDGER_STRICT)
+    // refuses a recorded read with 503 rather than drop its record.
+    useAccessLedger: Boolean = true,
+    accessLedgerTableName: String = null,
+    accessLedgerRetentionDays: Int = 0,
+    accessLedgerStrict: Boolean = false
 ) {
 
     /** Append-only definition-version collections. Derived from the live table
@@ -305,6 +315,7 @@ case class DatrisEnvironment(
             agentPolicyTableName,
             pendingActionTableName,
             incidentTableName,
+            accessLedgerTableName,
             derived(tapTableName, tapVersionTableName),
             derived(environment, codeRepoTableName),
             derived(pipelineTableName, pipelineVersionTableName),

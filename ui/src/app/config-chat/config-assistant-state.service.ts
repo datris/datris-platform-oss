@@ -111,6 +111,7 @@ export const TAB_LABEL: Readonly<Record<string, string>> = {
   'data-sources': 'Data Sources',
   'code-repo': 'Code Repository',
   'audit-log': 'Audit Log',
+  'data-access': 'Data Access',
   'agent-policy': 'Agent Policy',
   'doctor': 'Doctor'
 };

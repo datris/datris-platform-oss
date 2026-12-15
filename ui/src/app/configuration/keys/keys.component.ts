@@ -7,6 +7,7 @@ import {
   KeyRow,
   IssueKeyResponse,
   RotateKeyResponse,
+  KeyOwnerTeam,
   CapabilityResource,
   KeyTemplate
 } from './keys.service';
@@ -40,6 +41,8 @@ export class KeysComponent implements OnInit, OnDestroy {
   wizardLabel = '';
   wizardTemplate = '';                 // selected template name, '' for blank
   wizardCapabilities: string[] = [];   // one capability string per row
+  wizardOwner = '';                    // optional: the person the key works for
+  wizardTeam = '';                     // optional: the team it works for
   wizardError = '';
   wizardSubmitting = false;
 
@@ -51,6 +54,13 @@ export class KeysComponent implements OnInit, OnDestroy {
   // Revoke confirmation modal.
   revokeTarget: KeyRow | null = null;
   revokeBusy = false;
+
+  // Owner / team edit modal.
+  editTarget: KeyRow | null = null;
+  editOwner = '';
+  editTeam = '';
+  editError = '';
+  editBusy = false;
 
   constructor(private keysService: KeysService, private chatState: ConfigAssistantStateService) {}
 
@@ -116,6 +126,8 @@ export class KeysComponent implements OnInit, OnDestroy {
     this.wizardLabel = '';
     this.wizardTemplate = '';
     this.wizardCapabilities = [];
+    this.wizardOwner = '';
+    this.wizardTeam = '';
     this.wizardError = '';
   }
 
@@ -168,7 +180,17 @@ export class KeysComponent implements OnInit, OnDestroy {
   submitIssue(): void {
     this.wizardError = '';
     this.wizardSubmitting = true;
-    this.keysService.issue(this.wizardLabel, this.wizardCapabilities).subscribe({
+    // Owner and team are sent only when filled: with neither, the call (and
+    // the request body) is exactly what it was before they existed.
+    const ownerTeam: KeyOwnerTeam = {};
+    const owner = KeysComponent.cleanText(this.wizardOwner);
+    const team = KeysComponent.cleanText(this.wizardTeam);
+    if (owner) ownerTeam.owner = owner;
+    if (team) ownerTeam.team = team;
+    const call = (owner || team)
+      ? this.keysService.issue(this.wizardLabel, this.wizardCapabilities, ownerTeam)
+      : this.keysService.issue(this.wizardLabel, this.wizardCapabilities);
+    call.subscribe({
       next: (resp: IssueKeyResponse) => {
         this.wizardSubmitting = false;
         this.showWizard = false;
@@ -179,6 +201,79 @@ export class KeysComponent implements OnInit, OnDestroy {
       error: (err) => {
         this.wizardSubmitting = false;
         this.wizardError = err?.error?.error || 'Failed to issue key';
+      }
+    });
+  }
+
+  // ------- owner / team edit -------
+
+  /** Keys that take no owner or team (the server answers 400): `ui` acts
+   *  for whoever is signed in, the recovery agent's key (RecoveryKey.Label
+   *  on the server) for the platform. */
+  static readonly ReservedOwnerTeamLabels: ReadonlyMap<string, string> = new Map([
+    ['ui', 'This key acts for whoever is signed in'],
+    ['recovery-agent', 'This key acts for the platform']
+  ]);
+
+  /** Revoked keys and legacy keys (no metadata) cannot be given an owner or
+   *  team (the server answers 409), nor the reserved keys (400). */
+  canEdit(row: KeyRow): boolean {
+    return !row.revoked && !row.isLegacyFullAccess && !KeysComponent.ReservedOwnerTeamLabels.has(row.label);
+  }
+
+  /** Why Edit is disabled on `row`, or null when it is enabled. */
+  editDisabledTitle(row: KeyRow): string | null {
+    if (this.canEdit(row)) return null;
+    if (row.revoked) return 'A revoked key cannot be edited';
+    if (row.isLegacyFullAccess) return 'A legacy key has no metadata: issue a scoped replacement to give it an owner or team';
+    return KeysComponent.ReservedOwnerTeamLabels.get(row.label) ?? null;
+  }
+
+  /** Owner and team as the server stores them: NFC, edge spaces removed
+   *  (JavaScript's trim removes the Unicode spaces the server does). */
+  static cleanText(s: string | null | undefined): string {
+    return (s || '').normalize('NFC').trim();
+  }
+
+  openEdit(row: KeyRow): void {
+    this.editTarget = row;
+    this.editOwner = row.owner ?? '';
+    this.editTeam = row.team ?? '';
+    this.editError = '';
+  }
+
+  /** Ignored while a save is in flight, so its answer cannot close a
+   *  dialog opened afterwards for another key. */
+  cancelEdit(): void {
+    if (this.editBusy) return;
+    this.editTarget = null;
+  }
+
+  /** Sends only the fields whose trimmed value changed; a cleared field
+   *  sends '' (the server removes it). Nothing changed: just closes. */
+  saveEdit(): void {
+    const row = this.editTarget;
+    if (!row) return;
+    const changes: KeyOwnerTeam = {};
+    const owner = KeysComponent.cleanText(this.editOwner);
+    const team = KeysComponent.cleanText(this.editTeam);
+    if (owner !== KeysComponent.cleanText(row.owner)) changes.owner = owner;
+    if (team !== KeysComponent.cleanText(row.team)) changes.team = team;
+    if (changes.owner === undefined && changes.team === undefined) {
+      this.editTarget = null;
+      return;
+    }
+    this.editError = '';
+    this.editBusy = true;
+    this.keysService.update(row.label, changes).subscribe({
+      next: () => {
+        this.editBusy = false;
+        if (this.editTarget === row) this.editTarget = null;
+        this.refresh();
+      },
+      error: (err) => {
+        this.editBusy = false;
+        if (this.editTarget === row) this.editError = err?.error?.error || 'Failed to update key';
       }
     });
   }

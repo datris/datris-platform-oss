@@ -9,9 +9,9 @@ import { ConfigChatContextService } from '../config-chat/config-chat-context.ser
 import { ConfigAssistantStateService } from '../config-chat/config-assistant-state.service';
 import { providerDisplayName } from '../shared/provider-label';
 
-type ConfigTab = 'ai-providers' | 'users' | 'secrets' | 'keys' | 'data-sources' | 'code-repo' | 'audit-log' | 'agent-policy' | 'doctor';
+type ConfigTab = 'ai-providers' | 'users' | 'secrets' | 'keys' | 'data-sources' | 'code-repo' | 'audit-log' | 'data-access' | 'agent-policy' | 'doctor';
 
-const CONFIG_TABS: readonly string[] = ['ai-providers', 'users', 'secrets', 'keys', 'data-sources', 'code-repo', 'audit-log', 'agent-policy', 'doctor'];
+const CONFIG_TABS: readonly string[] = ['ai-providers', 'users', 'secrets', 'keys', 'data-sources', 'code-repo', 'audit-log', 'data-access', 'agent-policy', 'doctor'];
 
 @Component({
     selector: 'app-configuration',
@@ -212,7 +212,7 @@ export class ConfigurationComponent implements OnInit, OnDestroy {
     this.route.queryParamMap.subscribe(p => {
       const t = p.get('tab');
       if (t === 'ai-providers' ||
-          t === 'users' || t === 'secrets' || t === 'keys' || t === 'data-sources' || t === 'audit-log' ||
+          t === 'users' || t === 'secrets' || t === 'keys' || t === 'data-sources' || t === 'audit-log' || t === 'data-access' ||
           t === 'agent-policy' || t === 'doctor' || t === 'code-repo') {
         this.activeTab = t;
       }
@@ -250,6 +250,10 @@ export class ConfigurationComponent implements OnInit, OnDestroy {
           this.activeTab = 'ai-providers';
         }
         if (this.activeTab === 'audit-log' && !this.canSeeAuditLog) {
+          this.activeTab = 'ai-providers';
+        }
+        // The Data Access sub-tab (the data access ledger) shares the Audit Log gate.
+        if (this.activeTab === 'data-access' && !this.canSeeAuditLog) {
           this.activeTab = 'ai-providers';
         }
         if (this.activeTab === 'agent-policy' && !this.canSeeAgentPolicy) {

@@ -55,6 +55,8 @@ object ChromaSearchUtil extends VectorSearchUtility {
 
         logger.info("Searching Chroma collection: " + collection + " at " + baseUrl)
 
+        // Access ledger: from here the search reaches the store (StoreTouch).
+        ai.datris.ledger.StoreTouch.reached()
         val httpClient = HttpClients.createDefault()
 
         try {

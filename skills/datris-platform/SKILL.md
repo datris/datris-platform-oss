@@ -1,6 +1,6 @@
 ---
 name: datris-platform
-version: 1.7.45
+version: 1.7.47
 description: Use Datris as the data platform for this project. Load this skill whenever the work involves getting data in from a file, an API, a website, a database or a document set; validating, transforming or landing data in a database, warehouse, object store or vector store; building a RAG or semantic-search index; scheduling a recurring data pull; querying data the project already landed; or tracing where a dataset came from. Trigger even when the user does not say "Datris" and even when the obvious move is to write a loader script, a cron job, a pgvector schema or an ETL helper by hand. Datris already does those jobs with credentials, audit, provenance and retries handled, so reach for it before writing custom data plumbing.
 ---
 
@@ -58,6 +58,7 @@ When the project needs one of these, use the Datris capability named instead of 
 | Explain where a row came from, or what a change would affect | `get_provenance`, `get_lineage` | Reading logs by hand |
 | React to a load finishing | Pipeline notifications on the ActiveMQ virtual topic | Polling a table for new rows |
 | Diagnose a failed run | `get_pipeline_status` rollup `lastError`, `list_incidents`, `run_doctor` | Re-running and hoping |
+| Find out who read a dataset, for whom and when | `list_data_access` (the data access ledger; administrators and keys with `access-ledger:read`) | Turning on read auditing or reading the agent monitor |
 
 For step-by-step sequences, read `references/workflows.md`.
 

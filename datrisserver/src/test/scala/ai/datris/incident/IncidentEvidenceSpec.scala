@@ -5,8 +5,12 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
-import ai.datris.util.RunProfiler
+import ai.datris.audit.AuditLogIO
+import ai.datris.ledger.{AccessLedger, AccessRecord, LedgerFixtures, LedgerReadFake}
+import ai.datris.testsupport.GlobalStateFixture
+import ai.datris.util.{MongoDBUtil, RunProfiler}
 import ai.datris.util.RunProfiler.{ColumnStats, Quantiles, Stats}
+import org.bson.Document
 import org.scalatest.funsuite.AnyFunSuite
 
 import java.time.Instant
@@ -18,7 +22,7 @@ import java.time.Instant
   * Units: `recordDeltaPct` / `recordDeltaVsMeanOfLastN` / `maxRecordDeltaPct`
   * are percentages (30,112 -> 29,870 is -0.80, i.e. -0.80 %); null rates and
   * DQ pass rates are fractions (0.0-1.0). */
-class IncidentEvidenceSpec extends AnyFunSuite {
+class IncidentEvidenceSpec extends AnyFunSuite with GlobalStateFixture {
 
     private def num(name: String, q: Quantiles, nullRate: Double = 0.0): ColumnStats =
         ColumnStats(name, "number", nullRate, 100L, Some(q), None, None)
@@ -306,5 +310,197 @@ class IncidentEvidenceSpec extends AnyFunSuite {
         )
         assert(removed.verdict == Thresholds.NeedsHuman, removed.checks)
         assert(removed.diff.get.columnsRemoved == List("region"))
+    }
+
+    // ------------------------------------------------------------------
+    // Story: Data access ledger 4 (plans/stories/access-ledger-api-mcp-ui.md),
+    // Acceptance `IncidentEvidenceSpec`, Decision 8 and Backward compat.
+    //
+    // Assumed (the story names `blastRadius` / `blastRadiusLine`; the seam is
+    // these specs'):
+    //   // IncidentEvidenceBuilder: the readers half of `blastRadius`, which calls it
+    //   private[incident] def readersOf(downstreamPipelines: List[String],
+    //                                   downstreamDatasets: List[(String, String)]): (Option[List[String]], Option[String])
+    //     // (agents, which source answered): ledger on (AccessLedger.enabled) ->
+    //     //   (Some(AccessLedgerIO.agentsThatRead(ids, pipelines, now - 7d)), Some("access-ledger")),
+    //     //   ids = "dataset:" + kind + ":" + coords, Some(Nil) when nobody read;
+    //     // ledger off -> today's code: AUDIT_LOG_READS on -> (agentsThatQueried(...), Some("audit-log")),
+    //     //   off -> (None, None)
+    //   // BlastRadius gains `readersSource: Option[String] = None` ("access-ledger" | "audit-log"),
+    //   // JSON key `readersSource`, absent when None; stored evidence without it reads as None.
+    // The ledger is read through the existing AccessLedger.collectionOverride
+    // (see ai.datris.ledger.LedgerReadFake); the audit log through the
+    // existing AuditLogIO.dbOverride.
+    // ------------------------------------------------------------------
+
+    private val incident = Incident(
+        id = "inc_test",
+        kind = "pipeline_failure",
+        resourceType = "pipeline",
+        resourceName = "orders",
+        openedAt = t0,
+        state = "open",
+        trigger = new com.google.gson.JsonObject()
+    )
+
+    private val DownPipelines = List("orders_daily")
+    private val DownDatasets = List(("objectstore", "datris.orders"))
+    private val OrdersId = "dataset:objectstore:datris.orders"
+
+    /** Runs `body` with the ledger `on` (or off) over `ledger`, reads audited
+      * or not, and the audit log's read side over `auditLog`. */
+    private def withStores[A](ledgerOn: Boolean, logReads: Boolean, ledger: LedgerReadFake, auditLog: LedgerReadFake)(body: => A): A =
+        GlobalStateFixture.around {
+            val env = LedgerFixtures.env(on = ledgerOn, auditOn = true).copy(auditLogLogReads = logReads)
+            GlobalStateFixture.installEnv(env)
+            AccessLedger.collectionOverride = (_: String) => ledger.collection
+            AccessLedger.active = ledgerOn
+            AccessLedger.sinkOverride = (_: AccessRecord) => ()
+            AuditLogIO.dbOverride = new MongoDBUtil(auditLog.database)
+            try body
+            finally AuditLogIO.dbOverride = null
+        }
+
+    private def ledgerWithReads(): LedgerReadFake = {
+        import LedgerReadFake._
+        val f = new LedgerReadFake
+        val now = Instant.now()
+        def ago(h: Long): Instant = now.minusSeconds(h * 3600)
+        f.add(record(ago(30), keyActor("agent-x"), Seq(exact(OrdersId, "orders_daily"))))
+        f.add(record(ago(29), keyActor("agent-y"), Seq(exact(OrdersId + "_archive", "orders_archive")))) // a different dataset sharing the name
+        f.add(record(ago(28), keyActor("agent-z"), Nil, pipeline = Some("orders_daily"), unresolvedReason = Some("no-dataset")))
+        f.add(record(ago(27), userActor("rhea"), Seq(exact(OrdersId)))) // a person
+        f.add(record(ago(26), assistantActor("ed"), Seq(exact(OrdersId)), accessType = "search"))
+        f.add(record(ago(24 * 9), keyActor("agent-last-month"), Seq(exact(OrdersId)))) // older than a week
+        f
+    }
+
+    /** An audit log holding one audited query by `label` on the dataset's last name segment. */
+    private def auditWithQuery(label: String): LedgerReadFake = {
+        val f = new LedgerReadFake("test-audit-log")
+        val now = Instant.now().minusSeconds(3600)
+        val d = Document.parse(
+            "{\"ts\":\"" + now + "\",\"actor\":{\"type\":\"api-key\",\"label\":\"" + label + "\"},\"category\":\"query\",\"action\":\"objectstore\"," +
+                "\"resource\":{\"type\":\"pipeline\",\"name\":\"orders\"},\"outcome\":\"success\"}"
+        )
+        d.put("tsDate", java.util.Date.from(now))
+        f.addDoc(d, Some(now))
+        f
+    }
+
+    test("ledger on: agents come from the ledger by dataset id, with AUDIT_LOG_READS off") {
+        val ledger = ledgerWithReads()
+        val auditLog = auditWithQuery("audit-only-agent")
+        val (agents, source) = withStores(ledgerOn = true, logReads = false, ledger, auditLog) {
+            IncidentEvidenceBuilder.readersOf(DownPipelines, DownDatasets)
+        }
+        assert(source.contains("access-ledger"), source)
+        assert(agents.isDefined, "known, not unknown")
+        assert(agents.get.toSet == Set("agent-x", "agent-z", "session:ed"), agents)
+        assert(agents.get.distinct == agents.get)
+        assert(auditLog.finds == 0, "the audit log is not read: " + auditLog.calls)
+    }
+
+    test("ledger on and AUDIT_LOG_READS on: the ledger answers, the audit log is not read") {
+        val ledger = ledgerWithReads()
+        val auditLog = auditWithQuery("audit-only-agent")
+        val (agents, source) = withStores(ledgerOn = true, logReads = true, ledger, auditLog) {
+            IncidentEvidenceBuilder.readersOf(DownPipelines, DownDatasets)
+        }
+        assert(source.contains("access-ledger"), source)
+        assert(!agents.get.contains("audit-only-agent"), agents)
+        assert(auditLog.finds == 0, auditLog.calls)
+    }
+
+    test("ledger on and no reads: an empty list, not unknown") {
+        val (agents, source) = withStores(ledgerOn = true, logReads = false, new LedgerReadFake, new LedgerReadFake("test-audit-log")) {
+            IncidentEvidenceBuilder.readersOf(DownPipelines, DownDatasets)
+        }
+        assert(agents.contains(Nil), agents)
+        assert(source.contains("access-ledger"), source)
+        val (none, src2) = withStores(ledgerOn = true, logReads = false, new LedgerReadFake, new LedgerReadFake("test-audit-log")) {
+            IncidentEvidenceBuilder.readersOf(Nil, Nil)
+        }
+        assert(none.contains(Nil) && src2.contains("access-ledger"), (none, src2))
+    }
+
+    test("ledger off: the audit-log path is unchanged") {
+        val ledger = ledgerWithReads()
+        val auditLog = auditWithQuery("audit-agent")
+        val (agents, source) = withStores(ledgerOn = false, logReads = true, ledger, auditLog) {
+            IncidentEvidenceBuilder.readersOf(DownPipelines, DownDatasets)
+        }
+        assert(agents.contains(List("audit-agent")), agents)
+        assert(source.contains("audit-log"), source)
+        assert(ledger.finds == 0, "the ledger is not read while it is off: " + ledger.calls)
+
+        val auditReads = auditLog.calls.size
+        val (unknown, noSource) = withStores(ledgerOn = false, logReads = false, ledger, auditLog) {
+            IncidentEvidenceBuilder.readersOf(DownPipelines, DownDatasets)
+        }
+        assert(unknown.isEmpty && noSource.isEmpty, (unknown, noSource))
+        assert(ledger.finds == 0 && auditLog.calls.size == auditReads, "neither store is read with both off: " + auditLog.calls)
+    }
+
+    test("blastRadius takes its readers from readersOf") {
+        val src = LedgerFixtures.read(LedgerFixtures.mainScala.resolve("incident/IncidentEvidenceBuilder.scala"))
+        val body = src.substring(src.indexOf("def blastRadius("), src.indexOf("def blastRadiusLine("))
+        val callsReadersOf = body.contains("readersOf(")
+        val storesSource = body.contains("readersSource")
+        assert(callsReadersOf, "blastRadius must call readersOf")
+        assert(storesSource, "blastRadius stores which source answered (readersSource)")
+    }
+
+    private def blast(agents: Option[List[String]], source: Option[String]): BlastRadius =
+        BlastRadius(
+            downstreamPipelines = List("orders_daily"),
+            downstreamDatasets = List(("objectstore", "datris.orders")),
+            ucTables = Nil,
+            lastDownstreamRunAt = None,
+            agentsThatQueriedLast7d = agents,
+            readersSource = source
+        )
+
+    test("the line says where the answer came from") {
+        val fromLedger = IncidentEvidenceBuilder.blastRadiusLine(incident, blast(Some(List("agent-x", "agent-z")), Some("access-ledger")))
+        assert(fromLedger.contains("2 agent identities"), fromLedger)
+        assert(fromLedger.toLowerCase.contains("access ledger"), fromLedger)
+        assert(!fromLedger.toLowerCase.contains("audit"), fromLedger)
+
+        val nobody = IncidentEvidenceBuilder.blastRadiusLine(incident, blast(Some(Nil), Some("access-ledger")))
+        assert(nobody.toLowerCase.contains("access ledger") && !nobody.contains("unknown"), nobody)
+
+        val fromAudit = IncidentEvidenceBuilder.blastRadiusLine(incident, blast(Some(List("agent-x")), Some("audit-log")))
+        assert(fromAudit.contains("1 agent identity"), fromAudit)
+        assert(fromAudit.toLowerCase.contains("audit log"), fromAudit)
+        assert(!fromAudit.toLowerCase.contains("access ledger"), fromAudit)
+
+        val ledgerSummary = fullEvidence.copy(blastRadius = blast(Some(List("agent-x")), Some("access-ledger"))).summaryLine
+        assert(ledgerSummary.toLowerCase.contains("access ledger"), ledgerSummary)
+    }
+
+    test("passes today and after: with no readers known, and on stored evidence that names no source, the wording is unchanged") {
+        assert(
+            IncidentEvidenceBuilder.blastRadiusLine(incident, blast(None, None)) ==
+                "This pipeline feeds 1 pipeline and 0 Unity Catalog tables; downstream readers unknown (reads not audited)."
+        )
+        assert(
+            IncidentEvidenceBuilder.blastRadiusLine(incident, blast(Some(List("a", "b")), None)) ==
+                "This pipeline feeds 1 pipeline and 0 Unity Catalog tables; 2 agent identities queried them this week."
+        )
+        assert(fullEvidence.copy(blastRadius = blast(None, None)).summaryLine.contains(", readers unknown"))
+        assert(fullEvidence.copy(blastRadius = blast(Some(List("a")), None)).summaryLine.contains(", 1 agent identity(ies) queried in 7d"))
+    }
+
+    test("readersSource round-trips, is left out when None, and stored evidence without it reads as None") {
+        val withSource = fullEvidence.copy(blastRadius = fullEvidence.blastRadius.copy(readersSource = Some("access-ledger")))
+        val json = withSource.toJson
+        assert(json.getAsJsonObject("blastRadius").get("readersSource").getAsString == "access-ledger", json.toString)
+        assert(IncidentEvidence.fromJson(json) == withSource)
+        val old = fullEvidence.toJson
+        assert(!old.getAsJsonObject("blastRadius").has("readersSource"), old.toString)
+        assert(IncidentEvidence.fromJson(old).blastRadius.readersSource.isEmpty)
+        // the agents field keeps its name and stored shape
+        assert(json.getAsJsonObject("blastRadius").getAsJsonArray("agentsThatQueriedLast7d").size == 2, json.toString)
     }
 }

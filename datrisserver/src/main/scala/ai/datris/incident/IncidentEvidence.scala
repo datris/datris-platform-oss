@@ -54,8 +54,16 @@ case class BlastRadius(
     ucTables: List[String],
     consumersFromContracts: List[String] = Nil,
     lastDownstreamRunAt: Option[String],
-    agentsThatQueriedLast7d: Option[List[String]], // None = unknown (reads not audited)
-    secretName: Option[String] = None
+    agentsThatQueriedLast7d: Option[List[String]], // None = unknown (no access ledger, reads not audited)
+    secretName: Option[String] = None,
+    /** Which store answered `agentsThatQueriedLast7d`: "access-ledger",
+      * "audit-log", or "access-ledger+audit-log" (both, while the ledger is
+      * younger than the 7-day window); None when unknown and on evidence
+      * stored before it. */
+    readersSource: Option[String] = None,
+    /** Why the readers are unknown, when that is not simply "nothing records
+      * reads": "access-ledger-unreadable". None otherwise and on older evidence. */
+    readersUnknown: Option[String] = None
 )
 
 /** A pipeline incident's stored AI script, before the first action and now
@@ -163,7 +171,14 @@ case class IncidentEvidence(
         sb.append("; downstream ").append(blastRadius.downstreamPipelines.size).append(" pipeline(s), ")
             .append(blastRadius.ucTables.size).append(" Unity Catalog table(s)")
         blastRadius.agentsThatQueriedLast7d match {
-            case Some(a) => sb.append(", ").append(a.size).append(" agent identity(ies) queried in 7d")
+            case Some(a) =>
+                sb.append(", ").append(a.size).append(" agent identity(ies) queried in 7d")
+                blastRadius.readersSource.foreach {
+                    case IncidentEvidence.SourceAccessLedger => sb.append(" (access ledger)")
+                    case IncidentEvidence.SourceAuditLog => sb.append(" (audit log)")
+                    case IncidentEvidence.SourceBoth => sb.append(" (access ledger + audit log)")
+                    case _ =>
+                }
             case None => sb.append(", readers unknown")
         }
         val failed = checks.count(!_.passed)
@@ -173,6 +188,14 @@ case class IncidentEvidence(
 }
 
 object IncidentEvidence {
+
+    /** `BlastRadius.readersSource` values. */
+    val SourceAccessLedger = "access-ledger"
+    val SourceAuditLog = "audit-log"
+    val SourceBoth = "access-ledger+audit-log"
+
+    /** `BlastRadius.readersUnknown`: the ledger is on and could not be read. */
+    val UnknownLedgerUnreadable = "access-ledger-unreadable"
 
     def fromJson(o: JsonObject): IncidentEvidence = Codec.readEvidence(o)
 
@@ -257,6 +280,8 @@ object IncidentEvidence {
             b.lastDownstreamRunAt.foreach(o.addProperty("lastDownstreamRunAt", _))
             b.agentsThatQueriedLast7d.foreach(a => o.add("agentsThatQueriedLast7d", strArr(a)))
             b.secretName.foreach(o.addProperty("secretName", _))
+            b.readersSource.foreach(o.addProperty("readersSource", _))
+            b.readersUnknown.foreach(o.addProperty("readersUnknown", _))
             o
         }
 
@@ -395,7 +420,9 @@ object IncidentEvidence {
                 consumersFromContracts = strs(o, "consumersFromContracts").getOrElse(Nil),
                 lastDownstreamRunAt = str(o, "lastDownstreamRunAt"),
                 agentsThatQueriedLast7d = strs(o, "agentsThatQueriedLast7d"),
-                secretName = str(o, "secretName")
+                secretName = str(o, "secretName"),
+                readersSource = str(o, "readersSource"),
+                readersUnknown = str(o, "readersUnknown")
             )
 
         def readThresholds(o: JsonObject): Thresholds =

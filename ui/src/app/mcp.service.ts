@@ -393,6 +393,21 @@ export class McpService {
       case 'get_incident_evidence':
         return this.http.get<any>('/api/v1/incidents/' + encodeURIComponent(params['incident_id']) + '/evidence');
 
+      // Data access ledger: snake_case arguments to the route's camelCase parameters.
+      case 'list_data_access': {
+        const names: Record<string, string> = {
+          since: 'since', until: 'until', actor: 'actor', actor_type: 'actorType', key_owner: 'keyOwner',
+          key_team: 'keyTeam', dataset: 'dataset', pipeline: 'pipeline', resolution: 'resolution', flagged: 'flagged',
+          access_type: 'accessType', outcome: 'outcome', limit: 'limit', cursor: 'cursor'
+        };
+        let lp = new HttpParams();
+        for (const [arg, param] of Object.entries(names)) {
+          const v = params[arg];
+          if (v !== undefined && v !== null && String(v).trim() !== '') lp = lp.set(param, String(v).trim());
+        }
+        return this.http.get<any>('/api/v1/access-ledger', { params: lp });
+      }
+
       // Discovery & Provenance
       case 'find_data': {
         let fp = new HttpParams().set('query', params['query']);

@@ -43,7 +43,33 @@ final case class GlobalStateSnapshot(
     mongoLoaderClient: AnyRef = ai.datris.util.MongoDBLoader.clientFactoryOverride,
     // The save path's stored-config read and defaults observer (same story, review round 2).
     saveStoredRead: AnyRef = ai.datris.api.PipelineAPIController.saveStoredReadOverride,
-    saveDefaultsObserver: AnyRef = ai.datris.api.PipelineAPIController.saveDefaultsObserver
+    saveDefaultsObserver: AnyRef = ai.datris.api.PipelineAPIController.saveDefaultsObserver,
+    // The access ledger's five test seams and the `active` flag start() sets
+    // (plans/stories/access-ledger-store-exact-reads.md, Decision 11).
+    ledgerSink: AnyRef = ai.datris.ledger.AccessLedger.sinkOverride,
+    ledgerPersist: AnyRef = ai.datris.ledger.AccessLedger.persistOverride,
+    ledgerAcceptingWrites: java.lang.Boolean = ai.datris.ledger.AccessLedger.acceptingWritesOverride,
+    ledgerRetryDelayMs: Long = ai.datris.ledger.AccessLedger.retryDelayMsOverride,
+    ledgerCollection: AnyRef = ai.datris.ledger.AccessLedger.collectionOverride,
+    ledgerActive: Boolean = ai.datris.ledger.AccessLedger.active,
+    // The caller-SQL resolution's time bound (plans/stories/access-ledger-sql-tables.md).
+    ledgerSqlResolveTimeoutMs: Long = ai.datris.ledger.AccessLedger.sqlResolveTimeoutMsOverride,
+    // The ledger's config-list seam and how many pipeline lists it holds
+    // (story 1 review follow-up).
+    ledgerConfigList: AnyRef = ai.datris.ledger.AccessLedgerCall.configListOverride,
+    ledgerCachedLists: Int = ai.datris.ledger.AccessLedgerCall.pipelineLists.size,
+    // The ledger's facets cache (plans/stories/access-ledger-api-mcp-ui.md, review round 1).
+    ledgerCachedFacets: Int = ai.datris.ledger.AccessLedgerIO.facetCache.size,
+    // The ledger's pgvector-database cache and its secret-read seam (Docker E2E finding A2).
+    ledgerPgvectorDatabases: Int = ai.datris.ledger.AccessLedgerCall.pgvectorDatabases.size,
+    ledgerPgvectorSecretRead: AnyRef = ai.datris.ledger.AccessLedgerCall.pgvectorSecretReadOverride,
+    // The ledger's Postgres-login cache and its seam (review round 1, finding 3).
+    ledgerPostgresLogins: Int = ai.datris.ledger.AccessLedgerCall.postgresLogins.size,
+    ledgerPostgresLoginRead: AnyRef = ai.datris.ledger.AccessLedgerCall.postgresLoginReadOverride,
+    // The pipeline config table seam (a saved or deleted pipeline is seen by the next record).
+    pipelineConfigDb: AnyRef = ai.datris.util.PipelineConfigIO.dbOverride,
+    // The ledger's list-wait seam (single-flight list reads).
+    ledgerListAwait: AnyRef = ai.datris.ledger.AccessLedgerCall.listAwaitOverride
 ) {
 
     /** Human-readable differences from `other`, empty when none. */
@@ -63,6 +89,30 @@ final case class GlobalStateSnapshot(
             if (!same(mongoLoaderClient, other.mongoLoaderClient)) Some("MongoDBLoader.clientFactoryOverride") else None,
             if (!same(saveStoredRead, other.saveStoredRead)) Some("PipelineAPIController.saveStoredReadOverride") else None,
             if (!same(saveDefaultsObserver, other.saveDefaultsObserver)) Some("PipelineAPIController.saveDefaultsObserver") else None,
+            if (!same(ledgerSink, other.ledgerSink)) Some("AccessLedger.sinkOverride") else None,
+            if (!same(ledgerPersist, other.ledgerPersist)) Some("AccessLedger.persistOverride") else None,
+            if (ledgerAcceptingWrites != other.ledgerAcceptingWrites) Some("AccessLedger.acceptingWritesOverride") else None,
+            if (ledgerRetryDelayMs != other.ledgerRetryDelayMs) Some("AccessLedger.retryDelayMsOverride") else None,
+            if (!same(ledgerCollection, other.ledgerCollection)) Some("AccessLedger.collectionOverride") else None,
+            if (ledgerActive != other.ledgerActive) Some("AccessLedger.active") else None,
+            if (ledgerSqlResolveTimeoutMs != other.ledgerSqlResolveTimeoutMs) Some("AccessLedger.sqlResolveTimeoutMsOverride") else None,
+            if (!same(ledgerConfigList, other.ledgerConfigList)) Some("AccessLedgerCall.configListOverride") else None,
+            if (ledgerCachedLists != other.ledgerCachedLists)
+                Some("AccessLedgerCall.pipelineLists (" + ledgerCachedLists + " vs " + other.ledgerCachedLists + " held)")
+            else None,
+            if (ledgerCachedFacets != other.ledgerCachedFacets)
+                Some("AccessLedgerIO.facetCache (" + ledgerCachedFacets + " vs " + other.ledgerCachedFacets + " held)")
+            else None,
+            if (ledgerPgvectorDatabases != other.ledgerPgvectorDatabases)
+                Some("AccessLedgerCall.pgvectorDatabases (" + ledgerPgvectorDatabases + " vs " + other.ledgerPgvectorDatabases + " held)")
+            else None,
+            if (!same(ledgerPgvectorSecretRead, other.ledgerPgvectorSecretRead)) Some("AccessLedgerCall.pgvectorSecretReadOverride") else None,
+            if (ledgerPostgresLogins != other.ledgerPostgresLogins)
+                Some("AccessLedgerCall.postgresLogins (" + ledgerPostgresLogins + " vs " + other.ledgerPostgresLogins + " held)")
+            else None,
+            if (!same(ledgerPostgresLoginRead, other.ledgerPostgresLoginRead)) Some("AccessLedgerCall.postgresLoginReadOverride") else None,
+            if (!same(pipelineConfigDb, other.pipelineConfigDb)) Some("PipelineConfigIO.dbOverride") else None,
+            if (!same(ledgerListAwait, other.ledgerListAwait)) Some("AccessLedgerCall.listAwaitOverride") else None,
             if (datrisProperties != other.datrisProperties) Some("datris.* system properties " + datrisProperties + " vs " + other.datrisProperties) else None
         ).flatten
     }
@@ -83,7 +133,23 @@ object GlobalStateSnapshot {
         ai.datris.util.KeyCheckReadLog.state,
         ai.datris.util.MongoDBLoader.clientFactoryOverride,
         ai.datris.api.PipelineAPIController.saveStoredReadOverride,
-        ai.datris.api.PipelineAPIController.saveDefaultsObserver
+        ai.datris.api.PipelineAPIController.saveDefaultsObserver,
+        ai.datris.ledger.AccessLedger.sinkOverride,
+        ai.datris.ledger.AccessLedger.persistOverride,
+        ai.datris.ledger.AccessLedger.acceptingWritesOverride,
+        ai.datris.ledger.AccessLedger.retryDelayMsOverride,
+        ai.datris.ledger.AccessLedger.collectionOverride,
+        ai.datris.ledger.AccessLedger.active,
+        ai.datris.ledger.AccessLedger.sqlResolveTimeoutMsOverride,
+        ai.datris.ledger.AccessLedgerCall.configListOverride,
+        ai.datris.ledger.AccessLedgerCall.pipelineLists.size,
+        ai.datris.ledger.AccessLedgerIO.facetCache.size,
+        ai.datris.ledger.AccessLedgerCall.pgvectorDatabases.size,
+        ai.datris.ledger.AccessLedgerCall.pgvectorSecretReadOverride,
+        ai.datris.ledger.AccessLedgerCall.postgresLogins.size,
+        ai.datris.ledger.AccessLedgerCall.postgresLoginReadOverride,
+        ai.datris.util.PipelineConfigIO.dbOverride,
+        ai.datris.ledger.AccessLedgerCall.listAwaitOverride
     )
 
     def datrisProperties(): Map[String, String] =
@@ -107,6 +173,27 @@ object GlobalStateSnapshot {
         ai.datris.util.MongoDBLoader.clientFactoryOverride = s.mongoLoaderClient.asInstanceOf[() => com.mongodb.client.MongoClient]
         ai.datris.api.PipelineAPIController.saveStoredReadOverride = s.saveStoredRead.asInstanceOf[String => ai.datris.model.PipelineConfig]
         ai.datris.api.PipelineAPIController.saveDefaultsObserver = s.saveDefaultsObserver.asInstanceOf[ai.datris.model.PipelineConfig => Unit]
+        ai.datris.ledger.AccessLedger.sinkOverride = s.ledgerSink.asInstanceOf[ai.datris.ledger.AccessRecord => Unit]
+        ai.datris.ledger.AccessLedger.persistOverride = s.ledgerPersist.asInstanceOf[ai.datris.ledger.AccessRecord => Unit]
+        ai.datris.ledger.AccessLedger.acceptingWritesOverride = s.ledgerAcceptingWrites
+        ai.datris.ledger.AccessLedger.retryDelayMsOverride = s.ledgerRetryDelayMs
+        ai.datris.ledger.AccessLedger.collectionOverride = s.ledgerCollection.asInstanceOf[String => com.mongodb.client.MongoCollection[org.bson.Document]]
+        ai.datris.ledger.AccessLedger.active = s.ledgerActive
+        ai.datris.ledger.AccessLedger.sqlResolveTimeoutMsOverride = s.ledgerSqlResolveTimeoutMs
+        ai.datris.ledger.AccessLedgerCall.configListOverride = s.ledgerConfigList.asInstanceOf[String => Seq[ai.datris.model.PipelineConfig]]
+        if (s.ledgerCachedLists == 0) ai.datris.ledger.AccessLedgerCall.pipelineLists.clear()
+        if (s.ledgerCachedFacets == 0) ai.datris.ledger.AccessLedgerIO.facetCache.clear()
+        if (s.ledgerPgvectorDatabases == 0) ai.datris.ledger.AccessLedgerCall.pgvectorDatabases.clear()
+        ai.datris.ledger.AccessLedgerCall.pgvectorSecretReadOverride =
+            s.ledgerPgvectorSecretRead.asInstanceOf[String => scala.util.Try[Option[java.util.Map[String, String]]]]
+        if (s.ledgerPostgresLogins == 0) ai.datris.ledger.AccessLedgerCall.postgresLogins.clear()
+        ai.datris.ledger.AccessLedgerCall.postgresLoginReadOverride = s.ledgerPostgresLoginRead.asInstanceOf[String => scala.util.Try[Set[String]]]
+        ai.datris.util.PipelineConfigIO.dbOverride = s.pipelineConfigDb.asInstanceOf[ai.datris.util.NoSQLDbUtility]
+        ai.datris.ledger.AccessLedgerCall.listAwaitOverride = s.ledgerListAwait.asInstanceOf[
+            (java.util.concurrent.CompletableFuture[Either[String, Seq[ai.datris.model.PipelineConfig]]], Long) => Option[
+                Either[String, Seq[ai.datris.model.PipelineConfig]]
+            ]
+        ]
         val now = datrisProperties()
         (now.keySet -- s.datrisProperties.keySet).foreach(System.clearProperty)
         s.datrisProperties.foreach { case (k, v) => System.setProperty(k, v) }

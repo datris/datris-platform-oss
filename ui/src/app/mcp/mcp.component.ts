@@ -946,10 +946,32 @@ export class McpComponent implements OnInit {
     },
     {
       name: 'get_incident_evidence',
-      description: "Read the platform-computed evidence for one incident — baseline and after-fix run profiles, their diff, blast radius, thresholds in force, threshold checks, and verdict. Never contains values from protected or sensitive-looking columns.",
+      description: "Read the platform-computed evidence for one incident — baseline and after-fix run profiles, their diff, blast radius (with the agents that read the affected data, from the access ledger), thresholds in force, threshold checks, and verdict. Never contains values from protected or sensitive-looking columns.",
       category: 'Incidents',
       parameters: [
         { name: 'incident_id', type: 'string', description: 'The incident id (inc_…)', required: true, inputType: 'text' }
+      ],
+      playgroundEnabled: true
+    },
+    {
+      name: 'list_data_access',
+      description: 'List who read which data, newest first, from the data access ledger: caller, key owner and team, datasets touched and how each was resolved, row count, outcome and whether the read was flagged. Pages with a cursor. Administrators only.',
+      category: 'Data Access',
+      parameters: [
+        { name: 'since', type: 'string', description: 'Only reads at or after this instant (ISO-8601 or epoch millis)', required: false, inputType: 'text' },
+        { name: 'until', type: 'string', description: 'Only reads at or before this instant (ISO-8601 or epoch millis)', required: false, inputType: 'text' },
+        { name: 'actor', type: 'string', description: 'Caller label, exactly', required: false, inputType: 'text' },
+        { name: 'actor_type', type: 'string', description: 'api-key, assistant, user or tap', required: false, inputType: 'text' },
+        { name: 'key_owner', type: 'string', description: 'Owner of the calling key, exactly', required: false, inputType: 'text' },
+        { name: 'key_team', type: 'string', description: 'Team of the calling key, exactly', required: false, inputType: 'text' },
+        { name: 'dataset', type: 'string', description: 'A dataset id for an exact match, or text contained in a dataset id or table', required: false, inputType: 'text' },
+        { name: 'pipeline', type: 'string', description: 'Pipeline name, exactly', required: false, inputType: 'text' },
+        { name: 'resolution', type: 'string', description: 'exact, not-datris or unresolved', required: false, inputType: 'text' },
+        { name: 'flagged', type: 'boolean', description: 'true for flagged reads only, false for exact reads only', required: false, inputType: 'text' },
+        { name: 'access_type', type: 'string', description: 'rows, search or discovery', required: false, inputType: 'text' },
+        { name: 'outcome', type: 'string', description: 'success or failure', required: false, inputType: 'text' },
+        { name: 'limit', type: 'integer', description: 'Records per page (default 100, max 1000)', required: false, inputType: 'number' },
+        { name: 'cursor', type: 'string', description: 'nextCursor of the previous page', required: false, inputType: 'text' }
       ],
       playgroundEnabled: true
     },

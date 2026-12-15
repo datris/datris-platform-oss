@@ -13,6 +13,26 @@ import java.util.concurrent.locks.ReentrantLock
 
 object PipelineConfigIO {
 
+    /** Test seam: when set, the pipeline config table is read and written
+      * through it instead of the platform store. */
+    @volatile private[datris] var dbOverride: NoSQLDbUtility = null
+
+    private def db: NoSQLDbUtility = {
+        val o = dbOverride
+        if (o != null) o else NoSQLDbUtil
+    }
+
+    /** Every change to the stored pipeline configs goes through [[write]] or
+      * [[delete]], which call this after the store call: the access ledger's
+      * held pipeline list for `tableName` is dropped, so the next record
+      * resolves on a fresh list (a pipeline saved or deleted through this
+      * server is seen by the next record). Cheap; never throws; a no-op with
+      * the ledger off. A change made by another server process or directly
+      * in the store is seen through the list's own refresh (up to 60 s). */
+    private[datris] def configsChanged(tableName: String): Unit =
+        try ai.datris.ledger.AccessLedgerCall.pipelineConfigsChanged(tableName)
+        catch { case scala.util.control.NonFatal(_) => () }
+
     /** One lock per pipeline name, for writes of that pipeline's stored config
       * within this JVM (runs of one pipeline can overlap). As with
       * `SparkObjectStoreLoader.writeLocks`, entries are never removed: one
@@ -56,14 +76,14 @@ object PipelineConfigIO {
             }
         }
     def readAll(tableName: String): List[PipelineConfig] = {
-        val pipelineNames = NoSQLDbUtil.getItemsKeysByKeyName(tableName, "name")
+        val pipelineNames = db.getItemsKeysByKeyName(tableName, "name")
         pipelineNames.map(name => {
             read(DatrisEnvironment.current.pipelineTableName, name)
         })
     }
 
     def read(tableName: String, pipelineName: String): PipelineConfig = {
-        val json = NoSQLDbUtil.getItemJSON(tableName, "name", pipelineName, "value").orNull
+        val json = db.getItemJSON(tableName, "name", pipelineName, "value").orNull
         if (json != null) {
             val gson = new Gson
             val parsed = gson.fromJson(json, classOf[PipelineConfig])
@@ -84,12 +104,23 @@ object PipelineConfigIO {
 
     /** Blind replace of the stored document, under the pipeline's lock so it
       * never lands in the middle of an [[updateStored]]. */
-    def write(datasetConfig: PipelineConfig): Unit =
-        withPipelineLock(datasetConfig.name) {
-            val gson = new Gson
-            val json = gson.toJson(datasetConfig)
-            NoSQLDbUtil.putItemJSON(DatrisEnvironment.current.pipelineTableName, "name", datasetConfig.name, "value", json)
-        }
+    def write(datasetConfig: PipelineConfig): Unit = {
+        val table = DatrisEnvironment.current.pipelineTableName
+        try
+            withPipelineLock(datasetConfig.name) {
+                val gson = new Gson
+                val json = gson.toJson(datasetConfig)
+                db.putItemJSON(table, "name", datasetConfig.name, "value", json)
+            }
+        finally configsChanged(table)
+    }
+
+    /** Removes the stored config of `pipelineName` from `tableName`, under
+      * the pipeline's lock (a run's schema change cannot write the row back
+      * after it is deleted). The only delete of a pipeline config row. */
+    def delete(tableName: String, pipelineName: String): Unit =
+        try withPipelineLock(pipelineName)(db.deleteItemJSON(tableName, "name", pipelineName))
+        finally configsChanged(tableName)
 
     /** Definition-edit write: persists the live config AND appends an immutable
       * snapshot to `<env>-pipeline-version`. Pipelines have no script to pin, so

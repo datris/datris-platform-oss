@@ -19,6 +19,18 @@ export interface KeyRow {
   createdBy?: string;
   revokedAt?: string;
   revokedBy?: string;
+  /** The person the key works for (a username when user sign-in is on).
+   *  A label for records only; never an access decision. */
+  owner?: string;
+  /** The team the key works for, free text. */
+  team?: string;
+}
+
+/** Owner and team for POST /keys and PATCH /keys/{label}. On PATCH an
+ *  absent field is left alone and '' clears it. */
+export interface KeyOwnerTeam {
+  owner?: string;
+  team?: string;
 }
 
 export interface IssueKeyResponse {
@@ -28,6 +40,8 @@ export interface IssueKeyResponse {
   capabilities: string[];
   createdAt: string;
   createdBy: string;
+  owner?: string;
+  team?: string;
 }
 
 export interface RotateKeyResponse {
@@ -56,8 +70,19 @@ export class KeysService {
     return this.http.get<{ keys: KeyRow[] }>('/api/v1/keys');
   }
 
-  issue(label: string, capabilities: string[]): Observable<IssueKeyResponse> {
-    return this.http.post<IssueKeyResponse>('/api/v1/keys', { label, capabilities });
+  /** `ownerTeam` fields are sent only when given: without them the body is
+   *  `{label, capabilities}` as before. */
+  issue(label: string, capabilities: string[], ownerTeam?: KeyOwnerTeam): Observable<IssueKeyResponse> {
+    const body: { label: string; capabilities: string[]; owner?: string; team?: string } = { label, capabilities };
+    if (ownerTeam?.owner !== undefined) body.owner = ownerTeam.owner;
+    if (ownerTeam?.team !== undefined) body.team = ownerTeam.team;
+    return this.http.post<IssueKeyResponse>('/api/v1/keys', body);
+  }
+
+  /** Set, change or clear a key's owner and team (PATCH, admin only).
+   *  Answers the key's list row. */
+  update(label: string, changes: KeyOwnerTeam): Observable<KeyRow> {
+    return this.http.patch<KeyRow>('/api/v1/keys/' + encodeURIComponent(label), changes);
   }
 
   revoke(label: string): Observable<{ status: string }> {

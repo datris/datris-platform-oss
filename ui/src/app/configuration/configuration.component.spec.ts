@@ -304,3 +304,110 @@ describe('ConfigurationComponent — Bedrock discovery labels Claude Fable 5.2',
     expect(byValue.get('us.anthropic.claude-fable-5')).toBe('Claude Fable 5');
   });
 });
+
+/**
+ * Story: Data access ledger 4 (plans/stories/access-ledger-api-mcp-ui.md),
+ * Decision 7 (owner ruling 2026-12-14): a Configuration sub-tab "Data Access"
+ * beside Audit Log, under the same gate as the audit log (`canSeeAuditLog`:
+ * admins when user sign-in is on, everyone when it is off, never on trial).
+ * Acceptance "the tab is hidden from non-admins".
+ *
+ * Contract: the sub-tab button reads "Data Access" and sits right after
+ * "Audit Log"; its tab id is `data-access` (`?tab=data-access` deep-links to
+ * it) and it renders `<app-data-access>`.
+ */
+describe('ConfigurationComponent — Data Access sub-tab', () => {
+  let httpMock: HttpTestingController;
+
+  function setup(opts: { role?: string; tab?: string } = {}) {
+    TestBed.configureTestingModule({
+      declarations: [ConfigurationComponent],
+      imports: [FormsModule],
+      schemas: [NO_ERRORS_SCHEMA],
+      providers: [
+        provideHttpClient(),
+        provideHttpClientTesting(),
+        {
+          provide: ActivatedRoute,
+          useValue: { queryParamMap: of(convertToParamMap(opts.tab ? { tab: opts.tab } : {})) }
+        },
+        { provide: ModelCatalogService, useValue: { fetch: () => new Promise(() => { /* never resolves */ }) } },
+        { provide: AuthService, useValue: { current: () => ({ role: opts.role ?? 'admin' }) } }
+      ]
+    });
+    const fixture = TestBed.createComponent(ConfigurationComponent);
+    httpMock = TestBed.inject(HttpTestingController);
+    return fixture;
+  }
+
+  function init(fixture: any, version: Record<string, string>) {
+    fixture.detectChanges();
+    httpMock.expectOne('/api/v1/version').flush(version);
+    fixture.detectChanges();
+  }
+
+  function subTabs(fixture: any): string[] {
+    const el = fixture.nativeElement as HTMLElement;
+    return Array.from(el.querySelectorAll('.sub-tab-bar button')).map(b => (b.textContent || '').trim());
+  }
+
+  it('the tab is shown to an admin, right after Audit Log', () => {
+    const fixture = setup({ role: 'admin' });
+    init(fixture, { environment: 'dev', useUserAuth: 'true' });
+    const tabs = subTabs(fixture);
+    expect(tabs).toContain('Data Access');
+    expect(tabs.indexOf('Data Access')).withContext(tabs.join(' | ')).toBe(tabs.indexOf('Audit Log') + 1);
+  });
+
+  it('the tab is hidden from non-admins', () => {
+    // the same page shows it to an admin, so its absence below is the gate
+    const admin = setup({ role: 'admin' });
+    init(admin, { environment: 'dev', useUserAuth: 'true' });
+    expect(subTabs(admin)).withContext('admin').toContain('Data Access');
+    for (const role of ['editor', 'viewer']) {
+      TestBed.resetTestingModule();
+      const fixture = setup({ role });
+      init(fixture, { environment: 'dev', useUserAuth: 'true' });
+      expect(subTabs(fixture)).withContext(role).not.toContain('Data Access');
+      expect(subTabs(fixture)).withContext(role + ': same gate as the audit log').not.toContain('Audit Log');
+    }
+  });
+
+  it('the tab follows the audit log gate: shown with sign-in off, hidden on trial', () => {
+    let fixture = setup({ role: 'editor' });
+    init(fixture, { environment: 'dev', useUserAuth: 'false' });
+    expect(subTabs(fixture)).toContain('Data Access');
+
+    TestBed.resetTestingModule();
+    fixture = setup({ role: 'admin' });
+    init(fixture, { environment: 'trial-abc123', useUserAuth: 'false' });
+    expect(subTabs(fixture)).not.toContain('Data Access');
+    expect(subTabs(fixture)).not.toContain('Audit Log');
+  });
+
+  it('?tab=data-access opens it for an admin and renders the Data Access pane', () => {
+    const fixture = setup({ role: 'admin', tab: 'data-access' });
+    init(fixture, { environment: 'dev', useUserAuth: 'true' });
+    expect(fixture.componentInstance.activeTab as string).toBe('data-access');
+    expect((fixture.nativeElement as HTMLElement).querySelector('app-data-access')).not.toBeNull();
+    expect((fixture.nativeElement as HTMLElement).querySelector('app-audit-log')).toBeNull();
+  });
+
+  it('clicking the tab shows the Data Access pane', () => {
+    const fixture = setup({ role: 'admin' });
+    init(fixture, { environment: 'dev', useUserAuth: 'true' });
+    const el = fixture.nativeElement as HTMLElement;
+    const btn = Array.from(el.querySelectorAll('.sub-tab-bar button')).find(b => (b.textContent || '').trim() === 'Data Access') as HTMLButtonElement;
+    expect(btn).withContext('a Data Access sub-tab').toBeTruthy();
+    btn.click();
+    fixture.detectChanges();
+    expect(el.querySelector('app-data-access')).not.toBeNull();
+  });
+
+  it('a deep link to data-access as a non-admin falls back to AI Providers and renders nothing of it', () => {
+    const fixture = setup({ role: 'editor', tab: 'data-access' });
+    init(fixture, { environment: 'dev', useUserAuth: 'true' });
+    expect(fixture.componentInstance.activeTab as string).toBe('ai-providers');
+    expect((fixture.nativeElement as HTMLElement).querySelector('app-data-access')).toBeNull();
+  });
+});

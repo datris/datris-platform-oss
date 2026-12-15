@@ -56,6 +56,8 @@ object WeaviateSearchUtil extends VectorSearchUtility {
 
         logger.info("Searching Weaviate class: " + className + " at " + scheme + "://" + host + ":" + port)
 
+        // Access ledger: from here the search reaches the store (StoreTouch).
+        ai.datris.ledger.StoreTouch.reached()
         val clientConfig = new WeaviateClientConfig(scheme, host + ":" + port)
         val client = {
             if (apiKey.nonEmpty)

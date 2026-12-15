@@ -240,12 +240,7 @@ class AuditLogAPIController {
         ).map(csvEscape).mkString(",")
     }
 
-    private def csvEscape(v: String): String = {
-        // Neutralize spreadsheet formula injection as well as the usual quoting.
-        val safe = if (v.nonEmpty && "=+-@\t\r".indexOf(v.charAt(0)) >= 0) "'" + v else v
-        if (safe.exists(c => c == ',' || c == '"' || c == '\n' || c == '\r')) "\"" + safe.replace("\"", "\"\"") + "\""
-        else safe
-    }
+    private def csvEscape(v: String): String = AuditLogAPIController.csvEscape(v)
 
     private val disabledBody: String =
         "{\"enabled\":false,\"error\":\"Audit log is not enabled. Set USE_AUDIT_LOG=true and recreate the datris container.\"}"
@@ -258,6 +253,16 @@ class AuditLogAPIController {
 }
 
 object AuditLogAPIController {
+
+    /** One CSV field: RFC 4180 quoting, and a value starting with a
+      * spreadsheet formula character (`=`, `+`, `-`, `@`, tab, CR) prefixed
+      * with `'` so it is never evaluated. Shared by every CSV export (the
+      * access ledger's too). */
+    private[datris] def csvEscape(v: String): String = {
+        val safe = if (v.nonEmpty && "=+-@\t\r".indexOf(v.charAt(0)) >= 0) "'" + v else v
+        if (safe.exists(c => c == ',' || c == '"' || c == '\n' || c == '\r')) "\"" + safe.replace("\"", "\"\"") + "\""
+        else safe
+    }
 
     /** The export's header: the v1.66.0 columns in order, then the seven
       * columns of an approved request (plans/stories/approval-replay-audit-actor.md). */

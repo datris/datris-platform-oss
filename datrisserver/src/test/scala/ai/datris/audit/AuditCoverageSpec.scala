@@ -76,6 +76,20 @@ class AuditCoverageSpec extends AnyFunSuite {
         assert(ai.datris.auth.CapabilityRoutes.lookup("POST", "/api/v1/config-chat/chat") == ai.datris.auth.RouteCheck.Skip)
     }
 
+    // Story: plans/stories/api-key-owner-team.md, Decisions 5 and 7, Acceptance
+    // "AuditCoverageSpec passes with the new route": PATCH /api/v1/keys/{label}
+    // exists on KeysAPIController and is audited as key / update.
+    test("PATCH /api/v1/keys/{label} exists and is audited as key / update") {
+        val live = routes().map(r => (r.method, r.path, r.controller))
+        assert(live.contains(("PATCH", "/api/v1/keys/{label}", "KeysAPIController")), "PATCH /api/v1/keys/{label} route missing")
+        assert(AuditClassifier.isKnown("PATCH", "/api/v1/keys/sample"))
+        assert(!AuditClassifier.isDeliberatelySkipped("PATCH", "/api/v1/keys/sample"))
+        assert(AuditClassifier.classify("PATCH", "/api/v1/keys/sample", logReads = false).contains(AuditRoute("key", "update", "key")))
+        // The neighbouring key routes keep their classification.
+        assert(AuditClassifier.classify("DELETE", "/api/v1/keys/sample", logReads = false).contains(AuditRoute("key", "revoke", "key")))
+        assert(AuditClassifier.classify("POST", "/api/v1/keys/sample/rotate", logReads = false).contains(AuditRoute("key", "rotate", "key")))
+    }
+
     // Story: plans/stories/catalog-ops-server-mcp.md, Step 4 — the catalog
     // rename/delete endpoints exist as controller routes and are classified by
     // the new CapabilityRoutes rows (one audit entry per request).

@@ -10,7 +10,8 @@ import com.google.gson.{Gson, JsonArray, JsonObject, JsonParser}
 import ai.datris.auth.CapabilityScopes
 import ai.datris.config.RequiresRole
 import ai.datris.model.{Capability, DatrisEnvironment, DatrisException, UserContext}
-import ai.datris.util.{APIKeyValidator, SecretMapStore, SecretWriteConflict, StoreUnreadableException, StoreWriteException}
+import ai.datris.util.{APIKeyValidator, SecretMapStore, SecretWriteConflict, StoreUnreadableException, StoreWriteException, UserStore}
+import jakarta.servlet.http.HttpServletRequest
 import org.slf4j.{Logger, LoggerFactory}
 import org.springframework.http.{HttpStatus, MediaType, ResponseEntity}
 import org.springframework.web.bind.annotation._
@@ -18,13 +19,17 @@ import org.springframework.web.bind.annotation._
 import java.security.SecureRandom
 import scala.collection.JavaConverters._
 
-/** Admin-only endpoints for managing API keys: list, issue, revoke, rotate.
+/** Admin-only endpoints for managing API keys: list, issue, edit owner and
+  * team, revoke, rotate.
   * Keys are the unit of identity for programmatic callers (UI, CLI, MCP
   * agents). Each key carries:
   *
   *  - a label — operator-chosen name (`ui`, `claude-desktop`, `support-rag`)
   *  - a value — the random secret the caller sends as `x-api-key`
   *  - a capability list — what operations the key can perform
+  *  - optionally an owner (the person the key works for) and a team; labels
+  *    for records only (the access ledger's `keyOwner` / `keyTeam`), never
+  *    read by any access decision
   *
   * Storage is split across two Vault secrets:
   *  - `{env}/api-keys` — `{label: value}` map, the authoritative source for
@@ -80,8 +85,8 @@ class KeysAPIController {
 
     // ------------------------------------------------------------------
     // POST /api/v1/keys — issue a new key
-    // Body: {label: string, capabilities: string[]}
-    // Returns: {label, value, capabilities, createdAt, createdBy}
+    // Body: {label: string, capabilities: string[], owner?: string, team?: string}
+    // Returns: {label, value, capabilities, createdAt, createdBy, owner?, team?}
     //          value is shown ONCE and disappears.
     // ------------------------------------------------------------------
 
@@ -103,6 +108,23 @@ class KeysAPIController {
                 try Capability.parseList(capStrings)
                 catch { case e: DatrisException => return badRequest(e.getMessage) }
 
+            // Optional owner and team: labels for records, validated before
+            // any store read or write. Blank is the same as absent.
+            val ownerField = KeysAPIController.textField(req, "owner") match {
+                case Left(m) => return badRequest(m)
+                case Right(v) => v
+            }
+            val teamField = KeysAPIController.textField(req, "team") match {
+                case Left(m) => return badRequest(m)
+                case Right(v) => v
+            }
+            val owner = ownerField.flatten
+            val team = teamField.flatten
+            if ((owner.isDefined || team.isDefined) && KeysAPIController.isReservedForOwnerTeam(label))
+                return badRequest(KeysAPIController.reservedOwnerTeamMessage(label))
+            KeysAPIController.ownerTeamProblem(owner, team, userExists).foreach(m => return badRequest(m))
+            val storedOwner = owner.map(canonicalOwner)
+
             logger.info("API endpoint POST /keys called for label=" + label + ", capabilities=" + capStrings.size)
 
             val value = generateKeyValue()
@@ -112,7 +134,7 @@ class KeysAPIController {
             // a revoke + re-issue under the same label mints a new one, so
             // the audit log can tell the two keys apart.
             val keyId = generateKeyId()
-            val metaJson = buildMetadataJson(capabilities.map(_.raw), now, createdBy, revoked = false, None, None, Some(keyId))
+            val metaJson = buildMetadataJson(capabilities.map(_.raw), now, createdBy, revoked = false, None, None, Some(keyId), storedOwner, team)
 
             // Both secrets are locked and read before any write; the label
             // check is decided on the map read under the lock. Metadata is
@@ -152,6 +174,8 @@ class KeysAPIController {
             response.add("capabilities", stringArray(capabilities.map(_.raw)))
             response.addProperty("createdAt", now)
             response.addProperty("createdBy", createdBy)
+            storedOwner.foreach(v => response.addProperty("owner", v))
+            team.foreach(v => response.addProperty("team", v))
 
             new ResponseEntity[String](new Gson().toJson(response), HttpStatus.OK)
         } catch {
@@ -190,7 +214,11 @@ class KeysAPIController {
                                 revoked = true,
                                 revokedAt = Some(now),
                                 revokedBy = Some(revokedBy),
-                                keyId = existingMeta.flatMap(m => Option(m.get("keyId")).filterNot(_.isJsonNull).map(_.getAsString))
+                                keyId = existingMeta.flatMap(m => Option(m.get("keyId")).filterNot(_.isJsonNull).map(_.getAsString)),
+                                // Owner and team survive the revoke: the record
+                                // of whom the key worked for stays.
+                                owner = existingMeta.flatMap(KeysAPIController.storedText(_, "owner")),
+                                team = existingMeta.flatMap(KeysAPIController.storedText(_, "team"))
                             )
                             // A write whose answer is lost may have landed:
                             // invalidate the validator cache either way, and
@@ -207,6 +235,110 @@ class KeysAPIController {
             new ResponseEntity[String]("{\"status\":\"revoked\",\"label\":\"" + escape(label) + "\"}", HttpStatus.OK)
         } catch {
             case e: Exception => failure("revoking key", e)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // PATCH /api/v1/keys/{label} — set, change or clear owner and team
+    // Body: {owner?: string|null, team?: string|null}. An absent field is
+    // left alone; "" or null clears it. Nothing else about the key changes
+    // (capabilities, keyId, value, created/revoked fields). Returns the
+    // key's list row.
+    // ------------------------------------------------------------------
+
+    @PatchMapping(
+        path = Array("/{label}"),
+        consumes = Array(MediaType.APPLICATION_JSON_VALUE),
+        produces = Array(MediaType.APPLICATION_JSON_VALUE)
+    )
+    def updateKey(@PathVariable label: String, @RequestBody body: String, request: HttpServletRequest): ResponseEntity[String] = {
+        try {
+            logger.info("API endpoint PATCH /keys/" + label + " called")
+
+            // Everything that needs no store read is decided first.
+            if (KeysAPIController.isReservedForOwnerTeam(label)) return badRequest(KeysAPIController.reservedOwnerTeamMessage(label))
+            val req =
+                try JsonParser.parseString(if (body == null) "" else body)
+                catch { case _: Exception => return badRequest("body must be a JSON object with owner and/or team") }
+            if (req == null || !req.isJsonObject) return badRequest("body must be a JSON object with owner and/or team")
+            val obj = req.getAsJsonObject
+            KeysAPIController.patchFieldsProblem(obj).foreach(m => return badRequest(m))
+            val ownerField = KeysAPIController.textField(obj, "owner") match {
+                case Left(m) => return badRequest(m)
+                case Right(v) => v
+            }
+            val teamField = KeysAPIController.textField(obj, "team") match {
+                case Left(m) => return badRequest(m)
+                case Right(v) => v
+            }
+            KeysAPIController.ownerTeamProblem(ownerField.flatten, teamField.flatten, userExists).foreach(m => return badRequest(m))
+            val ownerChange = ownerField.map(_.map(canonicalOwner))
+            val teamChange = teamField
+
+            val keysPath = apiKeysSecretName
+            val metaPath = metadataSecretName
+            var wrote = false
+            val outcome: Either[ResponseEntity[String], (String, Option[String], Option[String], Option[String], Option[String])] =
+                try
+                    SecretMapStore.withLocks(keysPath, metaPath) {
+                        val keys = SecretMapStore.read(keysPath, KeyStore)
+                        if (!keys.data.contains(label))
+                            Left(ResponseEntity.status(HttpStatus.NOT_FOUND).body[String](errorJson("key with label '" + label + "' not found")))
+                        else {
+                            val meta = SecretMapStore.read(metaPath, KeyStore)
+                            meta.data.get(label) match {
+                                case None =>
+                                    Left(conflict(KeysAPIController.noMetadataMessage(label)))
+                                case Some(json) =>
+                                    parseMetadata(label, Some(json)) match {
+                                        case None => Left(conflict(KeysAPIController.noMetadataMessage(label)))
+                                        case Some(o) if o.has("revoked") && !o.get("revoked").isJsonNull && o.get("revoked").getAsBoolean =>
+                                            Left(conflict("key with label '" + label + "' is revoked; its owner and team cannot be changed"))
+                                        case Some(o) =>
+                                            val previousOwner = KeysAPIController.storedText(o, "owner")
+                                            val previousTeam = KeysAPIController.storedText(o, "team")
+                                            // The parsed blob is edited in place: every
+                                            // other field, known or not, is kept as stored.
+                                            KeysAPIController.applyChange(o, "owner", ownerChange)
+                                            KeysAPIController.applyChange(o, "team", teamChange)
+                                            val newMeta = new Gson().toJson(o)
+                                            if (newMeta != json) {
+                                                // A write whose answer is lost may have
+                                                // landed: invalidate the validator cache
+                                                // either way, and read it back.
+                                                wrote = true
+                                                writeChecked(meta, meta.data + (label -> newMeta), label, newMeta)
+                                            }
+                                            Right(
+                                                (
+                                                    newMeta,
+                                                    KeysAPIController.storedText(o, "owner"),
+                                                    KeysAPIController.storedText(o, "team"),
+                                                    previousOwner,
+                                                    previousTeam
+                                                )
+                                            )
+                                    }
+                            }
+                        }
+                    }
+                finally if (wrote) APIKeyValidator.invalidateCache()
+
+            outcome match {
+                case Left(refused) => refused
+                case Right((newMeta, owner, team, previousOwner, previousTeam)) =>
+                    if (request != null)
+                        request.setAttribute(
+                            ai.datris.audit.AuditLog.MetadataAttr,
+                            TapAPIController.mergedAuditMetadata(
+                                request.getAttribute(ai.datris.audit.AuditLog.MetadataAttr),
+                                KeysAPIController.updateAuditMetadata(owner, team, previousOwner, previousTeam)
+                            )
+                        )
+                    new ResponseEntity[String](new Gson().toJson(KeysAPIController.buildListRow(label, Some(newMeta))), HttpStatus.OK)
+            }
+        } catch {
+            case e: Exception => failure("updating key", e)
         }
     }
 
@@ -419,7 +551,9 @@ class KeysAPIController {
         revoked: Boolean,
         revokedAt: Option[String],
         revokedBy: Option[String],
-        keyId: Option[String]
+        keyId: Option[String],
+        owner: Option[String] = None,
+        team: Option[String] = None
     ): String = {
         val obj = new JsonObject()
         obj.add("capabilities", stringArray(capabilities))
@@ -429,6 +563,9 @@ class KeysAPIController {
         revokedAt.foreach(v => obj.addProperty("revokedAt", v))
         revokedBy.foreach(v => obj.addProperty("revokedBy", v))
         keyId.foreach(v => obj.addProperty("keyId", v))
+        // Only when set: a key with neither has today's blob, byte for byte.
+        owner.foreach(v => obj.addProperty("owner", v))
+        team.foreach(v => obj.addProperty("team", v))
         new Gson().toJson(obj)
     }
 
@@ -471,6 +608,22 @@ class KeysAPIController {
         sdf.setTimeZone(java.util.TimeZone.getTimeZone(DatrisEnvironment.current.dateTimezone))
         sdf.format(new java.util.Date())
     }
+
+    /** Whether `owner` names a user: with user sign-in on, an existing user
+      * (`UserStore.find`); with it off there are no users to check against,
+      * so any value passes. */
+    private def userExists: String => Boolean =
+        if (DatrisEnvironment.current.useUserAuth) (u: String) => UserStore.find(u).isDefined
+        else (_: String) => true
+
+    /** With user sign-in on, the owner as the user store spells it (so a
+      * ledger record's keyOwner matches the user's username); else as given. */
+    private def canonicalOwner(owner: String): String =
+        if (DatrisEnvironment.current.useUserAuth) UserStore.find(owner).map(_.username).filter(_ != null).getOrElse(owner)
+        else owner
+
+    private def conflict(msg: String): ResponseEntity[String] =
+        ResponseEntity.status(HttpStatus.CONFLICT).body[String](errorJson(msg))
 
     private def currentAdminUsername(): String = {
         UserContext.get().map(_.username).getOrElse("system")
@@ -661,8 +814,120 @@ object KeysAPIController {
         )
     )
 
+    /** Longest owner or team, in characters, after trimming. */
+    val MaxOwnerTeamLength = 128
+
+    /** Why (owner, team) cannot be stored, or None. Each set value must be
+      * 1-128 printable characters (no control, format or line/paragraph
+      * separator character); an owner for which `userExists` answers false
+      * is refused with a message naming it. The team is free text and never
+      * checked against users. Pure: the controller passes
+      * `UserStore.find(_).isDefined` when user sign-in is on, `_ => true`
+      * when it is off. Neither value is ever used for an access decision. */
+    private[api] def ownerTeamProblem(owner: Option[String], team: Option[String], userExists: String => Boolean): Option[String] = {
+        def textProblem(field: String, v: String): Option[String] = {
+            val t = APIKeyValidator.cleanKeyText(v)
+            if (t.isEmpty) Some(field + " must not be blank")
+            else if (t.codePointCount(0, t.length) > MaxOwnerTeamLength) Some(field + " must be at most " + MaxOwnerTeamLength + " characters")
+            else if (t.codePoints().anyMatch(cp => !isPrintable(cp))) Some(field + " must contain only printable characters")
+            else None
+        }
+        owner
+            .flatMap(textProblem("owner", _))
+            .orElse(team.flatMap(textProblem("team", _)))
+            .orElse(
+                owner.map(APIKeyValidator.cleanKeyText).filterNot(userExists).map(o =>
+                    "owner '" + o + "' is not a user; the owner must be the username of an existing user"
+                )
+            )
+    }
+
+    private val NotPrintable: Set[Int] = Set(
+        Character.CONTROL,
+        Character.FORMAT,
+        Character.LINE_SEPARATOR,
+        Character.PARAGRAPH_SEPARATOR,
+        Character.UNASSIGNED,
+        Character.SURROGATE,
+        Character.PRIVATE_USE
+    ).map(_.toInt)
+
+    private def isPrintable(cp: Int): Boolean = !NotPrintable.contains(Character.getType(cp))
+
+    /** Keys that refuse an owner or team: the `ui` key acts for whoever is in
+      * the chat (its records name that person), the recovery agent's key for
+      * the platform. */
+    private[api] def isReservedForOwnerTeam(label: String): Boolean =
+        label == "ui" || label == ai.datris.incident.RecoveryKey.Label
+
+    private[api] def reservedOwnerTeamMessage(label: String): String =
+        "key '" + label + "' cannot have an owner or team: it acts for " +
+            (if (label == "ui") "whoever is signed in" else "the platform")
+
+    /** The 409 for a key with no (readable) metadata blob: a legacy
+      * full-access key, which this route does not give a blob. */
+    private[api] def noMetadataMessage(label: String): String =
+        "key with label '" + label + "' has no metadata (a legacy full-access key); re-issue it as a scoped key to give it an owner or team"
+
+    /** A `PATCH /keys/{label}` body names only owner and team: any other
+      * field (capabilities, keyId, value...) is refused, never ignored, so a
+      * caller is not led to think it changed. */
+    private[api] def patchFieldsProblem(body: JsonObject): Option[String] = {
+        val other = body.keySet().asScala.toSeq.sorted.filterNot(k => k == "owner" || k == "team")
+        if (other.nonEmpty) Some("only owner and team can be changed here; not: " + other.mkString(", "))
+        else if (!body.has("owner") && !body.has("team")) Some("send owner, team or both")
+        else None
+    }
+
+    /** One optional text field of a request body: None when absent;
+      * Some(None) when null or blank (clear); Some(Some(value)) when set, the
+      * value in NFC with Unicode edge spaces stripped ([[APIKeyValidator.cleanKeyText]]).
+      * Left when it is not a string. */
+    private[api] def textField(body: JsonObject, field: String): Either[String, Option[Option[String]]] =
+        if (!body.has(field)) Right(None)
+        else {
+            val e = body.get(field)
+            if (e.isJsonNull) Right(Some(None))
+            else if (e.isJsonPrimitive && e.getAsJsonPrimitive.isString) Right(Some(Option(APIKeyValidator.cleanKeyText(e.getAsString)).filter(_.nonEmpty)))
+            else Left(field + " must be a string")
+        }
+
+    /** A stored blob's `owner` / `team` when it is a non-blank string. */
+    private[api] def storedText(blob: JsonObject, field: String): Option[String] =
+        Option(blob.get(field)).filter(e => e.isJsonPrimitive && e.getAsJsonPrimitive.isString).map(e => APIKeyValidator.stripKeyText(e.getAsString)).filter(
+            _.nonEmpty
+        )
+
+    /** Apply one PATCH field to the parsed blob: absent leaves it, a clear
+      * removes it, a value sets it. */
+    private[api] def applyChange(blob: JsonObject, field: String, change: Option[Option[String]]): Unit = change match {
+        case None => ()
+        case Some(None) => blob.remove(field)
+        case Some(Some(v)) => blob.addProperty(field, v)
+    }
+
+    /** The `key / update` audit entry's metadata: the values after the
+      * change and before it (JSON null when unset). */
+    private[api] def updateAuditMetadata(
+        owner: Option[String],
+        team: Option[String],
+        previousOwner: Option[String],
+        previousTeam: Option[String]
+    ): JsonObject = {
+        val md = new JsonObject()
+        def put(k: String, v: Option[String]): Unit = v match {
+            case Some(s) => md.addProperty(k, s)
+            case None => md.add(k, com.google.gson.JsonNull.INSTANCE)
+        }
+        put("owner", owner)
+        put("team", team)
+        put("previousOwner", previousOwner)
+        put("previousTeam", previousTeam)
+        md
+    }
+
     /** One `GET /keys` row: label, capabilities as stored, revoked, audit
-      * fields, `isLegacyFullAccess`, and `inertCapabilities` (the stored
+      * fields, owner and team when set, `isLegacyFullAccess`, and `inertCapabilities` (the stored
       * capabilities carrying a scope the platform does not apply; an empty
       * array when none). No secret-store access. */
     private[api] def buildListRow(label: String, metaJsonOpt: Option[String]): JsonObject = {
@@ -684,6 +949,8 @@ object KeysAPIController {
                     if (obj.has("revokedAt") && !obj.get("revokedAt").isJsonNull) row.addProperty("revokedAt", obj.get("revokedAt").getAsString)
                     if (obj.has("revokedBy") && !obj.get("revokedBy").isJsonNull) row.addProperty("revokedBy", obj.get("revokedBy").getAsString)
                     if (obj.has("keyId") && !obj.get("keyId").isJsonNull) row.addProperty("keyId", obj.get("keyId").getAsString)
+                    storedText(obj, "owner").foreach(v => row.addProperty("owner", v))
+                    storedText(obj, "team").foreach(v => row.addProperty("team", v))
                     row.addProperty("isLegacyFullAccess", false)
                 } catch {
                     case e: Exception =>

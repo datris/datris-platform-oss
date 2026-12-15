@@ -22,7 +22,7 @@ class AuditQueueSpec extends AnyFunSuite {
     )
 
     test("offer reports no drop while under capacity") {
-        val q = new AuditQueue(3)
+        val q = new AuditQueue[AuditEntry](3)
         assert(!q.offer(entry(1)))
         assert(!q.offer(entry(2)))
         assert(!q.offer(entry(3)))
@@ -30,7 +30,7 @@ class AuditQueueSpec extends AnyFunSuite {
     }
 
     test("overflow drops the OLDEST entry and reports it") {
-        val q = new AuditQueue(2)
+        val q = new AuditQueue[AuditEntry](2)
         q.offer(entry(1)); q.offer(entry(2))
         assert(q.offer(entry(3)))
         assert(q.size == 2)
@@ -40,7 +40,7 @@ class AuditQueueSpec extends AnyFunSuite {
     }
 
     test("poll is FIFO and times out empty") {
-        val q = new AuditQueue(10)
+        val q = new AuditQueue[AuditEntry](10)
         q.offer(entry(1)); q.offer(entry(2))
         assert(q.poll(10).map(_.action).contains("n1"))
         assert(q.poll(10).map(_.action).contains("n2"))
@@ -50,7 +50,7 @@ class AuditQueueSpec extends AnyFunSuite {
     }
 
     test("drain empties the queue in order") {
-        val q = new AuditQueue(10)
+        val q = new AuditQueue[AuditEntry](10)
         (1 to 5).foreach(i => q.offer(entry(i)))
         assert(q.drain().map(_.action) == List("n1", "n2", "n3", "n4", "n5"))
         assert(q.size == 0)
@@ -95,7 +95,7 @@ class AuditQueueSpec extends AnyFunSuite {
     // `offer` is unchanged (the tests above).
 
     test("offerBlocking never evicts") {
-        val q = new AuditQueue(2)
+        val q = new AuditQueue[AuditEntry](2)
         assert(q.offerBlocking(entry(1), 10))
         assert(q.offerBlocking(entry(2), 10))
         assert(!q.offerBlocking(entry(3), 10), "a full queue refuses instead of evicting")
@@ -104,7 +104,7 @@ class AuditQueueSpec extends AnyFunSuite {
     }
 
     test("offerBlocking waits for room and succeeds after a poll") {
-        val q = new AuditQueue(1)
+        val q = new AuditQueue[AuditEntry](1)
         assert(q.offerBlocking(entry(1), 10))
         val result = new java.util.concurrent.atomic.AtomicReference[Option[Boolean]](None)
         val started = new java.util.concurrent.CountDownLatch(1)
@@ -124,7 +124,7 @@ class AuditQueueSpec extends AnyFunSuite {
     }
 
     test("offerBlocking returns false on timeout") {
-        val q = new AuditQueue(1)
+        val q = new AuditQueue[AuditEntry](1)
         q.offer(entry(1))
         val t0 = System.nanoTime()
         assert(!q.offerBlocking(entry(2), 50))

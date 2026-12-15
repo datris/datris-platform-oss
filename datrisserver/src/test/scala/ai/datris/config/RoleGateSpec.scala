@@ -79,6 +79,8 @@ class RoleGateSpec extends AnyFunSuite {
         ("GET", "/api/v1/keys"),
         ("POST", "/api/v1/keys/x/rotate"),
         ("DELETE", "/api/v1/keys/x"),
+        // Owner / team edit (plans/stories/api-key-owner-team.md): admin-only like revoke and rotate.
+        ("PATCH", "/api/v1/keys/x"),
         ("POST", "/api/v1/users"),
         ("POST", "/api/v1/auth/users"),
         ("DELETE", "/api/v1/auth/users/someone"),
@@ -120,6 +122,22 @@ class RoleGateSpec extends AnyFunSuite {
                     assert(ai.datris.auth.ChatCaller.mayConfigure(ai.datris.auth.ChatIdentity(None, Some(rk), ownKey = false)), rk.label)
                 }
             }
+        }
+    }
+
+    // Story: plans/stories/api-key-owner-team.md (Backward compat,
+    // "Capabilities"): a key's owner and team never take part in a role gate.
+    test("owner and team on a key change no role-gate answer") {
+        val shapes = Seq(
+            stored("quant-agent", "pipeline:read", "query:objectstore"),
+            stored("sales_all", "*:*:catalog=Sales"),
+            stored("ops-key", "secret:read:_type=tap", "secret:write:_type=tap"),
+            stored("power", "*:*")
+        )
+        for (rk <- shapes; (m, p) <- AdminRoutes ++ Seq(("GET", "/api/v1/secrets"), ("PUT", "/api/v1/secrets/x"))) {
+            val owned = rk.copy(owner = Some("dana-quant"), team = Some("research"))
+            assert(gate(owned, m, p) == gate(rk, m, p), s"${rk.label} $m $p")
+            assert(owned.isFullAccess == rk.isFullAccess, rk.label)
         }
     }
 

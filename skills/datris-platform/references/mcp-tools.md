@@ -96,3 +96,9 @@ Grouped by purpose. Tool names are exact. Every tool that changes state accepts 
 | Tool | Notes |
 |---|---|
 | `list_incidents`, `get_incident`, `get_incident_evidence` | Failures the platform's recovery agent is already working, with narrative, pending approvals, and platform-computed evidence (before/after profiles, diff, blast radius, thresholds, verdict). The incident webhook sends a one-line evidence summary (counts only, no values). When the user asks about such a failure, explain the record rather than re-diagnosing. Read-only. A learn note from a resolved fix becomes a suggested tap prompt fragment (`GET /api/v1/tap-prompts?status=suggested`); only a person can accept it. |
+
+## Data access
+
+| Tool | Notes |
+|---|---|
+| `list_data_access` | The data access ledger, newest first: every read of pipeline data, with the caller, the key's owner and team, the datasets the read touched and how each was resolved (`exact`, `not-datris`, `unresolved`), the row count, the outcome and whether it was flagged. Every filter optional; page with `cursor`. Only for administrators and keys holding `access-ledger:read`; a key limited to a catalog or to what it created does not see it. Read-only, and reading it is not itself a ledger record. Use it to answer which agents read a dataset instead of turning on read auditing. |

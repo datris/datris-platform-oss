@@ -5,7 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
-import ai.datris.model.{Capability, DatrisException}
+import ai.datris.model.{Capability, DatrisException, ResolvedKey}
 import org.scalatest.funsuite.AnyFunSuite
 
 import scala.util.{Failure, Success}
@@ -204,5 +204,98 @@ class APIKeyValidatorSpec extends AnyFunSuite {
         // legacy keys and sessions carry none
         assert(APIKeyValidator.resolveAgainst("val-legacy", keys, metadata).inertCapabilities.isEmpty)
         assert(APIKeyValidator.resolveFromSession(ai.datris.model.User("ed", "h", ai.datris.model.User.RoleEditor, null, null, null)).inertCapabilities.isEmpty)
+    }
+
+    // Story: Data access ledger 2, every API key can name the person and team
+    // it works for (plans/stories/api-key-owner-team.md), Acceptance,
+    // APIKeyValidatorSpec. Pins ResolvedKey.owner and ResolvedKey.team
+    // (Option[String], default None), set by resolveAgainst and
+    // resolveLabelAgainst from the blob's optional "owner" / "team" fields.
+    private val ownedKeys = Map("owned" -> "val-owned", "plain" -> "val-plain", "legacy" -> "val-legacy")
+    private val ownedMetadata = Map(
+        "owned" -> """{"capabilities":["query:objectstore","pipeline:read"],"createdAt":"2026-12-01","createdBy":"ops-lead","revoked":false,"keyId":"k_owned","owner":"dana-quant","team":"research"}""",
+        "plain" -> """{"capabilities":["query:objectstore","pipeline:read"],"createdAt":"2026-12-01","createdBy":"ops-lead","revoked":false,"keyId":"k_plain"}"""
+    )
+
+    test("a blob with owner and team resolves to a ResolvedKey carrying them") {
+        val rk = APIKeyValidator.resolveAgainst("val-owned", ownedKeys, ownedMetadata)
+        assert(rk.label == "owned" && !rk.isLegacyFullAccess && rk.keyId.contains("k_owned"))
+        assert(rk.owner.contains("dana-quant"), rk)
+        assert(rk.team.contains("research"), rk)
+        assert(rk.capabilities.map(_.raw) == Seq("query:objectstore", "pipeline:read"), "owner and team change no capability")
+
+        val byLabel = APIKeyValidator.resolveLabelAgainst("owned", ownedKeys, ownedMetadata).getOrElse(fail("owned did not resolve by label"))
+        assert(byLabel.owner.contains("dana-quant") && byLabel.team.contains("research"), byLabel)
+        assert(byLabel.keyId.contains("k_owned"))
+    }
+
+    test("a blob without owner and team resolves as before") {
+        val rk = APIKeyValidator.resolveAgainst("val-plain", ownedKeys, ownedMetadata)
+        assert(rk.owner.isEmpty && rk.team.isEmpty, rk)
+        assert(rk == ResolvedKey(None, "plain", rk.capabilities, isLegacyFullAccess = false, keyId = Some("k_plain")), rk)
+        assert(rk.capabilities.map(_.raw) == Seq("query:objectstore", "pipeline:read"))
+        val byLabel = APIKeyValidator.resolveLabelAgainst("plain", ownedKeys, ownedMetadata).get
+        assert(byLabel.owner.isEmpty && byLabel.team.isEmpty, byLabel)
+        // The older blobs above (no createdAt/By, no owner/team) are unaffected.
+        val live = APIKeyValidator.resolveAgainst("val-live", keys, metadata)
+        assert(live.owner.isEmpty && live.team.isEmpty)
+    }
+
+    test("a legacy key has neither owner nor team") {
+        val legacy = APIKeyValidator.resolveAgainst("val-legacy", ownedKeys, ownedMetadata)
+        assert(legacy.isLegacyFullAccess)
+        assert(legacy.owner.isEmpty && legacy.team.isEmpty, legacy)
+        val byLabel = APIKeyValidator.resolveLabelAgainst("legacy", ownedKeys, ownedMetadata).get
+        assert(byLabel.isLegacyFullAccess && byLabel.owner.isEmpty && byLabel.team.isEmpty, byLabel)
+        // A ResolvedKey built without the new arguments has neither (the default).
+        val built = ResolvedKey(None, "built", Nil, isLegacyFullAccess = false)
+        assert(built.owner.isEmpty && built.team.isEmpty)
+    }
+
+    // Story: plans/stories/api-key-owner-team.md (implementer's cases):
+    // owner and team are labels for records only; they never change a grant
+    // and an odd value never fails the key check.
+    test("owner and team never change what a key may do") {
+        val keys = Map("owned" -> "v-owned", "plain" -> "v-plain")
+        val caps = """["pipeline:read:catalog=Sales","query:objectstore"]"""
+        val metadata = Map(
+            "owned" -> ("{\"capabilities\":" + caps + ",\"revoked\":false,\"keyId\":\"k_1\",\"owner\":\"dana-quant\",\"team\":\"research\"}"),
+            "plain" -> ("{\"capabilities\":" + caps + ",\"revoked\":false,\"keyId\":\"k_1\"}")
+        )
+        val owned = APIKeyValidator.resolveLabelAgainst("owned", keys, metadata).get
+        val plain = APIKeyValidator.resolveLabelAgainst("plain", keys, metadata).get
+        assert(owned.owner.contains("dana-quant") && owned.team.contains("research"))
+        assert(owned.capabilities == plain.capabilities && owned.inertCapabilities == plain.inertCapabilities)
+        assert(owned.isFullAccess == plain.isFullAccess)
+        for (
+            (r, a) <- Seq(("pipeline", "read"), ("query", "objectstore"), ("pipeline", "update"), ("*", "*"));
+            ctx <- Seq(Map.empty[String, String], Map("catalog" -> "Sales"), Map("catalog" -> "Other"), Map("owner" -> "dana-quant"), Map("team" -> "research"))
+        ) assert(owned.grants(r, a, ctx) == plain.grants(r, a, ctx), s"$r:$a $ctx")
+        // An owner or team that happens to equal a scope value grants nothing extra.
+        val scopedSelf = ResolvedKey(None, "agent-x", Capability.parseList(Seq("pipeline:read:owner=self")), isLegacyFullAccess = false)
+        val namedAfterOwner = scopedSelf.copy(owner = Some("pipeline-owner"), team = Some("pipeline-owner"))
+        assert(namedAfterOwner.grants("pipeline", "read", Map("owner" -> "pipeline-owner")) == scopedSelf.grants(
+            "pipeline",
+            "read",
+            Map("owner" -> "pipeline-owner")
+        ))
+    }
+
+    test("a blob whose owner or team is not a string still authenticates, with neither") {
+        val keys = Map("odd" -> "v-odd")
+        val metadata = Map("odd" -> """{"capabilities":["pipeline:read"],"revoked":false,"keyId":"k_odd","owner":7,"team":{"x":1}}""")
+        val rk = APIKeyValidator.resolveLabelAgainst("odd", keys, metadata).get
+        assert(rk.owner.isEmpty && rk.team.isEmpty && rk.capabilities.map(_.raw) == Seq("pipeline:read"))
+        val byValue = APIKeyValidator.resolveAgainst("v-odd", keys, metadata)
+        assert(byValue.owner.isEmpty && byValue.team.isEmpty && !byValue.isLegacyFullAccess)
+    }
+
+    test("owner and team read from a blob have Unicode edge spaces stripped; an all-space value is unset") {
+        val keys = Map("spaced" -> "v-spaced")
+        val metadata = Map("spaced" -> "{\"capabilities\":[\"pipeline:read\"],\"revoked\":false,\"owner\":\"\u3000\u2003\",\"team\":\"\u00a0research\u3000\"}")
+        val rk = APIKeyValidator.resolveLabelAgainst("spaced", keys, metadata).get
+        assert(rk.owner.isEmpty && rk.team.contains("research"), rk)
+        assert(APIKeyValidator.stripKeyText(" \u3000x y\u2003\t") == "x y")
+        assert(APIKeyValidator.cleanKeyText("Cafe\u0301") == "Caf\u00e9")
     }
 }

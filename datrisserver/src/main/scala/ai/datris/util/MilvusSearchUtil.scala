@@ -52,6 +52,8 @@ object MilvusSearchUtil extends VectorSearchUtility {
 
         logger.info("Searching Milvus collection: " + collection + " at " + host + ":" + port)
 
+        // Access ledger: from here the search reaches the store (StoreTouch).
+        ai.datris.ledger.StoreTouch.reached()
         val connectBuilder = ConnectConfig.builder().uri("http://" + host + ":" + port)
         if (apiKey.nonEmpty) connectBuilder.token(apiKey)
         val client = new MilvusClientV2(connectBuilder.build())

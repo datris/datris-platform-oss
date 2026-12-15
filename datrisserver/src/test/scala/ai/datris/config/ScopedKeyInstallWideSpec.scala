@@ -137,7 +137,7 @@ class ScopedKeyInstallWideSpec extends AnyFunSuite with BeforeAndAfterEach {
     }
 
     /** The route capabilities of every Part C route. */
-    private val InstallWideCaps = Seq("metadata:read", "query:postgres", "query:mongodb", "query:natural")
+    private val InstallWideCaps = Seq("metadata:read", "query:postgres", "query:mongodb", "query:natural", "access-ledger:read")
 
     /** Scope-limited key shapes (the ones that broke earlier parts), each also
       * holding every Part C route capability explicitly (D3). */
@@ -213,7 +213,10 @@ class ScopedKeyInstallWideSpec extends AnyFunSuite with BeforeAndAfterEach {
         "GET" -> "/api/v1/unity-catalog/browse",
         "POST" -> "/api/v1/query/postgres",
         "POST" -> "/api/v1/query/mongodb",
-        "POST" -> "/api/v1/query/natural"
+        "POST" -> "/api/v1/query/natural",
+        // every caller's reads (plans/stories/access-ledger-api-mcp-ui.md, Decision 3)
+        "GET" -> "/api/v1/access-ledger",
+        "GET" -> "/api/v1/access-ledger/**"
     )
 
     private def refusedRoute(method: String, path: String): Boolean =
@@ -222,7 +225,12 @@ class ScopedKeyInstallWideSpec extends AnyFunSuite with BeforeAndAfterEach {
     /** Concrete requests on every refused route: each MCP tool's path plus one /metadata path no tool uses yet. */
     private val RefusedRequests: Seq[(String, String)] =
         (MCPToolRoutes.tools.collect { case (_, MCPToolRoutes.Mapped(m, p)) if refusedRoute(m, p) => (m, p) } ++
-            Seq("GET" -> "/api/v1/metadata/some/future/listing")).distinct
+            Seq(
+                "GET" -> "/api/v1/metadata/some/future/listing",
+                "GET" -> "/api/v1/access-ledger/status",
+                "GET" -> "/api/v1/access-ledger/facets",
+                "GET" -> "/api/v1/access-ledger/export"
+            )).distinct
 
     private def required(method: String, path: String): String = CapabilityRoutes.lookup(method, path) match {
         case RouteCheck.Require(r, a) => r + ":" + a
@@ -336,6 +344,7 @@ class ScopedKeyInstallWideSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert(RefusedRequests.count(_._2.startsWith("/api/v1/metadata/")) == 11, RefusedRequests)
         assert(RefusedRequests.map(_._2).toSet.contains("/api/v1/unity-catalog/browse"))
         Seq("/api/v1/query/postgres", "/api/v1/query/mongodb", "/api/v1/query/natural").foreach(p => assert(RefusedRequests.contains("POST" -> p), p))
+        Seq("", "/status", "/facets", "/export").foreach(p => assert(RefusedRequests.contains("GET" -> ("/api/v1/access-ledger" + p)), p))
 
         bothModes { m =>
             for (rk <- limitedKeys; (method, path) <- RefusedRequests) {
@@ -368,8 +377,10 @@ class ScopedKeyInstallWideSpec extends AnyFunSuite with BeforeAndAfterEach {
             val expected =
                 if (req == "metadata:read") sixKeyBody(rk.label, req, method, path, todaysListingMessage(rk.label, req))
                 else {
-                    // query:postgres / mongodb / natural are not in a restricted bundle (CatalogGrants.RefusedForRestricted)
-                    assert(!rk.matchesResourceAction("query", req.drop("query:".length)), req)
+                    // query:postgres / mongodb / natural are not in a restricted bundle (CatalogGrants.RefusedForRestricted);
+                    // access-ledger:read is in no role bundle
+                    val (res, act) = (req.takeWhile(_ != ':'), req.dropWhile(_ != ':').drop(1))
+                    assert(Set("query", "access-ledger").contains(res) && !rk.matchesResourceAction(res, act), req)
                     sixKeyBody(rk.label, req, method, path, genericMessage(rk.label, req))
                 }
             assert(JsonParser.parseString(g.body).getAsJsonObject == expected, s"$method $path: ${g.body}")
@@ -405,7 +416,7 @@ class ScopedKeyInstallWideSpec extends AnyFunSuite with BeforeAndAfterEach {
             "read-only" -> Set("metadata:read", "query:postgres", "query:mongodb"), // no query:natural in the template
             "reporting" -> Set("metadata:read", "query:postgres", "query:mongodb"),
             "ops" -> Set.empty[String],
-            "full-access" -> Set("metadata:read", "query:postgres", "query:mongodb", "query:natural"),
+            "full-access" -> Set("metadata:read", "query:postgres", "query:mongodb", "query:natural", "access-ledger:read"),
             "rag-builder" -> Set.empty[String]
         )
         assert(KeyTemplatesForSpecs.names.toSet == expectedHeld.keySet, "a new template needs a Part C decision here: " + KeyTemplatesForSpecs.names)
@@ -432,8 +443,16 @@ class ScopedKeyInstallWideSpec extends AnyFunSuite with BeforeAndAfterEach {
             assert(!CallerVisibility.limited(tapRun))
             for ((method, path) <- RefusedRequests) {
                 captured.clear()
-                // tap scripts read through /query/postgres and /metadata (TapDependencies): they keep working
-                assertPasses(tapRun, method, path, gate(tapRun, method, path), "tap-run")
+                val g = gate(tapRun, method, path)
+                // tap scripts read through /query/postgres and /metadata (TapDependencies): they keep working.
+                // A run token holds no access-ledger:read: today's does-not-hold 403, not a Part C refusal.
+                if (required(method, path) == "access-ledger:read") {
+                    assert(!g.cont && g.status == 403, s"tap-run $method $path -> ${g.status} ${g.body}")
+                    assert(
+                        JsonParser.parseString(g.body).getAsJsonObject.get("message").getAsString == genericMessage(tapRun.label, "access-ledger:read"),
+                        g.body
+                    )
+                } else assertPasses(tapRun, method, path, g, "tap-run")
             }
         } finally TapRunTokens.revoke(token)
 
@@ -520,6 +539,11 @@ class ScopedKeyInstallWideSpec extends AnyFunSuite with BeforeAndAfterEach {
         "query_natural"
     )
 
+    /** The ledger tool a scope-limited key loses too (access-ledger-api-mcp-ui.md, Decision 3).
+      * Kept apart from [[StoryHidden]]: it needs access-ledger:read, which no role bundle or
+      * template other than full-access holds, so the unchanged callers below lack it anyway. */
+    private val LedgerHidden: Set[String] = Set("list_data_access")
+
     /** Tools a scope-limited key holding their capability must keep. */
     private val Kept = Seq(
         "find_data",
@@ -544,10 +568,13 @@ class ScopedKeyInstallWideSpec extends AnyFunSuite with BeforeAndAfterEach {
     }
 
     test(
-        "allowedTools hides the 11 listing tools, browse_unity_catalog, query_postgres, query_mongodb and query_natural from a scope-limited key and keeps find_data"
+        "allowedTools hides the 11 listing tools, browse_unity_catalog, query_postgres, query_mongodb, query_natural and list_data_access from a scope-limited key and keeps find_data"
     ) {
         // derived from the route table, then checked against the story's names
-        assert(refusedTools == StoryHidden, s"route-derived ${refusedTools.toSeq.sorted} vs story ${StoryHidden.toSeq.sorted}")
+        assert(
+            refusedTools == StoryHidden ++ LedgerHidden,
+            s"route-derived ${refusedTools.toSeq.sorted} vs story ${(StoryHidden ++ LedgerHidden).toSeq.sorted}"
+        )
         assert(StoryHidden.count(_.startsWith("list_")) == 11)
 
         bothModes { m =>
@@ -555,12 +582,12 @@ class ScopedKeyInstallWideSpec extends AnyFunSuite with BeforeAndAfterEach {
             assert(CallerVisibility.limited(rk))
             val seen = MCPToolRoutes.allowedTools(rk).toSet
             val hidden = MCPToolRoutes.allToolNames.toSet -- seen
-            assert(hidden == StoryHidden, s"$m: hidden ${hidden.toSeq.sorted}")
+            assert(hidden == StoryHidden ++ LedgerHidden, s"$m: hidden ${hidden.toSeq.sorted}")
             Kept.foreach(t => assert(seen.contains(t), s"$m: $t must stay visible"))
 
             for (k <- limitedKeys) {
                 val s = MCPToolRoutes.allowedTools(k).toSet
-                StoryHidden.foreach(t => assert(!s.contains(t), s"$m: $t visible to ${k.label}"))
+                (StoryHidden ++ LedgerHidden).foreach(t => assert(!s.contains(t), s"$m: $t visible to ${k.label}"))
             }
             // find_data stays for a limited key holding metadata:read
             assert(MCPToolRoutes.allowedTools(stored("cat-sales", "pipeline:read:catalog=Sales" +: InstallWideCaps: _*)).contains("find_data"))
@@ -577,6 +604,14 @@ class ScopedKeyInstallWideSpec extends AnyFunSuite with BeforeAndAfterEach {
         assert((StoryHidden - "query_natural").subsetOf(MCPToolRoutes.allowedTools(templateKey("reporting")).toSet))
         assert((StoryHidden - "query_natural").subsetOf(MCPToolRoutes.allowedTools(templateKey("read-only")).toSet))
         assert((StoryHidden - "query_natural").subsetOf(MCPToolRoutes.allowedTools(recoveryKey).toSet), "recovery key keeps its diagnosis tools")
+        // the ledger tool: kept by unlimited holders of access-ledger:read, never offered to a role bundle, template or the recovery key
+        Seq(unscoped, legacyKey, starKey, templateKey("full-access")).foreach(k =>
+            assert(LedgerHidden.subsetOf(MCPToolRoutes.allowedTools(k).toSet), k.label)
+        )
+        (Seq(sessionOf(User.RoleEditor, "ed"), sessionOf(User.RoleViewer, "vic"), recoveryKey) ++
+            Seq("read-only", "reporting", "ops", "rag-builder").map(templateKey)).foreach(k =>
+            assert(LedgerHidden.intersect(MCPToolRoutes.allowedTools(k).toSet).isEmpty, k.label)
+        )
         val token = TapRunTokens.issue("t_sales_feed", None, 60)
         try assert(StoryHidden.subsetOf(MCPToolRoutes.allowedTools(TapRunTokens.resolve(token).get).toSet))
         finally TapRunTokens.revoke(token)
@@ -743,6 +778,8 @@ class ScopedKeyInstallWideSpec extends AnyFunSuite with BeforeAndAfterEach {
         ("GET", "/api/v1/doctor") -> OwnCap,
         ("GET", "/api/v1/audit-log") -> OwnCap,
         ("GET", "/api/v1/audit-log/**") -> OwnCap,
+        ("GET", "/api/v1/access-ledger") -> Refused,
+        ("GET", "/api/v1/access-ledger/**") -> Refused,
         ("GET", "/api/v1/policy") -> Allowed("the agent policy document: no pipeline or tap data"),
         ("PUT", "/api/v1/policy") -> OwnCap,
         ("GET", "/api/v1/approvals") -> Allowed("agents see only their own approvals (controller)"),

@@ -23,6 +23,7 @@ import ai.datris.util.{
     SnowflakeQueryUtil,
     SqlServerQueryUtil
 }
+import ai.datris.ledger.{AccessLedgerCall, AccessLedgerRoutes}
 import org.slf4j.{Logger, LoggerFactory}
 import org.springframework.http.{HttpStatus, MediaType, ResponseEntity}
 import org.springframework.web.bind.annotation._
@@ -48,7 +49,18 @@ class QueryAPIController {
             val database = Option(body.get("database")).map(_.toString).getOrElse(DatrisEnvironment.current.postgresDatabase)
             val limit = QueryAPIController.parseLimit(body.get("limit"), 100)
 
-            val results = PostgresQueryUtil.query(sql, database, limit)
+            // Access ledger: the tables the caller's SQL reads, resolved after
+            // the read returns, off this thread; never the SQL text.
+            val results = AccessLedgerCall.readSql(
+                AccessLedgerCall.currentRequest,
+                sql,
+                s =>
+                    AccessLedgerCall.forCallerSql(cs =>
+                        AccessLedgerRoutes.postgres(s, database, cs, AccessLedgerCall.postgresDatasetEnv(cs), AccessLedgerCall.postgresSearchPathUsers(cs))
+                    )
+            )(
+                AccessLedgerCall.rows[java.util.List[java.util.Map[String, Any]]](_.size())
+            )(PostgresQueryUtil.query(sql, database, limit))
 
             val gson = new GsonBuilder().serializeNulls().create()
             val response = new java.util.LinkedHashMap[String, Any]()
@@ -90,7 +102,23 @@ class QueryAPIController {
             // the query runs against (this or the default) and refuses one the route
             // does not read before any client is created.
             val database = Option(body.get("database")).map(_.toString).orNull
-            val results = MongoDBQueryUtil.query(collection, filter, projection, limit, database)
+            // Access ledger: the collection in the database the query runs
+            // against, matched to the pipelines that write it. A database the
+            // route refuses is not a read (it is refused before
+            // MongoDBQueryUtil reaches the store).
+            val results = AccessLedgerCall.read(
+                AccessLedgerCall.currentRequest,
+                AccessLedgerCall.forConfigs(cs =>
+                    AccessLedgerRoutes.mongodb(
+                        MongoDBQueryUtil.resolveQueryDatabase(database, DatrisEnvironment.current),
+                        collection,
+                        cs,
+                        ai.datris.util.SharedDatasets.Env("", None)
+                    )
+                )
+            )(
+                AccessLedgerCall.rows[java.util.List[String]](_.size())
+            )(MongoDBQueryUtil.query(collection, filter, projection, limit, database))
 
             // Parse each JSON string back into an object for proper nesting
             val gson = new Gson
@@ -144,7 +172,10 @@ class QueryAPIController {
                     .foreach(r => return r)
             val limit = QueryAPIController.parseLimit(body.get("limit"), 100)
 
-            val result = QueryAPIController.restrictedObjectStoreResult(request, ObjectStoreQueryUtil.query(pipelineName, limit))
+            // Access ledger: the pipeline's object-store dataset, exact.
+            val result = AccessLedgerCall.read(request, AccessLedgerCall.forPipeline(pipelineName)(AccessLedgerRoutes.objectStore(pipelineName, _)))(
+                AccessLedgerCall.rows[ObjectStoreQueryUtil.QueryResult](r => if (r == null || r.rows == null) 0 else r.rows.size())
+            )(QueryAPIController.restrictedObjectStoreResult(request, ObjectStoreQueryUtil.query(pipelineName, limit)))
             new ResponseEntity[String](QueryAPIController.objectStoreResponseJson(pipelineName, result), HttpStatus.OK)
         } catch {
             // The key check's own rejection (bad key 401, store outage 503): ApiErrors.classify
@@ -181,8 +212,27 @@ class QueryAPIController {
             QueryAPIController.restrictedSqlRefusal(request, sql).foreach(r => return r)
             val limit = QueryAPIController.parseLimit(body.get("limit"), 100)
 
-            val result = SnowflakeQueryUtil.query(pipelineName, sql, limit)
-            val rows = QueryAPIController.restrictedRows(request, result.results)
+            // Access ledger: the server-built preview of the pipeline's table
+            // is exact; caller SQL is resolved to the tables it reads after
+            // the read returns, off this thread, never keeping its text.
+            val countRows = AccessLedgerCall.rows[(SnowflakeQueryUtil.SnowflakeQueryResult, java.util.List[java.util.Map[String, Any]])](_._2.size())
+            def run(): (SnowflakeQueryUtil.SnowflakeQueryResult, java.util.List[java.util.Map[String, Any]]) = {
+                val r = SnowflakeQueryUtil.query(pipelineName, sql, limit)
+                (r, QueryAPIController.restrictedRows(request, r.results))
+            }
+            val (result, rows) = sql.filter(s => QueryAPIController.callerSqlPresent(Some(s))) match {
+                case Some(callerSql) =>
+                    AccessLedgerCall.readSql(
+                        request,
+                        callerSql,
+                        s => AccessLedgerCall.forPipelineSql(pipelineName)(AccessLedgerRoutes.warehouse("snowflake", pipelineName, Some(s), _)),
+                        AccessLedgerCall.pipelineFallback(pipelineName)
+                    )(countRows)(run())
+                case None =>
+                    AccessLedgerCall.read(request, AccessLedgerCall.forPipeline(pipelineName)(AccessLedgerRoutes.warehouse("snowflake", pipelineName, sql, _)))(
+                        countRows
+                    )(run())
+            }
 
             val gson = new GsonBuilder().serializeNulls().create()
             val response = new java.util.LinkedHashMap[String, Any]()
@@ -232,8 +282,27 @@ class QueryAPIController {
             QueryAPIController.restrictedSqlRefusal(request, sql).foreach(r => return r)
             val limit = QueryAPIController.parseLimit(body.get("limit"), 100)
 
-            val result = SqlServerQueryUtil.query(pipelineName, sql, limit)
-            val rows = QueryAPIController.restrictedRows(request, result.results)
+            // Access ledger: the server-built preview of the pipeline's table
+            // is exact; caller SQL is resolved to the tables it reads after
+            // the read returns, off this thread, never keeping its text.
+            val countRows = AccessLedgerCall.rows[(SqlServerQueryUtil.SqlServerQueryResult, java.util.List[java.util.Map[String, Any]])](_._2.size())
+            def run(): (SqlServerQueryUtil.SqlServerQueryResult, java.util.List[java.util.Map[String, Any]]) = {
+                val r = SqlServerQueryUtil.query(pipelineName, sql, limit)
+                (r, QueryAPIController.restrictedRows(request, r.results))
+            }
+            val (result, rows) = sql.filter(s => QueryAPIController.callerSqlPresent(Some(s))) match {
+                case Some(callerSql) =>
+                    AccessLedgerCall.readSql(
+                        request,
+                        callerSql,
+                        s => AccessLedgerCall.forPipelineSql(pipelineName)(AccessLedgerRoutes.warehouse("sqlserver", pipelineName, Some(s), _)),
+                        AccessLedgerCall.pipelineFallback(pipelineName)
+                    )(countRows)(run())
+                case None =>
+                    AccessLedgerCall.read(request, AccessLedgerCall.forPipeline(pipelineName)(AccessLedgerRoutes.warehouse("sqlserver", pipelineName, sql, _)))(
+                        countRows
+                    )(run())
+            }
 
             val gson = new GsonBuilder().serializeNulls().create()
             val response = new java.util.LinkedHashMap[String, Any]()
@@ -281,8 +350,30 @@ class QueryAPIController {
             QueryAPIController.restrictedSqlRefusal(request, sql).foreach(r => return r)
             val limit = QueryAPIController.parseLimit(body.get("limit"), 100)
 
-            val result = DatabricksQueryUtil.query(pipelineName, sql, limit)
-            val rows = QueryAPIController.restrictedRows(request, result.results)
+            // Access ledger: the server-built preview of the pipeline's table
+            // is exact; caller SQL is resolved to the tables it reads after
+            // the read returns, off this thread, never keeping its text.
+            val countRows = AccessLedgerCall.rows[(DatabricksQueryUtil.DatabricksQueryResult, java.util.List[java.util.Map[String, Any]])](_._2.size())
+            def run(): (DatabricksQueryUtil.DatabricksQueryResult, java.util.List[java.util.Map[String, Any]]) = {
+                val r = DatabricksQueryUtil.query(pipelineName, sql, limit)
+                (r, QueryAPIController.restrictedRows(request, r.results))
+            }
+            val (result, rows) = sql.filter(s => QueryAPIController.callerSqlPresent(Some(s))) match {
+                case Some(callerSql) =>
+                    AccessLedgerCall.readSql(
+                        request,
+                        callerSql,
+                        s => AccessLedgerCall.forPipelineSql(pipelineName)(AccessLedgerRoutes.warehouse("databricks", pipelineName, Some(s), _)),
+                        AccessLedgerCall.pipelineFallback(pipelineName)
+                    )(countRows)(run())
+                case None =>
+                    AccessLedgerCall.read(
+                        request,
+                        AccessLedgerCall.forPipeline(pipelineName)(AccessLedgerRoutes.warehouse("databricks", pipelineName, sql, _))
+                    )(
+                        countRows
+                    )(run())
+            }
 
             val gson = new GsonBuilder().serializeNulls().create()
             val response = new java.util.LinkedHashMap[String, Any]()
@@ -356,8 +447,27 @@ class QueryAPIController {
 
             logger.info("Generated SQL: " + sql)
 
-            // Step 3: Execute the generated SQL
-            val results = PostgresQueryUtil.query(sql, database, limit)
+            // Step 3: Execute the generated SQL. Access ledger: the tables the
+            // AI-written SQL reads (not the named table), resolved after the
+            // read returns, off this thread; never the SQL text.
+            val results = AccessLedgerCall.readSql(
+                AccessLedgerCall.currentRequest,
+                sql,
+                s =>
+                    AccessLedgerCall.forCallerSql(cs =>
+                        AccessLedgerRoutes.natural(
+                            table,
+                            schema,
+                            s,
+                            database,
+                            cs,
+                            AccessLedgerCall.postgresDatasetEnv(cs),
+                            AccessLedgerCall.postgresSearchPathUsers(cs)
+                        )
+                    )
+            )(
+                AccessLedgerCall.rows[java.util.List[java.util.Map[String, Any]]](_.size())
+            )(PostgresQueryUtil.query(sql, database, limit))
 
             val gson = new GsonBuilder().serializeNulls().create()
             val response = new java.util.LinkedHashMap[String, Any]()
@@ -561,7 +671,7 @@ object QueryAPIController {
       * preview. `String.trim` strips only characters up to U+0020, so a
       * non-breaking space is caller SQL, as is the `toString` of any
       * non-string JSON value (the handlers pass `body.get("sql").toString`). */
-    private[api] def callerSqlPresent(sql: Option[String]): Boolean = sql.exists(_.trim.nonEmpty)
+    private[datris] def callerSqlPresent(sql: Option[String]): Boolean = sql.exists(_.trim.nonEmpty)
 
     /** Warehouse queries (snowflake, sqlserver, databricks): any caller
       * `sql` ([[callerSqlPresent]]) is refused with 403, since caller SQL can

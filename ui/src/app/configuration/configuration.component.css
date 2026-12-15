@@ -21,6 +21,12 @@
   padding: 0 24px;
 }
 
+/* The table views (Audit Log, Data Access) use the full width beside the chat
+   panel; the form tabs keep the 1000px reading width. */
+.container.container-wide {
+  max-width: none;
+}
+
 .sub-tab-bar {
   display: flex;
   gap: 4px;
@@ -29,9 +35,10 @@
 }
 
 .sub-tab {
-  padding: 10px 20px;
+  padding: 10px 14px;
   font-size: 14px;
   font-weight: 500;
+  white-space: nowrap;
   color: var(--text-secondary);
   background: transparent;
   border: none;

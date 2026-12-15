@@ -20,7 +20,9 @@ import java.nio.charset.StandardCharsets
   * properties as the baseline. After each suite (completed or aborted) it
   * appends one line per piece of process-wide state the suite left behind:
   * `DatrisEnvironment.values` not null, an `AuditLog` test seam set,
-  * `AuditLog.queueDepth` above 0, a failing path left in `KeyCheckReadLog`,
+  * `AuditLog.queueDepth` above 0, a failing path left in `KeyCheckReadLog`, an `AccessLedger` test seam set
+  * or the ledger left active, `AccessLedger.queueDepth` or
+  * `AccessLedger.pendingSqlResolutions` above 0, `AccessLedgerIO.facetCache` left filled,
   * a `datris.*` system property that differs from the baseline.
   *
   * ScalaTest delivers events on its own dispatch thread, so this cannot see
@@ -66,6 +68,32 @@ class GlobalStateLeakReporter(out: File) extends Reporter {
             if (ai.datris.util.MongoDBLoader.clientFactoryOverride != null) Some("MongoDBLoader.clientFactoryOverride is set") else None,
             if (ai.datris.api.PipelineAPIController.saveStoredReadOverride != null) Some("PipelineAPIController.saveStoredReadOverride is set") else None,
             if (ai.datris.api.PipelineAPIController.saveDefaultsObserver != null) Some("PipelineAPIController.saveDefaultsObserver is set") else None,
+            if (ai.datris.ledger.AccessLedger.sinkOverride != null) Some("AccessLedger.sinkOverride is set") else None,
+            if (ai.datris.ledger.AccessLedger.persistOverride != null) Some("AccessLedger.persistOverride is set") else None,
+            if (ai.datris.ledger.AccessLedger.acceptingWritesOverride != null) Some("AccessLedger.acceptingWritesOverride is set") else None,
+            if (ai.datris.ledger.AccessLedger.retryDelayMsOverride != -1L) Some("AccessLedger.retryDelayMsOverride is set") else None,
+            if (ai.datris.ledger.AccessLedger.collectionOverride != null) Some("AccessLedger.collectionOverride is set") else None,
+            if (ai.datris.ledger.AccessLedger.sqlResolveTimeoutMsOverride != -1L) Some("AccessLedger.sqlResolveTimeoutMsOverride is set") else None,
+            if (ai.datris.ledger.AccessLedger.active) Some("AccessLedger.active is true (start() ran and was not put back)") else None,
+            if (ai.datris.ledger.AccessLedgerCall.configListOverride != null) Some("AccessLedgerCall.configListOverride is set") else None,
+            if (ai.datris.ledger.AccessLedgerCall.pipelineLists.size > 0)
+                Some("AccessLedgerCall.pipelineLists holds " + ai.datris.ledger.AccessLedgerCall.pipelineLists.size + " list(s)")
+            else None,
+            if (ai.datris.ledger.AccessLedgerIO.facetCache.size > 0)
+                Some("AccessLedgerIO.facetCache holds " + ai.datris.ledger.AccessLedgerIO.facetCache.size + " entr(ies)")
+            else None,
+            if (ai.datris.ledger.AccessLedgerCall.pgvectorDatabases.size > 0)
+                Some("AccessLedgerCall.pgvectorDatabases holds " + ai.datris.ledger.AccessLedgerCall.pgvectorDatabases.size + " entr(ies)")
+            else None,
+            if (ai.datris.ledger.AccessLedgerCall.pgvectorSecretReadOverride != null) Some("AccessLedgerCall.pgvectorSecretReadOverride is set") else None,
+            if (ai.datris.ledger.AccessLedgerCall.postgresLogins.size > 0)
+                Some("AccessLedgerCall.postgresLogins holds " + ai.datris.ledger.AccessLedgerCall.postgresLogins.size + " entr(ies)")
+            else None,
+            if (ai.datris.ledger.AccessLedgerCall.postgresLoginReadOverride != null) Some("AccessLedgerCall.postgresLoginReadOverride is set") else None,
+            if (ai.datris.util.PipelineConfigIO.dbOverride != null) Some("PipelineConfigIO.dbOverride is set") else None,
+            if (ai.datris.ledger.AccessLedgerCall.listAwaitOverride != null) Some("AccessLedgerCall.listAwaitOverride is set") else None,
+            Some(ai.datris.ledger.AccessLedger.queueDepth).filter(_ > 0).map(d => "AccessLedger.queueDepth is " + d),
+            Some(ai.datris.ledger.AccessLedger.pendingSqlResolutions).filter(_ > 0).map(d => "AccessLedger.pendingSqlResolutions is " + d),
             if (ai.datris.util.ServerReadiness.starting) Some("ServerReadiness is starting (the /api/ gate is shut)") else None,
             Some(ai.datris.util.KeyCheckReadLog.state.keys.toSeq.sorted).filter(_.nonEmpty).map(p => "KeyCheckReadLog has failing paths: " + p.mkString(", "))
         ).flatten ++ changedProps.map(k => "system property " + k + " changed: " + baseline.get(k) + " -> " + props.get(k))

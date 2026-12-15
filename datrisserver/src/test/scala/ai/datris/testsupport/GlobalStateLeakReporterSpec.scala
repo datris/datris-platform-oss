@@ -131,6 +131,77 @@ class GlobalStateLeakReporterSpec extends AnyFunSuite {
         }
     }
 
+    test("a suite that leaves the access ledger's facets cache filled is named with that state; restore empties it") {
+        clean {
+            val report = runSuite("LeavesLedgerFacetsSuite") {
+                ai.datris.ledger.AccessLedgerIO.facetCache
+                    .put("test|leak", ai.datris.ledger.AccessLedgerIO.CachedFacets(new com.google.gson.JsonObject(), Long.MaxValue))
+            }
+            assertNamed(report, "LeavesLedgerFacetsSuite", "AccessLedgerIO.facetCache holds 1")
+            val empty = GlobalStateSnapshot.take()
+            ai.datris.ledger.AccessLedgerIO.facetCache
+                .put("test|leak", ai.datris.ledger.AccessLedgerIO.CachedFacets(new com.google.gson.JsonObject(), Long.MaxValue))
+            assert(GlobalStateSnapshot.take().differencesFrom(empty).exists(_.startsWith("AccessLedgerIO.facetCache")))
+            GlobalStateSnapshot.restore(empty)
+            assert(ai.datris.ledger.AccessLedgerIO.facetCache.isEmpty)
+        }
+    }
+
+    test("a suite that leaves the ledger's pgvector-database cache filled or its secret seam set is named with that state; restore empties it") {
+        clean {
+            val cache = ai.datris.ledger.AccessLedgerCall.pgvectorDatabases
+            val report = runSuite("LeavesLedgerPgvectorCacheSuite") {
+                ai.datris.ledger.AccessLedgerCall.pgvectorSecretReadOverride =
+                    (_: String) => scala.util.Success(Some(java.util.Collections.singletonMap("jdbcUrl", "jdbc:postgresql://pg:5432/vectors")))
+                cache.get("test|leak")(scala.util.Success(Some("vectors")))
+            }
+            assertNamed(report, "LeavesLedgerPgvectorCacheSuite", "AccessLedgerCall.pgvectorDatabases holds")
+            assertNamed(report, "LeavesLedgerPgvectorCacheSuite", "AccessLedgerCall.pgvectorSecretReadOverride is set")
+            val empty = GlobalStateSnapshot.take()
+            ai.datris.ledger.AccessLedgerCall.pgvectorSecretReadOverride = (_: String) => scala.util.Success(None)
+            cache.get("test|leak")(scala.util.Success(None))
+            assert(GlobalStateSnapshot.take().differencesFrom(empty).exists(_.startsWith("AccessLedgerCall.pgvectorDatabases")))
+            GlobalStateSnapshot.restore(empty)
+            assert(cache.size == 0 && ai.datris.ledger.AccessLedgerCall.pgvectorSecretReadOverride == null)
+        }
+    }
+
+    test("a suite that leaves the ledger's Postgres-login cache filled or its seam set is named with that state; restore empties it") {
+        clean {
+            val cache = ai.datris.ledger.AccessLedgerCall.postgresLogins
+            val report = runSuite("LeavesLedgerPostgresLoginsSuite") {
+                ai.datris.ledger.AccessLedgerCall.postgresLoginReadOverride = (_: String) => scala.util.Success(Set("loader"))
+                cache.get("test|leak")(scala.util.Success(Set("loader")))
+            }
+            assertNamed(report, "LeavesLedgerPostgresLoginsSuite", "AccessLedgerCall.postgresLogins holds")
+            assertNamed(report, "LeavesLedgerPostgresLoginsSuite", "AccessLedgerCall.postgresLoginReadOverride is set")
+            val empty = GlobalStateSnapshot.take()
+            cache.get("test|leak")(scala.util.Success(Set("loader")))
+            assert(GlobalStateSnapshot.take().differencesFrom(empty).exists(_.startsWith("AccessLedgerCall.postgresLogins")))
+            GlobalStateSnapshot.restore(empty)
+            assert(cache.size == 0 && ai.datris.ledger.AccessLedgerCall.postgresLoginReadOverride == null)
+        }
+    }
+
+    test("a suite that leaves the ledger's list-wait seam set is named with that seam") {
+        clean {
+            val report = runSuite("LeavesListAwaitOverrideSuite") {
+                ai.datris.ledger.AccessLedgerCall.listAwaitOverride =
+                    (_: java.util.concurrent.CompletableFuture[Either[String, Seq[ai.datris.model.PipelineConfig]]], _: Long) => None
+            }
+            assertNamed(report, "LeavesListAwaitOverrideSuite", "AccessLedgerCall.listAwaitOverride is set")
+        }
+    }
+
+    test("a suite that leaves the pipeline config table seam set is named with that seam") {
+        clean {
+            val report = runSuite("LeavesPipelineConfigDbSuite") {
+                ai.datris.util.PipelineConfigIO.dbOverride = new ai.datris.util.InMemoryUserDb
+            }
+            assertNamed(report, "LeavesPipelineConfigDbSuite", "PipelineConfigIO.dbOverride is set")
+        }
+    }
+
     test("a suite that leaves the MongoDB loader's client seam set is named with that seam") {
         clean {
             val report = runSuite("LeavesMongoLoaderClientSuite") {

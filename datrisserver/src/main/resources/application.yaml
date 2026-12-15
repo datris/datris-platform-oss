@@ -80,6 +80,15 @@ auditLog:
 # Env var: PROVENANCE_STRICT.
 provenance:
   strict: false
+# Data access ledger: one durable record per read of data a pipeline landed
+# (who, which dataset, which route, how many rows; never row values or SQL
+# text) in the {env}-access-ledger collection. ON by default; a restart is
+# required to flip it. Env vars: USE_ACCESS_LEDGER, ACCESS_LEDGER_RETENTION_DAYS,
+# ACCESS_LEDGER_STRICT.
+useAccessLedger: "true"
+accessLedger:
+  retentionDays: 0        # Mongo TTL on records; 0 = never expire
+  strict: false           # refuse recorded reads (503) instead of dropping records when the store cannot keep up
 # Recovery agent: the platform opens incidents for final tap failures, failed
 # pipeline jobs, stale scheduled taps and volume anomalies, diagnoses them with
 # the Ops assistant's judgment, and — within the agent policy's recovery mode

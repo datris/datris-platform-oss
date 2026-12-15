@@ -184,7 +184,16 @@ case class ResolvedKey(
       * `DATRIS_KEY_INERT_SCOPES=allow`, which restores the earlier
       * behaviour; the route gate names them in its 403. Empty for sessions,
       * legacy keys and tap-run tokens. */
-    inertCapabilities: Seq[Capability] = Nil
+    inertCapabilities: Seq[Capability] = Nil,
+    /** The person the key works for (the metadata blob's optional `owner`),
+      * as set by an admin on `POST /keys` or `PATCH /keys/{label}`. A label
+      * for records only (the access ledger's `keyOwner`): never read by any
+      * access decision. None when unset, for legacy keys, sessions and tap
+      * tokens. */
+    owner: Option[String] = None,
+    /** The team the key works for (the blob's optional `team`), free text.
+      * Like [[owner]], a label for records only, never an access decision. */
+    team: Option[String] = None
 ) {
 
     /** The capabilities that grant: [[capabilities]], plus
