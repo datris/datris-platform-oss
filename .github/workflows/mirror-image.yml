@@ -11,14 +11,14 @@ on:
         description: 'Source image reference to copy (tag@digest)'
         type: string
         required: true
-        default: 'cgr.dev/chainguard/minio:latest@sha256:7cba7a29c46ea160cf4680fec4071732fb46837c2ef403bd322cd8ed8a7c2589'
+        default: 'cgr.dev/chainguard/minio:latest@sha256:a983f12acfd924339915814eac52147034055aaf58d3f1374f1f51dd4a1bc8e9'
       repository:
         description: 'Target repository under the Datris org'
         type: string
         required: true
         default: 'minio'
       tag:
-        description: 'e.g. RELEASE.2026-11-23'
+        description: 'e.g. RELEASE.2026-12-21'
         type: string
         required: true
       also_latest:
