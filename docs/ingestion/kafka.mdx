@@ -45,8 +45,8 @@ When a Kafka message arrives on `oss.orders`, the consumer strips the prefix and
 The format of incoming records is determined by the pipeline configuration — not auto-detected. Configure the pipeline's `source.fileAttributes` to match the data format:
 
 - **CSV** — use `csvAttributes` with the appropriate delimiter. Records are parsed by position against the pipeline schema.
-- **JSON** — use `jsonAttributes`. Field names in the payload are matched against the pipeline schema by name.
-- **XML** — use `xmlAttributes`. Element names are matched against the pipeline schema by name.
+- **JSON** — use `jsonAttributes`. The schema must have exactly one field, named `_json`, of type `string`; each record is stored whole in it.
+- **XML** — use `xmlAttributes`. The schema must have exactly one field, named `_xml`, of type `string`; each record is stored whole in it.
 
 Any plain text data can be consumed as long as the pipeline schema and file attributes match the format.
 
@@ -75,7 +75,9 @@ kafkaConsumer:
       "type": "kafka"
     },
     "fileAttributes": {
-      "jsonAttributes": {
+      "csvAttributes": {
+        "delimiter": ",",
+        "header": false,
         "encoding": "UTF-8"
       }
     },
@@ -83,7 +85,6 @@ kafkaConsumer:
       "fields": [
         { "name": "id", "type": "bigint" },
         { "name": "email", "type": "string" },
-        { "name": "order_date", "type": "date" },
         { "name": "total", "type": "double" }
       ]
     }
@@ -99,11 +100,11 @@ kafkaConsumer:
 }
 ```
 
-Produce a test message and verify ingestion:
+Topics are subscribed when the server starts, so restart it after saving a new Kafka pipeline (`docker compose restart datris`). Then produce a test message and verify ingestion:
 
 ```bash
-# Produce a JSON record to the topic
-echo '{"id":1001,"email":"jane@example.com","order_date":"2025-06-15","total":249.99}' | \
+# Produce a CSV record to the topic
+echo '1001,jane@example.com,249.99' | \
   docker exec -i kafka kafka-console-producer --bootstrap-server kafka:9092 --topic oss.orders
 
 # Check pipeline status

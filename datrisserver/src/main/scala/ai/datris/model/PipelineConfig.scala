@@ -375,8 +375,12 @@ case class UnstructuredAttributes(
     preserveFilename: Boolean = false
 )
 
-case class StreamAttributes(
-    `type`: String
+/** Marks a pipeline as fed by a stream (`type: "kafka"`). The explicit
+  * property creator is required: with one constructor parameter, the request
+  * body mapper cannot tell a property constructor from a delegating one and
+  * rejects the object. */
+case class StreamAttributes @JsonCreator() (
+    @JsonProperty("type") `type`: String
 )
 
 case class DatabaseAttributes(
