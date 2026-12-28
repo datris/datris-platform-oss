@@ -90,7 +90,7 @@ When `OPENAI_API_KEY` is set, all three slots are seeded against OpenAI:
 | `oss/codegen` | openai | `https://api.openai.com/v1/chat/completions` | `gpt-5.6-sol` |
 | `oss/embedding` | openai | `https://api.openai.com/v1/embeddings` | `text-embedding-3-small` |
 
-GPT-6 models (`gpt-6-astra`) are supported for the chat and codegen slots. Requests to the GPT-6 family are routed to the Responses API automatically, whatever endpoint the slot is configured with, and no temperature is sent. Reasoning effort stays at the platform default (`medium`); the `xhigh` and `max` levels are not exposed.
+GPT-6 models (`gpt-6.3-astra`, `gpt-6-astra`) are supported for the chat and codegen slots. Requests to the GPT-6 family are routed to the Responses API automatically, whatever endpoint the slot is configured with, and no temperature is sent. Reasoning effort stays at the platform default (`medium`); the `xhigh` and `max` levels are not exposed.
 
 ### Azure OpenAI path
 
@@ -175,7 +175,7 @@ AWS_SECRET_ACCESS_KEY=...
 
 Notes:
 
-- **Model ids** are Bedrock's `anthropic.`-prefixed forms (e.g. `anthropic.claude-opus-5-5`). Models that aren't on-demand invokable in your region are addressed by their **cross-region inference profile** id (e.g. `us.anthropic.claude-...`). The Configuration UI discovers the invokable list live from your account when its IAM policy allows it.
+- **Model ids** are Bedrock's `anthropic.`-prefixed forms (e.g. `anthropic.claude-opus-5-5`). Models that aren't on-demand invokable in your region are addressed by their **cross-region inference profile** id (e.g. `us.anthropic.claude-...`). Claude Opus 5.6 is one of these: on Bedrock use `global.anthropic.claude-opus-5-6` or `us.anthropic.claude-opus-5-6`. The Configuration UI discovers the invokable list live from your account when its IAM policy allows it.
 - **Enable model access first.** Models must be enabled for your account in the AWS Bedrock console — a model can appear in listings and still fail with `AccessDeniedException` on the first call until access is granted.
 - **Claude Fable 5 / 5.1 / 5.2 need a one-time data-retention opt-in.** Fable 5, 5.1 and 5.2 (and Mythos 5 / 5.1 / 5.2) require Bedrock's `provider_data_share` retention mode — prompts/completions are shared with Anthropic and retained up to 30 days for trust and safety (not used for training; other Claude models are unaffected by the setting). Without it, calls fail with "data retention mode 'default' is not available for this model". Opt in once per account: `PUT /data-retention` with `{"mode": "provider_data_share"}` on the Bedrock control plane (IAM action `bedrock:PutAccountDataRetention`) — see AWS's Bedrock "Data retention" documentation. There is no console UI for this setting at the time of writing.
 - **Minimal IAM policy:** `bedrock:InvokeModel` on the models you use, plus `bedrock:ListFoundationModels` and `bedrock:ListInferenceProfiles` for the UI's live model dropdown (optional — without them the UI shows a standard list).
@@ -218,6 +218,8 @@ When `ANTHROPIC_API_KEY` is set, `aiPrimary` and `codegen` use Claude. Anthropic
 | `oss/ai-primary` | anthropic | `https://api.anthropic.com/v1/messages` | `claude-opus-5-5` |
 | `oss/codegen` | anthropic | `https://api.anthropic.com/v1/messages` | `claude-opus-5-5` |
 | `oss/embedding` | tei | `http://tei:80/v1/embeddings` | `BAAI/bge-m3` |
+
+Claude Opus 5.6 (`claude-opus-5-6`) is also selectable for either slot. It requires 30-day data retention on your Anthropic organization; an organization under zero data retention that has not been approved for the model should stay on `claude-opus-5-5`.
 
 The `tei` service (HuggingFace Text Embeddings Inference) is part of `docker-compose.yml`. On first start it downloads `bge-m3` (~2.2 GB ONNX weights) into a persistent volume; subsequent restarts use the cached model.
 

@@ -23,6 +23,8 @@ class AIProvidersSpec extends AnyFunSuite {
             "claude-opus-4-8",
             "claude-opus-5",
             "claude-opus-5-5",
+            "claude-opus-5-6",
+            "global.anthropic.claude-opus-5-6",
             "claude-sonnet-5"
         )
         rejecting.foreach { m =>
@@ -257,6 +259,20 @@ class AIProvidersSpec extends AnyFunSuite {
         assert(!AIProviders.usesResponsesApi(grok))
     }
 
+    test("gpt-6.3-astra takes the gpt-6 path: Responses API on openai, max_completion_tokens") {
+        val openai = ai.datris.model.AIConfig(
+            provider = "openai",
+            endpoint = "https://api.openai.com/v1/chat/completions",
+            model = "gpt-6.3-astra",
+            apiKey = ""
+        )
+        assert(AIProviders.usesResponsesApi(openai))
+        assert(AIProviders.responsesEndpointFor(openai) == "https://api.openai.com/v1/responses")
+        val obj = new com.google.gson.JsonObject()
+        AIProviders.addTokenLimit(obj, "openai", "gpt-6.3-astra", 4096)
+        assert(obj.has("max_completion_tokens") && !obj.has("max_tokens"))
+    }
+
     test("addTokenLimit: direct openai gpt-6 uses max_completion_tokens") {
         val obj = new com.google.gson.JsonObject()
         AIProviders.addTokenLimit(obj, "openai", "gpt-6-astra", 4096)
@@ -267,6 +283,7 @@ class AIProvidersSpec extends AnyFunSuite {
     test("rejectsSamplingParams: openai gpt-6 family rejects, gpt-5 does not") {
         assert(AIProviders.rejectsSamplingParams("gpt-6-astra"))
         assert(AIProviders.rejectsSamplingParams("GPT-6-Astra"))
+        assert(AIProviders.rejectsSamplingParams("gpt-6.3-astra"))
         assert(!AIProviders.rejectsSamplingParams("gpt-5.5"))
         assert(!AIProviders.rejectsSamplingParams("gpt-5.6-sol"))
     }

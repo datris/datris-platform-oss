@@ -148,5 +148,6 @@ class AIUtilParsingSpec extends AnyFunSuite {
         assert(OpenAITokenCounter.encodingName("gpt-4o") == "o200k_base")
         assert(OpenAITokenCounter.encodingName("text-embedding-3-small") == "cl100k_base")
         assert(OpenAITokenCounter.matches("gpt-6-astra"))
+        assert(OpenAITokenCounter.encodingName("gpt-6.3-astra") == "o200k_base")
     }
 }
