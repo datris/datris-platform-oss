@@ -64,4 +64,14 @@ describe('ModelCatalogService — fallback carries Claude Fable 5.2', () => {
         .withContext(`${l.id} must not carry a recommended key`).toBeFalse();
     });
   }
+
+  for (const section of ['aiPrimary', 'codegen'] as const) {
+    it(`${section} lists the newest models: Opus 5.6 right after the recommended Opus 5.5, GPT-6.3 Astra ahead of GPT-6 Astra, Opus 5.6 on Bedrock by its global profile id`, () => {
+      const values = (provider: string) => catalog[section][provider].map(m => m.value);
+      expect(values('anthropic').slice(0, 2)).toEqual(['claude-opus-5-5', 'claude-opus-5-6']);
+      expect(values('openai').slice(0, 2)).toEqual(['gpt-6.3-astra', 'gpt-6-astra']);
+      expect(values('bedrock').slice(0, 2)).toEqual(['anthropic.claude-opus-5-5', 'global.anthropic.claude-opus-5-6']);
+      expect(values('bedrock')).not.toContain('anthropic.claude-opus-5-6');
+    });
+  }
 });

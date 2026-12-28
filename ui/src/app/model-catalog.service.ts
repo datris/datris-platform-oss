@@ -27,6 +27,7 @@ const FALLBACK: ModelCatalog = {
   aiPrimary: {
     anthropic: [
       { value: 'claude-opus-5-5', label: 'Claude Opus 5.5 (recommended)', recommended: true },
+      { value: 'claude-opus-5-6', label: 'Claude Opus 5.6' },
       { value: 'claude-fable-5-2', label: 'Claude Fable 5.2' },
       { value: 'claude-fable-5-1', label: 'Claude Fable 5.1' },
       { value: 'claude-fable-5', label: 'Claude Fable 5' },
@@ -38,6 +39,7 @@ const FALLBACK: ModelCatalog = {
       { value: 'claude-haiku-4-5', label: 'Claude Haiku 4.5' },
     ],
     openai: [
+      { value: 'gpt-6.3-astra', label: 'GPT-6.3 Astra' },
       { value: 'gpt-6-astra', label: 'GPT-6 Astra' },
       { value: 'gpt-5.5', label: 'GPT-5.5 (recommended)', recommended: true },
       { value: 'gpt-5.5-pro', label: 'GPT-5.5 Pro' },
@@ -51,6 +53,7 @@ const FALLBACK: ModelCatalog = {
     // (only models the account/region can actually invoke).
     bedrock: [
       { value: 'anthropic.claude-opus-5-5', label: 'Claude Opus 5.5 (recommended)', recommended: true },
+      { value: 'global.anthropic.claude-opus-5-6', label: 'Claude Opus 5.6' },
       { value: 'anthropic.claude-fable-5-2', label: 'Claude Fable 5.2' },
       { value: 'anthropic.claude-fable-5-1', label: 'Claude Fable 5.1' },
       { value: 'anthropic.claude-fable-5', label: 'Claude Fable 5' },
@@ -70,6 +73,7 @@ const FALLBACK: ModelCatalog = {
   codegen: {
     anthropic: [
       { value: 'claude-opus-5-5', label: 'Claude Opus 5.5 (recommended)', recommended: true },
+      { value: 'claude-opus-5-6', label: 'Claude Opus 5.6' },
       { value: 'claude-opus-5', label: 'Claude Opus 5' },
       { value: 'claude-opus-4-8', label: 'Claude Opus 4.8' },
       { value: 'claude-sonnet-5', label: 'Claude Sonnet 5' },
@@ -82,6 +86,7 @@ const FALLBACK: ModelCatalog = {
       { value: 'claude-haiku-4-5', label: 'Claude Haiku 4.5' },
     ],
     openai: [
+      { value: 'gpt-6.3-astra', label: 'GPT-6.3 Astra' },
       { value: 'gpt-6-astra', label: 'GPT-6 Astra' },
       { value: 'gpt-5.5', label: 'GPT-5.5 (recommended)', recommended: true },
       { value: 'gpt-5.5-pro', label: 'GPT-5.5 Pro' },
@@ -93,6 +98,7 @@ const FALLBACK: ModelCatalog = {
     ],
     bedrock: [
       { value: 'anthropic.claude-opus-5-5', label: 'Claude Opus 5.5 (recommended)', recommended: true },
+      { value: 'global.anthropic.claude-opus-5-6', label: 'Claude Opus 5.6' },
       { value: 'anthropic.claude-opus-5', label: 'Claude Opus 5' },
       { value: 'anthropic.claude-fable-5-2', label: 'Claude Fable 5.2' },
       { value: 'anthropic.claude-fable-5-1', label: 'Claude Fable 5.1' },
