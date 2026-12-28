@@ -21,33 +21,46 @@ object KafkaLoader {
     @volatile private var sharedProducer: KafkaProducer[String, String] = _
     private val lock = new Object()
 
+    /** Producer settings for a destination write. Package-private so a test
+      * can construct a producer from them without a broker.
+      *
+      * `linger.ms` is set to 0 explicitly: kafka-clients 4.x raised its default
+      * to 5 ms, and the producer refuses to start unless `delivery.timeout.ms`
+      * is at least `linger.ms + request.timeout.ms`. All three timeouts here
+      * share one value, so the 3.x default of 0 is what keeps them valid, and
+      * it keeps sends unbatched as before. */
+    private[util] def producerProps(bootstrapServers: String, timeoutMs: Int, username: String, password: String): Properties = {
+        val props = new Properties()
+        props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, classOf[StringSerializer].getName)
+        props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, classOf[StringSerializer].getName)
+        props.put(ProducerConfig.ACKS_CONFIG, "all")
+        val timeout = (if (timeoutMs <= 0) 10000 else timeoutMs).toString
+        props.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, timeout)
+        props.put(ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, timeout)
+        props.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, timeout)
+        props.put(ProducerConfig.LINGER_MS_CONFIG, "0")
+        props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers)
+
+        if (username != null && password != null) {
+            props.put("sasl.mechanism", "PLAIN")
+            props.put("security.protocol", "SASL_PLAINTEXT")
+            props.put(
+                "sasl.jaas.config",
+                "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"" +
+                    username + "\" password=\"" + password + "\";"
+            )
+        }
+        props
+    }
+
     private def getOrCreateProducer(overrideBootstrapServers: String, timeoutMs: Int): KafkaProducer[String, String] = {
         if (sharedProducer == null) {
             lock.synchronized {
                 if (sharedProducer == null) {
-                    val props = new Properties()
-                    props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, classOf[StringSerializer].getName)
-                    props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, classOf[StringSerializer].getName)
-                    props.put(ProducerConfig.ACKS_CONFIG, "all")
-                    val timeout = (if (timeoutMs <= 0) 10000 else timeoutMs).toString
-                    props.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, timeout)
-                    props.put(ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, timeout)
-                    props.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, timeout)
-
                     // Retrieve secrets for bootstrapServers and optional username/password
                     val secrets = SecretsRetrieverUtil.kafkaProducerSecrets()
                     val bootstrapServers = if (overrideBootstrapServers != null) overrideBootstrapServers else secrets.bootstrapServers
-                    props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers)
-
-                    if (secrets.username != null && secrets.password != null) {
-                        props.put("sasl.mechanism", "PLAIN")
-                        props.put("security.protocol", "SASL_PLAINTEXT")
-                        props.put(
-                            "sasl.jaas.config",
-                            "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"" +
-                                secrets.username + "\" password=\"" + secrets.password + "\";"
-                        )
-                    }
+                    val props = producerProps(bootstrapServers, timeoutMs, secrets.username, secrets.password)
 
                     sharedProducer = new KafkaProducer[String, String](props)
                     logger.info("Kafka shared producer created, bootstrap servers: " + bootstrapServers)
