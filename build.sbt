@@ -58,11 +58,13 @@ lazy val datrisserver = project
             // RCE, HTTP/2 header validation, digest-auth bypass and replay,
             // security-constraint / FORM-auth authorization bypasses —
             // GHSA-9xv2-5v5q-p794, GHSA-gcx9-497g-6cp6, GHSA-h3x4-894j-xpx5).
+            // 11.0.29 adds the RewriteValve rule-processing fix
+            // (GHSA-hjgg-fgrg-v37h).
             // All three tomcat-embed-* artifacts MUST move together — a version
             // mismatch between them makes the embedded server fail to start.
-            "org.apache.tomcat.embed" % "tomcat-embed-core" % "11.0.26",
-            "org.apache.tomcat.embed" % "tomcat-embed-el" % "11.0.26",
-            "org.apache.tomcat.embed" % "tomcat-embed-websocket" % "11.0.26",
+            "org.apache.tomcat.embed" % "tomcat-embed-core" % "11.0.29",
+            "org.apache.tomcat.embed" % "tomcat-embed-el" % "11.0.29",
+            "org.apache.tomcat.embed" % "tomcat-embed-websocket" % "11.0.29",
             // CVE patch bumps over what Spark 3.5.x pulls transitively. Avro
             // 1.11.4 is a patch release over Spark's 1.11.2 (CVE-2024-47561,
             // code execution reading untrusted Avro). ZooKeeper 3.8.6 replaces
@@ -123,10 +125,11 @@ lazy val datrisserver = project
             // HTTP/1 header-parsing memory exhaustion + HPACK decoder DoS +
             // disabled domain checks (5.4.3), plus the connection-pool
             // exhaustion leak on Content-Encoding decode errors (client5
-            // 5.6.3). httpclient5 5.6.3 builds against httpcore5 5.4.3, so
+            // 5.6.3) and the async client's missing BUILTIN hostname
+            // verification (5.6.4). httpclient5 5.6.4 builds against httpcore5 5.4.3, so
             // core stays put — check the httpclient5-parent pom before moving
             // either one.
-            "org.apache.httpcomponents.client5" % "httpclient5" % "5.6.3",
+            "org.apache.httpcomponents.client5" % "httpclient5" % "5.6.4",
             "org.apache.httpcomponents.core5" % "httpcore5" % "5.4.3",
             "org.apache.httpcomponents.core5" % "httpcore5-h2" % "5.4.3",
             // Log4j 2.x (transitive via Spark, which ships 2.20.0): TLS
@@ -302,8 +305,10 @@ lazy val allDependencies = Seq(
     "com.microsoft.sqlserver" % "mssql-jdbc" % "12.8.2.jre11",
     "com.microsoft.azure" % "msal4j" % "1.23.1",
 
-    // Kafka
-    "org.apache.kafka" % "kafka-clients" % "3.9.2",
+    // Kafka. 4.2.2 is the first release with the protocol-reader allocation
+    // fixes (GHSA-7xcv-9qfj-9q57, GHSA-ppj6-m59w-vr92); no 3.x release has
+    // them. 4.x clients need brokers on Kafka 2.1 or newer.
+    "org.apache.kafka" % "kafka-clients" % "4.2.2",
 
     // Logging
     "org.slf4j" % "slf4j-api" % "2.0.16",
