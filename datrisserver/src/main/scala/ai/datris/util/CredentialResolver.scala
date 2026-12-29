@@ -196,10 +196,24 @@ object CredentialResolver {
 
     private def isGraphUri(uri: String): Boolean = GraphUriSchemes.exists(s => uri.startsWith(s + "://"))
 
-    /** True when `secret` holds a Bolt `uri`. `user` and `password` are not
-     *  required (an instance may run without authentication). Presence check
-     *  only; same Platform-secret scan rationale as hasSnowflakeCredentials. */
-    def hasGraphCredentials(secret: java.util.Map[String, String]): Boolean = graphUri(secret).exists(isGraphUri)
+    /** What a graph `uri` holds after `scheme://`: a host, a port, a closing slash. */
+    private[util] val GraphHostPort = "([A-Za-z0-9._-]+|\\[[0-9A-Fa-f:.%]+\\])(:[0-9]{1,5})?/?"
+    private val GraphAddress = "[a-z0-9+]+://" + GraphHostPort
+    private val GraphRoutedAddress = "neo4j(\\+s|\\+ssc)?://" + GraphHostPort + "\\?policy=[A-Za-z0-9._-]+"
+
+    /** True when `uri` is only an address: a host and port, plus on the routing
+     *  schemes the server's routing policy (`?policy=name`). An allow-list,
+     *  because the driver may accept anything else and then name a piece of it
+     *  in its errors and its own log: it reads `bolt://u:12/pw@host` as host
+     *  `u`, port `12`. */
+    private def isGraphAddress(uri: String): Boolean = uri.matches(GraphAddress) || uri.matches(GraphRoutedAddress)
+
+    /** True when `secret` holds a Bolt `uri` that [[resolveGraphFromSecret]]
+     *  accepts. `user` and `password` are not required (an instance may run
+     *  without authentication). Presence check only; same Platform-secret scan
+     *  rationale as hasSnowflakeCredentials. */
+    def hasGraphCredentials(secret: java.util.Map[String, String]): Boolean =
+        graphUri(secret).exists(uri => isGraphUri(uri) && isGraphAddress(uri))
 
     def resolve(objectStore: ObjectStore): ResolvedObjectStoreCredentials = {
         val provider = Option(objectStore.provider).getOrElse("minio").toLowerCase
@@ -366,8 +380,8 @@ object CredentialResolver {
     }
 
     /** The field rules of a graph secret: `uri` with one of
-     *  [[GraphUriSchemes]], and `user` and `password` both or neither. No value
-     *  is ever put in an error. */
+     *  [[GraphUriSchemes]] and nothing but an address in it, and `user` and
+     *  `password` both or neither. No value is ever put in an error. */
     def resolveGraphFromSecret(secretName: String, secret: java.util.Map[String, String]): ResolvedGraphCredentials = {
         val where = "Graph credentialsSecret '" + secretName + "' "
         val fix = " Edit it on Configuration → Secrets → Platform."
@@ -377,6 +391,11 @@ object CredentialResolver {
         if (!isGraphUri(uri))
             throw new DatrisException(
                 where + "has a 'uri' that is not a Bolt address: it must start with one of " + GraphUriSchemes.map(_ + "://").mkString(", ") + "." + fix
+            )
+        if (!isGraphAddress(uri))
+            throw new DatrisException(
+                where + "has a 'uri' with something other than a host and an optional port in it. Put the login in the secret's 'user' and 'password' fields, not in the 'uri', and leave " +
+                    "out any path or parameter, as in bolt://graph.example.com:7687. Only a neo4j scheme may add a routing policy (?policy=name)." + fix
             )
         val user = graphField(secret, "user").map(_.trim)
         val password = graphField(secret, "password")

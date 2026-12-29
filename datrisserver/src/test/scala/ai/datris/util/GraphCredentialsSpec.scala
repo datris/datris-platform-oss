@@ -103,6 +103,44 @@ class GraphCredentialsSpec extends AnyFunSuite {
         assert(resolve(env: _*) == ResolvedGraphCredentials(Uri, Some("loader"), Some(Password)))
     }
 
+    test("a uri with a login, a path or a parameter in it is refused without quoting it, and such a secret is not graph credentials") {
+        val after = Seq(
+            "someuser:placeholder-pw@h:7687",
+            "someuser:12/placeholder-pw@h:7687",
+            "someuser:12?placeholder-pw@h:7687",
+            "someuser:12#placeholder-pw@h:7687",
+            "someuser:12/placeholder-pw%40h:7687",
+            "someuser:placeholder pw@h:7687",
+            "someuser:placeholder@pw@h:7687",
+            "placeholder-pw@h",
+            "h:7687?password=placeholder-pw",
+            "h:7687?policy=eu&password=placeholder-pw",
+            "h:7687?policy=placeholder:pw@h",
+            "h:7687/placeholder-pw",
+            "h:7687#placeholder-pw",
+            "h:placeholder-pw"
+        )
+        for (s <- Schemes; uri <- after.map(s + "://" + _)) {
+            for (login <- Seq(Nil, Seq("user" -> "loader", "password" -> Password))) {
+                val fields = ("uri" -> uri) +: login
+                assert(!CredentialResolver.hasGraphCredentials(m(fields: _*)), uri)
+                val text = refused(fields: _*)
+                assert(text.contains("'uri'") && text.contains("'user'") && text.contains("'password'"), text)
+                assert(!text.contains("placeholder") && !text.contains("someuser") && !text.contains(":12"), uri + " -> " + text)
+            }
+        }
+    }
+
+    test("a uri that is only an address is accepted; a routing policy only with a neo4j scheme") {
+        val plain = Seq("h", "h:7687", "h:7687/", "10.0.0.5:7687", "[::1]:7687", "my-host.example.com")
+        val accepted = Schemes.flatMap(s => plain.map(s + "://" + _)) ++ Schemes.filter(_.startsWith("neo4j")).map(_ + "://h:7687?policy=eu-west_1")
+        for (uri <- accepted) {
+            assert(CredentialResolver.hasGraphCredentials(m("uri" -> uri)), uri)
+            assert(resolve("uri" -> uri).uri == uri)
+        }
+        assert(refused("uri" -> "bolt://h:7687?policy=eu").contains("'uri'"))
+    }
+
     test("resolveGraph without a secret name points at Configuration → Secrets → Platform") {
         for (name <- Seq(null, "", "  ")) {
             val e = intercept[DatrisException](CredentialResolver.resolveGraph(name))

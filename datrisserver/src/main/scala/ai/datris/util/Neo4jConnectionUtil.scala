@@ -17,6 +17,7 @@ import org.neo4j.driver.exceptions.{
 import org.neo4j.driver.{AuthToken, AuthTokens, Config, Driver, GraphDatabase, Logging, Session, SessionConfig}
 import org.slf4j.{Logger, LoggerFactory}
 
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 import scala.util.Try
 
@@ -35,10 +36,15 @@ object Neo4jConnectionUtil {
       * driver. `timeoutSeconds` bounds connecting and how long a failed
       * transaction is retried (None: 30 seconds to connect, driver defaults
       * otherwise). `onInfo` mirrors progress into the caller's status log.
-      * Connection failures, here or while `f` runs, are thrown as
-      * [[connectError]] text; a `uri` the driver refuses as [[openDriver]]'s. */
-    def withSession[T](graph: GraphConfig, timeoutSeconds: Option[Int] = None, onInfo: String => Unit = _ => ())(f: Session => T): T = {
-        val creds = CredentialResolver.resolveGraph(graph.credentialsSecret)
+      * Every failure before `f` runs, and a lost connection while it runs, is
+      * thrown as [[connectError]] text; a `uri` the driver refuses as
+      * [[openDriver]]'s. Any other failure of `f` is thrown as it is. */
+    def withSession[T](graph: GraphConfig, timeoutSeconds: Option[Int] = None, onInfo: String => Unit = _ => ())(f: Session => T): T =
+        withSession(CredentialResolver.resolveGraph(graph.credentialsSecret), graph, timeoutSeconds, onInfo)(f)
+
+    private[util] def withSession[T](creds: ResolvedGraphCredentials, graph: GraphConfig, timeoutSeconds: Option[Int], onInfo: String => Unit)(
+        f: Session => T
+    ): T = {
         val database = databaseOf(graph)
         val where = displayUri(creds.uri) + database.map(", database " + _).getOrElse("")
         logger.info("Graph database: " + where)
@@ -50,15 +56,17 @@ object Neo4jConnectionUtil {
         }
         val driver = openDriver(graph.credentialsSecret, creds.uri, auth, timeoutSeconds)
         var session: Session = null
+        var connected = false
         try {
             driver.verifyConnectivity()
             session = driver.session(database.map(SessionConfig.forDatabase).getOrElse(SessionConfig.defaultConfig()))
             // verifyConnectivity does not open the named database: a wrong name shows here, before the load starts.
             session.run("RETURN 1").consume()
+            connected = true
             onInfo("Graph database connection acquired")
             f(session)
         } catch {
-            case e: Exception => throw connectError(e, graph.credentialsSecret, creds.uri, database).getOrElse(e)
+            case e: Exception => throw connectError(e, graph.credentialsSecret, creds.uri, database, connecting = !connected).getOrElse(e)
         } finally {
             if (session != null) Try(session.close())
             Try(driver.close())
@@ -79,18 +87,24 @@ object Neo4jConnectionUtil {
                 )
         }
 
-    private val PlainUri = "[a-z0-9+]+://([A-Za-z0-9._-]+|\\[[0-9A-Fa-f:.%]+\\])(:[0-9]{1,5})?/?"
+    private val PlainUri = "[a-z0-9+]+://" + CredentialResolver.GraphHostPort
 
     /** `uri` for a log line, status or error: as it is when it holds a host and
       * port only, else its scheme alone. An allow-list, because a password in a
       * uri may hold any character and a pattern that masks it can miss. */
     private[util] def displayUri(uri: String): String = if (uri.matches(PlainUri)) uri else uri.takeWhile(_ != ':') + "://***"
 
-    /** True when `e` or a cause quotes `uri` and `uri` holds more than
-      * [[displayUri]] shows. */
+    private def causes(e: Throwable): Seq[Throwable] = Iterator.iterate(e)(_.getCause).takeWhile(_ != null).take(20).toList
+
+    /** `e`, its causes and what they suppress: on the routing schemes the driver
+      * keeps the reason each server failed only as a suppressed exception. */
+    private def related(e: Throwable, depth: Int = 0): Seq[Throwable] =
+        causes(e).flatMap(c => c +: (if (depth < 5) c.getSuppressed.toSeq.flatMap(related(_, depth + 1)) else Nil))
+
+    /** True when `e` or a failure it carries quotes `uri` and `uri` holds more
+      * than [[displayUri]] shows. */
     private def quotesHiddenUri(e: Throwable, uri: String): Boolean =
-        displayUri(uri) != uri &&
-            Iterator.iterate(e)(_.getCause).takeWhile(_ != null).take(20).exists(c => c.getMessage != null && c.getMessage.contains(uri))
+        displayUri(uri) != uri && related(e).exists(c => c.getMessage != null && c.getMessage.contains(uri))
 
     /** The configured database name; None for the server's default. */
     def databaseOf(graph: GraphConfig): Option[String] = Option(graph.database).map(_.trim).filter(_.nonEmpty)
@@ -108,15 +122,26 @@ object Neo4jConnectionUtil {
     }
 
     /** A driver failure as text that names the secret and the fix, the driver's
-      * own message after it. None for a failure that is not about connecting:
-      * it is thrown as it is. A failure that quotes a uri with more than a host
-      * and port in it is always replaced, without its message or cause. */
-    private[util] def connectError(e: Throwable, secretName: String, uri: String, database: Option[String]): Option[DatrisException] = {
+      * own message after it. `connecting`: no load has started, so a failure of
+      * any other kind is about the connection too. None for a failure that is
+      * not about connecting, and for a DatrisException, whose text is Datris's
+      * own and never holds the uri: it is thrown as it is. Any other failure
+      * that quotes a uri with more than a host and port in it is replaced,
+      * without its message or cause. */
+    private[util] def connectError(
+        e: Throwable,
+        secretName: String,
+        uri: String,
+        database: Option[String],
+        connecting: Boolean = false
+    ): Option[DatrisException] = {
         val at = "at " + displayUri(uri) + " (credentialsSecret '" + secretName + "')"
         val code = e match {
             case n: Neo4jException => Option(n.code()).getOrElse("")
             case _ => ""
         }
+        val unknownHost = causes(e).collectFirst { case u: UnknownHostException => u }
+        val answeredHttp = related(e).find(c => c.getMessage != null && c.getMessage.startsWith("Server responded HTTP"))
         val text = e match {
             case _: DatrisException => None
             case _ if code.endsWith(".DatabaseNotFound") =>
@@ -135,17 +160,31 @@ object Neo4jConnectionUtil {
                     "Could not open a secure connection to the graph database " + at + ". Check that the secret's 'uri' scheme matches the server: " +
                         "'+s' needs a certificate this host trusts, '+ssc' accepts a self-signed one, and no suffix means no encryption."
                 )
+            case _: Neo4jException if unknownHost.isDefined =>
+                Some("Cannot find the graph database " + at + ": the Datris server cannot resolve the host name. Check the host in the secret's 'uri'.")
+            case _: Neo4jException if answeredHttp.isDefined =>
+                Some(
+                    "The server " + at + " answered with HTTP, not Bolt: the secret's 'uri' points at the HTTP port. " +
+                        "Use the Bolt port, usually 7687 (7474 is the HTTP port)."
+                )
             case _: ServiceUnavailableException | _: SessionExpiredException | _: DiscoveryException =>
                 Some(
                     "Cannot reach the graph database " + at + ". Check the secret's 'uri': the host and Bolt port (7687 by default) must be reachable from " +
                         "the Datris server, a server with TLS needs a '+s' or '+ssc' scheme, and a single server without routing needs a 'bolt' scheme."
+                )
+            case _ if connecting =>
+                Some(
+                    "Could not open a connection to the graph database " + at + ". Check that the secret's 'uri' names the Bolt port (7687 by default) of a " +
+                        "running Neo4j server."
                 )
             case _ if quotesHiddenUri(e, uri) => Some("The graph database " + at + " failed.")
             case _ => None
         }
         if (quotesHiddenUri(e, uri)) text.map(new DatrisException(_))
         else text.map { t =>
-            val out = new DatrisException(t + " Driver error: " + Option(e.getMessage).getOrElse(e.getClass.getSimpleName))
+            // For these two the driver's own message can be as little as "Driver execution failed".
+            val reason = unknownHost.map(u => "unknown host " + u.getMessage).orElse(answeredHttp.map(_.getMessage)).orElse(Option(e.getMessage))
+            val out = new DatrisException(t + " Driver error: " + reason.getOrElse(e.getClass.getSimpleName))
             out.initCause(e)
             out
         }

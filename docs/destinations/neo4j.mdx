@@ -37,6 +37,8 @@ On **Configuration → Secrets → Platform**, create a secret (for example `gra
 
 Set both `user` and `password`, or neither for a server with authentication switched off. The database name is not in the secret: each pipeline names it, so one secret can serve several databases on the same server.
 
+Put the login in `user` and `password`, never in the `uri`. The `uri` holds the scheme, the host and an optional port. With a `neo4j` scheme it may also name a routing policy, as in `neo4j://graph.example.com:7687?policy=europe`. Anything else in it, such as `user:password@`, a path or another parameter, is refused: the run fails with an error that names the secret and does not repeat the `uri`, and `neo4j` is not listed as an available destination on the strength of that secret.
+
 ## Configuration
 
 ```json
@@ -160,7 +162,7 @@ Neo4j has no decimal type, so `decimal` values are stored as floating-point numb
 
 ## Errors
 
-The run status names `Neo4jLoader` as the failing step. A rejected login, an unreachable server and an unknown database each name the secret or the setting to correct. If the server is up but cannot be reached, check the port and the URI scheme first: a server that requires TLS needs a `+s` or `+ssc` scheme.
+The run status names `Neo4jLoader` as the failing step. A rejected login, an unreachable server, a host name that does not resolve, a `uri` that points at the HTTP port and an unknown database each name the secret or the setting to correct. If the server is up but cannot be reached, check the port and the URI scheme first: a server that requires TLS needs a `+s` or `+ssc` scheme.
 
 ## Other Bolt databases
 

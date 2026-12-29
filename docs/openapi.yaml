@@ -353,8 +353,9 @@ components:
           type: string
           description: >-
             Platform secret with `uri` (scheme `bolt`, `bolt+s`, `bolt+ssc`,
-            `neo4j`, `neo4j+s` or `neo4j+ssc`) and, unless the server has
-            authentication off, `user` and `password`
+            `neo4j`, `neo4j+s` or `neo4j+ssc`; host and port only, never a
+            login) and, unless the server has authentication off, `user` and
+            `password`
         database:
           type: string
           nullable: true
@@ -7010,7 +7011,7 @@ paths:
         service to probe, so they are included when any Platform secret carries
         a complete credential set for them. For sqlserver that is `host` plus
         every field its `authMethod` needs (any of the five methods counts).
-        For neo4j a `uri` with a Bolt scheme is enough.
+        For neo4j a `uri` with a Bolt scheme and no login in it is enough.
       responses:
         '200':
           description: Available destinations
