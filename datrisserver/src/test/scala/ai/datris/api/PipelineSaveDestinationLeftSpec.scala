@@ -5,10 +5,15 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
+import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.model._
-import ai.datris.util.{PipelineScripts, SharedDatasets}
-import com.google.gson.JsonParser
+import ai.datris.testsupport.{GlobalStateFixture, InMemoryPlatformStore}
+import ai.datris.util.{CatalogArchive, EntityVersionIO, PipelineConfigIO, PipelineScripts, PlatformCollectionFixtures, SharedDatasets}
+import com.google.gson.{Gson, JsonObject, JsonParser}
+import jakarta.servlet.http.HttpServletRequest
+import org.mockito.Mockito.{mock, when}
 import org.scalatest.funsuite.AnyFunSuite
+import org.springframework.web.multipart.MultipartFile
 
 import scala.collection.JavaConverters._
 
@@ -309,5 +314,179 @@ class PipelineSaveDestinationLeftSpec extends AnyFunSuite {
         // A save that changes no destination answers as before: nothing added.
         val unchanged = PipelineAPIController.saveResponseBody(left(pg(), pg()).toList, Nil)
         assert(unchanged.toString == """{"warnings":[],"codegenScripts":[]}""", unchanged.toString)
+    }
+
+    // =====================================================================
+    // Story: Neo4j graph destination, write path
+    // (plans/stories/neo4j-destination.md), Acceptance bullet 5: who decides
+    // `destination.graph.ownerId`. Driven through the real endpoints
+    // (POST /pipeline, rename, version restore, catalog restore) over an
+    // in-memory config store; what is asserted is the stored document. API keys
+    // are off. Configs are parsed with Gson, which drops the unknown `graph` key
+    // today, so these fail on "the stored config has no graph block".
+    // =====================================================================
+
+    private val gson = new Gson
+    private val Forged = "11111111-2222-3333-4444-555555555555"
+
+    private def withStore[A](body: => A): A =
+        GlobalStateFixture.around {
+            GlobalStateFixture.installEnv(
+                PlatformCollectionFixtures.named(ScopeDenialFixtures.auditEnv().copy(useApiKeys = false, useAuditLog = false))
+            )
+            InMemoryPlatformStore.installed(new InMemoryPlatformStore)(body)
+        }
+
+    private def plainRequest(): HttpServletRequest = {
+        val r = mock(classOf[HttpServletRequest])
+        when(r.getMethod).thenReturn("POST")
+        when(r.getRequestURI).thenReturn("/api/v1/pipeline")
+        when(r.getRemoteAddr).thenReturn("127.0.0.1")
+        r
+    }
+
+    private def graphPipeline(name: String, ownerId: String = null, label: String = "Order"): PipelineConfig = {
+        val graph = new JsonObject
+        graph.addProperty("credentialsSecret", "graphdb")
+        graph.addProperty("label", label)
+        graph.add("keyFields", JsonParser.parseString("""["order_id"]"""))
+        if (ownerId != null) graph.addProperty("ownerId", ownerId)
+        gson.fromJson(
+            s"""{"name":"$name",
+               |"source":{"schemaProperties":{"fields":[{"name":"order_id","type":"int"},{"name":"amount","type":"double"}]},
+               |"fileAttributes":{"csvAttributes":{"delimiter":",","header":true,"encoding":"UTF-8"}}},
+               |"destination":{"graph":$graph}}""".stripMargin,
+            classOf[PipelineConfig]
+        )
+    }
+
+    private def post(config: PipelineConfig): Unit = {
+        val r = new PipelineAPIController().putPipeline(null, null, config, plainRequest())
+        assert(r.getStatusCode.value == 200, s"${r.getStatusCode} ${r.getBody}")
+    }
+
+    private def pipelineTable: String = DatrisEnvironment.current.pipelineTableName
+
+    private def ownerIn(c: PipelineConfig): String = {
+        assert(c != null, "no such pipeline")
+        val graph = Option(gson.toJsonTree(c.destination).getAsJsonObject.getAsJsonObject("graph")).getOrElse(fail("the config has no graph block"))
+        if (graph.has("ownerId")) graph.get("ownerId").getAsString else null
+    }
+
+    private def storedOwner(name: String): String = ownerIn(PipelineConfigIO.read(pipelineTable, name))
+
+    private def assertGenerated(owner: String): Unit = {
+        assert(owner != null && owner.nonEmpty, "no ownerId was generated")
+        assert(java.util.UUID.fromString(owner).toString == owner.toLowerCase, owner)
+        assert(owner != Forged, "the caller's ownerId was taken")
+    }
+
+    test("graph ownerId: a first save generates a UUID, a different one per pipeline, and ignores one in the body") {
+        withStore {
+            post(graphPipeline("orders_a"))
+            // Other labels: one label has one authoritative writer (LineageService.authorityProblem).
+            post(graphPipeline("orders_b", ownerId = Forged, label = "OrderB"))
+            post(graphPipeline("orders_c", ownerId = storedOwner("orders_a"), label = "OrderC"))
+            val owners = Seq("orders_a", "orders_b", "orders_c").map(storedOwner)
+            owners.foreach(assertGenerated)
+            assert(owners.distinct.size == 3, "a body naming another pipeline's ownerId must not get it: " + owners)
+        }
+    }
+
+    test("graph ownerId: a later save keeps the stored one, whether the body omits it or sends another") {
+        withStore {
+            post(graphPipeline("orders_a"))
+            val owner = storedOwner("orders_a")
+            assertGenerated(owner)
+            for (sent <- Seq(null, Forged, "", owner)) {
+                post(graphPipeline("orders_a", ownerId = sent))
+                assert(storedOwner("orders_a") == owner, "body ownerId: " + sent)
+            }
+            post(graphPipeline("orders_a", ownerId = Forged, label = "SalesOrder"))
+            assert(storedOwner("orders_a") == owner, "an edit of the graph block keeps the id")
+        }
+    }
+
+    test("graph ownerId: a rename keeps it, and a new pipeline under the freed name gets its own") {
+        withStore {
+            post(graphPipeline("orders_a"))
+            val owner = storedOwner("orders_a")
+            assertGenerated(owner)
+            val r = new PipelineAPIController().renamePipeline(null, "orders_a", """{"newName":"orders_renamed"}""", plainRequest())
+            assert(r.getStatusCode.value == 200, s"${r.getStatusCode} ${r.getBody}")
+            assert(storedOwner("orders_renamed") == owner)
+            post(graphPipeline("orders_a", label = "OtherOrder"))
+            assertGenerated(storedOwner("orders_a"))
+            assert(storedOwner("orders_a") != owner, "the freed name must not inherit the renamed pipeline's nodes")
+        }
+    }
+
+    test("graph ownerId: a version restore keeps the live one, not the snapshot's") {
+        val candidate =
+            EntityVersionAPIController.pipelineRestoreCandidate("orders_a", graphPipeline("orders_a", Forged, "OldLabel"), graphPipeline("orders_a", "live-id"))
+        assert(ownerIn(candidate) == "live-id")
+        assert(gson.toJson(candidate.destination).contains("OldLabel"), "the rest of the block is the snapshot's")
+        withStore {
+            post(graphPipeline("orders_a", label = "OldLabel"))
+            val owner = storedOwner("orders_a")
+            assertGenerated(owner)
+            post(graphPipeline("orders_a", label = "NewLabel"))
+            // A version 1 snapshot that carries another id (written on another install, or edited in the store).
+            val versions = DatrisEnvironment.current.pipelineVersionTableName
+            def versionOne() = EntityVersionIO.get(versions, "orders_a", 1).map(v => v.copy(config = v.config.replace(owner, Forged)))
+            assert(versionOne().exists(_.config.contains(Forged)), "fixture: the snapshot carries the other id")
+            val r = new EntityVersionAPIController()
+                .restorePipelineVersionWith("orders_a", 1, plainRequest(), () => PipelineConfigIO.read(pipelineTable, "orders_a"), () => versionOne())
+            assert(r.getStatusCode.value == 200, s"${r.getStatusCode} ${r.getBody}")
+            assert(gson.toJson(PipelineConfigIO.read(pipelineTable, "orders_a")).contains("OldLabel"), "version 1 was restored")
+            assert(storedOwner("orders_a") == owner)
+        }
+    }
+
+    /** `POST /catalog/{catalog}/restore` of an archive holding `config`. */
+    private def restoreCatalog(catalog: String, config: PipelineConfig, mode: String = "new"): Unit = {
+        val manifest = CatalogArchive.Manifest(
+            formatVersion = CatalogArchive.FormatVersion,
+            catalog = "Sales",
+            exportedAt = "2026-12-29 10:00:00",
+            datrisVersion = "1.71.0",
+            taps = Nil,
+            pipelines = Seq(config.name),
+            requiredSecrets = Nil,
+            warnings = Nil
+        )
+        // Not stripped: an archive may carry an ownerId whatever an export leaves out.
+        val zip = CatalogArchive.pack(CatalogArchive.archiveEntries(manifest, Nil, Seq(config)))
+        val file = mock(classOf[MultipartFile])
+        when(file.isEmpty).thenReturn(false)
+        when(file.getBytes).thenReturn(zip)
+        val r = new CatalogAPIController()
+            .restoreCatalog(null, catalog, file, mode, if (mode == "overwrite") catalog else null, true, false, plainRequest())
+        val restored = JsonParser.parseString(r.getBody).getAsJsonObject.getAsJsonObject("restored")
+        assert(
+            restored != null && restored.getAsJsonArray("pipelines").asScala.map(_.getAsString).toList == List(config.name),
+            s"${r.getStatusCode} ${r.getBody}"
+        )
+    }
+
+    test("graph ownerId: a catalog restore with no live pipeline mints a new one even when the archive carries a value") {
+        withStore {
+            restoreCatalog("Imported", graphPipeline("orders_a", ownerId = Forged))
+            assertGenerated(storedOwner("orders_a"))
+        }
+        // Two installs restoring the same archive never share ownership.
+        val owners = Seq.fill(2)(withStore { restoreCatalog("Imported", graphPipeline("orders_a", ownerId = Forged)); storedOwner("orders_a") })
+        assert(owners.distinct.size == 2, owners)
+    }
+
+    test("graph ownerId: a catalog restore over a live pipeline keeps the live one") {
+        withStore {
+            post(graphPipeline("orders_a").copy(catalog = "Sales"))
+            val owner = storedOwner("orders_a")
+            assertGenerated(owner)
+            restoreCatalog("Sales", graphPipeline("orders_a", ownerId = Forged, label = "OldLabel").copy(catalog = "Sales"), mode = "overwrite")
+            assert(gson.toJson(PipelineConfigIO.read(pipelineTable, "orders_a")).contains("OldLabel"), "the archived config was written")
+            assert(storedOwner("orders_a") == owner)
+        }
     }
 }

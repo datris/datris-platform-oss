@@ -363,4 +363,40 @@ class LineageServiceSpec extends AnyFunSuite {
         assert(!v.nodes.exists(_.id == "pipeline:payroll"))
         assert(!v.nodes.exists(_.id == "dataset:postgres:datris.public.payroll"))
     }
+
+    // ---- Neo4j graph destination (plans/stories/neo4j-destination.md, Acceptance 6) ----
+    // Parsed with Gson, which drops the unknown `graph` key today, so these fail
+    // on the missing dataset.
+
+    private def graphDest(extra: String = "", database: String = """"salesgraph""""): Destination =
+        new com.google.gson.Gson().fromJson(
+            s"""{"graph":{"credentialsSecret":"graphdb","database":$database,"label":"Order","keyFields":["order_id"],
+               |"relationships":[{"type":"PLACED_BY","sourceField":"customer_id","targetLabel":"Customer","targetKeyField":"customer_id"}]}$extra}""".stripMargin,
+            classOf[Destination]
+        )
+
+    test("a graph destination yields one neo4j dataset with its database and label") {
+        val refs = LineageService.datasets(pipeline("orders_graph", dest = graphDest()))
+        assert(refs.map(_.kind) == List("neo4j"), s"one dataset, relationship targets are not datasets: $refs")
+        assert(refs.head.coords.toMap.get("database").contains("salesgraph") && refs.head.coords.toMap.get("label").contains("Order"), refs)
+        val g = LineageService.build(Nil, List(pipeline("orders_graph", "commerce", graphDest())))
+        val nodes = g.nodes.filter(_.nodeType == "dataset")
+        assert(nodes.map(_.id) == List(refs.head.id), nodes)
+        assert(g.edges.exists(e => e.from == "pipeline:orders_graph" && e.to == refs.head.id))
+    }
+
+    test("a graph destination on the server's default database (none configured) still yields its one dataset") {
+        for (database <- Seq("null", "\"\"")) {
+            val refs = LineageService.datasets(pipeline("orders_graph", dest = graphDest(database = database)))
+            assert(refs.map(_.kind) == List("neo4j") && refs.head.name.contains("Order") && !refs.head.name.contains("null"), refs)
+        }
+    }
+
+    test("neo4j is a valid destination.authoritative value beside another destination") {
+        val pg = ""","database":{"dbName":"datris","schema":"public","table":"orders","usePostgres":true}"""
+        val p = pipeline("orders_graph", dest = graphDest(pg + ""","authoritative":"neo4j""""))
+        assert(LineageService.authorityConflict(p, Nil).isEmpty, LineageService.authorityConflict(p, Nil))
+        val claims = LineageService.datasets(p).map(d => d.kind -> LineageService.ownClaim(p, d)).toMap
+        assert(claims == Map("postgres" -> "derived", "neo4j" -> "authoritative"), claims)
+    }
 }

@@ -859,4 +859,16 @@ class CatalogArchiveSpec extends AnyFunSuite {
             assert(s.scriptAuthor == null && s.scriptAuthorKind == null, kind + ": " + s)
         }
     }
+
+    // plans/stories/neo4j-destination.md, Acceptance 6: the archive's manifest
+    // lists the graph secret. Parsed with Gson, which drops the unknown `graph`
+    // key today, so this fails on the missing row.
+    test("requiredSecrets lists a graph destination's credentialsSecret") {
+        val p = new com.google.gson.Gson().fromJson(
+            """{"name":"orders_graph","catalog":"sales",
+              |"destination":{"graph":{"credentialsSecret":"graphdb","label":"Order","keyFields":["order_id"]}}}""".stripMargin,
+            classOf[PipelineConfig]
+        )
+        assert(requiredSecrets(Nil, Seq(p)) == Seq(RequiredSecret("graphdb", Seq("orders_graph"), "platform")))
+    }
 }
