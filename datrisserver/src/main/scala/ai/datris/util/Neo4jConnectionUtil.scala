@@ -14,7 +14,7 @@ import org.neo4j.driver.exceptions.{
     SessionExpiredException,
     SecurityException => DriverSecurityException
 }
-import org.neo4j.driver.{AuthTokens, Config, Driver, GraphDatabase, Logging, Session, SessionConfig}
+import org.neo4j.driver.{AuthToken, AuthTokens, Config, Driver, GraphDatabase, Logging, Session, SessionConfig}
 import org.slf4j.{Logger, LoggerFactory}
 
 import java.util.concurrent.TimeUnit
@@ -36,11 +36,11 @@ object Neo4jConnectionUtil {
       * transaction is retried (None: 30 seconds to connect, driver defaults
       * otherwise). `onInfo` mirrors progress into the caller's status log.
       * Connection failures, here or while `f` runs, are thrown as
-      * [[connectError]] text. */
+      * [[connectError]] text; a `uri` the driver refuses as [[openDriver]]'s. */
     def withSession[T](graph: GraphConfig, timeoutSeconds: Option[Int] = None, onInfo: String => Unit = _ => ())(f: Session => T): T = {
         val creds = CredentialResolver.resolveGraph(graph.credentialsSecret)
         val database = databaseOf(graph)
-        val where = LogRedactUtil.redactJdbcUrl(creds.uri) + database.map(", database " + _).getOrElse("")
+        val where = displayUri(creds.uri) + database.map(", database " + _).getOrElse("")
         logger.info("Graph database: " + where)
         onInfo("Connecting to " + where)
 
@@ -48,10 +48,9 @@ object Neo4jConnectionUtil {
             case (Some(user), Some(password)) => AuthTokens.basic(user, password)
             case _ => AuthTokens.none()
         }
-        var driver: Driver = null
+        val driver = openDriver(graph.credentialsSecret, creds.uri, auth, timeoutSeconds)
         var session: Session = null
         try {
-            driver = GraphDatabase.driver(creds.uri, auth, driverConfig(timeoutSeconds))
             driver.verifyConnectivity()
             session = driver.session(database.map(SessionConfig.forDatabase).getOrElse(SessionConfig.defaultConfig()))
             // verifyConnectivity does not open the named database: a wrong name shows here, before the load starts.
@@ -62,9 +61,36 @@ object Neo4jConnectionUtil {
             case e: Exception => throw connectError(e, graph.credentialsSecret, creds.uri, database).getOrElse(e)
         } finally {
             if (session != null) Try(session.close())
-            if (driver != null) Try(driver.close())
+            Try(driver.close())
         }
     }
+
+    /** The driver for `uri`; opens no connection. The driver refuses a
+      * malformed uri with a message (and a cause) that quotes it whole, and a
+      * uri can hold a password, so neither is passed on. */
+    private[util] def openDriver(secretName: String, uri: String, auth: AuthToken, timeoutSeconds: Option[Int]): Driver =
+        try GraphDatabase.driver(uri, auth, driverConfig(timeoutSeconds))
+        catch {
+            case _: Exception =>
+                throw new DatrisException(
+                    "The graph credentialsSecret '" + secretName + "' has a 'uri' the driver cannot use. It must be a scheme, a host name (no underscore) and " +
+                        "an optional port, such as bolt://graph.example.com:7687, with the login in 'user' and 'password'. " +
+                        "Correct it on Configuration → Secrets → Platform."
+                )
+        }
+
+    private val PlainUri = "[a-z0-9+]+://([A-Za-z0-9._-]+|\\[[0-9A-Fa-f:.%]+\\])(:[0-9]{1,5})?/?"
+
+    /** `uri` for a log line, status or error: as it is when it holds a host and
+      * port only, else its scheme alone. An allow-list, because a password in a
+      * uri may hold any character and a pattern that masks it can miss. */
+    private[util] def displayUri(uri: String): String = if (uri.matches(PlainUri)) uri else uri.takeWhile(_ != ':') + "://***"
+
+    /** True when `e` or a cause quotes `uri` and `uri` holds more than
+      * [[displayUri]] shows. */
+    private def quotesHiddenUri(e: Throwable, uri: String): Boolean =
+        displayUri(uri) != uri &&
+            Iterator.iterate(e)(_.getCause).takeWhile(_ != null).take(20).exists(c => c.getMessage != null && c.getMessage.contains(uri))
 
     /** The configured database name; None for the server's default. */
     def databaseOf(graph: GraphConfig): Option[String] = Option(graph.database).map(_.trim).filter(_.nonEmpty)
@@ -83,9 +109,10 @@ object Neo4jConnectionUtil {
 
     /** A driver failure as text that names the secret and the fix, the driver's
       * own message after it. None for a failure that is not about connecting:
-      * it is thrown as it is. */
+      * it is thrown as it is. A failure that quotes a uri with more than a host
+      * and port in it is always replaced, without its message or cause. */
     private[util] def connectError(e: Throwable, secretName: String, uri: String, database: Option[String]): Option[DatrisException] = {
-        val at = "at " + LogRedactUtil.redactJdbcUrl(uri) + " (credentialsSecret '" + secretName + "')"
+        val at = "at " + displayUri(uri) + " (credentialsSecret '" + secretName + "')"
         val code = e match {
             case n: Neo4jException => Option(n.code()).getOrElse("")
             case _ => ""
@@ -113,11 +140,11 @@ object Neo4jConnectionUtil {
                     "Cannot reach the graph database " + at + ". Check the secret's 'uri': the host and Bolt port (7687 by default) must be reachable from " +
                         "the Datris server, a server with TLS needs a '+s' or '+ssc' scheme, and a single server without routing needs a 'bolt' scheme."
                 )
-            case _: IllegalArgumentException =>
-                Some("The graph credentialsSecret '" + secretName + "' has a 'uri' the driver cannot use. Correct it on Configuration → Secrets → Platform.")
+            case _ if quotesHiddenUri(e, uri) => Some("The graph database " + at + " failed.")
             case _ => None
         }
-        text.map { t =>
+        if (quotesHiddenUri(e, uri)) text.map(new DatrisException(_))
+        else text.map { t =>
             val out = new DatrisException(t + " Driver error: " + Option(e.getMessage).getOrElse(e.getClass.getSimpleName))
             out.initCause(e)
             out

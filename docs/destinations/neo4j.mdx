@@ -131,10 +131,10 @@ Rows are written in batches of 1,000, each in its own transaction, so a large lo
 Both names are reserved, so a pipeline with a column of either name is refused. Target nodes that a relationship creates get neither property until a pipeline loads them.
 
 <Warning>
-The last pipeline to write a node owns it. This includes a node you created yourself: if a pipeline loads a row with the same label and key, it updates your node and becomes its owner. A later `truncateBeforeWrite` run, or deleting the pipeline together with its data, then removes that node.
+The last pipeline to write a node owns it. This includes a node you created yourself: if a pipeline loads a row with the same label and key, it updates your node and becomes its owner. A later run of that pipeline with `truncateBeforeWrite` then removes the node.
 </Warning>
 
-If you delete a pipeline but keep its data, then create it again, the new pipeline gets a new id. It does not own the earlier nodes until it loads them again by key. The same applies to a pipeline restored from a catalog backup on another install.
+If you delete a pipeline and create it again, the new pipeline gets a new id. It does not own any earlier nodes that are still there until it loads them again by key. The same applies to a pipeline restored from a catalog backup on another install.
 
 ## Constraints and indexes
 
@@ -156,7 +156,7 @@ If the server refuses one, for example because the label already holds duplicate
 | `date`                                               | `DATE`     |
 | `timestamp`                                          | `LOCAL DATETIME` |
 
-Neo4j has no decimal type, so `decimal` values are stored as floating-point numbers. Use `string` for a column that must keep every digit. A `boolean` may be written `true`/`false`, `t`/`f`, `yes`/`no`, `y`/`n`, `on`/`off` or `1`/`0`. Dates and timestamps are ISO (`2026-12-29`, `2026-12-29 10:15:30` or `2026-12-29T10:15:30`); a time zone offset is accepted and dropped, keeping the time as written. Any value its column type cannot hold fails the run with an error naming the row and the column.
+Neo4j has no decimal type, so `decimal` values are stored as floating-point numbers. Use `string` for a column that must keep every digit. A `boolean` may be written `true`/`false`, `t`/`f`, `yes`/`no`, `y`/`n`, `on`/`off` or `1`/`0`. Dates and timestamps are ISO (`2026-12-29`, `2026-12-29 10:15:30` or `2026-12-29T10:15:30`); a time zone offset is accepted and dropped, keeping the time as written. Any value its column type cannot hold fails the run with an error naming the row and the column. That includes `NaN` and infinity in a number column; leave the cell empty instead.
 
 ## Errors
 
