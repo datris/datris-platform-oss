@@ -246,4 +246,24 @@ class GraphCypherSpec extends AnyFunSuite {
         val allowed = Set("Order", "order_id", "Customer", "customer_id", "PLACED_BY", Stamp, Name)
         for (s <- all; m <- "`([^`]*)`".r.findAllMatchIn(s)) assert(allowed.contains(m.group(1)), s"'${m.group(1)}' in: $s")
     }
+
+    // The lead's routing decision: a surviving node with the same key (a stub,
+    // an unstamped or another pipeline's node) is taken over after a truncate.
+    test("nodes are merged whenever there are key fields, also after a truncate, and created only without them") {
+        for (truncate <- Seq(false, true)) {
+            val keyed = graph().copy(truncateBeforeWrite = truncate)
+            assert(GraphCypher.writeNodes(keyed) == GraphCypher.upsert(keyed))
+            for (none <- Seq[Seq[String]](null, Nil)) {
+                val unkeyed = graph(keys = none, rels = null).copy(truncateBeforeWrite = truncate)
+                assert(GraphCypher.writeNodes(unkeyed) == GraphCypher.append(unkeyed))
+            }
+        }
+    }
+
+    test("a statement that matches on the key is never built without key fields: it would match the whole label") {
+        for (none <- Seq[Seq[String]](null, Nil)) {
+            intercept[DatrisException](GraphCypher.upsert(graph(keys = none)))
+            intercept[DatrisException](GraphCypher.relationship(graph(keys = none), 0))
+        }
+    }
 }

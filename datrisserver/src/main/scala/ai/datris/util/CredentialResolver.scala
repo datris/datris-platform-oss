@@ -72,6 +72,15 @@ case class ResolvedSqlServerCredentials(
     trustServerCertificate: Boolean = false
 )
 
+/** Graph database (Bolt) credentials, resolved from a Platform-tab secret named
+ *  by `GraphConfig.credentialsSecret`. `user` and `password` are both set or
+ *  both empty (an instance with authentication switched off). */
+case class ResolvedGraphCredentials(
+    uri: String,
+    user: Option[String],
+    password: Option[String]
+)
+
 object CredentialResolver {
 
     /** Case/underscore/hyphen-insensitive secret-field lookup shared by every
@@ -170,6 +179,27 @@ object CredentialResolver {
                 sqlServerRequiredFields(method, secret).forall(f => sqlServerField(secret, f).isDefined)
             case Left(_) => false
         }
+
+    /** URI schemes of the Bolt driver. */
+    val GraphUriSchemes: Seq[String] = Seq("bolt", "bolt+s", "bolt+ssc", "neo4j", "neo4j+s", "neo4j+ssc")
+
+    private val GraphFieldAliases: Map[String, Seq[String]] = Map(
+        "uri" -> Seq("url", "NEO4J_URI"),
+        "user" -> Seq("username", "NEO4J_USER"),
+        "password" -> Seq("NEO4J_PASSWORD")
+    )
+
+    private def graphField(secret: java.util.Map[String, String], canonical: String): Option[String] =
+        secretField(secret, canonical, GraphFieldAliases(canonical): _*).filter(_.trim.nonEmpty)
+
+    private def graphUri(secret: java.util.Map[String, String]): Option[String] = graphField(secret, "uri").map(_.trim)
+
+    private def isGraphUri(uri: String): Boolean = GraphUriSchemes.exists(s => uri.startsWith(s + "://"))
+
+    /** True when `secret` holds a Bolt `uri`. `user` and `password` are not
+     *  required (an instance may run without authentication). Presence check
+     *  only; same Platform-secret scan rationale as hasSnowflakeCredentials. */
+    def hasGraphCredentials(secret: java.util.Map[String, String]): Boolean = graphUri(secret).exists(isGraphUri)
 
     def resolve(objectStore: ObjectStore): ResolvedObjectStoreCredentials = {
         val provider = Option(objectStore.provider).getOrElse("minio").toLowerCase
@@ -315,6 +345,47 @@ object CredentialResolver {
             token = token,
             extra = secret.asScala.toMap
         )
+    }
+
+    /** Resolve graph database credentials from the Platform-tab secret named by
+     *  `GraphConfig.credentialsSecret`. Mirrors resolveSnowflake; the field
+     *  validation is [[resolveGraphFromSecret]]. */
+    def resolveGraph(secretName: String): ResolvedGraphCredentials = {
+        if (secretName == null || secretName.trim.isEmpty)
+            throw new DatrisException(
+                "Graph destination requires a credentialsSecret naming a Platform-tab secret (with field uri, plus user and password unless the server has authentication off). Create it on Configuration → Secrets → Platform, then set it on the destination."
+            )
+
+        SecretNames.requireNotServerManaged(secretName)
+        val secretPath = DatrisEnvironment.current.environment + "/" + secretName
+        val secret = SecretsUtil.getSecretMap(secretPath)
+            .getOrElse(throw new DatrisException(
+                "Graph credentialsSecret not found in Secrets Manager at path '" + secretPath + "' (looked up by name '" + secretName + "'). Create it on Configuration → Secrets → Platform."
+            ))
+        resolveGraphFromSecret(secretName, secret)
+    }
+
+    /** The field rules of a graph secret: `uri` with one of
+     *  [[GraphUriSchemes]], and `user` and `password` both or neither. No value
+     *  is ever put in an error. */
+    def resolveGraphFromSecret(secretName: String, secret: java.util.Map[String, String]): ResolvedGraphCredentials = {
+        val where = "Graph credentialsSecret '" + secretName + "' "
+        val fix = " Edit it on Configuration → Secrets → Platform."
+        val uri = graphUri(secret).getOrElse(throw new DatrisException(
+            where + "is missing required field 'uri' (e.g. neo4j+s://xxxxxxxx.databases.neo4j.io or bolt://graph.example.com:7687)." + fix
+        ))
+        if (!isGraphUri(uri))
+            throw new DatrisException(
+                where + "has a 'uri' that is not a Bolt address: it must start with one of " + GraphUriSchemes.map(_ + "://").mkString(", ") + "." + fix
+            )
+        val user = graphField(secret, "user").map(_.trim)
+        val password = graphField(secret, "password")
+        if (user.isDefined != password.isDefined)
+            throw new DatrisException(
+                where + "has '" + (if (user.isDefined) "user" else "password") + "' but is missing '" + (if (user.isDefined) "password" else "user") +
+                    "'. Set both, or neither for a server with authentication off." + fix
+            )
+        ResolvedGraphCredentials(uri, user, password)
     }
 
     /** Resolve SQL Server destination credentials from the Platform-tab secret

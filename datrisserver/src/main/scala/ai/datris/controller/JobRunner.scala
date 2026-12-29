@@ -376,6 +376,9 @@ class JobRunner(jobContext: JobContext) extends Runnable {
                 if (config.destination.chroma != null)
                     Some("chroma" -> runLoader("ChromaLoader")(new ChromaLoader(jobContextStamped).process()))
                 else None,
+                if (config.destination.graph != null)
+                    Some("neo4j" -> runLoader("Neo4jLoader")(new Neo4jLoader(jobContextStamped).process()))
+                else None,
                 // Scratch has no lineage dataset (LineageService.datasets leaves
                 // it out on purpose), so recordRunLineage writes this output with
                 // datasetId = null — a run record, never a catalogued dataset.

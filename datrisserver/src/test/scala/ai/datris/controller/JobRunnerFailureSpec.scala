@@ -377,4 +377,20 @@ class JobRunnerFailureSpec extends AnyFunSuite {
         assert(JobRunner.failingStage(thrownAt("ai.datris.util.DataQuality"), None) == "other")
         assert(JobRunner.failingStage(thrownAt("java.lang.ClassLoader"), None) == "other")
     }
+
+    // plans/stories/neo4j-destination.md, Step 8. The secret name is blank, so
+    // the loader fails before it reads any secret.
+    test("a graph destination runs Neo4jLoader, and its failure is reported under that name") {
+        val su = new CapturingStatusUtil
+        val (base, _) = stagedJob("run-graph-" + System.nanoTime(), su)
+        val config = new com.google.gson.Gson().fromJson(
+            """{"name":"staged_pipe","source":{"schemaProperties":{"fields":[{"name":"id","type":"string"}]}},
+              |"destination":{"schemaProperties":{"fields":[{"name":"id","type":"string"}]},
+              |"graph":{"credentialsSecret":"","label":"Item","keyFields":["id"],"ownerId":"o"}}}""".stripMargin,
+            classOf[PipelineConfig]
+        )
+        val e = intercept[DatrisException](new JobRunner(base.copy(config = config)).run())
+        assert(e.getMessage.contains("Neo4jLoader failed: Graph destination requires a credentialsSecret"), e.getMessage)
+        assert(su.events.exists { case (process, state, code, _) => process == "Neo4jLoader" && state == "end" && code == "error" }, su.events)
+    }
 }

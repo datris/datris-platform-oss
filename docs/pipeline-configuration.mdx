@@ -92,7 +92,7 @@ You don't need to write JSON by hand — once you have the Datris Data Platform 
 | `protection.purgeSource` | boolean | No | Only read when a source field carries `protect`. Default `true`: once the protected copy exists, the ingest object (bucket drop, Kafka temp object, or archive drop) is deleted along with the raw staged file. `false` keeps the ingest object. See [Field Protection](/transformation/field-protection#source-retention). |
 | `protection.preset` | string | No | `hipaa-safe-harbor` recognises HIPAA Safe Harbor identifiers from field names: saving is refused while a recognised field has no `protect` (unless exempted), and a recognised column added later by schema evolution is protected in the same run. Delimited (CSV) pipelines only; refused on JSON, XML and unstructured sources. An aid, not a certification. See [HIPAA Safe Harbor preset](/transformation/field-protection#hipaa-safe-harbor-preset). |
 | `protection.presetExempt` | array | No | Field names the preset recognises that you keep unprotected on purpose (case-insensitive). Only read when `protection.preset` is set. |
-| `destination.authoritative` | string | No | For pipelines with several destinations only: which destination kind (`postgres`, `mongodb`, `snowflake`, `databricks`, `sqlserver`, …) is the golden copy. Without it, all of them show as *undeclared* in lineage until you decide. |
+| `destination.authoritative` | string | No | For pipelines with several destinations only: which destination kind (`postgres`, `mongodb`, `snowflake`, `databricks`, `sqlserver`, `neo4j`, …) is the golden copy. Without it, all of them show as *undeclared* in lineage until you decide. |
 | `unityCatalog` | object | No | `{ "enabled": true }` on a Databricks destination pushes table/column comments, tags, run properties and lineage to Unity Catalog after each load (`comments`, `tags`, `properties`, `lineage` default on; set one to `false` to drop that group); a Databricks pipeline with no block follows the install default `DATRIS_UNITY_CATALOG_DEFAULT`. On an object-store Iceberg destination it registers the table (`credentialsSecret`, `catalog`, `schema`, `catalogMode`). See [Unity Catalog](/destinations/unity-catalog). |
 
 ### Source
@@ -341,6 +341,24 @@ Exactly one of `usePostgres`, `useMongoDB`, `useSnowflake`, `useDatabricks`, or 
 | `metadata` | object | Key-value metadata to attach to each chunk |
 | `embeddingSecretName` | string | Optional override of the embedding Vault secret. Defaults to the server-level `ai.embedding.secretName`. |
 | `chromaSecretName` | string | Vault secret for Chroma connection |
+
+### Destination > Graph
+
+Loads each row as a node in a Neo4j database you run. Columns only: JSON and XML documents and unstructured files are refused. See [Neo4j](/destinations/neo4j).
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `credentialsSecret` | string | | Required. Platform secret holding `uri`, plus `user` and `password` unless the server has authentication off |
+| `database` | string | server default | Database on the server |
+| `label` | string | | Required. Node label (case-sensitive) |
+| `keyFields` | string[] | | Columns that identify a node; with them a run updates nodes, without them every row adds one |
+| `truncateBeforeWrite` | boolean | `false` | Remove the nodes this pipeline wrote, then load. Other nodes of the label stay |
+| `relationships[].type` | string | | Relationship type (case-sensitive). `relationships` requires `keyFields` |
+| `relationships[].sourceField` | string | | Column whose value identifies the target node |
+| `relationships[].targetLabel` | string | | Label of the target node (case-sensitive) |
+| `relationships[].targetKeyField` | string | | Property of the target node holding the value |
+| `relationships[].direction` | string | `out` | `out` (to the target) or `in` (from the target) |
+| `ownerId` | string | | Set by the server; a value in the request is ignored |
 
 ### Chunking Config
 

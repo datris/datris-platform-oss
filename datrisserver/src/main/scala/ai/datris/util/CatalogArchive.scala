@@ -127,7 +127,9 @@ object CatalogArchive {
       * every inline credential removed (see [[redactionWarnings]]): the
       * preprocessor's and the REST destination's `bearerToken`/`apiKey`, and
       * parameters 3 and 4 (bearer token, API key) of each `restEndpoint` row
-      * function. Unity Catalog settings are configuration and stay. */
+      * function. A graph destination's `ownerId` is cleared too: it marks the
+      * nodes this install's pipeline wrote, and the save that restores the
+      * pipeline decides the id there. Unity Catalog settings are configuration and stay. */
     def stripPipelineForExport(p: PipelineConfig): PipelineConfig = {
         def clearRest(r: ai.datris.model.RestEndpoint) = if (r == null) null else r.copy(bearerToken = null, apiKey = null)
         val transformation =
@@ -145,7 +147,13 @@ object CatalogArchive {
             createdByKeyLabel = null,
             version = 1,
             preprocessor = clearRest(p.preprocessor),
-            destination = if (p.destination == null) null else p.destination.copy(restEndpoint = clearRest(p.destination.restEndpoint)),
+            destination =
+                if (p.destination == null) null
+                else
+                    p.destination.copy(
+                        restEndpoint = clearRest(p.destination.restEndpoint),
+                        graph = if (p.destination.graph == null) null else p.destination.graph.copy(ownerId = null)
+                    ),
             transformation = transformation
         )
     }
@@ -217,6 +225,7 @@ object CatalogArchive {
             if (d.pgvector != null) { add(d.pgvector.embeddingSecretName); add(d.pgvector.postgresSecretName) }
             if (d.milvus != null) { add(d.milvus.embeddingSecretName); add(d.milvus.milvusSecretName) }
             if (d.chroma != null) { add(d.chroma.embeddingSecretName); add(d.chroma.chromaSecretName) }
+            if (d.graph != null) add(d.graph.credentialsSecret)
         }
         if (p.source != null && p.source.databaseAttributes != null) {
             val a = p.source.databaseAttributes

@@ -199,11 +199,15 @@ object EntityVersionAPIController {
     /** The config a pipeline version restore saves (decision D2): with a
       * live pipeline, the snapshot's definition under the live `name`,
       * `catalog`, owner (`createdByKeyLabel`) and earlier names, so a restore
-      * brings back the definition and never moves the pipeline; for a
+      * brings back the definition and never moves the pipeline (a graph
+      * destination keeps the live `ownerId`, which marks its nodes); for a
       * deleted pipeline (`live` null), the snapshot under the requested name. */
     def pipelineRestoreCandidate(name: String, snap: PipelineConfig, live: PipelineConfig): PipelineConfig =
         if (live != null)
-            snap.copy(name = name, catalog = live.catalog, createdByKeyLabel = live.createdByKeyLabel, previousNames = live.previousNames)
+            PipelineAPIController.withLiveGraphOwner(
+                snap.copy(name = name, catalog = live.catalog, createdByKeyLabel = live.createdByKeyLabel, previousNames = live.previousNames),
+                live
+            )
         else snap.copy(name = name, catalog = restoredCatalog(snap.catalog))
 
     /** The catalog a version restore of a DELETED item re-creates it with

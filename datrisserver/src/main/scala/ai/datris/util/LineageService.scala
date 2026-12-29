@@ -196,6 +196,10 @@ object LineageService {
         if (d.pgvector != null) out += vectorDatasetRef("pgvector", d.pgvector.tableName, Option(d.pgvector.schemaName))
         if (d.milvus != null) out += vectorDatasetRef("milvus", d.milvus.collectionName, None)
         if (d.chroma != null) out += vectorDatasetRef("chroma", d.chroma.collectionName, None)
+        // The label the pipeline loads; relationship targets are not datasets
+        // of this pipeline (their stubs hold only a key).
+        if (d.graph != null)
+            out += DatasetRef("neo4j", List("database" -> Option(d.graph.database).map(_.trim).getOrElse(""), "label" -> d.graph.label))
         // `d.scratch` is deliberately NOT a dataset: a scratch result is a
         // throwaway JSON-lines object under `_scratch/<pipeline>/` that expires,
         // is never catalogued and is never queryable later. Giving it a node

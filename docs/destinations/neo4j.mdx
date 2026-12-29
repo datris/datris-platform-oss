@@ -1,0 +1,171 @@
+---
+title: "Load data into Neo4j as nodes and relationships from an AI agent or pipeline"
+sidebarTitle: "Neo4j"
+description: "Load CSV rows into your own Neo4j graph database as labelled nodes, with key-based updates, optional relationships and credentials kept in a Datris secret."
+---
+
+Use this destination when you want an agent or a scheduled pipeline to land validated data in a graph database you already run. Each row becomes one node with the label you choose. With key fields, a later run updates the same nodes instead of adding new ones. An optional relationship mapping links each node to a node of another label.
+
+Neo4j is an external target: Datris never installs or starts one. Credentials are per pipeline, referenced by name through `credentialsSecret`, the same model as the [Snowflake](/destinations/snowflake) and [SQL Server](/destinations/sql-server) destinations. Datris connects over Bolt with the official Neo4j driver, and the target can be Neo4j Community, Neo4j Enterprise or Neo4j Aura.
+
+## Before you start
+
+- **A running Neo4j the Datris server can reach.** Datris uses the Bolt port (`7687` by default), not the browser's HTTP port (`7474`). From inside the Datris container, `localhost` is the container itself: use the database host's name or address.
+- **A user that may write.** It needs to create and delete nodes and relationships. The right to create constraints and indexes is recommended: without it the load still runs, with a warning, but updates get slower as the graph grows.
+- **The right URI scheme.** The scheme decides encryption and routing:
+
+| Scheme      | Encryption | Use it for |
+|-------------|------------|------------|
+| `bolt`      | none       | One server on a private network |
+| `bolt+s`    | TLS, trusted certificate | One server with a certificate from a public authority |
+| `bolt+ssc`  | TLS, any certificate | One server with a self-signed certificate |
+| `neo4j`     | none       | A cluster, with routing |
+| `neo4j+s`   | TLS, trusted certificate | Neo4j Aura, or a cluster with a trusted certificate |
+| `neo4j+ssc` | TLS, any certificate | A cluster with a self-signed certificate |
+
+Neo4j Community has a single user database, so leave `database` blank there.
+
+## Create the platform secret in Datris
+
+On **Configuration → Secrets → Platform**, create a secret (for example `graphdb`):
+
+| Field      | Required | Notes |
+|------------|----------|-------|
+| `uri`      | yes      | For example `bolt://graph.example.com:7687` or `neo4j+s://xxxxxxxx.databases.neo4j.io`. Also accepted as `url` or `NEO4J_URI` |
+| `user`     | with `password` | Also accepted as `username` or `NEO4J_USER` |
+| `password` | with `user` | Also accepted as `NEO4J_PASSWORD` |
+
+Set both `user` and `password`, or neither for a server with authentication switched off. The database name is not in the secret: each pipeline names it, so one secret can serve several databases on the same server.
+
+## Configuration
+
+```json
+{
+  "name": "orders_graph",
+  "source": {
+    "schemaProperties": {
+      "fields": [
+        { "name": "order_id", "type": "int" },
+        { "name": "customer_id", "type": "int" },
+        { "name": "amount", "type": "double" }
+      ]
+    },
+    "fileAttributes": {
+      "csvAttributes": { "delimiter": ",", "header": true, "encoding": "UTF-8" }
+    }
+  },
+  "destination": {
+    "graph": {
+      "credentialsSecret": "graphdb",
+      "label": "Order",
+      "keyFields": ["order_id"],
+      "relationships": [
+        {
+          "type": "PLACED_BY",
+          "sourceField": "customer_id",
+          "targetLabel": "Customer",
+          "targetKeyField": "customer_id",
+          "direction": "out"
+        }
+      ]
+    }
+  }
+}
+```
+
+### Field reference
+
+| Field                 | Required | Default | Description |
+|-----------------------|----------|---------|-------------|
+| `credentialsSecret`   | yes      |         | Name of the Platform secret holding `uri`, `user` and `password` |
+| `database`            | no       | server default | Database on the server |
+| `label`               | yes      |         | Label of the nodes this pipeline writes. Case-sensitive |
+| `keyFields`           | no       |         | Columns that identify a node. Set them to update nodes instead of adding new ones |
+| `truncateBeforeWrite` | no       | `false` | Remove the nodes this pipeline wrote before loading (see below) |
+| `relationships`       | no       |         | Links to nodes of other labels. Requires `keyFields` |
+| `ownerId`             | set by Datris | | Marks this pipeline's nodes. Any value you send is ignored |
+
+Each entry of `relationships`:
+
+| Field            | Required | Default | Description |
+|------------------|----------|---------|-------------|
+| `type`           | yes      |         | Relationship type. Case-sensitive |
+| `sourceField`    | yes      |         | Column whose value identifies the target node |
+| `targetLabel`    | yes      |         | Label of the target node. Case-sensitive |
+| `targetKeyField` | yes      |         | Property of the target node that holds the value |
+| `direction`      | no       | `out`   | `out`: from this pipeline's node to the target. `in`: from the target to this pipeline's node |
+
+Labels, relationship types, key fields and `targetKeyField` start with a letter or `_`, then use letters, digits and `_`, up to 128 characters. A pipeline that breaks the rule is refused when you save it.
+
+The source must have columns. JSON and XML documents, which land as one field, and unstructured files are refused. A graph destination can be combined with other destinations, but not with Live Read (`scratch`).
+
+## How rows are written
+
+Every column of the destination schema becomes a node property, including a relationship's `sourceField`.
+
+- **With `keyFields`:** a node with the same key is updated, otherwise a new one is created. Run the same file twice and the number of nodes stays the same. Every key column needs a value in every row; an empty one fails the run.
+- **Without `keyFields`:** every row creates a new node, so running the same file twice doubles them.
+- **With `truncateBeforeWrite`:** the nodes of this label that this pipeline wrote are removed first, then the rows are loaded as above. Nodes written by other pipelines or by your own tools stay.
+
+An empty cell sets no property. On an update it removes the property the node had, as an empty cell writes `NULL` in the SQL destinations. Properties that are not among the pipeline's columns are left alone.
+
+### Relationships
+
+For each row with a value in `sourceField`, Datris finds the target node by `targetKeyField`, or creates it holding only that key, then creates the relationship if it does not exist. Because a missing target is created, it does not matter which pipeline runs first. When another pipeline later loads that target with the same key, it fills in the rest of the node.
+
+Give `sourceField` the same type as the target's key column. The number `10` and the text `"10"` are different keys in a graph.
+
+When a row's `sourceField` changes, the next run adds a relationship to the new target. The old relationship stays; remove it in Neo4j if you do not want it.
+
+### Not one transaction
+
+Rows are written in batches of 1,000, each in its own transaction, so a large load does not need a large server. If a run fails, the batches before the failure stay. With `truncateBeforeWrite`, that can leave the label partly loaded until the next successful run. With `keyFields`, running again completes the load without duplicates.
+
+## Properties Datris adds to your nodes
+
+| Property                | Value |
+|-------------------------|-------|
+| `_datris_pipeline`      | An id that marks which pipeline owns the node. It matches `ownerId` in the pipeline's configuration |
+| `_datris_pipeline_name` | The pipeline's name when the node was last written. For information only: it can be out of date after a rename |
+
+Both names are reserved, so a pipeline with a column of either name is refused. Target nodes that a relationship creates get neither property until a pipeline loads them.
+
+<Warning>
+The last pipeline to write a node owns it. This includes a node you created yourself: if a pipeline loads a row with the same label and key, it updates your node and becomes its owner. A later `truncateBeforeWrite` run, or deleting the pipeline together with its data, then removes that node.
+</Warning>
+
+If you delete a pipeline but keep its data, then create it again, the new pipeline gets a new id. It does not own the earlier nodes until it loads them again by key. The same applies to a pipeline restored from a catalog backup on another install.
+
+## Constraints and indexes
+
+Before each load Datris makes sure these exist, and creates them if not:
+
+- a uniqueness constraint on `label` and `keyFields`, and on each relationship's `targetLabel` and `targetKeyField`
+- an index on `_datris_pipeline` for `label`
+
+If the server refuses one, for example because the label already holds duplicate keys or the user lacks the right, the run logs a warning and continues.
+
+## Type mapping
+
+| Source type                                          | Neo4j type |
+|------------------------------------------------------|------------|
+| `string`, `varchar(n)`, `char(n)`                    | `STRING`   |
+| `int`, `smallint`, `tinyint`, `bigint`               | `INTEGER`  |
+| `float`, `double`, `decimal(p,s)`                    | `FLOAT`    |
+| `boolean`                                            | `BOOLEAN`  |
+| `date`                                               | `DATE`     |
+| `timestamp`                                          | `LOCAL DATETIME` |
+
+Neo4j has no decimal type, so `decimal` values are stored as floating-point numbers. Use `string` for a column that must keep every digit. A `boolean` may be written `true`/`false`, `t`/`f`, `yes`/`no`, `y`/`n`, `on`/`off` or `1`/`0`. Dates and timestamps are ISO (`2026-12-29`, `2026-12-29 10:15:30` or `2026-12-29T10:15:30`); a time zone offset is accepted and dropped, keeping the time as written. Any value its column type cannot hold fails the run with an error naming the row and the column.
+
+## Errors
+
+The run status names `Neo4jLoader` as the failing step. A rejected login, an unreachable server and an unknown database each name the secret or the setting to correct. If the server is up but cannot be reached, check the port and the URI scheme first: a server that requires TLS needs a `+s` or `+ssc` scheme.
+
+## Other Bolt databases
+
+Other databases that speak Bolt and Cypher, such as Memgraph, are Bolt-compatible and may work, but they are not tested. Use a `bolt` scheme and leave `database` blank. Such a server may refuse the constraint and index statements; the load then continues with a warning.
+
+## Completion notification
+
+A pipeline notification is published to ActiveMQ on completion, with `destination` set to `neo4j` and `table` set to the label. See [Notifications](/notifications) for details.

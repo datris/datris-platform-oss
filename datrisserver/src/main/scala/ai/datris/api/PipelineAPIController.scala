@@ -8,7 +8,7 @@ Copyright (C) 2026 Datris (https://datris.ai)
 import com.google.common.base.Throwables
 import com.google.gson.{Gson, JsonObject}
 import ai.datris.auth.{CapabilityCheck, CapabilityDeniedException, ResolvedKeyAccess, ResourceHiddenException, VersionActor}
-import ai.datris.model.{PipelineConfig, DatrisEnvironment, DatrisException, EntityVersion, GlobalJobContext, UnityCatalogSync, ValidationException}
+import ai.datris.model.{PipelineConfig, DatrisEnvironment, DatrisException, EntityVersion, GlobalJobContext, GraphConfig, UnityCatalogSync, ValidationException}
 import ai.datris.util.{PipelineConfigIO, NoSQLDbUtil}
 import ai.datris.util._
 import jakarta.servlet.http.HttpServletRequest
@@ -386,20 +386,24 @@ class PipelineAPIController {
         // on an unrelated edit. An explicit empty list / stamp=false in the
         // body still clears/disables.
         // `previousNames` is server-maintained: always the stored value.
+        // So is `destination.graph.ownerId`: the stored value, else a new one.
         // A restore takes the snapshot verbatim: nothing omitted is kept.
-        val preserved = PipelineAliases.carriedOver(
-            if (existing != null && restore.isEmpty)
-                tagged.copy(
-                    tags = if (tagged.tags == null) existing.tags else tagged.tags,
-                    provenance = if (tagged.provenance == null) existing.provenance else tagged.provenance,
-                    // Authority declarations follow the same rule: omitted ⇒ keep.
-                    authoritative = if (tagged.authoritative == null) existing.authoritative else tagged.authoritative,
-                    destination =
-                        if (tagged.destination != null && tagged.destination.authoritative == null && existing.destination != null)
-                            tagged.destination.copy(authoritative = existing.destination.authoritative)
-                        else tagged.destination
-                )
-            else tagged,
+        val preserved = PipelineAPIController.withGraphOwner(
+            PipelineAliases.carriedOver(
+                if (existing != null && restore.isEmpty)
+                    tagged.copy(
+                        tags = if (tagged.tags == null) existing.tags else tagged.tags,
+                        provenance = if (tagged.provenance == null) existing.provenance else tagged.provenance,
+                        // Authority declarations follow the same rule: omitted ⇒ keep.
+                        authoritative = if (tagged.authoritative == null) existing.authoritative else tagged.authoritative,
+                        destination =
+                            if (tagged.destination != null && tagged.destination.authoritative == null && existing.destination != null)
+                                tagged.destination.copy(authoritative = existing.destination.authoritative)
+                            else tagged.destination
+                    )
+                else tagged,
+                existing
+            ),
             existing
         )
         // Source-of-authority rules are validated against every other
@@ -1601,6 +1605,28 @@ class PipelineAPIController {
 }
 
 object PipelineAPIController {
+
+    /** `candidate` with its graph destination's `ownerId` decided by the
+      * server: the stored config's value, else (a new pipeline, or a graph
+      * destination added now) a new UUID. A value in the body, a snapshot or an
+      * archive is never taken: it marks the nodes a pipeline may truncate and
+      * delete, so it could claim another pipeline's. An id and not the name,
+      * because a rename frees the name for another pipeline. */
+    private[api] def withGraphOwner(candidate: PipelineConfig, stored: PipelineConfig): PipelineConfig =
+        if (graphOf(candidate) == null) candidate
+        else withOwner(candidate, graphOwnerOf(stored).getOrElse(java.util.UUID.randomUUID().toString))
+
+    /** A version restore's candidate (built from `snap`) with the live graph
+      * destination's `ownerId`, when both have a graph destination. */
+    private[api] def withLiveGraphOwner(candidate: PipelineConfig, live: PipelineConfig): PipelineConfig =
+        if (graphOf(candidate) == null) candidate else graphOwnerOf(live).map(withOwner(candidate, _)).getOrElse(candidate)
+
+    private def graphOf(c: PipelineConfig): GraphConfig = if (c == null || c.destination == null) null else c.destination.graph
+
+    private def graphOwnerOf(c: PipelineConfig): Option[String] = Option(graphOf(c)).flatMap(g => Option(g.ownerId)).filter(_.trim.nonEmpty)
+
+    private def withOwner(c: PipelineConfig, owner: String): PipelineConfig =
+        c.copy(destination = c.destination.copy(graph = c.destination.graph.copy(ownerId = owner)))
 
     private val auditLogger: Logger = LoggerFactory.getLogger(classOf[PipelineAPIController])
 

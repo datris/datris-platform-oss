@@ -108,6 +108,12 @@ lazy val datrisserver = project
             "io.netty" % "netty-transport-native-epoll" % "4.1.137.Final",
             "io.netty" % "netty-transport-native-kqueue" % "4.1.137.Final",
             "io.netty" % "netty-transport-native-unix-common" % "4.1.137.Final",
+            // tcnative has its own version line. The Java classes must match the
+            // native library (netty-tcnative-boringssl-static, 2.0.78 through
+            // azure-core-http-netty); neo4j-bolt-connection-netty asks for newer
+            // classes only, which would split the pair. The two move together.
+            "io.netty" % "netty-tcnative-classes" % "2.0.78.Final",
+            "io.netty" % "netty-tcnative-boringssl-static" % "2.0.78.Final",
             // gRPC (qdrant + milvus clients): MadeYouReset HTTP/2 DDoS
             // (CVE in grpc-netty-shaded < 1.75.0). All io.grpc artifacts move
             // together — mixed grpc versions misbehave at runtime.
@@ -304,6 +310,15 @@ lazy val allDependencies = Seq(
     // dependencies, so no netty/reactor exclusions are needed.
     "com.microsoft.sqlserver" % "mssql-jdbc" % "12.8.2.jre11",
     "com.microsoft.azure" % "msal4j" % "1.23.1",
+    // Neo4j graph destination (Neo4jLoader), over Bolt. Apache 2.0; talks to a
+    // database the user runs, Neo4j itself is never bundled. Stay on 5.28: 6.x
+    // was not checked against the Java 17 build and runtime. Its POM brings
+    // neo4j-bolt-connection-netty, reactor-core and reactive-streams; netty is
+    // held to one version by the dependencyOverrides pins above. That jar is
+    // built against netty 4.2 but needs it only for the io_uring transport,
+    // which it uses when netty-transport-classes-io_uring is present: do not
+    // add that artifact while netty is pinned to 4.1.
+    "org.neo4j.driver" % "neo4j-java-driver" % "5.28.16",
 
     // Kafka. 4.2.2 is the first release with the protocol-reader allocation
     // fixes (GHSA-7xcv-9qfj-9q57, GHSA-ppj6-m59w-vr92); no 3.x release has

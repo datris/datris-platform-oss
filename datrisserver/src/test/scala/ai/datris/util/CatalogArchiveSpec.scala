@@ -871,4 +871,13 @@ class CatalogArchiveSpec extends AnyFunSuite {
         )
         assert(requiredSecrets(Nil, Seq(p)) == Seq(RequiredSecret("graphdb", Seq("orders_graph"), "platform")))
     }
+
+    test("an exported graph destination carries no ownerId; the rest of the block travels") {
+        val p = new com.google.gson.Gson().fromJson(
+            """{"name":"orders_graph","destination":{"graph":{"credentialsSecret":"graphdb","label":"Order","ownerId":"this-installs-id"}}}""",
+            classOf[PipelineConfig]
+        )
+        val g = CatalogArchive.stripPipelineForExport(p).destination.graph
+        assert(g.ownerId == null && g.label == "Order" && g.credentialsSecret == "graphdb")
+    }
 }

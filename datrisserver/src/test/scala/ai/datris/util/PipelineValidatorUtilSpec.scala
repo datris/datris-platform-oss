@@ -1645,4 +1645,16 @@ class PipelineValidatorUtilSpec extends AnyFunSuite {
         assert(validationError(cfg).isEmpty, validationError(cfg))
         assert(!gson.toJson(PipelineValidatorUtil.modify(cfg)).contains("\"graph\""), "no graph block appears on a config without one")
     }
+
+    test("graph: a key field named twice, in any case, is refused") {
+        val m = graphRefusal(graphConfig(graphBlock(keyFields = """["order_id","ORDER_ID"]""")))
+        assert(m.contains("keyFields") && m.contains("more than once"), m)
+    }
+
+    test("graph: a protected key field follows the rule of the other destinations: only hmac keeps rows distinct") {
+        def fields(method: String) = s"""[{"name":"order_id","type":"string","protect":{"method":"$method"}},{"name":"customer_id","type":"int"}]"""
+        val m = graphRefusal(graphConfig(fields = fields("mask")))
+        assert(m.contains("order_id") && m.contains("keyFields"), m)
+        assert(validationError(graphConfig(fields = fields("hmac"))).isEmpty)
+    }
 }

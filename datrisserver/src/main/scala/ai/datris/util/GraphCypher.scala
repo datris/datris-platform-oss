@@ -1,0 +1,110 @@
+package ai.datris.util
+
+/*
+Datris
+Copyright (C) 2026 Datris (https://datris.ai)
+ */
+
+import ai.datris.model.{DatrisException, GraphConfig}
+
+import scala.collection.JavaConverters._
+
+/** Cypher text for a `destination.graph` block: pure strings, no driver. Only
+  * names that pass [[GraphIdentifiers]] reach the text; every value, and every
+  * non-key column name, travels in the parameters:
+  *   - `$rows`: a list of `{key: {..}, props: {..}, rels: {r0: .., r1: ..}}`
+  *     ([[Neo4jLoader.rowParams]])
+  *   - `$owner`: `graph.ownerId`
+  *   - `$ownerName`: the pipeline's name
+  *
+  * The stamp is set, never matched, on a write: a node with the same key is
+  * taken over whoever wrote it. It is the only thing [[truncate]] goes by. */
+object GraphCypher {
+    import GraphIdentifiers.{NameProperty, StampProperty, quote}
+
+    /** Nodes one [[truncate]] statement deletes at most. */
+    val TruncateBatch = 10000
+
+    private val Stamp = "n." + quote(StampProperty)
+
+    /** The key columns, in order; Nil when none are set. */
+    def keysOf(graph: GraphConfig): List[String] = Option(graph.keyFields).map(_.asScala.toList).getOrElse(Nil)
+
+    /** Create or update the node of each row's key. */
+    def upsert(graph: GraphConfig): String = {
+        requireOwner(graph)
+        "UNWIND $rows AS row MERGE " + keyedNode(graph) + " SET n += row.props, " + stamps
+    }
+
+    /** Create one node per row. */
+    def append(graph: GraphConfig): String = {
+        requireOwner(graph)
+        "UNWIND $rows AS row CREATE (n:" + quote(graph.label) + ") SET n = row.props, " + stamps
+    }
+
+    /** The statement that writes a batch's nodes: [[upsert]] whenever there are
+      * key fields, also after a truncate, so a node the truncate left alone (a
+      * stub, or one another writer owns) is taken over rather than colliding
+      * with the uniqueness constraint; [[append]] without key fields. */
+    def writeNodes(graph: GraphConfig): String = if (keysOf(graph).nonEmpty) upsert(graph) else append(graph)
+
+    /** Link the nodes of a batch to relationship `index`'s targets, creating a
+      * target that does not exist yet as a stub holding only its key. Neither
+      * the stub nor the relationship is stamped. */
+    def relationship(graph: GraphConfig, index: Int): String = {
+        val r = graph.relationships.get(index)
+        val value = "row.rels.r" + index
+        val rel = "[:" + quote(r.`type`) + "]"
+        // Gson and Jackson skip Scala defaults: an omitted direction is null.
+        val arrow = Option(r.direction).getOrElse("out") match {
+            case "out" => "-" + rel + "->"
+            case "in" => "<-" + rel + "-"
+            case other => throw new DatrisException("Unsupported relationship direction '" + other + "' (out or in)")
+        }
+        "UNWIND $rows AS row WITH row WHERE " + value + " IS NOT NULL MATCH " + keyedNode(graph) +
+            " MERGE (m:" + quote(r.targetLabel) + " {" + quote(r.targetKeyField) + ": " + value + "})" +
+            " MERGE (n)" + arrow + "(m)"
+    }
+
+    /** Delete up to [[TruncateBatch]] nodes of the label that carry this
+      * pipeline's stamp; run it until `deleted` is 0. */
+    def truncate(graph: GraphConfig): String = {
+        requireOwner(graph)
+        "MATCH (n:" + quote(graph.label) + ") WHERE " + Stamp + " = $owner WITH n LIMIT " + TruncateBatch + " DETACH DELETE n RETURN count(*) AS deleted"
+    }
+
+    /** Uniqueness of the label's own key (none without key fields), then of
+      * each relationship target's key. */
+    def constraints(graph: GraphConfig): Seq[String] = {
+        val label = quote(graph.label)
+        val own = keysOf(graph).map(k => "n." + quote(k)) match {
+            case Nil => Nil
+            case one :: Nil => Seq(constraint(label, one))
+            case many => Seq(constraint(label, many.mkString("(", ", ", ")")))
+        }
+        val targets = Option(graph.relationships).map(_.asScala.toList).getOrElse(Nil)
+            .map(r => constraint(quote(r.targetLabel), "n." + quote(r.targetKeyField)))
+        (own ++ targets).distinct
+    }
+
+    /** The index [[truncate]] finds this pipeline's nodes with. */
+    def stampIndex(graph: GraphConfig): String =
+        "CREATE INDEX IF NOT EXISTS FOR (n:" + quote(graph.label) + ") ON (" + Stamp + ")"
+
+    private def constraint(label: String, properties: String): String =
+        "CREATE CONSTRAINT IF NOT EXISTS FOR (n:" + label + ") REQUIRE " + properties + " IS UNIQUE"
+
+    private def stamps: String = Stamp + " = $owner, n." + quote(NameProperty) + " = $ownerName"
+
+    /** ``(n:`Label` {`key`: row.key.`key`, ..})``. Without keys the pattern
+      * would match every node of the label, so that is refused. */
+    private def keyedNode(graph: GraphConfig): String = {
+        val keys = keysOf(graph)
+        if (keys.isEmpty) throw new DatrisException("A graph statement that matches on the key needs 'destination.graph.keyFields'")
+        "(n:" + quote(graph.label) + " {" + keys.map(quote).map(k => k + ": row.key." + k).mkString(", ") + "})"
+    }
+
+    private def requireOwner(graph: GraphConfig): Unit =
+        if (graph.ownerId == null || graph.ownerId.trim.isEmpty)
+            throw new DatrisException("The pipeline's 'destination.graph.ownerId' is missing. Save the pipeline again; the server sets it")
+}

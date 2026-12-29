@@ -337,6 +337,74 @@ components:
           description: >-
             Field names the preset recognises that are kept unprotected on
             purpose (case-insensitive). Only read when `preset` is set.
+    GraphDestination:
+      type: object
+      description: >-
+        Loads each row as one node in a Neo4j database over Bolt. Needs a
+        source with columns: JSON and XML documents and unstructured files are
+        refused, and it cannot be combined with `scratch`. Names that become
+        part of a statement (`label`, `keyFields`, relationship `type`,
+        `targetLabel`, `targetKeyField`) must match
+        `^[A-Za-z_][A-Za-z0-9_]{0,127}$`. Each batch of 1,000 rows is its own
+        transaction, so a failed run keeps the batches before the failure.
+      required: [credentialsSecret, label]
+      properties:
+        credentialsSecret:
+          type: string
+          description: >-
+            Platform secret with `uri` (scheme `bolt`, `bolt+s`, `bolt+ssc`,
+            `neo4j`, `neo4j+s` or `neo4j+ssc`) and, unless the server has
+            authentication off, `user` and `password`
+        database:
+          type: string
+          nullable: true
+          description: Database on the server; blank or null uses the server's default
+        label:
+          type: string
+          description: Label of the nodes this pipeline writes (case-sensitive)
+        keyFields:
+          type: array
+          items: { type: string }
+          description: >-
+            Columns that identify a node. With them a load updates the node of
+            the same key or creates it; without them every row creates a node.
+        truncateBeforeWrite:
+          type: boolean
+          default: false
+          description: >-
+            Remove the nodes of `label` this pipeline wrote before loading.
+            Other nodes of the label stay.
+        relationships:
+          type: array
+          description: Links from each row's node to a node of another label. Requires `keyFields`.
+          items:
+            type: object
+            required: [type, sourceField, targetLabel, targetKeyField]
+            properties:
+              type:
+                type: string
+                description: Relationship type (case-sensitive)
+              sourceField:
+                type: string
+                description: Column whose value identifies the target node; an empty cell writes no relationship
+              targetLabel:
+                type: string
+                description: Label of the target node, created with only its key when missing
+              targetKeyField:
+                type: string
+                description: Property of the target node that holds the value
+              direction:
+                type: string
+                enum: [out, in]
+                default: out
+                description: '`out`: to the target; `in`: from the target'
+        ownerId:
+          type: string
+          readOnly: true
+          description: >-
+            Id the server gives the pipeline's nodes (their `_datris_pipeline`
+            property). Set at the first save and kept; a value in the request
+            is ignored.
     UnityCatalogSync:
       type: object
       description: >-
@@ -2147,7 +2215,7 @@ paths:
                 destination:
                   type: object
                   description: |
-                    Destination configuration (database, objectStore, kafka, activeMQ, restEndpoint, qdrant, weaviate, milvus, chroma, pgvector).
+                    Destination configuration (database, objectStore, kafka, activeMQ, restEndpoint, qdrant, weaviate, milvus, chroma, pgvector, graph).
 
                     The database destination selects its engine with exactly one of `usePostgres`, `useMongoDB`, `useSnowflake`, `useDatabricks`, or `useSqlServer` (boolean, default `false`). Snowflake and Databricks additionally take `credentialsSecret` (a Platform secret) and `warehouse` (Snowflake warehouse name / Databricks SQL warehouse ID); for Databricks, `dbName` names the Unity Catalog catalog. For Databricks, `warehouse` may be omitted when the credentials secret has a `warehouse` field (aliases `httpPath`, `http_path`, `DATABRICKS_WAREHOUSE`). `useSqlServer` loads a Microsoft SQL Server or Azure SQL database and requires `credentialsSecret` (a Platform secret with `host`, optional `port`, and `authMethod` — `sql` (default): `user`, `password`; `entraServicePrincipal`: `clientId`, `clientSecret`, `tenantId`; `entraPassword`: `user`, `password`; `entraManagedIdentity`: optional `managedIdentityClientId`; `kerberos`: `principal` plus either `password` or `jaasConfigurationName` (keytab)); `dbName` is the database on that server and `schema` is usually `dbo`. It accepts CSV, JSON (single `_json` field) and XML (single `_xml` field) sources.
 
@@ -2156,6 +2224,11 @@ paths:
                     `fileFormat` accepts `parquet` (default), `orc`, or `iceberg`; with `iceberg`, `writeMode` may also be `merge`, which upserts on the `keyFields` array (each a destination schema column).
 
                     restEndpoint takes `endpoint`, `async`, `bearerToken`, `apiKey`, `timeoutMs` and an optional `batchSize` (default `0` = one call carrying every row). With `batchSize > 0`, row-based payloads are POSTed in batches of that many rows, each request also carrying top-level `batch` (1-based) and `ofBatches`.
+
+                    graph loads each row as a node in a Neo4j database over Bolt; see the `graph` property.
+                  properties:
+                    graph:
+                      $ref: '#/components/schemas/GraphDestination'
                 unityCatalog:
                   $ref: '#/components/schemas/UnityCatalogSync'
       responses:
@@ -6928,15 +7001,16 @@ paths:
       summary: List usable structured destinations
       description: >-
         Returns the subset of `[mongodb, postgres, objectstore, snowflake,
-        databricks, sqlserver]` usable in this deployment. Drives the pipeline wizard's and
+        databricks, sqlserver, neo4j]` usable in this deployment. Drives the pipeline wizard's and
         Assistant's destination picker. Two availability semantics on purpose:
         the self-hosted destinations (mongodb, postgres, objectstore) are
         live-probed — secret presence alone isn't a reliable signal because the
         compose stack seeds their secrets even when a service is disabled; the
-        external destinations (snowflake, databricks, sqlserver) have no local
+        external destinations (snowflake, databricks, sqlserver, neo4j) have no local
         service to probe, so they are included when any Platform secret carries
         a complete credential set for them. For sqlserver that is `host` plus
         every field its `authMethod` needs (any of the five methods counts).
+        For neo4j a `uri` with a Bolt scheme is enough.
       responses:
         '200':
           description: Available destinations
