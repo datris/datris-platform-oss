@@ -67,7 +67,7 @@ jobs:
           output: trivy-fs.sarif
 
       - name: Upload filesystem SARIF
-        uses: github/codeql-action/upload-sarif@cdf488f595d80d6e07e03d4674febd5ab45fa938 # v4.37.9
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         if: always()
         continue-on-error: true # degrade gracefully if code scanning isn't enabled
         with:
@@ -116,7 +116,7 @@ jobs:
           output: trivy-${{ matrix.image }}.sarif
 
       - name: Upload image SARIF
-        uses: github/codeql-action/upload-sarif@cdf488f595d80d6e07e03d4674febd5ab45fa938 # v4.37.9
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         continue-on-error: true
         with:
           sarif_file: trivy-${{ matrix.image }}.sarif
