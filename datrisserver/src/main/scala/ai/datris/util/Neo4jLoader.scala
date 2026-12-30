@@ -8,6 +8,7 @@ Copyright (C) 2026 Datris (https://datris.ai)
 import ai.datris.model._
 import com.google.gson.Gson
 import org.apache.commons.csv.CSVRecord
+import org.neo4j.driver.exceptions.Neo4jException
 import org.neo4j.driver.{Session, TransactionContext}
 import org.slf4j.{Logger, LoggerFactory}
 
@@ -58,16 +59,7 @@ class Neo4jLoader(jobContext: JobContext) {
             statusUtil.warn("processing", "Column '" + c + "' is not in the loaded rows: its relationships are not written in this run")
         )
 
-        // MERGE works without them, only slower; a server may refuse the
-        // statement (existing duplicates, no schema rights, other syntax).
-        plan.schema.foreach { statement =>
-            try session.run(statement).consume()
-            catch {
-                case e: Exception =>
-                    logger.warn("Graph schema statement refused: " + statement, e)
-                    statusUtil.warn("processing", "Could not create a constraint or index, the load continues: " + statement + ": " + ErrorText.messageChain(e))
-            }
-        }
+        createSchema(session, plan)
 
         if (graph.truncateBeforeWrite) {
             statusUtil.info("processing", "'truncateBeforeWrite' is set, deleting the " + graph.label + " nodes this pipeline wrote")
@@ -79,6 +71,54 @@ class Neo4jLoader(jobContext: JobContext) {
         statusUtil.info("processing", "Nodes written: " + nodes)
         plan.relationships.zip(relationships).foreach { case ((r, _), count) =>
             statusUtil.info("processing", "Relationships merged: " + count + " " + r.`type` + " to " + r.targetLabel)
+        }
+    }
+
+    /** The constraint, then the indexes. MERGE works without them, only slower;
+      * a server may refuse one (existing duplicates, no schema rights, other
+      * syntax), which is a warning. One that is already there is not. */
+    private def createSchema(session: Session, plan: Neo4jLoader.Plan): Unit = {
+        def attempt(statement: String)(create: => Unit): Unit =
+            try create
+            catch {
+                case e: Exception =>
+                    logger.warn("Graph schema statement refused: " + statement, e)
+                    statusUtil.warn("processing", "Could not create a constraint or index, the load continues: " + statement + ": " + ErrorText.messageChain(e))
+            }
+        def code(e: Neo4jException): String = Option(e.code()).getOrElse("")
+
+        plan.constraints.foreach { constraint =>
+            attempt(constraint) {
+                try session.run(constraint).consume()
+                catch {
+                    case e: Neo4jException if code(e) == Neo4jLoader.SameRuleExists => ()
+                    case e: Neo4jException if code(e) == Neo4jLoader.IndexExists && plan.ownLinkIndex.isDefined =>
+                        replaceLinkIndex(session, constraint, plan.ownLinkIndex.get)
+                }
+            }
+        }
+        plan.indexes.foreach { index =>
+            attempt(index) {
+                try session.run(index).consume()
+                // IF NOT EXISTS does not cover another load creating it at the same moment.
+                catch { case e: Neo4jException if Neo4jLoader.AlreadyIndexed.contains(code(e)) => () }
+            }
+        }
+    }
+
+    /** The constraint in place of the index a linking pipeline made; an index
+      * of any other name stays, and the constraint is refused again. When it is
+      * refused (duplicates), the index is made again, or both pipelines would
+      * search the whole label. Each statement commits on its own: on Neo4j 5.26
+      * a drop rolled back by a refused constraint leaves the server answering
+      * every later write to the label with "No index was found". */
+    private def replaceLinkIndex(session: Session, constraint: String, index: GraphCypher.LinkIndex): Unit = {
+        session.run(index.drop).consume()
+        try session.run(constraint).consume()
+        catch {
+            case e: Exception =>
+                Try(session.run(index.create).consume()).failed.foreach(f => logger.warn("Graph index not created again: " + index.create, f))
+                throw e
         }
     }
 
@@ -166,11 +206,21 @@ object Neo4jLoader {
     /** Rows per transaction. */
     val BatchSize = 1000
 
+    private val SameRuleExists = "Neo.ClientError.Schema.EquivalentSchemaRuleAlreadyExists"
+    private val IndexExists = "Neo.ClientError.Schema.IndexAlreadyExists"
+
+    /** The codes of a refused index that say the property has one already: the
+      * same index, another one, or a constraint's. */
+    private val AlreadyIndexed = Set(SameRuleExists, IndexExists, "Neo.ClientError.Schema.ConstraintAlreadyExists")
+
     /** A run's statements, all built before a connection is opened.
+      * `ownLinkIndex` is used only when an index is in the constraint's way.
       * `missingSources` are relationship source columns the rows do not have. */
     case class Plan(
         fields: Seq[SchemaField],
-        schema: Seq[String],
+        constraints: Seq[String],
+        ownLinkIndex: Option[GraphCypher.LinkIndex],
+        indexes: Seq[String],
         nodes: String,
         relationships: Seq[(GraphRelationship, String)],
         missingSources: Seq[String]
@@ -188,7 +238,9 @@ object Neo4jLoader {
         val relationships = relationshipsOf(graph)
         Plan(
             fields = fields,
-            schema = GraphCypher.constraints(graph) :+ GraphCypher.stampIndex(graph),
+            constraints = GraphCypher.constraints(graph),
+            ownLinkIndex = GraphCypher.ownLinkIndex(graph),
+            indexes = GraphCypher.linkIndexes(graph) :+ GraphCypher.stampIndex(graph),
             nodes = GraphCypher.writeNodes(graph),
             relationships = relationships.zipWithIndex.map { case (r, i) => (r, GraphCypher.relationship(graph, i)) },
             missingSources = relationships.map(_.sourceField).filterNot(s => fields.exists(_.name.equalsIgnoreCase(s))).distinct

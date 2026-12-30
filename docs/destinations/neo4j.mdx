@@ -11,7 +11,7 @@ Neo4j is an external target: Datris never installs or starts one. Credentials ar
 ## Before you start
 
 - **A running Neo4j the Datris server can reach.** Datris uses the Bolt port (`7687` by default), not the browser's HTTP port (`7474`). From inside the Datris container, `localhost` is the container itself: use the database host's name or address.
-- **A user that may write.** It needs to create and delete nodes and relationships. The right to create constraints and indexes is recommended: without it the load still runs, with a warning, but updates get slower as the graph grows.
+- **A user that may write.** It needs to create and delete nodes and relationships. The right to create and drop constraints and indexes is recommended: without it the load still runs, with a warning, but updates get slower as the graph grows.
 - **The right URI scheme.** The scheme decides encryption and routing:
 
 | Scheme      | Encryption | Use it for |
@@ -94,7 +94,7 @@ Each entry of `relationships`:
 | `type`           | yes      |         | Relationship type. Case-sensitive |
 | `sourceField`    | yes      |         | Column whose value identifies the target node |
 | `targetLabel`    | yes      |         | Label of the target node. Case-sensitive |
-| `targetKeyField` | yes      |         | Property of the target node that holds the value. It must be unique within `targetLabel` (see [Relationships](#relationships)) |
+| `targetKeyField` | yes      |         | Property of the target node that holds the value, normally the key field of `targetLabel` (see [Relationships](#relationships)) |
 | `direction`      | no       | `out`   | `out`: from this pipeline's node to the target. `in`: from the target to this pipeline's node |
 
 Labels, relationship types, key fields and `targetKeyField` start with a letter or `_`, then use letters, digits and `_`, up to 128 characters. A pipeline that breaks the rule is refused when you save it.
@@ -115,9 +115,37 @@ An empty cell sets no property. On an update it removes the property the node ha
 
 For each row with a value in `sourceField`, Datris finds the target node by `targetKeyField`, or creates it holding only that key, then creates the relationship if it does not exist. Because a missing target is created, it does not matter which pipeline runs first. When another pipeline later loads that target with the same key, it fills in the rest of the node.
 
-<Warning>
-`targetKeyField` must be a property that is unique within the target label, normally that label's own key field. Datris adds a uniqueness constraint on it. If it is not unique, for example `customer_id` on a label of orders, every later load of that label that repeats a value fails, including the loads of other pipelines, until you correct `targetKeyField` and drop the constraint in Neo4j.
-</Warning>
+If several nodes of the target label hold the same value, the relationship is created to each of them. So `targetKeyField` should normally be the target label's own key field.
+
+Datris adds an index on `targetLabel` and `targetKeyField`, so that targets are found quickly. It is not a uniqueness constraint: a relationship never limits what the target label may hold.
+
+#### Two loads creating the same target
+
+When two loads run at the same time and both need a target that does not exist yet, each can create it, and there are then two nodes with the same key. This cannot happen once a pipeline whose only key field is that property has loaded the target label and its uniqueness constraint is in place. To avoid it, load the target label first, or do not run the linking pipelines at the same time.
+
+With duplicates in the label, relationships go to each of the nodes, and a later load of the label updates all of them. The uniqueness constraint cannot be created until they are gone; each run then logs a warning and continues. Find them with:
+
+```cypher
+MATCH (n:Customer) WHERE n.customer_id IS NOT NULL
+WITH n.customer_id AS key, count(*) AS nodes
+WHERE nodes > 1
+RETURN key, nodes
+```
+
+If every node of the label should have its own key, this keeps one node per key, preferring one that a pipeline has loaded, moves the incoming `PLACED_BY` relationships to it and deletes the others. Any other relationship of the deleted nodes goes with them; move those first if you need them:
+
+```cypher
+MATCH (n:Customer) WHERE n.customer_id IS NOT NULL
+WITH n ORDER BY n._datris_pipeline IS NULL
+WITH n.customer_id AS key, collect(n) AS nodes
+WHERE size(nodes) > 1
+WITH head(nodes) AS keep, tail(nodes) AS extras
+UNWIND extras AS extra
+OPTIONAL MATCH (o)-[:PLACED_BY]->(extra)
+WITH keep, extra, collect(o) AS sources
+FOREACH (o IN sources | MERGE (o)-[:PLACED_BY]->(keep))
+DETACH DELETE extra
+```
 
 Give `sourceField` the same type as the target's key column. The number `10` and the text `"10"` are different keys in a graph.
 
@@ -184,7 +212,7 @@ These stay:
 - nodes of the label without the property, such as nodes created outside Datris and targets that no pipeline has loaded
 - nodes another pipeline wrote, including nodes it took over by loading the same key
 - the target nodes that the pipeline's relationships created under other labels
-- the uniqueness constraints and the index
+- the uniqueness constraint and the indexes, including those on relationship targets
 - nodes the pipeline wrote before you changed its `label`, `database` or `credentialsSecret`. A delete covers only the label, database and server the pipeline points at now. If the new setting reaches the same place, for example because you named the default database, the earlier nodes are still the pipeline's and are removed with it. Saving the change gives a warning that says this, but not when another pipeline still writes to the old label
 - nodes that a load writes after the delete (see below)
 
@@ -207,8 +235,11 @@ If you delete the pipeline and keep its data, all nodes stay and the result name
 
 Before each load Datris makes sure these exist, and creates them if not:
 
-- a uniqueness constraint on `label` and `keyFields`, and on each relationship's `targetLabel` and `targetKeyField`
+- a uniqueness constraint on `label` and `keyFields`
+- an index on each relationship's `targetLabel` and `targetKeyField`, named `datris_link_...`, unless an index or constraint already covers that property
 - an index on `_datris_pipeline` for `label`
+
+A server does not accept a uniqueness constraint where an index covers the same property. When a relationship of another pipeline has already created a `datris_link_...` index on the label's key field, Datris replaces it with the constraint. It never drops an index of any other name.
 
 If the server refuses one, for example because the label already holds duplicate keys or the user lacks the right, the run logs a warning and continues.
 

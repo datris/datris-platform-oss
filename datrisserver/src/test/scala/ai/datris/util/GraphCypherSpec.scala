@@ -25,7 +25,8 @@ import scala.collection.JavaConverters._
   *     def append(graph: GraphConfig): String
   *     def relationship(graph: GraphConfig, index: Int): String // graph.relationships(index), parameter row.rels.r<index>
   *     def truncate(graph: GraphConfig): String
-  *     def constraints(graph: GraphConfig): Seq[String] // the label's own key, then each relationship target's
+  *     def constraints(graph: GraphConfig): Seq[String] // the label's own key
+  *     def linkIndexes(graph: GraphConfig): Seq[String] // each relationship target's key, not unique (ruling of 2026-12-30)
   *     def stampIndex(graph: GraphConfig): String
   * }
   * }}}
@@ -130,15 +131,53 @@ class GraphCypherSpec extends AnyFunSuite {
         )
     }
 
-    test("each relationship target gets its own key constraint; an append with no keys gets none") {
+    test("each relationship target gets a plain index on its key, never a constraint; an append with no keys gets no constraint") {
+        assert(GraphCypher.constraints(graph()) == Seq("CREATE CONSTRAINT IF NOT EXISTS FOR (n:`Order`) REQUIRE n.`order_id` IS UNIQUE"))
         assert(
-            GraphCypher.constraints(graph()).toSet == Set(
-                "CREATE CONSTRAINT IF NOT EXISTS FOR (n:`Order`) REQUIRE n.`order_id` IS UNIQUE",
-                "CREATE CONSTRAINT IF NOT EXISTS FOR (n:`Customer`) REQUIRE n.`customer_id` IS UNIQUE"
-            )
+            GraphCypher.linkIndexes(graph()) ==
+                Seq("CREATE INDEX `datris_link_Customer_customer_id_1889538cd5c23ed0` IF NOT EXISTS FOR (n:`Customer`) ON (n.`customer_id`)")
         )
+        assert(GraphCypher.linkIndexes(graph(rels = Seq(placedBy, placedBy.copy(`type` = "BILLED_TO", direction = "in")))).size == 1)
+        assert(GraphCypher.linkIndexes(graph(rels = null)).isEmpty && GraphCypher.linkIndexes(graph(rels = Nil)).isEmpty)
         assert(GraphCypher.constraints(graph(keys = null, rels = null)).isEmpty)
         assert(GraphCypher.constraints(graph(keys = Nil, rels = Nil)).isEmpty)
+    }
+
+    test("the owner drops exactly the index a link to its key has, by name; a composite key and no key drop nothing") {
+        val linkToOrder = graph(label = "Shipment", keys = Seq("shipment_id"), rels = Seq(placedBy.copy(targetLabel = "Order", targetKeyField = "order_id")))
+        assert(GraphCypher.linkIndexes(linkToOrder) == GraphCypher.ownLinkIndex(graph()).map(_.create).toSeq)
+        assert(GraphCypher.linkIndexes(linkToOrder).head.startsWith("CREATE INDEX `datris_link_Order_order_id_624e07318f398b1e` IF NOT EXISTS"))
+        assert(GraphCypher.ownLinkIndex(graph()).map(_.drop).contains("DROP INDEX `datris_link_Order_order_id_624e07318f398b1e` IF EXISTS"))
+        for (none <- Seq(null, Nil, Seq("region", "order_id"))) assert(GraphCypher.ownLinkIndex(graph(keys = none, rels = null)).isEmpty)
+    }
+
+    test("a link index name is an identifier whatever the length, and differs wherever the label or the property does") {
+        val name = GraphCypher.linkIndexName _
+        val long = "x" * 127
+        val pairs = Seq(
+            "A_B" -> "C",
+            "A" -> "B_C",
+            "Order" -> "id",
+            "order" -> "id",
+            "Order" -> "ID",
+            (long + "a") -> "k",
+            (long + "b") -> "k",
+            "L" -> (long + "a"),
+            "L" -> (long + "b"),
+            (long + "a") -> (long + "b")
+        )
+        val names = pairs.map { case (l, p) => name(l, p) }
+        assert(names.distinct.size == pairs.size, names)
+        names.foreach { n =>
+            assert(n.startsWith("datris_link_") && n.length <= 110, n)
+            assert(GraphIdentifiers.quote(n) == "`" + n + "`")
+        }
+        assert(name("A_B", "C") == name("A_B", "C"))
+        assert(name(long + "a", long + "b").startsWith("datris_link_" + "x" * 40 + "_" + "x" * 40 + "_"))
+        for (bad <- badIdentifiers) {
+            intercept[DatrisException](name(bad, "k"))
+            intercept[DatrisException](name("L", bad))
+        }
     }
 
     test("the stamp index covers the stamp property of the label") {
@@ -178,7 +217,8 @@ class GraphCypherSpec extends AnyFunSuite {
     test("_datris_pipeline_name appears in no WHERE, MATCH or MERGE, and in no truncate, constraint or index") {
         for (s <- dataStatements; (k, text) <- clauses(s) if Set("WHERE", "MATCH", "MERGE").contains(k)) assert(!text.contains(Name), s)
         val g = graph()
-        (GraphCypher.truncate(g) +: GraphCypher.stampIndex(g) +: GraphCypher.constraints(g)).foreach(s => assert(!s.contains(Name), s))
+        (GraphCypher.truncate(g) +: GraphCypher.stampIndex(g) +: (GraphCypher.constraints(g) ++ GraphCypher.linkIndexes(g)))
+            .foreach(s => assert(!s.contains(Name), s))
     }
 
     test("a null or blank owner throws: nothing is stamped or deleted without one") {
@@ -212,6 +252,7 @@ class GraphCypherSpec extends AnyFunSuite {
                 "relationship" -> (() => GraphCypher.relationship(g, 0)),
                 "truncate" -> (() => GraphCypher.truncate(g)),
                 "constraints" -> (() => GraphCypher.constraints(g)),
+                "ownLinkIndex" -> (() => GraphCypher.ownLinkIndex(g)),
                 "stampIndex" -> (() => GraphCypher.stampIndex(g))
             ).foreach { case (what, f) => withClue(s"$what, label [$bad]: ")(intercept[DatrisException](f())) }
         }
@@ -221,6 +262,8 @@ class GraphCypherSpec extends AnyFunSuite {
         for (bad <- badIdentifiers) {
             for (r <- Seq(placedBy.copy(`type` = bad), placedBy.copy(targetLabel = bad), placedBy.copy(targetKeyField = bad)))
                 withClue(s"relationship [$r]: ")(intercept[DatrisException](GraphCypher.relationship(graph(rels = Seq(r)), 0)))
+            for (r <- Seq(placedBy.copy(targetLabel = bad), placedBy.copy(targetKeyField = bad)))
+                withClue(s"link index [$r]: ")(intercept[DatrisException](GraphCypher.linkIndexes(graph(rels = Seq(r)))))
             val g = graph(keys = Seq("order_id", bad))
             withClue(s"key field [$bad]: ") {
                 intercept[DatrisException](GraphCypher.upsert(g))
@@ -238,12 +281,15 @@ class GraphCypherSpec extends AnyFunSuite {
     // names) must not be in the text either.
     test("no column value and no non-key column name appears in any statement text") {
         val g = graph(rels = Seq(placedBy, placedBy.copy(sourceField = "gift_ref", direction = "in")))
-        val all = dataStatements ++ GraphCypher.constraints(g) ++
+        val all = dataStatements ++ GraphCypher.constraints(g) ++ GraphCypher.linkIndexes(g) ++ GraphCypher.ownLinkIndex(g).toSeq.flatMap(i =>
+            Seq(i.create, i.drop)
+        ) ++
             Seq(GraphCypher.upsert(g), GraphCypher.relationship(g, 0), GraphCypher.relationship(g, 1), GraphCypher.stampIndex(g))
         for (s <- all; hidden <- Seq("buyer_ref", "gift_ref", Owner, "graphdb_secret", "salesgraph"))
             assert(!s.contains(hidden), s"'$hidden' in: $s")
-        // The only quoted names are the label, keys, relationship type, target and the two reserved properties.
-        val allowed = Set("Order", "order_id", "Customer", "customer_id", "PLACED_BY", Stamp, Name)
+        // The only quoted names are the label, keys, relationship type, target, the two reserved properties and the link index names.
+        val allowed = Set("Order", "order_id", "Customer", "customer_id", "PLACED_BY", Stamp, Name) ++
+            Seq("Customer" -> "customer_id", "Order" -> "order_id").map { case (l, p) => GraphCypher.linkIndexName(l, p) }
         for (s <- all; m <- "`([^`]*)`".r.findAllMatchIn(s)) assert(allowed.contains(m.group(1)), s"'${m.group(1)}' in: $s")
     }
 

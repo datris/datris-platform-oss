@@ -83,18 +83,53 @@ object GraphCypher {
         "MATCH (n:" + quote(graph.label) + ") WHERE " + Stamp + " IS NULL OR " + Stamp + " <> $owner RETURN 1 LIMIT 1"
     }
 
-    /** Uniqueness of the label's own key (none without key fields), then of
-      * each relationship target's key. */
+    /** Uniqueness of the label's own key; none without key fields. Never of a
+      * relationship target's: that label's data is not this pipeline's to
+      * constrain, and another pipeline's load would fail on it. */
     def constraints(graph: GraphConfig): Seq[String] = {
         val label = quote(graph.label)
-        val own = keysOf(graph).map(k => "n." + quote(k)) match {
+        keysOf(graph).map(k => "n." + quote(k)) match {
             case Nil => Nil
             case one :: Nil => Seq(constraint(label, one))
             case many => Seq(constraint(label, many.mkString("(", ", ", ")")))
         }
-        val targets = Option(graph.relationships).map(_.asScala.toList).getOrElse(Nil)
-            .map(r => constraint(quote(r.targetLabel), "n." + quote(r.targetKeyField)))
-        (own ++ targets).distinct
+    }
+
+    /** The plain index [[relationship]] finds a target by, and the statement
+      * that removes it, by the name only Datris gives. */
+    case class LinkIndex(create: String, drop: String)
+
+    private def linkIndex(label: String, property: String): LinkIndex = {
+        val name = quote(linkIndexName(label, property))
+        LinkIndex(
+            create = "CREATE INDEX " + name + " IF NOT EXISTS FOR (n:" + quote(label) + ") ON (n." + quote(property) + ")",
+            drop = "DROP INDEX " + name + " IF EXISTS"
+        )
+    }
+
+    /** One index per target label and key. A server creates none, and says
+      * nothing, where any index or uniqueness constraint already covers the
+      * property. */
+    def linkIndexes(graph: GraphConfig): Seq[String] =
+        Option(graph.relationships).map(_.asScala.toList).getOrElse(Nil).map(r => linkIndex(r.targetLabel, r.targetKeyField).create).distinct
+
+    /** The index another pipeline's relationship to this label's own key made,
+      * if any did: a server refuses a uniqueness constraint where there is an
+      * index on the same property. None without a single key field: a composite
+      * key does not collide. */
+    def ownLinkIndex(graph: GraphConfig): Option[LinkIndex] = keysOf(graph) match {
+        case one :: Nil => Some(linkIndex(graph.label, one))
+        case _ => None
+    }
+
+    /** `datris_link_<label>_<property>_<hash>`, the two names cut to 40
+      * characters. The hash (of both in full; `.` is in neither) keeps apart
+      * what the readable part does not, such as `A_B`.`C` and `A`.`B_C`. At
+      * most 110 characters, so it is itself an identifier [[quote]] accepts. */
+    def linkIndexName(label: String, property: String): String = {
+        GraphIdentifiers.require(label, "label")
+        GraphIdentifiers.require(property, "property")
+        "datris_link_" + label.take(40) + "_" + property.take(40) + "_" + TokenHash.sha256Hex(label + "." + property).take(16)
     }
 
     /** The index [[truncate]] finds this pipeline's nodes with. */

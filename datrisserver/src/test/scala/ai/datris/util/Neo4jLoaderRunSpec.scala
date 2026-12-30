@@ -35,7 +35,12 @@ class Neo4jLoaderRunSpec extends AnyFunSuite {
     }
 
     /** (transaction number, 0 for an auto-commit statement; text; parameters). */
-    private class RecordingSession(refuse: String => Boolean = _ => false, truncated: List[Long] = List(0L)) {
+    private class RecordingSession(
+        refuse: String => Boolean = _ => false,
+        truncated: List[Long] = List(0L),
+        // A schema statement's refusal, by its text and how often it was sent; None is accepted.
+        answer: (String, Int) => Option[ClientException] = (_, _) => None
+    ) {
         val sent = ListBuffer[(Int, String, Map[String, AnyRef])]()
         private var tx = 0
         private var deletes = truncated
@@ -68,6 +73,7 @@ class Neo4jLoaderRunSpec extends AnyFunSuite {
                 val text = i.getArgument[String](0)
                 sent += ((0, text, Map.empty[String, AnyRef]))
                 if (refuse(text)) throw new ClientException("Neo.ClientError.Schema.ConstraintCreationFailed", "refused by the server")
+                answer(text, sent.count(_._2 == text)).foreach(e => throw e)
                 result(text)
             })
             when(s.executeWrite[AnyRef](any[TransactionCallback[AnyRef]]())).thenAnswer((i: InvocationOnMock) => {
@@ -164,7 +170,7 @@ class Neo4jLoaderRunSpec extends AnyFunSuite {
         val g = graph()
         val status = run(g, threeRows, server)
         assert(server.sent.toList.map(s => (s._1, s._2)) ==
-            GraphCypher.constraints(g).toList.map(0 -> _) ++
+            (GraphCypher.constraints(g) ++ GraphCypher.linkIndexes(g)).toList.map(0 -> _) ++
             List(0 -> GraphCypher.stampIndex(g), 1 -> GraphCypher.upsert(g), 1 -> GraphCypher.relationship(g, 0)))
         assert(server.data.head._3("owner") == Owner && server.data.head._3("ownerName") == "graph_orders")
         assert(status.warns.isEmpty, status.warns)
@@ -176,10 +182,66 @@ class Neo4jLoaderRunSpec extends AnyFunSuite {
         val server = new RecordingSession(refuse = _ => true)
         val g = graph()
         val status = run(g, threeRows, server)
-        val schema = GraphCypher.constraints(g) :+ GraphCypher.stampIndex(g)
+        val schema = GraphCypher.constraints(g) ++ GraphCypher.linkIndexes(g) :+ GraphCypher.stampIndex(g)
         assert(status.warns.size == schema.size)
         schema.zip(status.warns).foreach { case (s, w) => assert(w.contains(s) && w.contains("refused by the server"), w) }
         assert(server.data.map(_._2) == List(GraphCypher.upsert(g), GraphCypher.relationship(g, 0)))
+    }
+
+    // The codes and texts are those Neo4j 5.26.35 answers.
+    private def refusal(code: String, message: String) = new ClientException("Neo.ClientError.Schema." + code, message)
+    private val Constraint = GraphCypher.constraints(graph()).head
+    private val LinkToOrder = GraphCypher.ownLinkIndex(graph()).get
+    private def isIndex(text: String) = text.startsWith("CREATE INDEX")
+
+    test("an index or constraint that is already there is no warning: the owner's constraint, another index, or one a second load makes meanwhile") {
+        for (
+            e <- Seq(
+                refusal(
+                    "ConstraintAlreadyExists",
+                    "There is a uniqueness constraint on (:Customer {customer_id}), so an index is already created that matches this."
+                ),
+                refusal("IndexAlreadyExists", "There already exists an index (:Customer {customer_id})."),
+                refusal("EquivalentSchemaRuleAlreadyExists", "An equivalent index already exists")
+            )
+        ) {
+            val server = new RecordingSession(answer = (text, _) => Some(e).filter(_ => isIndex(text)))
+            assert(run(graph(), threeRows, server).warns.isEmpty, e)
+            assert(!server.sent.exists(_._2 == LinkToOrder.drop) && server.data.size == 2)
+        }
+        val twin = new RecordingSession(answer = (text, _) => Some(refusal("EquivalentSchemaRuleAlreadyExists", "exists")).filter(_ => text == Constraint))
+        assert(run(graph(), threeRows, twin).warns.isEmpty && !twin.sent.exists(_._2 == LinkToOrder.drop))
+        // Anything else is.
+        val clash = new RecordingSession(answer = (text, _) => Some(refusal("IndexWithNameAlreadyExists", "called that")).filter(_ => isIndex(text)))
+        assert(run(graph(), threeRows, clash).warns.size == 2)
+    }
+
+    private val InTheWay =
+        refusal("IndexAlreadyExists", "There already exists an index (:Order {order_id}). A constraint cannot be created until the index has been dropped.")
+
+    private def schemaOf(server: RecordingSession): List[String] = server.sent.toList.filter(_._1 == 0).map(_._2)
+
+    test("the owner's constraint replaces the index of a link to its key, and only when an index is in the way") {
+        val server = new RecordingSession(answer = (text, n) => Some(InTheWay).filter(_ => text == Constraint && n == 1))
+        val g = graph()
+        val status = run(g, threeRows, server)
+        assert(status.warns.isEmpty, status.warns)
+        assert(schemaOf(server) == List(Constraint, LinkToOrder.drop, Constraint) ++ GraphCypher.linkIndexes(g) ++ List(GraphCypher.stampIndex(g)))
+        assert(server.data.map(_._2) == List(GraphCypher.upsert(g), GraphCypher.relationship(g, 0)), "no schema statement in a transaction with others")
+    }
+
+    test("a constraint still refused after that puts the index back and is one warning with the last reason; with a composite key nothing is dropped") {
+        val duplicates = refusal("ConstraintCreationFailed", "Both Node(0) and Node(1) have the label `Order` and property `order_id` = 1.")
+        val server = new RecordingSession(answer = (text, n) => if (text != Constraint) None else Some(if (n == 1) InTheWay else duplicates))
+        val g = graph()
+        val status = run(g, threeRows, server)
+        assert(status.warns.size == 1 && status.warns.head.contains(Constraint) && status.warns.head.contains("Both Node(0) and Node(1)"), status.warns)
+        assert(schemaOf(server).take(4) == List(Constraint, LinkToOrder.drop, Constraint, LinkToOrder.create))
+        assert(server.data.map(_._2) == List(GraphCypher.upsert(g), GraphCypher.relationship(g, 0)))
+
+        val composite = new RecordingSession(answer = (text, _) => Some(InTheWay).filter(_ => text.startsWith("CREATE CONSTRAINT")))
+        assert(run(graph(keys = Seq("order_id", "customer_id"), rels = Nil), List("1,10,5.5"), composite).warns.size == 1)
+        assert(!composite.sent.exists(_._2.startsWith("DROP")), composite.sent)
     }
 
     test("truncate repeats until nothing is left, by owner, then a keyed load merges") {

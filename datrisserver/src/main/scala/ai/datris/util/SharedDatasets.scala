@@ -176,7 +176,7 @@ object SharedDatasets {
     /** One label a graph destination writes into, for the hidden-writer rule
       * only. `via` is None for the pipeline's own label and the relationship
       * for a target label, where a load creates nodes that hold only a key,
-      * and a constraint. A target label is not a dataset the pipeline is the
+      * and an index. A target label is not a dataset the pipeline is the
       * writer of (another pipeline normally loads it), so [[keysOf]], and
       * with it every other rule, leaves it out. Two are equal only when
       * nothing a load goes by differs: the secret names the server, so the
