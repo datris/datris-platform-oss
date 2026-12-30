@@ -83,28 +83,43 @@ class Neo4jLoader(jobContext: JobContext) {
             catch {
                 case e: Exception =>
                     logger.warn("Graph schema statement refused: " + statement, e)
-                    statusUtil.warn("processing", "Could not create a constraint or index, the load continues: " + statement + ": " + ErrorText.messageChain(e))
+                    statusUtil.warn(
+                        "processing",
+                        "Could not create a constraint or index, the load continues: " + statement + ": " + Neo4jLoader.schemaRefusal(e)
+                    )
             }
-        def code(e: Neo4jException): String = Option(e.code()).getOrElse("")
 
         plan.constraints.foreach { constraint =>
             attempt(constraint) {
-                try session.run(constraint).consume()
+                try runSchema(session, constraint)
                 catch {
-                    case e: Neo4jException if code(e) == Neo4jLoader.SameRuleExists => ()
-                    case e: Neo4jException if code(e) == Neo4jLoader.IndexExists && plan.ownLinkIndex.isDefined =>
+                    case e: Neo4jException if Neo4jLoader.AlreadyConstrained.contains(Neo4jLoader.code(e)) => ()
+                    case e: Neo4jException if Neo4jLoader.code(e) == Neo4jLoader.IndexExists && plan.ownLinkIndex.isDefined =>
                         replaceLinkIndex(session, constraint, plan.ownLinkIndex.get)
                 }
             }
         }
         plan.indexes.foreach { index =>
             attempt(index) {
-                try session.run(index).consume()
+                try runSchema(session, index)
                 // IF NOT EXISTS does not cover another load creating it at the same moment.
-                catch { case e: Neo4jException if Neo4jLoader.AlreadyIndexed.contains(code(e)) => () }
+                catch { case e: Neo4jException if Neo4jLoader.AlreadyIndexed.contains(Neo4jLoader.code(e)) => () }
             }
         }
     }
+
+    /** One schema statement in its own transaction. The driver does not retry
+      * these, and two loads creating the same rule can deadlock, so a failure
+      * the server calls transient is tried again, [[Neo4jLoader.SchemaAttempts]]
+      * times in all. */
+    private def runSchema(session: Session, statement: String, attempts: Int = Neo4jLoader.SchemaAttempts): Unit =
+        try session.run(statement).consume()
+        catch {
+            case e: Neo4jException if attempts > 1 && Neo4jLoader.code(e).startsWith("Neo.TransientError.") =>
+                logger.info("Graph schema statement tried again after " + Neo4jLoader.code(e) + ": " + statement)
+                Thread.sleep(Neo4jLoader.SchemaRetryPauseMs)
+                runSchema(session, statement, attempts - 1)
+        }
 
     /** The constraint in place of the index a linking pipeline made; an index
       * of any other name stays, and the constraint is refused again. When it is
@@ -113,11 +128,13 @@ class Neo4jLoader(jobContext: JobContext) {
       * a drop rolled back by a refused constraint leaves the server answering
       * every later write to the label with "No index was found". */
     private def replaceLinkIndex(session: Session, constraint: String, index: GraphCypher.LinkIndex): Unit = {
-        session.run(index.drop).consume()
-        try session.run(constraint).consume()
+        runSchema(session, index.drop)
+        try runSchema(session, constraint)
         catch {
+            // Another load of this label made the constraint meanwhile.
+            case e: Neo4jException if Neo4jLoader.AlreadyConstrained.contains(Neo4jLoader.code(e)) => ()
             case e: Exception =>
-                Try(session.run(index.create).consume()).failed.foreach(f => logger.warn("Graph index not created again: " + index.create, f))
+                Try(runSchema(session, index.create)).failed.foreach(f => logger.warn("Graph index not created again: " + index.create, f))
                 throw e
         }
     }
@@ -206,12 +223,39 @@ object Neo4jLoader {
     /** Rows per transaction. */
     val BatchSize = 1000
 
-    private val SameRuleExists = "Neo.ClientError.Schema.EquivalentSchemaRuleAlreadyExists"
+    /** How often a schema statement is sent while its failure is transient, and the pause between. */
+    private val SchemaAttempts = 3
+    private val SchemaRetryPauseMs = 300L
+
     private val IndexExists = "Neo.ClientError.Schema.IndexAlreadyExists"
+
+    /** The codes of a refused constraint that say the key has one already. */
+    private val AlreadyConstrained =
+        Set("Neo.ClientError.Schema.EquivalentSchemaRuleAlreadyExists", "Neo.ClientError.Schema.ConstraintAlreadyExists")
 
     /** The codes of a refused index that say the property has one already: the
       * same index, another one, or a constraint's. */
-    private val AlreadyIndexed = Set(SameRuleExists, IndexExists, "Neo.ClientError.Schema.ConstraintAlreadyExists")
+    private val AlreadyIndexed = AlreadyConstrained + IndexExists
+
+    private def code(e: Neo4jException): String = Option(e.code()).getOrElse("")
+
+    /** Longest server reason a warning repeats: it can quote a key value. */
+    private val MaxReason = 1000
+
+    /** Why a schema statement was refused, for the run's status: all lines of
+      * the server's message on one line (for duplicates the second line is the
+      * one that names the nodes), without the causes the driver adds. A
+      * security refusal quotes the secret's user name, so its text is
+      * Datris's own. A failure the server did not send reads as elsewhere. */
+    private[util] def schemaRefusal(e: Exception): String = e match {
+        case n: Neo4jException if code(n).startsWith("Neo.ClientError.Security.") => "the secret's 'user' does not have the right to do this"
+        case n: Neo4jException if code(n).startsWith("Neo.") && n.getMessage != null =>
+            val reason = n.getMessage.split("\\R").map(_.trim).filter(_.nonEmpty).mkString(" ")
+            val shown = if (reason.length <= MaxReason) reason else reason.take(MaxReason - 1) + "…"
+            if (!reason.contains("Both Node(")) shown
+            else shown + " To find and merge nodes with the same key, see \"Two loads creating the same target\" in the Neo4j destination docs."
+        case _ => ErrorText.messageChain(e)
+    }
 
     /** A run's statements, all built before a connection is opened.
       * `ownLinkIndex` is used only when an index is in the constraint's way.

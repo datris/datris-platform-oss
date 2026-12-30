@@ -1102,6 +1102,8 @@ class PipelineAPIController {
         var ucTableFilesKept = UnityCatalogDeleteAdvice.keepStateOnDelete(ucPrevious, dataDeleted = true, adviceGiven = false)
         // Whether any destination data was removed (for the config row's 500).
         var dataRemoved = false
+        // Whether a load was seen while the data was deleted (graph destination).
+        var loadDuringDelete = false
 
         // Clean up destination data
         if (deleteDataBool && config.destination != null) {
@@ -1114,7 +1116,7 @@ class PipelineAPIController {
             val loadingBefore = loading
             val cleanup =
                 cleanupDestinationData(config, sharedVector.map(_._1).toSet, sharedStructured.map(_._1).toSet)
-            val loadDuringDelete = loadingBefore || loading
+            loadDuringDelete = loadingBefore || loading
             val objectStoreDataDeleted = cleanup.objectStoreDataDeleted
             dataRemoved = cleanup.steps.exists(_._2 == DestinationDrop.Removed)
             sharedVector.foreach { case (k, sharers) =>
@@ -1211,6 +1213,10 @@ class PipelineAPIController {
                 // the row back after it is deleted.
                 () => PipelineConfigIO.delete(DatrisEnvironment.current.pipelineTableName, pipeline)
             )
+            // An upload received since the check above still loads when it read
+            // the config before the row went; one that reads it now is refused.
+            if (deleteDataBool && !loadDuringDelete && PipelineAPIController.hasLoad(pipeline))
+                warnings ++= PipelineAPIController.graphLoadDeleteWarning(config, configDeleted = true)
             // Hard-delete all definition-version snapshots for this pipeline
             // (snapshots pin no scripts; the stored CodeGen scripts are removed below).
             // A failure is reported (no detail) and does not stop the delete.
@@ -2020,13 +2026,18 @@ object PipelineAPIController {
                  else "Once the load has finished, run the reset again to remove them.")
         }
 
-    /** Whether a load of the pipeline is queued or running, as the rename
-      * decides it. False when that cannot be told: it is asked for a warning
+    /** Whether a load of the pipeline is queued or running, or an upload or feed
+      * of it is being received, as the rename decides both. The gate is asked
+      * first: it closes after the job is listed. A load that was killed does
+      * not count, though its writes can go on: nothing records when they end.
+      * False when that cannot be told: it is asked for a warning
       * only, and must not fail a delete whose data is already gone. */
     private def hasLoad(pipeline: String): Boolean =
         scala.util.Try {
-            val jobs = GlobalJobContext.synchronized(GlobalJobContext.getAll.toList)
-            PipelineRename.jobBlock(jobs.flatMap(jc => Option(jc.config).map(c => (c.name, jc.state))), pipeline)
+            PipelineIngestGate.isAdmitting(pipeline) || {
+                val jobs = GlobalJobContext.synchronized(GlobalJobContext.getAll.toList)
+                PipelineRename.jobBlock(jobs.flatMap(jc => Option(jc.config).map(c => (c.name, jc.state))), pipeline)
+            }
         }.getOrElse(false)
 
     /** POST /pipeline: one [[SharedDatasets.leftOnSaveMessage]] line per

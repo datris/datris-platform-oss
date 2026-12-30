@@ -123,7 +123,7 @@ Datris adds an index on `targetLabel` and `targetKeyField`, so that targets are 
 
 When two loads run at the same time and both need a target that does not exist yet, each can create it, and there are then two nodes with the same key. This cannot happen once a pipeline whose only key field is that property has loaded the target label and its uniqueness constraint is in place. To avoid it, load the target label first, or do not run the linking pipelines at the same time.
 
-With duplicates in the label, relationships go to each of the nodes, and a later load of the label updates all of them. The uniqueness constraint cannot be created until they are gone; each run then logs a warning and continues. Find them with:
+With duplicates in the label, relationships go to each of the nodes, and a later load of the label updates all of them. The uniqueness constraint cannot be created until they are gone; each run then logs a warning that names two of the nodes and their key, and continues. While duplicates remain, every load of the label also drops and rebuilds the `datris_link_...` index on that key, if a relationship of another pipeline created one, because the constraint can only be tried without it. No data is affected, but on a large label the load is slower until the index is built again. Find the duplicates with:
 
 ```cypher
 MATCH (n:Customer) WHERE n.customer_id IS NOT NULL
@@ -145,6 +145,27 @@ OPTIONAL MATCH (o)-[:PLACED_BY]->(extra)
 WITH keep, extra, collect(o) AS sources
 FOREACH (o IN sources | MERGE (o)-[:PLACED_BY]->(keep))
 DETACH DELETE extra
+```
+
+Before you run it:
+
+- **It keeps a node, it does not combine nodes.** Properties that only a deleted node has are lost. If no pipeline has loaded any of the nodes with a key, or pipelines have loaded several of them, any one of those is kept.
+- **It is written for `direction` `out`.** For `in`, turn the arrow around in both places: `(o)<-[:PLACED_BY]-(extra)` and `(o)<-[:PLACED_BY]-(keep)`.
+- **It is one transaction.** A very large number of duplicates can need more memory than the server allows a transaction. This form does the same and commits after every 1,000 keys. It needs Neo4j 5.23 or later, and in Neo4j Browser `:auto` in front of it. If it stops partway, run it again:
+
+```cypher
+MATCH (n:Customer) WHERE n.customer_id IS NOT NULL
+WITH n ORDER BY n._datris_pipeline IS NULL
+WITH n.customer_id AS key, collect(n) AS nodes
+WHERE size(nodes) > 1
+WITH head(nodes) AS keep, tail(nodes) AS extras
+CALL (keep, extras) {
+  UNWIND extras AS extra
+  OPTIONAL MATCH (o)-[:PLACED_BY]->(extra)
+  WITH keep, extra, collect(o) AS sources
+  FOREACH (o IN sources | MERGE (o)-[:PLACED_BY]->(keep))
+  DETACH DELETE extra
+} IN TRANSACTIONS OF 1000 ROWS
 ```
 
 Give `sourceField` the same type as the target's key column. The number `10` and the text `"10"` are different keys in a graph.
@@ -221,7 +242,9 @@ Nodes are deleted in batches of 10,000, each in its own transaction with a limit
 - **The server cannot be reached or refuses the login:** no node was removed.
 - **A batch runs into its time limit, or the connection is lost during the delete:** the nodes removed before that stay removed, and the rest stay in the graph.
 
-**Deleting while a load is running** does not stop the load. Nodes it writes after the delete stay in the graph, and the result has a warning when a load was running or waiting to run. Let the load finish before you delete, or remove the nodes by hand afterwards.
+**Deleting while a load is running** does not stop the load. Nodes it writes after the delete stay in the graph, and the result has a warning when a load was running or waiting to run, or when Datris was still taking in a file for the pipeline. Let the load finish before you delete, or remove the nodes by hand afterwards.
+
+**Killing a load** does not stop writes that are already in progress. The job shows as cancelled, but the rest of its rows can still be written, so a delete right after a kill can leave nodes, without a warning. Wait until the number of nodes in the label no longer grows, then remove them by hand.
 
 In each of these cases you can remove the remaining nodes yourself by the pipeline's `ownerId`. It is part of the configuration, so note it before you delete the pipeline:
 

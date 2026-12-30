@@ -7,6 +7,7 @@ Copyright (C) 2026 Datris (https://datris.ai)
 
 import ai.datris.model._
 import ai.datris.testsupport.FakeGraphServer
+import ai.datris.util.PipelineIngestGateReflect.daemon
 import ai.datris.util.{PipelineConfigIO, PipelineDeletePlan, UnityCatalogDeleteAdvice}
 import com.google.gson.JsonParser
 import jakarta.servlet.http.HttpServletRequest
@@ -282,6 +283,72 @@ class PipelineDeleteKeepDataSpec extends AnyFunSuite {
         val reset = PipelineAPIController.graphLoadDeleteWarning(FakeGraphServer.pipeline("graph_orders", OwnerA), configDeleted = false)
         assert(reset.exists(_.endsWith(" after the delete stay there. Once the load has finished, run the reset again to remove them.")), reset)
         assert(PipelineAPIController.graphLoadDeleteWarning(ai.datris.model.PipelineConfig(name = "plain"), configDeleted = true).isEmpty)
+    }
+
+    private val LoadWarning = "A load of this pipeline was running or waiting to run during the delete."
+
+    private def warningsOf(body: com.google.gson.JsonObject): Seq[String] =
+        body.getAsJsonArray("warnings").iterator.asScala.map(_.getAsString).toSeq
+
+    test("a graph pipeline deleted with its data while an upload of it is being received warns too; another pipeline's upload and a finished one do not") {
+        import ai.datris.util.PipelineIngestGate
+        import java.util.concurrent.{CountDownLatch, TimeUnit}
+        def deleteDuringUpload(uploadOf: String, deleteData: String = "true"): Seq[String] =
+            FakeGraphServer.using() { server =>
+                fill(server)
+                val inside = new CountDownLatch(1)
+                val release = new CountDownLatch(1)
+                val upload = daemon(PipelineIngestGate.admit(uploadOf) { inside.countDown(); release.await(30, TimeUnit.SECONDS) })
+                try {
+                    assert(inside.await(10, TimeUnit.SECONDS))
+                    val (body, stored) = deleteGraphOrders(server, deleteData)
+                    assert(stored == Set("graph_orders_b"), "deleted, not blocked, while the upload is open")
+                    assert(server.count("Order", OwnerA) == (if (deleteData == "true") 0 else 3))
+                    warningsOf(body)
+                } finally { release.countDown(); upload.join(10000) }
+            }
+        val warnings = deleteDuringUpload("graph_orders")
+        assert(warnings.size == 1 && warnings.head.startsWith(LoadWarning) && warnings.head.endsWith("' DETACH DELETE n"), warnings)
+        assert(deleteDuringUpload("graph_orders_b").isEmpty, "another pipeline's upload")
+        assert(deleteDuringUpload("graph_orders", deleteData = "false").isEmpty, "all nodes are kept")
+        assert(!PipelineIngestGate.isAdmitting("graph_orders") && !PipelineIngestGate.isAdmitting(null))
+        FakeGraphServer.using() { server => assert(warningsOf(deleteGraphOrders(server, "true")._1).isEmpty, "the upload is over") }
+    }
+
+    test("an upload that arrives after the nodes were deleted and before the config row is gives the warning") {
+        import ai.datris.util.PipelineIngestGate
+        import java.util.concurrent.{CountDownLatch, TimeUnit}
+        import java.util.concurrent.atomic.AtomicReference
+        FakeGraphServer.using() { server =>
+            fill(server)
+            FakeGraphServer.withPlatform(server.uri) {
+                PipelineConfigIO.write(FakeGraphServer.pipeline("graph_orders", OwnerA))
+                val request = mock(classOf[HttpServletRequest])
+                when(request.getMethod).thenReturn("DELETE")
+                when(request.getRequestURI).thenReturn("/api/v1/pipeline")
+                when(request.getRemoteAddr).thenReturn("127.0.0.1")
+                val answer = new AtomicReference[String]()
+                val inside = new CountDownLatch(1)
+                val release = new CountDownLatch(1)
+                // Holding the pipeline's lock stops the delete at its config row.
+                val (delete, upload) = PipelineConfigIO.withPipelineLock("graph_orders") {
+                    val d = daemon(answer.set(new PipelineAPIController().deletePipeline(null, "graph_orders", "true", "true", request).getBody))
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
+                    def atConfigRow = d.getStackTrace.exists(_.getMethodName == "withPipelineLock")
+                    while (!atConfigRow && d.isAlive && System.nanoTime() < deadline) Thread.sleep(5)
+                    assert(atConfigRow && server.count("Order", OwnerA) == 0, "the delete is at its config row: " + answer.get)
+                    val u = daemon(PipelineIngestGate.admit("graph_orders") { inside.countDown(); release.await(30, TimeUnit.SECONDS) })
+                    assert(inside.await(10, TimeUnit.SECONDS))
+                    (d, u)
+                }
+                try {
+                    delete.join(20000)
+                    assert(answer.get != null)
+                    val warnings = warningsOf(obj(answer.get))
+                    assert(warnings.size == 1 && warnings.head.startsWith(LoadWarning), warnings)
+                } finally { release.countDown(); upload.join(10000) }
+            }
+        }
     }
 
     test("the warning about a running load gives no statement for a stored label or owner id that is not safe in Cypher text") {

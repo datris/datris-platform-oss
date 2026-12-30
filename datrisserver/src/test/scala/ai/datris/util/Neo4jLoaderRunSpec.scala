@@ -9,7 +9,7 @@ import ai.datris.model._
 import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.{doAnswer, mock, when}
 import org.mockito.invocation.InvocationOnMock
-import org.neo4j.driver.exceptions.ClientException
+import org.neo4j.driver.exceptions.{ClientException, DatabaseException, Neo4jException, TransientException}
 import org.neo4j.driver.{Record, Result, Session, TransactionCallback, TransactionContext, Value, Values}
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -39,7 +39,7 @@ class Neo4jLoaderRunSpec extends AnyFunSuite {
         refuse: String => Boolean = _ => false,
         truncated: List[Long] = List(0L),
         // A schema statement's refusal, by its text and how often it was sent; None is accepted.
-        answer: (String, Int) => Option[ClientException] = (_, _) => None
+        answer: (String, Int) => Option[Neo4jException] = (_, _) => None
     ) {
         val sent = ListBuffer[(Int, String, Map[String, AnyRef])]()
         private var tx = 0
@@ -188,7 +188,7 @@ class Neo4jLoaderRunSpec extends AnyFunSuite {
         assert(server.data.map(_._2) == List(GraphCypher.upsert(g), GraphCypher.relationship(g, 0)))
     }
 
-    // The codes and texts are those Neo4j 5.26.35 answers.
+    // The codes are Neo4j 5.26.35's. The texts are too, some shortened; where a spec depends on a text, it is the server's in full.
     private def refusal(code: String, message: String) = new ClientException("Neo.ClientError.Schema." + code, message)
     private val Constraint = GraphCypher.constraints(graph()).head
     private val LinkToOrder = GraphCypher.ownLinkIndex(graph()).get
@@ -219,6 +219,21 @@ class Neo4jLoaderRunSpec extends AnyFunSuite {
     private val InTheWay =
         refusal("IndexAlreadyExists", "There already exists an index (:Order {order_id}). A constraint cannot be created until the index has been dropped.")
 
+    /** What the server answers a constraint over duplicate keys: two lines, and a cause that says nothing. */
+    private def duplicates(value: String = "10"): Neo4jException =
+        new DatabaseException(
+            "50N42",
+            "error: general processing exception - unexpected error. Unexpected error has occurred. See debug log for details.",
+            "Neo.DatabaseError.Schema.ConstraintCreationFailed",
+            "Unable to create Constraint( name='constraint_fe80b2d2', type='UNIQUENESS', schema=(:Order {order_id}) ):\n" +
+                "Both Node(38) and Node(41) have the label `Order` and property `order_id` = " + value +
+                ". Note that only the first found violation is shown.",
+            java.util.Collections.emptyMap[String, Value](),
+            new Neo4jException("50N42: Unexpected error has occurred. See debug log for details.")
+        )
+    private val Deadlock =
+        new TransientException("Neo.TransientError.Transaction.DeadlockDetected", "ForsetiClient[transactionId=7] can't acquire ExclusiveLock")
+
     private def schemaOf(server: RecordingSession): List[String] = server.sent.toList.filter(_._1 == 0).map(_._2)
 
     test("the owner's constraint replaces the index of a link to its key, and only when an index is in the way") {
@@ -231,17 +246,113 @@ class Neo4jLoaderRunSpec extends AnyFunSuite {
     }
 
     test("a constraint still refused after that puts the index back and is one warning with the last reason; with a composite key nothing is dropped") {
-        val duplicates = refusal("ConstraintCreationFailed", "Both Node(0) and Node(1) have the label `Order` and property `order_id` = 1.")
-        val server = new RecordingSession(answer = (text, n) => if (text != Constraint) None else Some(if (n == 1) InTheWay else duplicates))
+        val server = new RecordingSession(answer = (text, n) => if (text != Constraint) None else Some(if (n == 1) InTheWay else duplicates()))
         val g = graph()
         val status = run(g, threeRows, server)
-        assert(status.warns.size == 1 && status.warns.head.contains(Constraint) && status.warns.head.contains("Both Node(0) and Node(1)"), status.warns)
+        assert(status.warns.size == 1 && status.warns.head.contains(Constraint) && status.warns.head.contains("Both Node(38) and Node(41)"), status.warns)
         assert(schemaOf(server).take(4) == List(Constraint, LinkToOrder.drop, Constraint, LinkToOrder.create))
         assert(server.data.map(_._2) == List(GraphCypher.upsert(g), GraphCypher.relationship(g, 0)))
 
         val composite = new RecordingSession(answer = (text, _) => Some(InTheWay).filter(_ => text.startsWith("CREATE CONSTRAINT")))
         assert(run(graph(keys = Seq("order_id", "customer_id"), rels = Nil), List("1,10,5.5"), composite).warns.size == 1)
         assert(!composite.sent.exists(_._2.startsWith("DROP")), composite.sent)
+    }
+
+    test("the warning for duplicate keys has the statement, the server's own reason and where to read what to do; a long key value is cut") {
+        val server = new RecordingSession(answer = (text, _) => Some(duplicates()).filter(_ => text == Constraint))
+        val hint = " To find and merge nodes with the same key, see \"Two loads creating the same target\" in the Neo4j destination docs."
+        assert(run(graph(), threeRows, server).warns.toList == List(
+            "Could not create a constraint or index, the load continues: CREATE CONSTRAINT IF NOT EXISTS FOR (n:`Order`) REQUIRE n.`order_id` IS UNIQUE: " +
+                "Unable to create Constraint( name='constraint_fe80b2d2', type='UNIQUENESS', schema=(:Order {order_id}) ): " +
+                "Both Node(38) and Node(41) have the label `Order` and property `order_id` = 10. Note that only the first found violation is shown." + hint
+        ))
+        val long = Neo4jLoader.schemaRefusal(duplicates("x" * 5000))
+        assert(long.length == 1000 + hint.length && long.endsWith("x…" + hint), long)
+    }
+
+    test("a refusal for missing rights does not repeat the server's text, which quotes the secret's user name; other reasons get no advice on duplicates") {
+        val forbidden = new ClientException(
+            "Neo.ClientError.Security.Forbidden",
+            "Schema operation 'create_constraint' on database 'neo4j' is not allowed for user 'loader' with roles [PUBLIC, reader]."
+        )
+        val server = new RecordingSession(answer = (text, _) => Some(forbidden).filter(_ => text == Constraint))
+        assert(run(graph(), threeRows, server).warns.toList ==
+            List("Could not create a constraint or index, the load continues: " + Constraint + ": the secret's 'user' does not have the right to do this"))
+        assert(Neo4jLoader.schemaRefusal(InTheWay) == InTheWay.getMessage)
+        assert(Neo4jLoader.schemaRefusal(new IllegalStateException("closed")) == "closed")
+    }
+
+    test("a schema statement that fails with a transient error is sent again, twice at most; a batch of rows is not") {
+        val passing = new RecordingSession(answer = (text, n) => Some(Deadlock).filter(_ => n <= 2 && (text == Constraint || isIndex(text))))
+        val g = graph()
+        assert(run(g, threeRows, passing).warns.isEmpty)
+        assert(schemaOf(passing) == (GraphCypher.constraints(g) ++ GraphCypher.linkIndexes(g) :+ GraphCypher.stampIndex(g)).toList.flatMap(List.fill(3)(_)))
+
+        val lasting = new RecordingSession(answer = (text, _) => Some(Deadlock).filter(_ => text == Constraint))
+        val warns = run(g, threeRows, lasting).warns
+        assert(warns.size == 1 && warns.head.contains(Constraint) && warns.head.contains("ExclusiveLock"), warns)
+        assert(schemaOf(lasting).count(_ == Constraint) == 3 && lasting.data.size == 2, "the rows still load")
+
+        val refused = new RecordingSession(answer = (text, _) => Some(duplicates()).filter(_ => text == Constraint))
+        run(g, threeRows, refused)
+        assert(schemaOf(refused).count(_ == Constraint) == 1, "only a transient failure is tried again")
+    }
+
+    test("the drop, the constraint after it and the index put back are each sent again after a transient error") {
+        val server = new RecordingSession(answer =
+            (text, n) =>
+                text match {
+                    case Constraint => Some(if (n == 1) InTheWay else if (n == 2) Deadlock else duplicates())
+                    case t if t == LinkToOrder.drop || t == LinkToOrder.create => Some(Deadlock).filter(_ => n == 1)
+                    case _ => None
+                }
+        )
+        assert(run(graph(), threeRows, server).warns.size == 1)
+        assert(schemaOf(server).take(7) ==
+            List(Constraint, LinkToOrder.drop, LinkToOrder.drop, Constraint, Constraint, LinkToOrder.create, LinkToOrder.create))
+    }
+
+    test("a constraint another load made while the link index was being replaced is no warning, and the index is not put back") {
+        for (code <- Seq("EquivalentSchemaRuleAlreadyExists", "ConstraintAlreadyExists")) {
+            val server = new RecordingSession(answer =
+                (text, n) => if (text != Constraint) None else Some(if (n == 1) InTheWay else refusal(code, "An equivalent constraint already exists"))
+            )
+            val status = run(graph(), threeRows, server)
+            assert(status.warns.isEmpty, code + ": " + status.warns)
+            assert(schemaOf(server).take(3) == List(Constraint, LinkToOrder.drop, Constraint) && !schemaOf(server).contains(LinkToOrder.create), code)
+        }
+    }
+
+    test("a refused drop of the link index is one warning naming the constraint with the drop's reason; the rows still load") {
+        val notDropped = new DatabaseException("Neo.DatabaseError.Schema.IndexDropFailed", "Unable to drop the index")
+        val server = new RecordingSession(answer =
+            (text, _) => if (text == Constraint) Some(InTheWay) else Some(notDropped).filter(_ => text == LinkToOrder.drop)
+        )
+        val status = run(graph(), threeRows, server)
+        assert(status.warns.toList == List("Could not create a constraint or index, the load continues: " + Constraint + ": Unable to drop the index"))
+        assert(schemaOf(server).count(_ == Constraint) == 1 && !schemaOf(server).contains(LinkToOrder.create), "the index is still there")
+        assert(server.data.size == 2)
+    }
+
+    test("an index that cannot be put back is logged, not a second warning; the warning keeps the constraint's reason and the rows still load") {
+        import ch.qos.logback.classic.Logger
+        import ch.qos.logback.classic.spi.ILoggingEvent
+        import ch.qos.logback.core.read.ListAppender
+        val log = org.slf4j.LoggerFactory.getLogger(classOf[Neo4jLoader]).asInstanceOf[Logger]
+        val seen = new ListAppender[ILoggingEvent]
+        seen.start()
+        log.addAppender(seen)
+        val server = new RecordingSession(answer =
+            (text, n) =>
+                if (text == Constraint) Some(if (n == 1) InTheWay else duplicates())
+                else Some(refusal("IndexWithNameAlreadyExists", "called that")).filter(_ => text == LinkToOrder.create)
+        )
+        val status =
+            try run(graph(), threeRows, server)
+            finally log.detachAppender(seen)
+        assert(status.warns.size == 1 && status.warns.head.contains("Both Node(38)") && !status.warns.head.contains("called that"), status.warns)
+        assert(seen.list.asScala.exists(_.getFormattedMessage == "Graph index not created again: " + LinkToOrder.create), seen.list)
+        assert(server.data.size == 2)
     }
 
     test("truncate repeats until nothing is left, by owner, then a keyed load merges") {
