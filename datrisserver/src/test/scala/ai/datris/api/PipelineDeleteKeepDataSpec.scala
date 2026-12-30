@@ -252,4 +252,35 @@ class PipelineDeleteKeepDataSpec extends AnyFunSuite {
         finally log.detachAppender(seen)
         assert(seen.list.asScala.exists(e => e.getFormattedMessage.contains("graph_orders") && e.getFormattedMessage.contains("no ownerId")), seen.list)
     }
+
+    test("a graph pipeline deleted with its data while a load of it runs says that later nodes stay and how to remove them") {
+        import ai.datris.model.{COMPLETED, GlobalJobContext, INITIALIZED, JobContext, JobState, PROCESSING}
+        def deleteDuring(jobOf: String, state: JobState, deleteData: String = "true", ownerId: String = OwnerA): Seq[String] =
+            FakeGraphServer.using() { server =>
+                fill(server)
+                val job = JobContext("tok-graph-delete", null, null, FakeGraphServer.pipeline(jobOf, OwnerA), null, state, new Thread(), null)
+                GlobalJobContext.addJobContext(job)
+                try {
+                    val (body, stored) = deleteGraphOrders(server, deleteData, ownerId)
+                    assert(stored == Set("graph_orders_b"), "deleted as without a load")
+                    body.getAsJsonArray("warnings").iterator.asScala.map(_.getAsString).toSeq
+                } finally GlobalJobContext.synchronized(GlobalJobContext.getAll -= job)
+            }
+        for (state <- Seq(INITIALIZED, PROCESSING))
+            assert(
+                deleteDuring("graph_orders", state) == Seq(
+                    "A load of this pipeline was running or waiting to run during the delete. Nodes it writes in neo4j label `Order` after the delete stay " +
+                        "there. Once the load has finished, remove them in Neo4j: MATCH (n:`Order`) WHERE n._datris_pipeline = '" + OwnerA +
+                        "' DETACH DELETE n"
+                )
+            )
+        assert(deleteDuring("graph_orders", COMPLETED).isEmpty)
+        assert(deleteDuring("graph_orders_b", PROCESSING).isEmpty, "another pipeline's load")
+        assert(deleteDuring("graph_orders", PROCESSING, deleteData = "false").isEmpty, "all nodes are kept")
+        assert(!deleteDuring("graph_orders", PROCESSING, ownerId = null).exists(_.contains("A load")))
+
+        val reset = PipelineAPIController.graphLoadDeleteWarning(FakeGraphServer.pipeline("graph_orders", OwnerA), configDeleted = false)
+        assert(reset.exists(_.endsWith(" after the delete stay there. Once the load has finished, run the reset again to remove them.")), reset)
+        assert(PipelineAPIController.graphLoadDeleteWarning(ai.datris.model.PipelineConfig(name = "plain"), configDeleted = true).isEmpty)
+    }
 }

@@ -94,7 +94,7 @@ Each entry of `relationships`:
 | `type`           | yes      |         | Relationship type. Case-sensitive |
 | `sourceField`    | yes      |         | Column whose value identifies the target node |
 | `targetLabel`    | yes      |         | Label of the target node. Case-sensitive |
-| `targetKeyField` | yes      |         | Property of the target node that holds the value |
+| `targetKeyField` | yes      |         | Property of the target node that holds the value. It must be unique within `targetLabel` (see [Relationships](#relationships)) |
 | `direction`      | no       | `out`   | `out`: from this pipeline's node to the target. `in`: from the target to this pipeline's node |
 
 Labels, relationship types, key fields and `targetKeyField` start with a letter or `_`, then use letters, digits and `_`, up to 128 characters. A pipeline that breaks the rule is refused when you save it.
@@ -114,6 +114,10 @@ An empty cell sets no property. On an update it removes the property the node ha
 ### Relationships
 
 For each row with a value in `sourceField`, Datris finds the target node by `targetKeyField`, or creates it holding only that key, then creates the relationship if it does not exist. Because a missing target is created, it does not matter which pipeline runs first. When another pipeline later loads that target with the same key, it fills in the rest of the node.
+
+<Warning>
+`targetKeyField` must be a property that is unique within the target label, normally that label's own key field. Datris adds a uniqueness constraint on it. If it is not unique, for example `customer_id` on a label of orders, every later load of that label that repeats a value fails, including the loads of other pipelines, until you correct `targetKeyField` and drop the constraint in Neo4j.
+</Warning>
 
 Give `sourceField` the same type as the target's key column. The number `10` and the text `"10"` are different keys in a graph.
 
@@ -142,14 +146,34 @@ If you delete a pipeline and create it again, the new pipeline gets a new id. It
 
 Two pipelines may write the same label. Each owns the nodes it wrote last, so removing one pipeline's nodes leaves the other's in place. Their writes can still collide: when both load a row with the same key, there is one node, and the pipeline that wrote last owns it. If that pipeline is then deleted with its data, the node goes, even though the other pipeline also loaded it. Run the other pipeline again to bring it back. To avoid this, give each pipeline its own label or keys that do not overlap.
 
-By default only one pipeline can be the authoritative writer of a label. Set `"authoritative": false` on the second one to save it.
+By default only one pipeline can be the authoritative writer of a label. To save a second one, set `"authoritative": false` on it, at the top level of the pipeline beside `name`, not inside `destination`:
 
-A blank `database` means the server's default, and Datris does not know its name. So when one pipeline leaves `database` blank and another names one, Datris treats the same label as possibly shared, and refuses the second save. If they are different databases, name the database in both pipelines.
+```json
+{
+  "name": "orders_graph_b",
+  "authoritative": false,
+  "destination": {
+    "graph": { "credentialsSecret": "graphdb", "label": "Order", "keyFields": ["order_id"] }
+  }
+}
+```
 
-Two more rules apply when someone without access to every pipeline saves one with a new or changed label, database or secret:
+A blank `database` means the server's default, and Datris does not know its name. So when one pipeline leaves `database` blank and another names one, Datris treats the same label as possibly shared, and refuses the second save when both pipelines are authoritative. If they are different databases, name the database in both pipelines.
 
-- **Users and API keys limited to certain catalogs:** a label that a pipeline they cannot see writes to is refused, on any database of any server. The name of a database does not tell Datris which database it is (it can be an alias, or the server's default), so changing `database` or the secret does not help. `"authoritative": false` does not help either. Choose another label, or ask a user with install-wide access to save the pipeline.
-- **Users limited to certain catalogs:** a label that already holds nodes the pipeline did not write is refused, unless a pipeline they can see writes to it with the same secret. An empty label, or one that holds only the pipeline's own nodes, is accepted. If Datris cannot reach the server to check, nothing is saved.
+### Limited users and API keys
+
+Two more checks apply when someone without access to every pipeline saves one.
+
+**Labels of pipelines they cannot see.** This applies to users and to API keys limited to certain catalogs. A save is refused when it uses a label that a pipeline they cannot see also uses, either as its own `label` or as the `targetLabel` of a relationship. The check runs on:
+
+- `label`, when it is new, or when `label`, `database` or `credentialsSecret` changed
+- the `targetLabel` of each relationship that is new or changed, and of every relationship when `database` or `credentialsSecret` changed
+
+It covers any database of any server. The name of a database does not tell Datris which database it is (it can be an alias, or the server's default), so choosing another `database` or secret does not help. `"authoritative": false` does not help either. Choose another label, or ask a user with install-wide access to save the pipeline.
+
+**Nodes already in the label.** This applies to users limited to certain catalogs, not to API keys. When `label`, `database` or `credentialsSecret` is new or changed, Datris looks in the label on the server. The save is refused if the label holds nodes the pipeline did not write, unless a pipeline they can see writes to it with the same database and secret. An empty label, or one that holds only the pipeline's own nodes, is accepted. If Datris cannot reach the server to check, nothing is saved. Target labels are not looked into, because they normally hold another pipeline's nodes.
+
+For an API key Datris does not look on the server. A key can therefore save a pipeline on a label that already holds nodes, such as nodes created outside Datris.
 
 ## Deleting a pipeline
 
@@ -161,9 +185,17 @@ These stay:
 - nodes another pipeline wrote, including nodes it took over by loading the same key
 - the target nodes that the pipeline's relationships created under other labels
 - the uniqueness constraints and the index
-- nodes under a label or database the pipeline wrote to before you changed its destination. A delete covers only the current one. Saving the change gives a warning about the nodes left behind, but not when another pipeline still writes to the old label
+- nodes the pipeline wrote before you changed its `label`, `database` or `credentialsSecret`. A delete covers only the label, database and server the pipeline points at now. If the new setting reaches the same place, for example because you named the default database, the earlier nodes are still the pipeline's and are removed with it. Saving the change gives a warning that says this, but not when another pipeline still writes to the old label
+- nodes that a load writes after the delete (see below)
 
-Nodes are deleted in batches of 10,000, each in its own transaction with a limit of 30 seconds. If the server cannot be reached or refuses the login, the pipeline's configuration is still deleted and the result has a warning that its nodes could not be removed. If a batch runs into its time limit, or the connection is lost during the delete, the nodes removed before that stay removed, the rest stay in the graph, and the warning says so. Note the pipeline's `ownerId` before you delete it if you may need to finish the job by hand:
+Nodes are deleted in batches of 10,000, each in its own transaction with a limit of 30 seconds. If the nodes cannot all be removed, the pipeline's configuration is still deleted and the result has a warning:
+
+- **The server cannot be reached or refuses the login:** no node was removed.
+- **A batch runs into its time limit, or the connection is lost during the delete:** the nodes removed before that stay removed, and the rest stay in the graph.
+
+**Deleting while a load is running** does not stop the load. Nodes it writes after the delete stay in the graph, and the result has a warning when a load was running or waiting to run. Let the load finish before you delete, or remove the nodes by hand afterwards.
+
+In each of these cases you can remove the remaining nodes yourself by the pipeline's `ownerId`. It is part of the configuration, so note it before you delete the pipeline:
 
 ```cypher
 MATCH (n:Order) WHERE n._datris_pipeline = '<ownerId>' DETACH DELETE n

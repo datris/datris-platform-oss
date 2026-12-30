@@ -483,4 +483,88 @@ class RestrictedExistingDestinationSpec extends AnyFunSuite {
             }
         }
     }
+
+    private def inUse(label: String): String =
+        "The destination neo4j label `" + label + "` is already in use by another pipeline. Choose another destination."
+
+    private def withGraph(c: PipelineConfig)(f: GraphConfig => GraphConfig): PipelineConfig = c.copy(destination = Destination(graph = f(c.destination.graph)))
+
+    private def linkedTo(c: PipelineConfig, target: String, key: String = "customer_id"): PipelineConfig =
+        withGraph(c)(_.copy(relationships = List(GraphRelationship("PLACED_BY", "amount", target, key)).asJava))
+
+    private def saveAs(caller: ResolvedKey, c: PipelineConfig): ResponseEntity[String] = new PipelineAPIController().putPipeline(null, null, c, req(caller))
+
+    test(
+        "a relationship may not lead a limited caller into a label a hidden pipeline writes or links to, nor may its own label be one the hidden one links to"
+    ) {
+        for (caller <- Seq(bob, salesKey)) FakeGraphServer.using() { server =>
+            FakeGraphServer.withPlatform(server.uri) {
+                val hidden = withGraph(linkedTo(FakeGraphServer.pipeline("mkt_graph", OtherOwner, label = "Order"), "Region"))(
+                    _.copy(credentialsSecret = "other", database = "sales")
+                )
+                PipelineConfigIO.write(hidden.copy(catalog = "Marketing"))
+                PipelineConfigIO.write(FakeGraphServer.pipeline("sales_customers", "owner-of-sales-customers", label = "Customer"))
+                def mine(name: String = "my_graph", label: String = "Sale") = FakeGraphServer.pipeline(name, null, label = label)
+                def refused(c: PipelineConfig, label: String): Unit = {
+                    val r = saveAs(caller, c)
+                    assert(r.getStatusCode.value == 400, r.getBody)
+                    assert(errorOf(r) == inUse(label))
+                }
+                refused(linkedTo(mine(), "Order"), "Order")
+                refused(linkedTo(mine(), "Region"), "Region")
+                refused(mine(label = "Region"), "Region")
+                assert(server.connections.get == 0 && PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, "my_graph") == null)
+
+                // A label only a visible pipeline writes, and another label by its case.
+                for ((target, i) <- Seq("Customer", "order", "region").zipWithIndex) {
+                    val r = saveAs(caller, linkedTo(mine("ok_" + i, "Sale" + i), target))
+                    assert(r.getStatusCode.value == 200, target + ": " + r.getBody)
+                }
+                assert(server.sent.forall(s => s.text.contains("`Sale")), "a target label is never probed: " + server.sent)
+
+                // A relationship already there stays; changing it, or moving it to another server, does not.
+                val old = linkedTo(FakeGraphServer.pipeline("old_graph", "owner-of-old", label = "OldSale"), "Order")
+                PipelineConfigIO.write(old)
+                val kept = saveAs(caller, withGraph(old)(_.copy(truncateBeforeWrite = true)))
+                assert(kept.getStatusCode.value == 200, kept.getBody)
+                refused(linkedTo(old, "Order", key = "email"), "Order")
+                refused(withGraph(old)(_.copy(credentialsSecret = "other")), "Order")
+            }
+        }
+    }
+
+    test("a limited caller may not move a graph pipeline to another secret when a hidden pipeline writes the label") {
+        for (caller <- Seq(bob, salesKey); hidden <- Seq(true, false)) FakeGraphServer.using() { first =>
+            FakeGraphServer.using() { second =>
+                FakeGraphServer.withPlatform(first.uri, Map("other" -> second.uri)) {
+                    val mine = FakeGraphServer.pipeline("my_graph", "owner-of-mine")
+                    PipelineConfigIO.write(mine)
+                    val moved = withGraph(mine)(_.copy(credentialsSecret = "other"))
+                    if (hidden) PipelineConfigIO.write(withGraph(FakeGraphServer.pipeline("mkt_graph", OtherOwner))(_.copy(credentialsSecret = "other"))
+                        .copy(catalog = "Marketing"))
+                    val r = saveAs(caller, moved)
+                    val stored = PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, "my_graph").destination.graph.credentialsSecret
+                    if (hidden) {
+                        assert(r.getStatusCode.value == 400 && errorOf(r) == inUse("Order"), r.getBody)
+                        assert(stored == FakeGraphServer.SecretName && second.connections.get == 0)
+                        val same = saveAs(caller, withGraph(mine)(_.copy(truncateBeforeWrite = true)).copy(authoritative = false))
+                        assert(same.getStatusCode.value == 200, "the label it already had: " + same.getBody)
+                    } else {
+                        assert(r.getStatusCode.value == 200, r.getBody)
+                        assert(stored == "other" && first.connections.get == 0)
+                        // A user's save looks for other writers' nodes on the new server; a key's contacts nothing.
+                        assert(second.sent.map(_.params) == (if (caller.label == salesKey.label) Nil else List(Map("owner" -> "owner-of-mine"))))
+                    }
+                }
+            }
+        }
+    }
+
+    test("when the other pipelines cannot be read, a limited caller's new relationship or secret is not saved unchecked") {
+        val stored = FakeGraphServer.pipeline("my_graph", "owner-of-mine")
+        def unchecked(c: PipelineConfig) = PipelineAPIController.hiddenWriterCheckUnavailable(req(salesKey), c, stored, readFailed = true, env)
+        assertStatus(unchecked(linkedTo(stored, "Customer")), 500)
+        assertStatus(unchecked(withGraph(stored)(_.copy(credentialsSecret = "other"))), 500)
+        assert(unchecked(withGraph(stored)(_.copy(truncateBeforeWrite = true))).isEmpty)
+    }
 }

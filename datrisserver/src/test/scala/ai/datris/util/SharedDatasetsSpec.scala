@@ -8,6 +8,8 @@ Copyright (C) 2026 Datris (https://datris.ai)
 import ai.datris.model._
 import org.scalatest.funsuite.AnyFunSuite
 
+import scala.collection.JavaConverters._
+
 /** Story: Hidden dataset writes
   * (plans/stories/restricted-hidden-dataset-writes.md), Acceptance, SharedDatasetsSpec.
   *
@@ -434,5 +436,33 @@ class SharedDatasetsSpec extends AnyFunSuite {
         assert(!same(graph("a", "Order"), graph("b", "Order", "neo4j")), "overlaps itself is unchanged")
         assert(!same(graph("a", "Order", "main"), graph("b", "Order", "neo4j")))
         assert(SharedDatasets.sharedOnDelete(graph("a", "Order"), Seq(graph("b", "Order", "neo4j")), env).isEmpty)
+    }
+
+    test("a relationship's target label counts for the hidden-writer rule only, and only while the relationship, its database and its secret are unchanged") {
+        val rel = ai.datris.model.GraphRelationship("PLACED_BY", "customer_id", "Customer", "customer_id", null)
+        def linked(name: String, label: String, rels: Seq[ai.datris.model.GraphRelationship], database: String = null, secret: String = "graphdb") = {
+            val c = graph(name, label, database, secret)
+            c.copy(destination = Destination(graph = c.destination.graph.copy(relationships = rels.asJava)))
+        }
+        def fresh(candidate: PipelineConfig, stored: PipelineConfig): Seq[String] = SharedDatasets.freshWrites(candidate, stored, env).map(_.parts.last)
+        val order = linked("a", "Order", Seq(rel, null))
+        assert(fresh(order, null) == Seq("Order", "Customer"))
+        assert(fresh(order, graph("a", "Order")) == Seq("Customer"))
+        assert(fresh(linked("a", "Order", Seq(rel.copy(sourceField = "Customer_ID", direction = "out"))), order).isEmpty, "the same relationship")
+        for (changed <- Seq(rel.copy(targetKeyField = "email"), rel.copy(direction = "in"), rel.copy(`type` = "BILLED_TO"), rel.copy(sourceField = "payer")))
+            assert(fresh(linked("a", "Order", Seq(rel, changed)), order) == Seq("Customer"), changed)
+        assert(fresh(linked("a", "Order", Seq(rel), database = "sales"), order) == Seq("Order", "Customer"))
+        assert(fresh(linked("a", "Order", Seq(rel), secret = "other"), order) == Seq("Order", "Customer"))
+        assert(fresh(graph("a", "Customer"), order) == Seq("Customer"), "loading a label is more than linking to it")
+
+        // Everywhere else a target label is not a dataset of the pipeline.
+        val customers = graph("b", "Customer")
+        assert(keys(order) == keys(graph("a", "Order")) && !same(order, customers))
+        assert(SharedDatasets.sharedOnDelete(order, Seq(customers), env).isEmpty)
+        assert(DestinationTargets.targetsOf(order, env) == DestinationTargets.targetsOf(graph("a", "Order"), env))
+        // The secret stays out of the other families' rule.
+        def sf(secret: String) =
+            p("s", Destination(database = Database(dbName = "d", schema = "s", table = "t", useSnowflake = true, credentialsSecret = secret)))
+        assert(SharedDatasets.freshWrites(sf("one"), sf("two"), env).isEmpty)
     }
 }

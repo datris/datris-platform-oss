@@ -490,12 +490,29 @@ class PipelineSaveDestinationLeftSpec extends AnyFunSuite {
         }
     }
 
-    test("moving a graph pipeline between the server's default database and a named one still says the nodes there are left") {
-        def g(database: String, name: String = "orders") =
-            p(Destination(graph = ai.datris.model.GraphConfig("graphdb", database, "Order", keyFields = null, relationships = null)), name)
-        val left1 = Seq(line("neo4j nodes of this pipeline in label `Order`"))
-        assert(left(g("neo4j"), g(null)) == left1 && left(g(null), g("neo4j")) == left1)
-        assert(left(g("neo4j"), g(null), Seq(g("neo4j", "other"))) == left1, "a writer of the named database does not hide it")
-        assert(left(g("Sales"), g("sales")) == Nil)
+    test("a graph pipeline given another database, label or secret says when its earlier nodes stay, and never promises that they do") {
+        def g(database: String, name: String = "orders", label: String = "Order", secret: String = "graphdb") =
+            p(Destination(graph = ai.datris.model.GraphConfig(secret, database, label, keyFields = null, relationships = null)), name)
+        val moved = Seq(
+            "This pipeline's neo4j label, database or credentials secret changed. A delete or truncate removes only the nodes this pipeline wrote in the " +
+                "label, database and server it points at when it runs. The nodes it wrote in label `Order` under the earlier setting stay, unless the new " +
+                "setting reaches the same place; in that case they are still this pipeline's nodes and will be removed with it."
+        )
+        for (candidate <- Seq(g("neo4j"), g(null, label = "Archive"), g(null, secret = "other"))) assert(left(candidate, g(null)) == moved)
+        assert(left(g(null), g("neo4j")) == moved)
+        assert(left(g("neo4j"), g(null), Seq(g("neo4j", "other"))) == moved, "a writer of the named database does not hide it")
+        for (word <- Seq("will not be removed", "is kept", "nodes of this pipeline in label", "error", "exception"))
+            assert(!moved.head.toLowerCase.contains(word))
+        assert(left(g("Sales"), g("sales")) == Nil && left(g(null, secret = " graphdb "), g(null)) == Nil)
+        // Without a graph destination the nodes do stay.
+        assert(left(pg(), g(null)) == Seq(line("neo4j label `Order`")))
+    }
+
+    test("a changed relationship of a graph pipeline leaves nothing behind to name") {
+        def g(targets: String*) = {
+            val rels = targets.map(t => ai.datris.model.GraphRelationship("PLACED_BY", "customer_id", t, "customer_id")).asJava
+            p(Destination(graph = ai.datris.model.GraphConfig("graphdb", null, "Order", keyFields = null, relationships = rels)))
+        }
+        assert(left(g("Client"), g("Customer")) == Nil && left(g(), g("Customer")) == Nil)
     }
 }

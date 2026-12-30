@@ -178,12 +178,14 @@ object FakeGraphServer {
     }
 
     /** Runs `body` on an in-memory platform (config store and secrets, API keys
-      * off) whose Platform secret [[SecretName]] points at `uri`. */
-    def withPlatform[A](uri: String)(body: => A): A = GlobalStateFixture.around {
+      * off) whose Platform secret [[SecretName]] points at `uri`; `more` are
+      * further Platform secrets and their addresses. */
+    def withPlatform[A](uri: String, more: Map[String, String] = Map.empty)(body: => A): A = GlobalStateFixture.around {
         val env = PlatformCollectionFixtures.named(ScopeDenialFixtures.auditEnv().copy(useApiKeys = false, useAuditLog = false))
         GlobalStateFixture.installEnv(env)
         val secrets = new KeyStoreFake
-        secrets.seed(env.environment + "/" + SecretName, Map("uri" -> uri, "user" -> "loader", "password" -> "placeholder"))
+        for ((name, at) <- more + (SecretName -> uri))
+            secrets.seed(env.environment + "/" + name, Map("uri" -> at, "user" -> "loader", "password" -> "placeholder"))
         InMemoryPlatformStore.installed(new InMemoryPlatformStore, secrets.backend)(body)
     }
 

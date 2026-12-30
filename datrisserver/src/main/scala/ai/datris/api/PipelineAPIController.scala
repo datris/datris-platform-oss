@@ -841,7 +841,7 @@ class PipelineAPIController {
                         if (old == null || newName == null || newName.isEmpty || newName == name) null
                         else PipelineConfigIO.read(table, newName)
                     val ucStateExists = old != null && UnityCatalogSyncIO.read(name) != null
-                    val jobs = GlobalJobContext.synchronized(GlobalJobContext.getAll.toList).flatMap(jc => Option(jc.config).map(c => (c.name, jc.state)))
+                    val jobs = PipelineAPIController.currentJobs()
                     // A taken name is only continued when its history shows this
                     // rename wrote it (PipelineRename.priorAttempt), never for an
                     // unrelated pipeline that happens to have the same config.
@@ -1110,8 +1110,11 @@ class PipelineAPIController {
             // A table or collection another pipeline also writes (including a
             // pgvector / Postgres table the other kind names) is kept and reported.
             val sharedStructured = SharedDatasets.sharedOnDelete(config, otherConfigs, dsEnv)
+            def loading: Boolean = PipelineRename.jobBlock(PipelineAPIController.currentJobs(), pipeline)
+            val loadingBefore = loading
             val cleanup =
                 cleanupDestinationData(config, sharedVector.map(_._1).toSet, sharedStructured.map(_._1).toSet)
+            val loadDuringDelete = loadingBefore || loading
             val objectStoreDataDeleted = cleanup.objectStoreDataDeleted
             dataRemoved = cleanup.steps.exists(_._2 == DestinationDrop.Removed)
             sharedVector.foreach { case (k, sharers) =>
@@ -1148,6 +1151,7 @@ class PipelineAPIController {
             // overlaps another pipeline's, or that could not be removed: after
             // the vector failures, in destination order.
             warnings ++= PipelineAPIController.cleanupWarnings(cleanup, deleteConfigBool)
+            if (loadDuringDelete) warnings ++= PipelineAPIController.graphLoadDeleteWarning(config, deleteConfigBool)
             // Wipe document-tap ledgers/staged files for any tap targeting this
             // pipeline. The ledger records "already-processed URIs"; leaving it
             // intact after the destination is emptied would cause the next tap
@@ -1996,6 +2000,24 @@ object PipelineAPIController {
                     "to find them by; remove them in Neo4j if they are no longer needed."
             )
 
+    /** DELETE /pipeline with data while a load of the pipeline is queued or
+      * running: the one warning line for a graph destination. The load is not
+      * stopped, and the nodes it writes after the delete carry the pipeline's
+      * owner id. None for every other config and one without an owner id. */
+    def graphLoadDeleteWarning(config: PipelineConfig, configDeleted: Boolean): Option[String] =
+        graphOwnerOf(config).map { owner =>
+            val label = graphOf(config).label
+            "A load of this pipeline was running or waiting to run during the delete. Nodes it writes in " + SharedDatasets.graphLabel(label) +
+                " after the delete stay there. " +
+                (if (configDeleted)
+                     "Once the load has finished, remove them in Neo4j: MATCH (n:`" + label + "`) WHERE n._datris_pipeline = '" + owner + "' DETACH DELETE n"
+                 else "Once the load has finished, run the reset again to remove them.")
+        }
+
+    /** The name and state of every job this server knows. */
+    private def currentJobs(): Seq[(String, ai.datris.model.JobState)] =
+        GlobalJobContext.synchronized(GlobalJobContext.getAll.toList).flatMap(jc => Option(jc.config).map(c => (c.name, jc.state)))
+
     /** POST /pipeline: one [[SharedDatasets.leftOnSaveMessage]] line per
       * destination the stored config names that the candidate no longer
       * does and that no other pipeline still writes. Pure.
@@ -2009,7 +2031,9 @@ object PipelineAPIController {
       * not. Vector containers (pgvector included, listed once) compare as
       * [[VectorContainers.keysOf]]. `others` entries that are null or carry
       * this pipeline's name are skipped; `Nil` (the other configs could not
-      * be read) hides nothing. A create (`stored` null) and a REST endpoint
+      * be read) hides nothing. A graph destination that is still one gives
+      * [[SharedDatasets.graphMovedOnSaveMessage]] instead, also when only its
+      * secret changed. A create (`stored` null) and a REST endpoint
       * or scratch destination (no identity key) give no line. Order: the
       * structured destinations (database, object store, kafka, activemq),
       * then the vector containers. */
@@ -2027,11 +2051,17 @@ object PipelineAPIController {
             else SharedDatasets.overlaps(by, k)
         val candidateKeys = SharedDatasets.keysOf(candidate, env)
         val otherKeys = rest.flatMap(o => SharedDatasets.keysOf(o, env, withScratch = true))
+        def secretOf(c: PipelineConfig): String = Option(graphOf(c)).flatMap(g => Option(g.credentialsSecret)).map(_.trim).getOrElse("")
+        def sameServer(k: SharedDatasets.Key): Boolean = k.family != "neo4j" || secretOf(stored) == secretOf(candidate)
         val structured = SharedDatasets
             .keysOf(stored, env)
             .filter(_.kind != "pgvector")
-            .filterNot(k => candidateKeys.exists(covers(_, k)) || otherKeys.exists(covers(_, k)))
-            .map(SharedDatasets.label)
+            .filterNot(k => (sameServer(k) && candidateKeys.exists(covers(_, k))) || otherKeys.exists(covers(_, k)))
+            .map { k =>
+                if (k.family != "neo4j") SharedDatasets.leftOnSaveMessage(SharedDatasets.label(k))
+                else if (candidateKeys.exists(_.family == "neo4j")) SharedDatasets.graphMovedOnSaveMessage(k.parts.last)
+                else SharedDatasets.leftOnSaveMessage(SharedDatasets.graphLabel(k.parts.last))
+            }
         val candidateVectors = VectorContainers.keysOf(candidate).toSet
         // A pgvector table is also a Postgres table: a Postgres destination
         // (the candidate's or another pipeline's) on the same table still
@@ -2042,8 +2072,8 @@ object PipelineAPIController {
         val vectors = VectorContainers
             .keysOf(stored)
             .filterNot(k => candidateVectors.contains(k) || VectorContainers.namers(k, rest).nonEmpty || pgTableStillWritten(k))
-            .map(k => VectorContainers.label(VectorContainers.displayKey(k, stored)))
-        (structured ++ vectors).distinct.map(SharedDatasets.leftOnSaveMessage)
+            .map(k => SharedDatasets.leftOnSaveMessage(VectorContainers.label(VectorContainers.displayKey(k, stored))))
+        (structured ++ vectors).distinct
     }
 
     /** POST /pipeline: the other configs for the authority and vector
@@ -2709,8 +2739,7 @@ object PipelineAPIController {
     ): Option[ResponseEntity[String]] =
         if (!readFailed || !limitedVisibility(request)) None
         else {
-            val kept = SharedDatasets.keysOf(stored, env).toSet
-            if (!SharedDatasets.keysOf(candidate, env).exists(k => !kept.contains(k))) None
+            if (SharedDatasets.freshWrites(candidate, stored, env).isEmpty) None
             else
                 Some(
                     ResponseEntity

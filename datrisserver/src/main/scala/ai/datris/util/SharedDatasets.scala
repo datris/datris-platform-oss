@@ -5,9 +5,10 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
-import ai.datris.model.PipelineConfig
+import ai.datris.model.{GraphRelationship, PipelineConfig}
 
 import java.util.Locale
+import scala.collection.JavaConverters._
 
 /** Identity of the structured datasets a pipeline writes (a Postgres, SQL
   * Server, Snowflake or Databricks table, a MongoDB collection, an
@@ -172,8 +173,42 @@ object SharedDatasets {
 
     private def pgvectorUnknown(k: Key): Boolean = k.kind == "pgvector" && k.parts.head == UnknownDatabase
 
+    /** One label a graph destination writes into, for the hidden-writer rule
+      * only. `via` is None for the pipeline's own label and the relationship
+      * for a target label, where a load creates nodes that hold only a key,
+      * and a constraint. A target label is not a dataset the pipeline is the
+      * writer of (another pipeline normally loads it), so [[keysOf]], and
+      * with it every other rule, leaves it out. Two are equal only when
+      * nothing a load goes by differs: the secret names the server, so the
+      * same label with another secret is another place. */
+    private case class GraphWrite(key: Key, secret: String, via: Option[GraphRelationship])
+
+    private def graphWrites(c: PipelineConfig, env: Env): Seq[GraphWrite] = {
+        if (c == null || c.destination == null || c.destination.graph == null) return Nil
+        val g = c.destination.graph
+        val secret = orEmpty(g.credentialsSecret).trim
+        val database = lower(Neo4jConnectionUtil.databaseOf(g).orNull)
+        val targets = Option(g.relationships).map(_.asScala.toList).getOrElse(Nil)
+            .filter(r => r != null && !blank(r.targetLabel))
+            // As a load reads them: no direction is `out`, and columns ignore case.
+            .map(r => r.copy(sourceField = lower(r.sourceField), direction = Option(r.direction).getOrElse("out")))
+        keysOf(c, env).filter(_.family == "neo4j").map(GraphWrite(_, secret, None)) ++
+            targets.map(r => GraphWrite(Key("neo4j", "neo4j", Seq(database, r.targetLabel)), secret, Some(r)))
+    }
+
+    /** What the candidate writes that its stored config (null for a new
+      * pipeline) does not: what the hidden-writer rule checks. A graph label
+      * is new when the label, its database, its secret or, for a target
+      * label, its relationship is. */
+    def freshWrites(candidate: PipelineConfig, stored: PipelineConfig, env: Env): Seq[Key] = {
+        val kept = keysOf(stored, env).toSet
+        val keptGraph = graphWrites(stored, env).toSet
+        (keysOf(candidate, env).filterNot(k => k.family == "neo4j" || kept.contains(k)) ++
+            graphWrites(candidate, env).filterNot(keptGraph.contains).map(_.key)).distinct
+    }
+
     /** Keys the candidate names that its stored config (same name, null for
-      * a new pipeline) does not, and that a pipeline with another name for
+      * a new pipeline) does not ([[freshWrites]]), and that a pipeline with another name for
       * which `visible` is false also writes (its scratch folder included).
       * A dataset unchanged from the stored config never conflicts
       * (grandfathered sharers). */
@@ -198,13 +233,12 @@ object SharedDatasets {
     ): Seq[Key] = {
         if (candidate == null) return Nil
         val storedHidden = stored != null && !storedVisible
-        val kept = if (storedHidden) Set.empty[Key] else keysOf(stored, env).toSet
-        val fresh = keysOf(candidate, env).filterNot(kept.contains)
+        val fresh = freshWrites(candidate, if (storedHidden) null else stored, env)
         if (fresh.isEmpty) return Nil
         val hidden = others.filter(o => o != null && o.name != candidate.name && !visible(o)) ++
             (if (storedHidden) Seq(stored) else Nil)
         if (hidden.isEmpty) return Nil
-        val hiddenKeys = hidden.flatMap(o => keysOf(o, env, withScratch = true))
+        val hiddenKeys = hidden.flatMap(o => keysOf(o, env, withScratch = true) ++ graphWrites(o, env).map(_.key))
         fresh.filter(k => hiddenKeys.exists(h => mayOverlap(k, h)))
     }
 
@@ -260,6 +294,15 @@ object SharedDatasets {
     def leftOnSaveMessage(label: String): String =
         "This pipeline no longer writes to " + label +
             ". The data already there is kept and will not be removed when this pipeline is deleted; remove it yourself if it is no longer needed."
+
+    /** [[leftOnSaveMessage]] for a graph destination that is still one, with
+      * another label, database or secret. Two settings can reach one database
+      * (a blank name and the default's, an alias, two secrets for one server),
+      * which only the server knows, so it does not promise the nodes stay. */
+    def graphMovedOnSaveMessage(storedLabel: String): String =
+        "This pipeline's neo4j label, database or credentials secret changed. A delete or truncate removes only the nodes this pipeline wrote in the " +
+            "label, database and server it points at when it runs. The nodes it wrote in label `" + storedLabel + "` under the earlier setting stay, " +
+            "unless the new setting reaches the same place; in that case they are still this pipeline's nodes and will be removed with it."
 
     /** True when the object-store location `outer` equals or contains
       * `inner` (same bucket; containment on a path-segment boundary). An
