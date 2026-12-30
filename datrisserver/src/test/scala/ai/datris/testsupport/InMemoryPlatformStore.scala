@@ -5,7 +5,7 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
-import ai.datris.util.NoSQLDbUtility
+import ai.datris.util.{KeyStoreFake, NoSQLDbUtility, SecretsManagerUtility}
 import com.google.gson.JsonParser
 
 import scala.collection.mutable
@@ -19,7 +19,13 @@ import scala.collection.mutable
   * the config table only, not the version history a save also writes), so
   * [[InMemoryPlatformStore.installed]] puts the fake in the lazy val's field
   * for the length of a block and takes it out again. It fails loudly when it
-  * did not take effect. */
+  * did not take effect.
+  *
+  * `SecretsUtil` is replaced with it, by an empty [[KeyStoreFake]] unless the
+  * spec gives its own: it is a lazy val with no override either, and those
+  * paths read secrets (a catalog restore looks up each one the archive
+  * needs), which otherwise needs a Vault token and reads the Vault of the
+  * machine the spec runs on. */
 class InMemoryPlatformStore extends NoSQLDbUtility {
 
     private val tables = mutable.LinkedHashMap[String, mutable.LinkedHashMap[String, String]]()
@@ -77,25 +83,33 @@ class InMemoryPlatformStore extends NoSQLDbUtility {
 
 object InMemoryPlatformStore {
 
-    /** Runs `body` with `store` as `ai.datris.util.NoSQLDbUtil`. */
-    def installed[A](store: InMemoryPlatformStore)(body: => A): A = {
+    /** Runs `body` with `store` as `ai.datris.util.NoSQLDbUtil` and `secrets`
+      * as `ai.datris.util.SecretsUtil`. */
+    def installed[A](store: InMemoryPlatformStore, secrets: SecretsManagerUtility = new KeyStoreFake().backend)(body: => A): A =
+        replaced("NoSQLDbUtil", store, ai.datris.util.NoSQLDbUtil) {
+            replaced("SecretsUtil", secrets, ai.datris.util.SecretsUtil)(body)
+        }
+
+    /** Runs `body` with `fake` as the lazy val `name` of the `ai.datris.util`
+      * package object; `current` reads that lazy val. */
+    private def replaced[A](name: String, fake: AnyRef, current: => AnyRef)(body: => A): A = {
         val module: AnyRef = Class.forName("ai.datris.util.package$").getField("MODULE$").get(null)
-        val value = module.getClass.getDeclaredField("NoSQLDbUtil")
+        val value = module.getClass.getDeclaredField(name)
         value.setAccessible(true)
         val computed = module.getClass.getDeclaredField("bitmap$0")
         computed.setAccessible(true)
         // scalac gives each lazy val one bit of bitmap$0, in declaration order.
         val lazies = module.getClass.getDeclaredFields.filterNot(f => java.lang.reflect.Modifier.isStatic(f.getModifiers) || f.getName.startsWith("bitmap$"))
-        val bit = 1 << lazies.indexWhere(_.getName == "NoSQLDbUtil")
+        val bit = 1 << lazies.indexWhere(_.getName == name)
         val before = value.get(module)
         val wasComputed = (computed.getByte(module) & bit) != 0
         def mark(on: Boolean): Unit = {
             val b = computed.getByte(module)
             computed.setByte(module, (if (on) b | bit else b & ~bit).toByte)
         }
-        module.synchronized { value.set(module, store); mark(on = true) }
+        module.synchronized { value.set(module, fake); mark(on = true) }
         try {
-            if (!(ai.datris.util.NoSQLDbUtil eq store)) throw new IllegalStateException("the in-memory store was not installed as NoSQLDbUtil")
+            if (!(current eq fake)) throw new IllegalStateException("the in-memory store was not installed as " + name)
             body
         } finally module.synchronized { value.set(module, before); mark(on = wasComputed) }
     }
