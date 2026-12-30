@@ -884,4 +884,18 @@ class DestinationDropSpec extends AnyFunSuite with GlobalStateFixture {
         for (k <- Seq("mongodb", "objectstore", "scratch", "snowflake", "sqlserver", "databricks"))
             expect(k, new SocketTimeoutException("Read timed out"), TO)
     }
+
+    // ---- Neo4j graph destination (plans/stories/neo4j-destination-lifecycle.md), Acceptance bullet 5 ----
+
+    test("classify neo4j: a refused login is 'refused the credentials' and an unreachable host is 'could not be reached', raw or as withSession reports them") {
+        import org.neo4j.driver.exceptions.{AuthenticationException, ServiceUnavailableException}
+        val login = new AuthenticationException("Neo.ClientError.Security.Unauthorized", "The client is unauthorized due to authentication failure.")
+        val down = new ServiceUnavailableException("Unable to connect to graph-host.internal:7687")
+        val unknownHost = new ServiceUnavailableException("Unable to connect", new UnknownHostException("graph-host.internal"))
+        for ((e, reason) <- Seq(login -> CR, down -> UR, unknownHost -> UR)) {
+            expect("neo4j", e, reason)
+            val reported = Neo4jConnectionUtil.connectError(e, "graphdb", "bolt://graph-host.internal:7687", None, connecting = true)
+            expect("neo4j", reported.getOrElse(fail("withSession passes it on as it is: " + e)), reason)
+        }
+    }
 }

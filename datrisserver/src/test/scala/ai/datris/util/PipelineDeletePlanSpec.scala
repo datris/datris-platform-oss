@@ -329,4 +329,17 @@ class PipelineDeletePlanSpec extends AnyFunSuite {
         val n = pgvIn("kd_null", "Sales", p63 + "_one", null)
         assert(VectorContainers.displayKey(VectorContainers.keysOf(n).head, n).schema == "public")
     }
+
+    // ------------------------------------------------------------------------
+    // Story: Neo4j graph destination: delete, shared labels, restricted saves
+    // (plans/stories/neo4j-destination-lifecycle.md), Acceptance bullet 3.
+
+    test("keptLabels for a graph destination is the one label line") {
+        val g = GraphConfig("graphdb", null, "Order", keyFields = null, relationships = null, ownerId = "owner")
+        val line = "neo4j nodes of this pipeline in label `Order`"
+        assert(PipelineDeletePlan.keptLabels(p("kd_graph", Destination(graph = g)), env) == Seq(line))
+        assert(PipelineDeletePlan.keptLabels(p("kd_graph", Destination(graph = g.copy(database = "sales"))), env) == Seq(line))
+        val withTable = Destination(database = Database(dbName = "datris", schema = "public", table = "kd_rows", usePostgres = true), graph = g)
+        assert(PipelineDeletePlan.keptLabels(p("kd_both", withTable), env).toSet == Set("postgres table datris.public.kd_rows", line))
+    }
 }

@@ -6,8 +6,11 @@ Copyright (C) 2026 Datris (https://datris.ai)
  */
 
 import ai.datris.model._
-import ai.datris.util.{PipelineDeletePlan, UnityCatalogDeleteAdvice}
+import ai.datris.testsupport.FakeGraphServer
+import ai.datris.util.{PipelineConfigIO, PipelineDeletePlan, UnityCatalogDeleteAdvice}
 import com.google.gson.JsonParser
+import jakarta.servlet.http.HttpServletRequest
+import org.mockito.Mockito.{mock, when}
 import org.scalatest.funsuite.AnyFunSuite
 
 import scala.jdk.CollectionConverters._
@@ -171,5 +174,58 @@ class PipelineDeleteKeepDataSpec extends AnyFunSuite {
         // The pinned two-flag rule is unchanged.
         assert(PipelineAPIController.clearTapLedgersOnDelete(deleteConfig = true, keptSharedVector = true))
         assert(!PipelineAPIController.clearTapLedgersOnDelete(deleteConfig = false, keptSharedVector = true))
+    }
+
+    // ------------------------------------------------------------------------
+    // Story: Neo4j graph destination: delete, shared labels, restricted saves
+    // (plans/stories/neo4j-destination-lifecycle.md), Acceptance bullet 6. The
+    // real DELETE /pipeline over an in-memory config store, with the real
+    // driver against FakeGraphServer.
+
+    private val OwnerA = "0b7e4c1e-5b0f-4b52-9a44-0d4b8f7f2c11"
+    private val OwnerB = "9c1d2e3f-0000-4111-8222-333344445555"
+    private val LabelLine = "neo4j nodes of this pipeline in label `Order`"
+
+    /** Deletes `graph_orders`; `graph_orders_b` writes the same label. The body, and the names still stored. */
+    private def deleteGraphOrders(server: FakeGraphServer, deleteData: String): (com.google.gson.JsonObject, Set[String]) =
+        FakeGraphServer.withPlatform(server.uri) {
+            Seq("graph_orders" -> OwnerA, "graph_orders_b" -> OwnerB).foreach { case (n, o) => PipelineConfigIO.write(FakeGraphServer.pipeline(n, o)) }
+            val request = mock(classOf[HttpServletRequest])
+            when(request.getMethod).thenReturn("DELETE")
+            when(request.getRequestURI).thenReturn("/api/v1/pipeline")
+            when(request.getRemoteAddr).thenReturn("127.0.0.1")
+            val r = new PipelineAPIController().deletePipeline(null, "graph_orders", deleteData, "true", request)
+            assert(r.getStatusCode.value == 200, r.getBody)
+            (obj(r.getBody), PipelineConfigIO.readAll(DatrisEnvironment.current.pipelineTableName).map(_.name).toSet)
+        }
+
+    private def fill(server: FakeGraphServer): Unit = {
+        server.add("Order", OwnerA, 3)
+        server.add("Order", OwnerB, 2)
+        server.add("Order", null, 1)
+        server.add("Customer", null, 1)
+    }
+
+    test("a graph label another pipeline also writes: delete-with-data removes this pipeline's nodes, leaves the rest, and reports nothing kept") {
+        FakeGraphServer.using() { server =>
+            fill(server)
+            val (body, stored) = deleteGraphOrders(server, "true")
+            assert(server.count("Order", OwnerA) == 0, "this pipeline's nodes are still there; sent: " + server.sent)
+            assert(server.count("Order", OwnerB) == 2 && server.count("Order", null) == 1 && server.count("Customer", null) == 1)
+            assert(server.sent.map(_.params).distinct == List(Map("owner" -> OwnerA)), server.sent)
+            assert(body.getAsJsonArray("warnings").size == 0 && !body.has("kept"), body)
+            assert(stored == Set("graph_orders_b"))
+        }
+    }
+
+    test("a graph pipeline deleted keeping its data names the label under kept and contacts nothing") {
+        FakeGraphServer.using() { server =>
+            fill(server)
+            val (body, stored) = deleteGraphOrders(server, "false")
+            assert(body.getAsJsonArray("kept").iterator.asScala.map(_.getAsString).toSeq == Seq(LabelLine), body)
+            assert(body.getAsJsonArray("warnings").size == 0, body)
+            assert(server.connections.get == 0 && server.count("Order", OwnerA) == 3)
+            assert(stored == Set("graph_orders_b"))
+        }
     }
 }

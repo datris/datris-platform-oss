@@ -7,7 +7,8 @@ Copyright (C) 2026 Datris (https://datris.ai)
 
 import ai.datris.config.TenantInterceptor
 import ai.datris.model._
-import ai.datris.util.{APIKeyValidator, DestinationTargets, SharedDatasets}
+import ai.datris.testsupport.FakeGraphServer
+import ai.datris.util.{APIKeyValidator, DestinationTargets, PipelineConfigIO, SharedDatasets}
 import ai.datris.util.InMemoryUserDb.grants
 import com.google.gson.JsonParser
 import jakarta.servlet.http.HttpServletRequest
@@ -300,5 +301,70 @@ class RestrictedExistingDestinationSpec extends AnyFunSuite {
         assert(probe.calls == 0, probe.seen)
         // the hidden-writer seam itself still answers, unchanged
         assert(PipelineAPIController.hiddenWriterRefusal(req(bob), snap, null, hidden, env).isDefined)
+    }
+
+    // ------------------------------------------------------------------------
+    // Story: Neo4j graph destination: delete, shared labels, restricted saves
+    // (plans/stories/neo4j-destination-lifecycle.md), Acceptance bullet 7. The
+    // real POST /pipeline over an in-memory config store, with the real probe
+    // and driver against FakeGraphServer.
+
+    private val OtherOwner = "9c1d2e3f-0000-4111-8222-333344445555"
+
+    /** bob saves `config`; the answer, and the config stored under its name afterwards (null for none). */
+    private def saveAsBob(config: PipelineConfig): (ResponseEntity[String], PipelineConfig) = {
+        val r = new PipelineAPIController().putPipeline(null, null, config, req(bob))
+        (r, PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, config.name))
+    }
+
+    private def refusedLabel(config: PipelineConfig, what: String): Unit = {
+        val before = PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, config.name)
+        val (r, stored) = saveAsBob(config)
+        assert(r.getStatusCode.value == 400, what + ": " + r.getBody)
+        assert(errorOf(r).contains("`Order`"), what + ": " + r.getBody)
+        assert(!r.getBody.contains(OtherOwner) && !r.getBody.contains(FakeGraphServer.SecretName), what + ": " + r.getBody)
+        assert(stored == before, what + ": the refused config was saved")
+    }
+
+    test("a restricted user may not start writing a graph label that holds a node this pipeline does not own") {
+        for ((what, stamp) <- Seq("another pipeline's node" -> OtherOwner, "a node without a stamp" -> null)) FakeGraphServer.using() { server =>
+            server.add("Order", stamp, 1)
+            FakeGraphServer.withPlatform(server.uri) {
+                refusedLabel(FakeGraphServer.pipeline("bob_graph", null), what)
+                // An ownerId in the body claims nothing: the check runs with the id the server decides.
+                refusedLabel(FakeGraphServer.pipeline("bob_graph", OtherOwner), what + ", its owner named in the body")
+            }
+        }
+    }
+
+    test("a restricted user saves a graph pipeline on an empty label") {
+        FakeGraphServer.using() { server =>
+            server.add("Customer", OtherOwner, 1)
+            FakeGraphServer.withPlatform(server.uri) {
+                val (r, stored) = saveAsBob(FakeGraphServer.pipeline("bob_graph", null))
+                assert(r.getStatusCode.value == 200, r.getBody)
+                assert(server.sent.map(_.params) == List(Map("owner" -> stored.destination.graph.ownerId)), "checked once, with the ownerId that is saved")
+            }
+        }
+    }
+
+    test("a restricted user may return a graph pipeline to a label that holds only its own nodes, and not once another writer's are there") {
+        FakeGraphServer.using() { server =>
+            FakeGraphServer.withPlatform(server.uri) {
+                val (first, stored) = saveAsBob(FakeGraphServer.pipeline("bob_graph", null))
+                assert(first.getStatusCode.value == 200, first.getBody)
+                val owner = stored.destination.graph.ownerId
+                server.add("Order", owner, 3) // a load
+                assert(saveAsBob(FakeGraphServer.pipeline("bob_graph", null, label = "Archive"))._1.getStatusCode.value == 200)
+
+                val (back, _) = saveAsBob(FakeGraphServer.pipeline("bob_graph", null))
+                assert(back.getStatusCode.value == 200, back.getBody)
+                assert(server.sent.size == 3 && server.sent.forall(_.params == Map("owner" -> owner)), server.sent)
+
+                assert(saveAsBob(FakeGraphServer.pipeline("bob_graph", null, label = "Archive"))._1.getStatusCode.value == 200)
+                server.add("Order", OtherOwner, 1)
+                refusedLabel(FakeGraphServer.pipeline("bob_graph", null), "another pipeline's node beside its own")
+            }
+        }
     }
 }

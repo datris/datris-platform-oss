@@ -266,4 +266,40 @@ class GraphCypherSpec extends AnyFunSuite {
             intercept[DatrisException](GraphCypher.relationship(graph(keys = none), 0))
         }
     }
+
+    // ------------------------------------------------------------------------
+    // Story: Neo4j graph destination: delete, shared labels, restricted saves
+    // (plans/stories/neo4j-destination-lifecycle.md), Acceptance bullet 1.
+    // The story gives the probe's text, not its name. Pinned:
+    // {{{
+    //     // One row when the label holds a node this pipeline does not own.
+    //     // Throws on a null or blank ownerId, as truncate does.
+    //     def foreignNode(graph: GraphConfig): String
+    // }}}
+    // Reached by reflection so that the test module compiles, and every other
+    // spec runs, before the method exists.
+
+    private def foreignNode(g: GraphConfig): String = {
+        val method = GraphCypher.getClass.getMethods.find(_.getName == "foreignNode").getOrElse(fail("GraphCypher.foreignNode does not exist yet"))
+        try method.invoke(GraphCypher, g).asInstanceOf[String]
+        catch { case e: java.lang.reflect.InvocationTargetException => throw e.getCause }
+    }
+
+    test("the probe finds one node of the label that is unstamped or stamped by another owner; the owner travels as $owner") {
+        val text = foreignNode(graph())
+        assert(text == "MATCH (n:`Order`) WHERE n.`_datris_pipeline` IS NULL OR n.`_datris_pipeline` <> $owner RETURN 1 LIMIT 1")
+        assert(!text.contains(Owner), text)
+    }
+
+    test("_datris_pipeline_name appears in neither the probe nor the delete text") {
+        for (s <- Seq(foreignNode(graph()), GraphCypher.truncate(graph()))) assert(!s.contains(Name), s)
+    }
+
+    // `n._datris_pipeline <> null` is never true in Cypher: a probe without an
+    // owner would miss every node another pipeline wrote and let the save through.
+    test("the probe is never built without an owner, nor for a label that is not a plain identifier") {
+        foreignNode(graph())
+        for (owner <- Seq(null, "", "   ")) intercept[DatrisException](foreignNode(graph(owner = owner)))
+        for (bad <- badIdentifiers) withClue(s"label [$bad]: ")(intercept[DatrisException](foreignNode(graph(label = bad))))
+    }
 }

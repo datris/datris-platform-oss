@@ -293,4 +293,39 @@ class DestinationTargetsSpec extends AnyFunSuite {
         // and with no visible pipeline, every fresh target is probed
         assert(DestinationTargets.toProbe(multi, null, Nil, env).toSet == fresh.toSet)
     }
+
+    // ------------------------------------------------------------------------
+    // Story: Neo4j graph destination: delete, shared labels, restricted saves
+    // (plans/stories/neo4j-destination-lifecycle.md), Acceptance bullet 4.
+
+    private def graph(name: String, label: String = "Order", secret: String = "graphdb", database: String = null): PipelineConfig =
+        PipelineConfig(
+            name = name,
+            catalog = "Sales",
+            destination = Destination(graph = GraphConfig(secret, database, label, keyFields = null, relationships = null, ownerId = "owner-of-" + name))
+        )
+
+    test("targetsOf a graph destination is its shared-dataset key reached with its own secret, with no destination.database to read") {
+        assert(DestinationTargets.ProbedFamilies.contains("neo4j"))
+        val c = graph("g")
+        assert(c.destination.database == null, "fixture: a graph destination alone")
+        val key = SharedDatasets.Key("neo4j", "neo4j", Seq("", "Order"))
+        assert(DestinationTargets.targetsOf(c, env) == Seq(DestinationTargets.Target(key, Seq("graphdb"))))
+        assert(DestinationTargets.targetsOf(graph("g", secret = " graphdb "), env).map(_.connection) == Seq(Seq("graphdb")))
+
+        // Beside a warehouse table each target keeps its own connection.
+        val both = snow("both").copy(destination = snow("both").destination.copy(graph = c.destination.graph))
+        val byFamily = DestinationTargets.targetsOf(both, env).map(t => t.key.family -> t.connection).toMap
+        assert(byFamily == Map("snowflake" -> Seq("sf-main", "WH1", ""), "neo4j" -> Seq("graphdb")))
+    }
+
+    test("toProbe skips a label a visible pipeline writes with the same secret, and probes any other graph target") {
+        val visible = Seq(graph("sales_g"))
+        assert(DestinationTargets.toProbe(graph("bob_g"), null, visible, env).isEmpty)
+        for (c <- Seq(graph("bob_g", label = "order"), graph("bob_g", secret = "graphdb_other"), graph("bob_g", database = "sales")))
+            assert(DestinationTargets.toProbe(c, null, visible, env).map(_.key.family) == Seq("neo4j"), c)
+        assert(DestinationTargets.toProbe(graph("bob_g"), null, Nil, env).size == 1)
+        // Unchanged from the stored config: not fresh, so not probed.
+        assert(DestinationTargets.toProbe(graph("bob_g"), graph("bob_g"), Nil, env).isEmpty)
+    }
 }
