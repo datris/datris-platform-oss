@@ -450,8 +450,10 @@ class RestrictedExistingDestinationSpec extends AnyFunSuite {
         }
     }
 
-    test("a scoped key or a restricted user cannot get past a hidden writer of a graph label by naming the default database, or by leaving it out") {
-        for ((hiddenDb, named) <- Seq((null, "neo4j"), ("neo4j", null))) FakeGraphServer.using() { server =>
+    test(
+        "a scoped key or a restricted user cannot get past a hidden writer of a graph label by naming the default database, by leaving it out, or by an alias"
+    ) {
+        for ((hiddenDb, named) <- Seq((null, "neo4j"), ("neo4j", null), ("neo4j", "main"), ("main", "neo4j"))) FakeGraphServer.using() { server =>
             FakeGraphServer.withPlatform(server.uri) {
                 def on(c: PipelineConfig, database: String) = c.copy(destination = Destination(graph = c.destination.graph.copy(database = database)))
                 PipelineConfigIO.write(on(FakeGraphServer.pipeline("mkt_graph", OtherOwner), hiddenDb).copy(catalog = "Marketing"))
@@ -460,10 +462,24 @@ class RestrictedExistingDestinationSpec extends AnyFunSuite {
                     val candidate = on(FakeGraphServer.pipeline("sales_graph", null), named).copy(authoritative = false)
                     val r = new PipelineAPIController().putPipeline(null, null, candidate, req(caller))
                     assert(r.getStatusCode.value == 400, r.getBody)
-                    assert(errorOf(r).contains("is already in use by another pipeline") && !r.getBody.contains("mkt_graph"), r.getBody)
+                    // No database: the hidden pipeline need not be on the caller's, and its own is not the caller's to know.
+                    assert(errorOf(r) == "The destination neo4j label `Order` is already in use by another pipeline. Choose another destination.", r.getBody)
                 }
                 assert(server.connections.get == 0)
                 assert(PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, "sales_graph") == null)
+            }
+        }
+    }
+
+    test("two pipelines on one graph label in two named databases are both saved as authoritative when the caller sees both") {
+        FakeGraphServer.using() { server =>
+            FakeGraphServer.withPlatform(server.uri) {
+                for ((name, database) <- Seq("sales_graph" -> "sales", "hr_graph" -> "hr")) {
+                    val c = FakeGraphServer.pipeline(name, null)
+                    val r = new PipelineAPIController()
+                        .putPipeline(null, null, c.copy(destination = Destination(graph = c.destination.graph.copy(database = database))), req(fullKey))
+                    assert(r.getStatusCode.value == 200, r.getBody)
+                }
             }
         }
     }

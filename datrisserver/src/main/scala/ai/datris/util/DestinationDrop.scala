@@ -314,8 +314,13 @@ object DestinationDrop {
             // unless it quotes the secret's uri: the cause says more.
             case d: DatrisException if kind == "neo4j" =>
                 val outcome = causes(d).drop(1).flatMap(neo4j).headOption.orElse(datrisText(kind, Option(d.getMessage).getOrElse("")))
-                if (d.isInstanceOf[Neo4jConnectionUtil.SessionFailure] && outcome.contains(Failed(Unreachable))) Some(Failed(ConnectionLost))
-                else outcome
+                (outcome, d) match {
+                    case (Some(Failed(Unreachable)), _: Neo4jConnectionUtil.SessionFailure) => Some(Failed(ConnectionLost))
+                    case (Some(Failed(StoppedPartway)), _: Neo4jConnectionUtil.SessionFailure) => outcome
+                    // The session never opened, so no delete was sent.
+                    case (Some(Failed(StoppedPartway)), _) => Some(Failed(Unreachable))
+                    case _ => outcome
+                }
             case d: DatrisException => datrisText(kind, Option(d.getMessage).getOrElse(""))
             // A connection-class error the socket timeout caused (pgjdbc 08006,
             // mssql-jdbc 08S01): the store did not answer in time, unless the

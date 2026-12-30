@@ -144,11 +144,11 @@ Two pipelines may write the same label. Each owns the nodes it wrote last, so re
 
 By default only one pipeline can be the authoritative writer of a label. Set `"authoritative": false` on the second one to save it.
 
-A blank `database` means the server's default, and Datris does not know its name. So when one pipeline leaves `database` blank and another names one, Datris treats the same label as possibly shared in this rule and in the first rule below. If they are different databases, name the database in both pipelines.
+A blank `database` means the server's default, and Datris does not know its name. So when one pipeline leaves `database` blank and another names one, Datris treats the same label as possibly shared, and refuses the second save. If they are different databases, name the database in both pipelines.
 
 Two more rules apply when someone without access to every pipeline saves one with a new or changed label, database or secret:
 
-- **Users and API keys limited to certain catalogs:** a label that a pipeline they cannot see writes to is refused.
+- **Users and API keys limited to certain catalogs:** a label that a pipeline they cannot see writes to is refused, on any database of any server. The name of a database does not tell Datris which database it is (it can be an alias, or the server's default), so changing `database` or the secret does not help. `"authoritative": false` does not help either. Choose another label, or ask a user with install-wide access to save the pipeline.
 - **Users limited to certain catalogs:** a label that already holds nodes the pipeline did not write is refused, unless a pipeline they can see writes to it with the same secret. An empty label, or one that holds only the pipeline's own nodes, is accepted. If Datris cannot reach the server to check, nothing is saved.
 
 ## Deleting a pipeline

@@ -2403,11 +2403,14 @@ object PipelineAPIController {
                 )
                 .headOption
                 .map { k =>
-                    val name = LineageService
-                        .datasets(candidate)
-                        .find(_.kind == k.kind)
-                        .map(_.name)
-                        .getOrElse(k.kind + ":" + k.parts.filter(_.nonEmpty).mkString("."))
+                    val name =
+                        if (k.family == "neo4j") SharedDatasets.graphLabel(k.parts.last)
+                        else
+                            LineageService
+                                .datasets(candidate)
+                                .find(_.kind == k.kind)
+                                .map(_.name)
+                                .getOrElse(k.kind + ":" + k.parts.filter(_.nonEmpty).mkString("."))
                     val body = new JsonObject()
                     body.addProperty("error", SharedDatasets.refusalMessage(name))
                     ResponseEntity.status(HttpStatus.BAD_REQUEST).contentType(MediaType.APPLICATION_JSON).body[String](body.toString)

@@ -153,18 +153,21 @@ object SharedDatasets {
     /** Whether two graph destinations may write the same nodes: the same label
       * (exactly), and the same database (without case) or either one blank. A
       * blank database is the server's default, whose name only the server
-      * knows, so it may be any named one. For rules that refuse on a match;
-      * a rule that allows something on a match needs [[overlaps]]. */
+      * knows, so it may be any named one. For the one-authoritative-writer rule
+      * (`LineageService.authorityProblem`), whose caller can say otherwise; a
+      * rule that allows something on a match needs [[overlaps]]. */
     def graphMayMatch(databaseA: String, labelA: String, databaseB: String, labelB: String): Boolean = {
         val a = lower(databaseA).trim
         val b = lower(databaseB).trim
         labelA == labelB && (a.isEmpty || b.isEmpty || a == b)
     }
 
-    /** [[overlaps]] for the hidden-writer refusal: graph labels go by
-      * [[graphMayMatch]]. */
+    /** [[overlaps]] for the hidden-writer refusal: a graph label goes by its
+      * name alone, on any database of any server. Two database names can be
+      * one database (the server's default, an alias), which only the server
+      * knows, and this refusal is the only check an API key meets. */
     private def mayOverlap(a: Key, b: Key): Boolean =
-        if (a.family == "neo4j" && b.family == "neo4j") graphMayMatch(a.parts.head, a.parts(1), b.parts.head, b.parts(1))
+        if (a.family == "neo4j" && b.family == "neo4j") a.parts.last == b.parts.last
         else overlaps(a, b)
 
     private def pgvectorUnknown(k: Key): Boolean = k.kind == "pgvector" && k.parts.head == UnknownDatabase
@@ -238,6 +241,10 @@ object SharedDatasets {
             case kind => kind + " table " + coords
         }
     }
+
+    /** A graph label without its database, for a rule that may match across
+      * databases: naming the caller's would say the other pipeline is on it. */
+    def graphLabel(label: String): String = "neo4j label `" + label + "`"
 
     /** Save refusal for a dataset a pipeline hidden from the caller writes.
       * Never names a pipeline or catalog, and is the same whatever the

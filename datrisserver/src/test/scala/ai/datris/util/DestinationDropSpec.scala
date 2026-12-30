@@ -927,7 +927,14 @@ class DestinationDropSpec extends AnyFunSuite with GlobalStateFixture {
                     Neo4jConnectionUtil
                         .connectError(e, "graphdb", uri, None, connecting)
                         .filterNot(_ => connecting && reason == RE) // text about connecting, whatever the failure
-                        .foreach(expect("neo4j", _, if (reason == UR && !connecting) ConnectionLost else reason))
+                        .foreach(
+                            expect(
+                                "neo4j",
+                                _,
+                                // Nothing was deleted before the session opened, so only an open one can stop partway.
+                                if (connecting && reason == StoppedPartway) UR else if (!connecting && reason == UR) ConnectionLost else reason
+                            )
+                        )
         }
         val policy = "neo4j://graph-host.internal:7687?policy=europe"
         for (

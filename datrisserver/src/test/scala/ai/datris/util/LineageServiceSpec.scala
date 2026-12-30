@@ -404,11 +404,30 @@ class LineageServiceSpec extends AnyFunSuite {
         def writer(name: String, database: String) = pipeline(name, dest = graphDest(database = database))
         for ((a, b) <- Seq(("\"neo4j\"", "null"), ("null", "\"neo4j\""), ("\"Sales\"", "\"sales\""))) {
             val conflict = LineageService.authorityConflict(writer("a", a), List(writer("b", b)))
-            assert(conflict.exists(m => m.contains("pipeline 'b' is already the authoritative writer of neo4j:") && m.contains("Order")), (a, b, conflict))
+            // The label only: b is not on the database a names.
+            assert(
+                conflict.contains(
+                    "pipeline 'b' is already the authoritative writer of neo4j label `Order`; set authoritative=false on one of them " +
+                        "(or destination.authoritative on the other), or name the database in both pipelines if they use different databases"
+                ),
+                (a, b, conflict)
+            )
+            val hidden = LineageService.authorityProblem(writer("a", a), List(writer("b", b))).map(_.message(otherVisible = false))
+            assert(
+                hidden.contains(
+                    "another pipeline is already the authoritative writer of neo4j label `Order`; set authoritative=false on this pipeline " +
+                        "(or destination.authoritative to another of its destinations), or name the database in both pipelines if they use different databases"
+                ),
+                (a, b, hidden)
+            )
             val derived = writer("b", b).copy(authoritative = java.lang.Boolean.FALSE)
             assert(LineageService.authorityConflict(writer("a", a), List(derived)).isEmpty)
         }
+        // Two names are two databases here, so both may be authoritative.
         assert(LineageService.authorityConflict(writer("a", "\"sales\""), List(writer("b", "\"hr\""))).isEmpty)
+        // Other kinds keep their text.
+        val table = LineageService.authorityConflict(pipeline("a", dest = pgDest), List(pipeline("b", dest = pgDest)))
+        assert(table.exists(_.endsWith("; set authoritative=false on one of them (or destination.authoritative on the other)")), table)
         // The ids, which stored run lineage joins on, stay apart.
         assert(LineageService.datasets(writer("a", "null")).head.id != LineageService.datasets(writer("a", "\"neo4j\"")).head.id)
     }
