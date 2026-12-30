@@ -14,10 +14,23 @@ import org.neo4j.driver.exceptions.{
     SessionExpiredException,
     SecurityException => DriverSecurityException
 }
-import org.neo4j.driver.{AuthToken, AuthTokens, Config, Driver, GraphDatabase, Logging, Session, SessionConfig}
+import org.neo4j.driver.{
+    AuthToken,
+    AuthTokens,
+    Config,
+    Driver,
+    GraphDatabase,
+    Logging,
+    Session,
+    SessionConfig,
+    TransactionCallback,
+    TransactionConfig,
+    TransactionContext
+}
 import org.slf4j.{Logger, LoggerFactory}
 
 import java.net.UnknownHostException
+import java.time.Duration
 import java.util.concurrent.TimeUnit
 import scala.util.Try
 
@@ -72,6 +85,36 @@ object Neo4jConnectionUtil {
             Try(driver.close())
         }
     }
+
+    /** Delete the nodes of the label that carry `graph.ownerId`, one
+      * [[GraphCypher.truncate]] batch per transaction until none is left, and
+      * return how many. `timeoutSeconds` bounds each batch, not the whole:
+      * the server stops a batch that outlasts it and undoes that batch, and the
+      * batches before it stay deleted. */
+    private[datris] def deleteOwned(session: Session, graph: GraphConfig, timeoutSeconds: Option[Int] = None): Long = {
+        val statement = GraphCypher.truncate(graph)
+        val batch: TransactionCallback[java.lang.Long] =
+            (tx: TransactionContext) => java.lang.Long.valueOf(tx.run(statement, owner(graph)).single().get("deleted").asLong())
+        var total = 0L
+        var deleted = 0L
+        do {
+            deleted = (timeoutSeconds match {
+                case Some(s) => session.executeWrite(batch, within(s))
+                case None => session.executeWrite(batch)
+            }).longValue
+            total += deleted
+        } while (deleted > 0)
+        total
+    }
+
+    /** Whether the label holds a node this pipeline does not own
+      * ([[GraphCypher.foreignNode]]). */
+    private[datris] def holdsForeignNode(session: Session, graph: GraphConfig, timeoutSeconds: Int): Boolean =
+        session.run(GraphCypher.foreignNode(graph), owner(graph), within(timeoutSeconds)).hasNext
+
+    private def owner(graph: GraphConfig): java.util.Map[String, AnyRef] = java.util.Collections.singletonMap("owner", graph.ownerId)
+
+    private def within(seconds: Int): TransactionConfig = TransactionConfig.builder().withTimeout(Duration.ofSeconds(seconds.toLong)).build()
 
     /** The driver for `uri`; opens no connection. The driver refuses a
       * malformed uri with a message (and a cause) that quotes it whole, and a

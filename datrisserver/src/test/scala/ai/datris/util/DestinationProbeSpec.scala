@@ -193,4 +193,17 @@ class DestinationProbeSpec extends AnyFunSuite {
             assert(e.getMessage.contains("Cannot reach the graph database"), e.getMessage)
         }
     }
+
+    test("the check of a graph label has the probe's time limit on the server, and connects to nothing without an ownerId") {
+        FakeGraphServer.using() { server =>
+            FakeGraphServer.withPlatform(server.uri) {
+                graphExists()
+                assert(server.timeouts == List(Some(5000L)))
+                val before = server.connections.get
+                for (owner <- Seq(null, " "))
+                    intercept[DatrisException](DestinationProbe.exists(FakeGraphServer.pipeline("graph_orders", owner), graphTarget, 5.seconds))
+                assert(server.connections.get == before)
+            }
+        }
+    }
 }

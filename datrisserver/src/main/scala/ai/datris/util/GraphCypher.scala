@@ -18,7 +18,8 @@ import scala.collection.JavaConverters._
   *   - `$ownerName`: the pipeline's name
   *
   * The stamp is set, never matched, on a write: a node with the same key is
-  * taken over whoever wrote it. It is the only thing [[truncate]] goes by. */
+  * taken over whoever wrote it. It is the only thing [[truncate]] and
+  * [[foreignNode]] go by. */
 object GraphCypher {
     import GraphIdentifiers.{NameProperty, StampProperty, quote}
 
@@ -71,6 +72,15 @@ object GraphCypher {
     def truncate(graph: GraphConfig): String = {
         requireOwner(graph)
         "MATCH (n:" + quote(graph.label) + ") WHERE " + Stamp + " = $owner WITH n LIMIT " + TruncateBatch + " DETACH DELETE n RETURN count(*) AS deleted"
+    }
+
+    /** One row when the label holds a node this pipeline does not own: one
+      * without a stamp, or with another pipeline's. `$owner` must be set: a
+      * comparison with null is never true in Cypher, so without it every
+      * other pipeline's node would be missed. */
+    def foreignNode(graph: GraphConfig): String = {
+        requireOwner(graph)
+        "MATCH (n:" + quote(graph.label) + ") WHERE " + Stamp + " IS NULL OR " + Stamp + " <> $owner RETURN 1 LIMIT 1"
     }
 
     /** Uniqueness of the label's own key (none without key fields), then of

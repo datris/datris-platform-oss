@@ -187,9 +187,9 @@ class PipelineDeleteKeepDataSpec extends AnyFunSuite {
     private val LabelLine = "neo4j nodes of this pipeline in label `Order`"
 
     /** Deletes `graph_orders`; `graph_orders_b` writes the same label. The body, and the names still stored. */
-    private def deleteGraphOrders(server: FakeGraphServer, deleteData: String): (com.google.gson.JsonObject, Set[String]) =
+    private def deleteGraphOrders(server: FakeGraphServer, deleteData: String, ownerId: String = OwnerA): (com.google.gson.JsonObject, Set[String]) =
         FakeGraphServer.withPlatform(server.uri) {
-            Seq("graph_orders" -> OwnerA, "graph_orders_b" -> OwnerB).foreach { case (n, o) => PipelineConfigIO.write(FakeGraphServer.pipeline(n, o)) }
+            Seq("graph_orders" -> ownerId, "graph_orders_b" -> OwnerB).foreach { case (n, o) => PipelineConfigIO.write(FakeGraphServer.pipeline(n, o)) }
             val request = mock(classOf[HttpServletRequest])
             when(request.getMethod).thenReturn("DELETE")
             when(request.getRequestURI).thenReturn("/api/v1/pipeline")
@@ -227,5 +227,29 @@ class PipelineDeleteKeepDataSpec extends AnyFunSuite {
             assert(server.connections.get == 0 && server.count("Order", OwnerA) == 3)
             assert(stored == Set("graph_orders_b"))
         }
+    }
+
+    test("a graph pipeline without an ownerId: delete-with-data leaves the nodes, says why, and logs it") {
+        import ch.qos.logback.classic.Logger
+        import ch.qos.logback.classic.spi.ILoggingEvent
+        import ch.qos.logback.core.read.ListAppender
+        val log = org.slf4j.LoggerFactory.getLogger(classOf[PipelineAPIController]).asInstanceOf[Logger]
+        val seen = new ListAppender[ILoggingEvent]
+        seen.start()
+        log.addAppender(seen)
+        try FakeGraphServer.using() { server =>
+                fill(server)
+                val (body, stored) = deleteGraphOrders(server, "true", ownerId = null)
+                val warnings = body.getAsJsonArray("warnings").iterator.asScala.map(_.getAsString).toSeq
+                assert(
+                    warnings == Seq(
+                        "The neo4j nodes of this pipeline in label `Order` were not removed because the pipeline has no owner id to find them by; " +
+                            "remove them in Neo4j if they are no longer needed."
+                    )
+                )
+                assert(server.connections.get == 0 && stored == Set("graph_orders_b"))
+            }
+        finally log.detachAppender(seen)
+        assert(seen.list.asScala.exists(e => e.getFormattedMessage.contains("graph_orders") && e.getFormattedMessage.contains("no ownerId")), seen.list)
     }
 }

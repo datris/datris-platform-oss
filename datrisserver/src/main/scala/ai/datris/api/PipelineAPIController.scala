@@ -1131,6 +1131,7 @@ class PipelineAPIController {
             warnings ++= PipelineAPIController.postgresNameDeleteWarning(config, dsEnv)
             warnings ++= PipelineAPIController.mongoReservedDeleteWarning(config)
             warnings ++= PipelineAPIController.mongoNoDatabaseDeleteWarning(config)
+            warnings ++= PipelineAPIController.graphOwnerDeleteWarning(config)
             warnings ++= PipelineAPIController.structuredDeleteWarnings(request, config, otherConfigs, dsEnv)
             UnityCatalogDeleteAdvice.forPipeline(config, ucPrevious, objectStoreDataDeleted, deleteConfigBool).foreach { advice =>
                 warnings += advice
@@ -1438,6 +1439,24 @@ class PipelineAPIController {
             }
         }
 
+        // Neo4j — the nodes that carry this pipeline's stamp, never the label:
+        // nodes without a stamp or with another pipeline's stay, so a label
+        // another pipeline also writes does not keep them. A config without an
+        // ownerId contacts nothing (graphOwnerDeleteWarning reports it).
+        if (dest.graph != null) {
+            structured += step("neo4j", "neo4j nodes of this pipeline") {
+                if (PipelineAPIController.graphOwnerOf(config).isEmpty) {
+                    logger.warn("Skipped Neo4j node delete for pipeline '" + config.name + "': destination.graph has no ownerId to find its nodes by")
+                    DestinationDrop.NotSent
+                } else
+                    Neo4jConnectionUtil.withSession(dest.graph, timeoutSeconds = Some(DestinationDrop.TimeoutSeconds)) { session =>
+                        val deleted = Neo4jConnectionUtil.deleteOwned(session, dest.graph, Some(DestinationDrop.TimeoutSeconds))
+                        logger.info("Deleted " + deleted + " Neo4j nodes of pipeline '" + config.name + "' in label " + dest.graph.label)
+                        DestinationDrop.Removed
+                    }
+            }
+        }
+
         // Databricks — DROP TABLE in the external workspace, connecting with
         // the pipeline's own credentialsSecret/warehouse (the service principal
         // owns the tables it created, so it is allowed to drop them). The
@@ -1623,7 +1642,7 @@ object PipelineAPIController {
 
     private def graphOf(c: PipelineConfig): GraphConfig = if (c == null || c.destination == null) null else c.destination.graph
 
-    private def graphOwnerOf(c: PipelineConfig): Option[String] = Option(graphOf(c)).flatMap(g => Option(g.ownerId)).filter(_.trim.nonEmpty)
+    private[api] def graphOwnerOf(c: PipelineConfig): Option[String] = Option(graphOf(c)).flatMap(g => Option(g.ownerId)).filter(_.trim.nonEmpty)
 
     private def withOwner(c: PipelineConfig, owner: String): PipelineConfig =
         c.copy(destination = c.destination.copy(graph = c.destination.graph.copy(ownerId = owner)))
@@ -1964,6 +1983,18 @@ object PipelineAPIController {
         if (DestinationTargets.blankVectorTableName(config))
             Some("The pgvector table was not dropped because this pipeline has no table name; drop it in PostgreSQL if it is no longer needed.")
         else None
+
+    /** DELETE /pipeline with data: the one warning line for a graph
+      * destination without an `ownerId` (every save sets one, so only a config
+      * written some other way). No node is deleted for such a config. None for
+      * every other config. */
+    def graphOwnerDeleteWarning(config: PipelineConfig): Option[String] =
+        if (graphOf(config) == null || graphOwnerOf(config).isDefined) None
+        else
+            Some(
+                "The neo4j nodes of this pipeline in label `" + graphOf(config).label + "` were not removed because the pipeline has no owner id " +
+                    "to find them by; remove them in Neo4j if they are no longer needed."
+            )
 
     /** POST /pipeline: one [[SharedDatasets.leftOnSaveMessage]] line per
       * destination the stored config names that the candidate no longer
@@ -2386,8 +2417,8 @@ object PipelineAPIController {
       * each fresh target of the candidate in `DestinationTargets.ProbedFamilies`
       * (plus a SQL Server letter-case change) that no pipeline the caller can
       * see covers is checked with `exists` (the candidate's own connection).
-      * 400 `ExistsRefusal` naming the caller's own coordinates on the first
-      * one that exists; 500 `ProbeUnavailable` when `exists` throws (nothing
+      * 400 `ExistsRefusal` (`LabelInUseRefusal` for a graph label) naming the
+      * caller's own coordinates on the first one that exists; 500 `ProbeUnavailable` when `exists` throws (nothing
       * else in the body).
       *
       * Before any probe: 400 `UnsafePathRefusal` for a changed object-store
@@ -2613,7 +2644,7 @@ object PipelineAPIController {
                 }
             found match {
                 case Left(_) => return unavailable
-                case Right(true) => return badRequest(DestinationTargets.ExistsRefusal(SharedDatasets.label(t.key)))
+                case Right(true) => return badRequest(DestinationTargets.refusalFor(t.key))
                 case Right(false) =>
             }
         }

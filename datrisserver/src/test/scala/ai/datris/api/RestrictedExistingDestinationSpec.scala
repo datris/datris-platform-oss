@@ -8,7 +8,7 @@ Copyright (C) 2026 Datris (https://datris.ai)
 import ai.datris.config.TenantInterceptor
 import ai.datris.model._
 import ai.datris.testsupport.FakeGraphServer
-import ai.datris.util.{APIKeyValidator, DestinationTargets, PipelineConfigIO, SharedDatasets}
+import ai.datris.util.{APIKeyValidator, DestinationTargets, EntityVersionIO, PipelineConfigIO, SharedDatasets}
 import ai.datris.util.InMemoryUserDb.grants
 import com.google.gson.JsonParser
 import jakarta.servlet.http.HttpServletRequest
@@ -322,6 +322,8 @@ class RestrictedExistingDestinationSpec extends AnyFunSuite {
         val (r, stored) = saveAsBob(config)
         assert(r.getStatusCode.value == 400, what + ": " + r.getBody)
         assert(errorOf(r).contains("`Order`"), what + ": " + r.getBody)
+        assert(errorOf(r) == DestinationTargets.LabelInUseRefusal("Order"), what)
+        for (wrong <- Seq("table", "prefix", "of this pipeline")) assert(!errorOf(r).contains(wrong), what + ": " + r.getBody)
         assert(!r.getBody.contains(OtherOwner) && !r.getBody.contains(FakeGraphServer.SecretName), what + ": " + r.getBody)
         assert(stored == before, what + ": the refused config was saved")
     }
@@ -364,6 +366,86 @@ class RestrictedExistingDestinationSpec extends AnyFunSuite {
                 assert(saveAsBob(FakeGraphServer.pipeline("bob_graph", null, label = "Archive"))._1.getStatusCode.value == 200)
                 server.add("Order", OtherOwner, 1)
                 refusedLabel(FakeGraphServer.pipeline("bob_graph", null), "another pipeline's node beside its own")
+            }
+        }
+    }
+
+    test("a version restore checks a graph label with the live pipeline's ownerId, never the one in the snapshot") {
+        FakeGraphServer.using() { server =>
+            FakeGraphServer.withPlatform(server.uri) {
+                val env0 = DatrisEnvironment.current
+                assert(saveAsBob(FakeGraphServer.pipeline("bob_graph", null))._1.getStatusCode.value == 200)
+                val (moved, live) = saveAsBob(FakeGraphServer.pipeline("bob_graph", null, label = "Archive"))
+                assert(moved.getStatusCode.value == 200, moved.getBody)
+                val owner = live.destination.graph.ownerId
+
+                // Version 1 writes `Order`; its snapshot names another pipeline's id.
+                def snapshot = EntityVersionIO
+                    .get(env0.pipelineVersionTableName, "bob_graph", 1)
+                    .map(v => v.copy(config = v.config.replace(owner, OtherOwner)))
+                assert(snapshot.exists(_.config.contains(OtherOwner)), "fixture")
+                def restore(): ResponseEntity[String] = new EntityVersionAPIController().restorePipelineVersionWith(
+                    "bob_graph",
+                    1,
+                    req(bob, path = "/api/v1/pipeline/version/restore"),
+                    () => PipelineConfigIO.read(env0.pipelineTableName, "bob_graph"),
+                    () => snapshot
+                )
+                def stored = PipelineConfigIO.read(env0.pipelineTableName, "bob_graph").destination.graph
+
+                // The snapshot's id would call these nodes its own.
+                server.add("Order", OtherOwner, 1)
+                val refused = restore()
+                assert(refused.getStatusCode.value == 400, refused.getBody)
+                assert(errorOf(refused) == DestinationTargets.LabelInUseRefusal("Order"))
+                assert(stored.label == "Archive" && stored.ownerId == owner)
+
+                // And would call these another pipeline's.
+                server.add("Order", OtherOwner, -1)
+                server.add("Order", owner, 3)
+                val restored = restore()
+                assert(restored.getStatusCode.value == 200, restored.getBody)
+                assert(stored.label == "Order" && stored.ownerId == owner)
+                assert(server.sent.forall(_.params == Map("owner" -> owner)), server.sent)
+
+                // The refusal helper on its own: the live id, and a new one when the pipeline was deleted.
+                val snap = FakeGraphServer.pipeline("bob_graph", OtherOwner)
+                val liveArchive = FakeGraphServer.pipeline("bob_graph", owner, label = "Archive")
+                assert(EntityVersionAPIController.pipelineRestoreRefusal(req(bob), snap, liveArchive, Nil, env).isEmpty)
+                server.add("Order", owner, -3)
+                server.add("Order", OtherOwner, 1)
+                assertStatus(EntityVersionAPIController.pipelineRestoreRefusal(req(bob), snap, null, Nil, env), 400)
+                assert(server.sent.forall(_.params != Map("owner" -> OtherOwner)), server.sent)
+            }
+        }
+    }
+
+    test(
+        "a caller who cannot see the pipeline that writes a graph label may not write it, and nothing is contacted; the secret and the database's case do not matter"
+    ) {
+        FakeGraphServer.using() { server =>
+            FakeGraphServer.withPlatform(server.uri) {
+                val hidden = FakeGraphServer.pipeline("mkt_graph", OtherOwner)
+                PipelineConfigIO.write(
+                    hidden.copy(
+                        catalog = "Marketing",
+                        destination = Destination(graph = hidden.destination.graph.copy(credentialsSecret = "other", database = "sales"))
+                    )
+                )
+                def candidate(label: String): PipelineConfig = {
+                    val c = FakeGraphServer.pipeline("bob_graph", null, label = label)
+                    c.copy(destination = Destination(graph = c.destination.graph.copy(database = "Sales")))
+                }
+                for (caller <- Seq(bob, salesKey)) {
+                    val r = new PipelineAPIController().putPipeline(null, null, candidate("Order"), req(caller))
+                    assert(r.getStatusCode.value == 400, r.getBody)
+                    assert(errorOf(r).contains("is already in use by another pipeline") && errorOf(r).contains("Order"), r.getBody)
+                    assert(!r.getBody.contains("mkt_graph") && !r.getBody.contains("Marketing"), r.getBody)
+                }
+                assert(server.connections.get == 0)
+                assert(PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, "bob_graph") == null)
+                val other = new PipelineAPIController().putPipeline(null, null, candidate("order"), req(bob))
+                assert(other.getStatusCode.value == 200, "another label: " + other.getBody)
             }
         }
     }

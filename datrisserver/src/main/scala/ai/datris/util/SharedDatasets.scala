@@ -11,7 +11,7 @@ import java.util.Locale
 
 /** Identity of the structured datasets a pipeline writes (a Postgres, SQL
   * Server, Snowflake or Databricks table, a MongoDB collection, an
-  * object-store prefix, a Kafka topic, an ActiveMQ queue), normalised the way
+  * object-store prefix, a Kafka topic, an ActiveMQ queue, a graph label), normalised the way
   * each destination resolves the name. Pure; no I/O. Used by the
   * hidden-writer save rule (a caller who cannot see every pipeline may not
   * point a pipeline at a dataset a hidden pipeline writes) and the structured
@@ -27,7 +27,9 @@ import java.util.Locale
   * first 63 UTF-8 bytes PostgreSQL keeps, [[PgIdentifier.kept]]), `mongodb`, `snowflake`,
   * `databricks`, `sqlserver`, `objectstore` (prefix containment on a
   * path-segment boundary, as `ObjectStoreSpark.destinationsOverlap`), `kafka`,
-  * `activemq`. Vector stores other than pgvector have no key here (the
+  * `activemq`, `neo4j` (the database, folded because Neo4j ignores its case
+  * and empty for the server's default, and the label, compared exactly).
+  * Vector stores other than pgvector have no key here (the
   * vector-container rule owns them). */
 object SharedDatasets {
 
@@ -41,7 +43,10 @@ object SharedDatasets {
       * coordinates. */
     case class Key(family: String, kind: String, parts: Seq[String])
 
-    /** Families the delete guard keeps when shared. */
+    /** Families the delete guard keeps when shared. Not `neo4j`: every node
+      * carries its owner's id, so a delete removes this pipeline's nodes and
+      * leaves the other writers' in the same label. Writes do collide (the
+      * last writer of a key owns the node), so the label still has a key. */
     val StructuredFamilies: Set[String] = Set("pgtable", "mongodb", "snowflake", "databricks", "sqlserver")
 
     /** Database marker for an unknown pgvector database. */
@@ -114,6 +119,8 @@ object SharedDatasets {
             val schema = if (blank(d.pgvector.schemaName)) "public" else d.pgvector.schemaName
             out += Key("pgtable", "pgvector", Seq(database, schema, d.pgvector.tableName))
         }
+        if (d.graph != null && !blank(d.graph.label))
+            out += Key("neo4j", "neo4j", Seq(lower(Neo4jConnectionUtil.databaseOf(d.graph).orNull), d.graph.label))
         if (withScratch && d.scratch != null && !blank(c.name))
             out += Key("objectstore", "scratch", Seq(orEmpty(env.defaultBucket), "_scratch/" + c.name))
         out.result()
@@ -210,6 +217,7 @@ object SharedDatasets {
             case "objectstore" | "scratch" => "object-store prefix " + coords
             case "kafka" => "kafka topic " + coords
             case "activemq" => "activemq queue " + coords
+            case "neo4j" => "neo4j nodes of this pipeline in label `" + k.parts.last + "`"
             case kind => kind + " table " + coords
         }
     }

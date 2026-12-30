@@ -24,7 +24,8 @@ import java.util.Locale
   *
   * A target is the `SharedDatasets` key plus the connection that reaches it
   * (`credentialsSecret`, `warehouse`, `role` for a warehouse; `provider`,
-  * `endpoint`, `credentialsSecret` for an object store; nothing for Postgres
+  * `endpoint`, `credentialsSecret` for an object store; `credentialsSecret`
+  * for a graph label; nothing for Postgres
   * and MongoDB, which are always reached with the platform's own
   * connection): the same key behind another secret is another account's data. Fresh = the stored config of the
   * same name does not have the same target. A target equal to (object store:
@@ -33,7 +34,9 @@ import java.util.Locale
   *
   * `exact` carries coordinates the key normalises away but the destination
   * may not: for SQL Server the raw database, effective schema and table, since
-  * a case-sensitive collation tells `Customers` from `customers`. A change
+  * a case-sensitive collation tells `Customers` from `customers`; for a graph
+  * label the database as written, when one is named (another Bolt server may
+  * not fold it as Neo4j does). A change
   * there alone keeps the target out of [[freshTargets]] (the shared-dataset
   * key is unchanged) but puts it in [[toProbe]], and a cover needs it equal. */
 object DestinationTargets {
@@ -41,9 +44,10 @@ object DestinationTargets {
     case class Target(key: SharedDatasets.Key, connection: Seq[String], exact: Seq[String] = Nil)
 
     /** Destination families checked: the ones a pipeline preview or the
-      * destination-type sample reads back, and the platform's Postgres tables
-      * and MongoDB collections. */
-    val ProbedFamilies: Set[String] = Set("snowflake", "sqlserver", "databricks", "objectstore", "pgtable", "mongodb")
+      * destination-type sample reads back, the platform's Postgres tables
+      * and MongoDB collections, and graph labels (exists = holds a node this
+      * pipeline does not own). */
+    val ProbedFamilies: Set[String] = Set("snowflake", "sqlserver", "databricks", "objectstore", "pgtable", "mongodb", "neo4j")
 
     /** Families reached with the platform's own connection (no per-pipeline
       * credentials): their targets carry no connection. */
@@ -64,7 +68,8 @@ object DestinationTargets {
                         norm(os.endpoint),
                         norm(os.credentialsSecret)
                     )
-                } else {
+                } else if (k.family == "neo4j") Seq(norm(c.destination.graph.credentialsSecret))
+                else {
                     val db = c.destination.database
                     Seq(norm(db.credentialsSecret), norm(db.warehouse), norm(db.role))
                 }
@@ -72,7 +77,8 @@ object DestinationTargets {
                 if (k.family == "sqlserver") {
                     val db = c.destination.database
                     Seq(norm(db.dbName), SqlServerConnectionUtil.schemaName(db), Option(db.table).getOrElse(""))
-                } else Nil
+                } else if (k.family == "neo4j") Neo4jConnectionUtil.databaseOf(c.destination.graph).toSeq
+                else Nil
             Target(k, connection, exact)
         }
     }
@@ -413,6 +419,17 @@ object DestinationTargets {
     def ExistsRefusal(label: String): String =
         "The destination " + label + " already exists. Choose a table or prefix that does not exist yet, " +
             "or ask a user with install-wide access to save this destination."
+
+    /** [[ExistsRefusal]] for a graph label: it may exist, and the pipeline's
+      * own nodes may be in it; what refuses the save is a node it did not
+      * write. */
+    def LabelInUseRefusal(label: String): String =
+        "The neo4j label `" + label + "` already holds nodes this pipeline did not write. Choose another label or database, " +
+            "or ask a user with install-wide access to save this destination."
+
+    /** The refusal for a target whose check found something. */
+    def refusalFor(key: SharedDatasets.Key): String =
+        if (key.family == "neo4j") LabelInUseRefusal(key.parts.last) else ExistsRefusal(SharedDatasets.label(key))
 
     /** 500 text when the probe failed (fail closed). */
     val ProbeUnavailable: String = "Could not check whether the destination already exists; nothing was saved. Try again."

@@ -537,4 +537,17 @@ class PipelineDeleteCleanupWarningSpec extends AnyFunSuite with BeforeAndAfterEa
             }
         }
     }
+
+    test("a graph delete that runs into its time limit keeps the batches it committed and says so; each batch has the limit, and nothing but deletes is sent") {
+        FakeGraphServer.using(deletesInTime = 1) { server =>
+            server.add("Order", GraphOwner, 25000)
+            val done = cleanupGraph(server.uri)
+            assert(done.steps.map(_._2) == Seq(DestinationDrop.Failed(DestinationDrop.StoppedPartway)), done.steps)
+            assert(done.dataLeft && server.count("Order", GraphOwner) == 15000)
+            assert(server.timeouts == List.fill(2)(Some(DestinationDrop.TimeoutSeconds * 1000L)))
+            // The constraints and the index stay: no statement names them.
+            assert(server.sent.forall(_.text.contains("DETACH DELETE")), server.sent)
+            assert(PipelineAPIController.cleanupWarnings(done, configDeleted = true).exists(_.contains("Some of them may already have been removed")))
+        }
+    }
 }

@@ -26,8 +26,9 @@ import scala.util.Try
   * without one) and knows three statements: `RETURN 1` (what `withSession`
   * opens the database with), the stamped delete and the foreign-node probe.
   * Any other text is answered with a syntax error. `refuseLogin` answers the
-  * login as Neo4j answers a wrong password. */
-class FakeGraphServer(refuseLogin: Boolean = false) extends AutoCloseable {
+  * login as Neo4j answers a wrong password. `deletesInTime` deletes are
+  * answered; the ones after them run into their transaction timeout. */
+class FakeGraphServer(refuseLogin: Boolean = false, deletesInTime: Int = Int.MaxValue) extends AutoCloseable {
     import FakeGraphServer._
 
     private val server = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
@@ -48,6 +49,13 @@ class FakeGraphServer(refuseLogin: Boolean = false) extends AutoCloseable {
 
     /** The statements received, in order, without `RETURN 1`. */
     def sent: List[Sent] = received.asScala.toList.filterNot(_.text == "RETURN 1")
+
+    private val limits = new CopyOnWriteArrayList[Option[Any]]()
+
+    /** The transaction timeout (ms) of each statement received, in order, without `RETURN 1`. */
+    def timeouts: List[Option[Any]] = limits.asScala.toList
+
+    private def outOfTime: Boolean = sent.count(s => Delete.findFirstIn(s.text).isDefined) > deletesInTime
 
     override def close(): Unit = server.close()
 
@@ -87,6 +95,7 @@ class FakeGraphServer(refuseLogin: Boolean = false) extends AutoCloseable {
         def failure(code: String, message: String): Unit = reply(0x7f, Map("code" -> code, "message" -> message))
         var failed = false
         var rows: Seq[Long] = Nil
+        var begun: Map[String, Any] = Map.empty // of the open transaction
         while (true) {
             val message = new Unpacker(readMessage(in))
             message.tag match {
@@ -95,16 +104,22 @@ class FakeGraphServer(refuseLogin: Boolean = false) extends AutoCloseable {
                 case 0x02 => return // GOODBYE
                 case 0x0f => failed = false; success() // RESET
                 case _ if failed => reply(0x7e, Map.empty)
+                case 0x11 => begun = message.next().asInstanceOf[Map[String, Any]]; success() // BEGIN
                 case 0x10 => // RUN
                     val text = message.next().asInstanceOf[String]
                     val params = message.next().asInstanceOf[Map[String, Any]]
+                    val options = begun ++ message.next().asInstanceOf[Map[String, Any]]
                     received.add(Sent(text, params))
-                    execute(text, params) match {
+                    if (text != "RETURN 1") limits.add(options.get("tx_timeout"))
+                    if (outOfTime) {
+                        failed = true
+                        failure("Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration", "The transaction has been terminated.")
+                    } else execute(text, params) match {
                         case Some((column, values)) => rows = values; success("fields" -> Seq(column))
                         case None => failed = true; failure("Neo.ClientError.Statement.SyntaxError", "FakeGraphServer does not know: " + text)
                     }
                 case 0x3f => rows.foreach(v => reply(0x71, Seq(v))); rows = Nil; success() // PULL
-                case _ => success() // BEGIN, COMMIT, ROLLBACK, DISCARD
+                case _ => begun = Map.empty; success() // COMMIT, ROLLBACK, DISCARD
             }
         }
     }
@@ -146,8 +161,8 @@ object FakeGraphServer {
     )
 
     /** Runs `f` with a server, closed after it. */
-    def using[A](refuseLogin: Boolean = false)(f: FakeGraphServer => A): A = {
-        val server = new FakeGraphServer(refuseLogin)
+    def using[A](refuseLogin: Boolean = false, deletesInTime: Int = Int.MaxValue)(f: FakeGraphServer => A): A = {
+        val server = new FakeGraphServer(refuseLogin, deletesInTime)
         try f(server)
         finally server.close()
     }

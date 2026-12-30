@@ -108,7 +108,7 @@ class DestinationTargetsVectorContainerSpec extends AnyFunSuite {
             assert(vectorTableTargets(c, env).isEmpty, store)
             assert(!ProbedFamilies.contains(store), store)
         }
-        assert(ProbedFamilies == Set("snowflake", "sqlserver", "databricks", "objectstore", "pgtable", "mongodb"))
+        assert(ProbedFamilies == Set("snowflake", "sqlserver", "databricks", "objectstore", "pgtable", "mongodb", "neo4j"))
     }
 
     test(

@@ -133,10 +133,41 @@ Rows are written in batches of 1,000, each in its own transaction, so a large lo
 Both names are reserved, so a pipeline with a column of either name is refused. Target nodes that a relationship creates get neither property until a pipeline loads them.
 
 <Warning>
-The last pipeline to write a node owns it. This includes a node you created yourself: if a pipeline loads a row with the same label and key, it updates your node and becomes its owner. A later run of that pipeline with `truncateBeforeWrite` then removes the node.
+The last pipeline to write a node owns it. This includes a node you created yourself: if a pipeline loads a row with the same label and key, it updates your node and becomes its owner. A later run of that pipeline with `truncateBeforeWrite`, or deleting the pipeline with its data, then removes the node.
 </Warning>
 
 If you delete a pipeline and create it again, the new pipeline gets a new id. It does not own any earlier nodes that are still there until it loads them again by key. The same applies to a pipeline restored from a catalog backup on another install.
+
+## Two pipelines, one label
+
+Two pipelines may write the same label. Each owns the nodes it wrote last, so removing one pipeline's nodes leaves the other's in place. Their writes can still collide: when both load a row with the same key, there is one node, and the pipeline that wrote last owns it. If that pipeline is then deleted with its data, the node goes, even though the other pipeline also loaded it. Run the other pipeline again to bring it back. To avoid this, give each pipeline its own label or keys that do not overlap.
+
+By default only one pipeline can be the authoritative writer of a label. Set `"authoritative": false` on the second one to save it.
+
+Two more rules apply when someone without access to every pipeline saves one with a new or changed label, database or secret:
+
+- **Users and API keys limited to certain catalogs:** a label that a pipeline they cannot see writes to is refused.
+- **Users limited to certain catalogs:** a label that already holds nodes the pipeline did not write is refused, unless a pipeline they can see writes to it with the same secret. An empty label, or one that holds only the pipeline's own nodes, is accepted. If Datris cannot reach the server to check, nothing is saved.
+
+## Deleting a pipeline
+
+Deleting a pipeline with its data removes the nodes it owns: the nodes of its label whose `_datris_pipeline` matches the pipeline's `ownerId`. Datris goes by that id, never by `_datris_pipeline_name`, and connects with the pipeline's own credentials secret. The relationships attached to those nodes are removed with them, whoever created them.
+
+These stay:
+
+- nodes of the label without the property, such as nodes created outside Datris and targets that no pipeline has loaded
+- nodes another pipeline wrote, including nodes it took over by loading the same key
+- the target nodes that the pipeline's relationships created under other labels
+- the uniqueness constraints and the index
+- nodes under a label or database the pipeline wrote to before you changed its destination. A delete covers only the current one. Saving the change gives a warning about the nodes left behind, but not when another pipeline still writes to the old label
+
+Nodes are deleted in batches of 10,000, each in its own transaction with a limit of 30 seconds. If the server cannot be reached or refuses the login, the pipeline's configuration is still deleted and the result has a warning that its nodes could not be removed. If a batch runs into its time limit, the nodes removed before it stay removed, the rest stay in the graph, and the warning says so. Note the pipeline's `ownerId` before you delete it if you may need to finish the job by hand:
+
+```cypher
+MATCH (n:Order) WHERE n._datris_pipeline = '<ownerId>' DETACH DELETE n
+```
+
+If you delete the pipeline and keep its data, all nodes stay and the result names the label.
 
 ## Constraints and indexes
 

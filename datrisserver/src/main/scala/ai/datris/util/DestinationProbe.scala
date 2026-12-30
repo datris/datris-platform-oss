@@ -213,6 +213,7 @@ object DestinationProbe {
             case "objectstore" => objectStore(c)
             case "pgtable" if t.key.kind == "postgres" => postgres(t, seconds)
             case "mongodb" => mongo(c, t, seconds)
+            case "neo4j" => graphLabel(c, seconds)
             case other => throw new IllegalArgumentException("no existence probe for destination family " + other)
         }
     }
@@ -360,6 +361,21 @@ object DestinationProbe {
             case s: SQLException => s.getErrorCode == 4060 || Option(s.getMessage).exists(_.contains("Cannot open database"))
             case _ => false
         }
+
+    // ------------------------------------------------------------ Neo4j
+
+    /** Whether the label holds a node the candidate does not own (no stamp, or
+      * another pipeline's); its own nodes do not count, so a pipeline can
+      * return to a label it loaded. `c` must carry the `ownerId` the save
+      * stores (`PipelineAPIController.withGraphOwner`); without one this
+      * throws before connecting. Connecting and the statement are each bounded
+      * by `seconds`. Every failure throws, an unknown database included. */
+    private def graphLabel(c: PipelineConfig, seconds: Int): Boolean = {
+        val graph = c.destination.graph
+        require(graph != null, "no graph destination to probe")
+        GraphCypher.foreignNode(graph)
+        Neo4jConnectionUtil.withSession(graph, timeoutSeconds = Some(seconds))(Neo4jConnectionUtil.holdsForeignNode(_, graph, seconds))
+    }
 
     // ------------------------------------------------------------ Postgres
 

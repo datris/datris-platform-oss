@@ -71,16 +71,7 @@ class Neo4jLoader(jobContext: JobContext) {
 
         if (graph.truncateBeforeWrite) {
             statusUtil.info("processing", "'truncateBeforeWrite' is set, deleting the " + graph.label + " nodes this pipeline wrote")
-            val owner = params("owner" -> graph.ownerId)
-            var total = 0L
-            var deleted = 0L
-            do {
-                deleted = session.executeWrite[java.lang.Long]((tx: TransactionContext) =>
-                    java.lang.Long.valueOf(tx.run(plan.truncate, owner).single().get("deleted").asLong())
-                ).longValue
-                total += deleted
-            } while (deleted > 0)
-            statusUtil.info("processing", "Nodes deleted: " + total)
+            statusUtil.info("processing", "Nodes deleted: " + Neo4jConnectionUtil.deleteOwned(session, graph))
         }
 
         statusUtil.info("processing", "Node statement: " + plan.nodes)
@@ -180,7 +171,6 @@ object Neo4jLoader {
     case class Plan(
         fields: Seq[SchemaField],
         schema: Seq[String],
-        truncate: String,
         nodes: String,
         relationships: Seq[(GraphRelationship, String)],
         missingSources: Seq[String]
@@ -199,7 +189,6 @@ object Neo4jLoader {
         Plan(
             fields = fields,
             schema = GraphCypher.constraints(graph) :+ GraphCypher.stampIndex(graph),
-            truncate = GraphCypher.truncate(graph),
             nodes = GraphCypher.writeNodes(graph),
             relationships = relationships.zipWithIndex.map { case (r, i) => (r, GraphCypher.relationship(graph, i)) },
             missingSources = relationships.map(_.sourceField).filterNot(s => fields.exists(_.name.equalsIgnoreCase(s))).distinct

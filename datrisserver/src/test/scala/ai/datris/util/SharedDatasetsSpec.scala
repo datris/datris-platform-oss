@@ -407,4 +407,14 @@ class SharedDatasetsSpec extends AnyFunSuite {
         assert(keys(pgT("a", "datris", null, "Orders")) == Seq(Key("pgtable", "postgres", Seq("datris", "public", "Orders"))))
         assert(keys(mssql("a", "Shop", null, "Orders")) == Seq(Key("sqlserver", "sqlserver", Seq("shop", "dbo", "orders"))))
     }
+
+    test("a graph database is compared trimmed and without case, as Neo4j does; the label keeps its case") {
+        val lower = Seq(Key("neo4j", "neo4j", Seq("sales", "Order")))
+        for (database <- Seq("sales", "Sales", "SALES", " Sales ")) assert(keys(graph("g", "Order", database)) == lower, "'" + database + "'")
+        assert(!same(graph("a", "Order", "Sales"), graph("b", "ORDER", "sales")))
+
+        // The hidden-writer rule cannot be slipped past with another spelling.
+        val hidden = graph("mkt_g", "Order", "sales", catalog = "Marketing")
+        assert(SharedDatasets.hiddenWriterConflicts(graph("bob_g", "Order", "Sales"), null, Seq(hidden), _.catalog == "Sales", env) == lower)
+    }
 }

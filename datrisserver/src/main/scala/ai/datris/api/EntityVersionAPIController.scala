@@ -103,15 +103,19 @@ object EntityVersionAPIController {
 
     /** [[pipelineRestoreRefusal]] with the shared-dataset environment given;
       * a restricted session's fresh destination is probed with the
-      * snapshot's own connection ([[DestinationProbe]]). */
+      * snapshot's own connection ([[DestinationProbe]]), and a graph label with
+      * the `ownerId` the restore saves (the live one, else a new one), never
+      * the snapshot's. */
     def pipelineRestoreRefusal(
         request: HttpServletRequest,
         snap: PipelineConfig,
         live: PipelineConfig,
         others: Seq[PipelineConfig],
         env: SharedDatasets.Env
-    ): Option[ResponseEntity[String]] =
-        pipelineRestoreRefusal(request, snap, live, others, env, (t: DestinationTargets.Target) => DestinationProbe.exists(snap, t))
+    ): Option[ResponseEntity[String]] = {
+        val candidate = PipelineAPIController.withGraphOwner(snap, live)
+        pipelineRestoreRefusal(request, candidate, live, others, env, (t: DestinationTargets.Target) => DestinationProbe.exists(candidate, t))
+    }
 
     /** [[pipelineRestoreRefusal]] with the existence probe given: the
       * database name rule ([[PipelineAPIController.databaseNameRefusal]]),

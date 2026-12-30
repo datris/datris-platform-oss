@@ -898,4 +898,63 @@ class DestinationDropSpec extends AnyFunSuite with GlobalStateFixture {
             expect("neo4j", reported.getOrElse(fail("withSession passes it on as it is: " + e)), reason)
         }
     }
+
+    test(
+        "classify neo4j: a time limit, a lock wait and a read timeout stopped the delete partway; a missing right, a bad secret and the rest have their reasons"
+    ) {
+        import org.neo4j.driver.exceptions._
+        val stopped = Seq[Neo4jException](
+            new ClientException("Neo.ClientError.Transaction.TransactionTimedOut", "timed out"),
+            new ClientException("Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration", "timed out"),
+            new TransactionTerminatedException("Neo.ClientError.Transaction.Terminated", "terminated"),
+            new TransientException("Neo.TransientError.Transaction.LockAcquisitionTimeout", "locked"),
+            new ConnectionReadTimeoutException("no answer")
+        )
+        val others = Seq[(Neo4jException, String)](
+            new SessionExpiredException("connection lost") -> UR,
+            new SecurityException("TLS", new RuntimeException("PKIX")) -> UR,
+            new ClientException("Neo.ClientError.Security.AuthenticationRateLimit", "too many attempts") -> CR,
+            new ClientException("Neo.ClientError.Security.Forbidden", "not allowed") -> PM,
+            // The database may be a dropped alias of one that still holds the nodes.
+            new ClientException("Neo.ClientError.Database.DatabaseNotFound", "no such database") -> RE,
+            new TransientException("Neo.TransientError.General.MemoryPoolOutOfMemoryError", "out of memory") -> RE
+        )
+        for ((e, reason) <- stopped.map(_ -> StoppedPartway) ++ others) {
+            expect("neo4j", e, reason)
+            // As withSession passes it on, also when the uri keeps the driver's exception out of it.
+            for (uri <- Seq("bolt://graph-host.internal:7687", "neo4j://graph-host.internal:7687?policy=europe"))
+                Neo4jConnectionUtil.connectError(e, "graphdb", uri, None).foreach(expect("neo4j", _, reason))
+        }
+        val policy = "neo4j://graph-host.internal:7687?policy=europe"
+        for (
+            (e, reason) <- Seq(
+                new AuthenticationException("Neo.ClientError.Security.Unauthorized", "refused at " + policy) -> CR,
+                new ServiceUnavailableException("Unable to connect to " + policy) -> UR
+            )
+        ) {
+            val reported = Neo4jConnectionUtil.connectError(e, "graphdb", policy, None).get
+            assert(reported.getCause == null, "fixture: the driver's exception quotes the uri and is left out")
+            expect("neo4j", reported, reason)
+        }
+        for (
+            secret <-
+                Seq(Map.empty[String, String], Map("uri" -> "http://h:7474"), Map("uri" -> "bolt://u:placeholder@h"), Map("uri" -> "bolt://h", "user" -> "u"))
+        ) {
+            import scala.collection.JavaConverters._
+            expect("neo4j", intercept[DatrisException](CredentialResolver.resolveGraphFromSecret("graphdb", secret.asJava)), NC)
+        }
+        expect(
+            "neo4j",
+            intercept[DatrisException](Neo4jConnectionUtil.openDriver("graphdb", "bolt://my_host:7687", org.neo4j.driver.AuthTokens.none(), None)),
+            NC
+        )
+    }
+
+    test("the warning for a delete stopped partway says some nodes may be gone and the rest are there, never that nothing was removed or that it goes on") {
+        val label = "neo4j nodes of this pipeline in label `Order`"
+        val start = "Could not remove " + label + ": " + StoppedPartway + ". Some of them may already have been removed; the rest are still there. "
+        assert(warning(label, StoppedPartway, configDeleted = true) == start + "Its pipeline configuration was deleted; remove it in the store.")
+        assert(warning(label, StoppedPartway, configDeleted = false) == start + "Run the reset again once the store is available.")
+        assert(!start.contains("not removed") && !start.contains("may still complete") && !start.contains("rolled"), start)
+    }
 }

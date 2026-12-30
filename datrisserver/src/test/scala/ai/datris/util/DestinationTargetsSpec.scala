@@ -106,7 +106,7 @@ class DestinationTargetsSpec extends AnyFunSuite {
     // ------------------------------------------------------------ targetsOf
 
     test("targetsOf lists snowflake, sqlserver, databricks, objectstore, postgres and mongodb targets and nothing for kafka, activemq, pgvector or scratch") {
-        assert(DestinationTargets.ProbedFamilies == Set("snowflake", "sqlserver", "databricks", "objectstore", "pgtable", "mongodb"))
+        assert(DestinationTargets.ProbedFamilies == Set("snowflake", "sqlserver", "databricks", "objectstore", "pgtable", "mongodb", "neo4j"))
 
         for ((c, fam) <- Seq(snow("s") -> "snowflake", sqls("q") -> "sqlserver", dbx("d") -> "databricks", os("o", "o/p") -> "objectstore")) {
             val ts = DestinationTargets.targetsOf(c, env)
@@ -327,5 +327,28 @@ class DestinationTargetsSpec extends AnyFunSuite {
         assert(DestinationTargets.toProbe(graph("bob_g"), null, Nil, env).size == 1)
         // Unchanged from the stored config: not fresh, so not probed.
         assert(DestinationTargets.toProbe(graph("bob_g"), graph("bob_g"), Nil, env).isEmpty)
+    }
+
+    // The key folds the database's case; a Bolt server that does not would have two databases there.
+    test("a graph database whose letter case alone changes is not fresh but is probed, and another spelling covers nothing") {
+        val stored = graph("bob_g", database = "sales")
+        val recased = graph("bob_g", database = "Sales")
+        assert(DestinationTargets.freshTargets(recased, stored, env).isEmpty)
+        assert(DestinationTargets.toProbe(recased, stored, Nil, env).size == 1)
+        assert(DestinationTargets.toProbe(graph("bob_g", database = " sales "), stored, Nil, env).isEmpty)
+        assert(DestinationTargets.toProbe(recased, null, Seq(graph("sales_g", database = "sales")), env).size == 1)
+        assert(DestinationTargets.toProbe(recased, null, Seq(graph("sales_g", database = "Sales")), env).isEmpty)
+    }
+
+    test("the refusal for a graph label says whose nodes are in it; every other family keeps its text") {
+        val text = DestinationTargets.refusalFor(SharedDatasets.Key("neo4j", "neo4j", Seq("sales", "Order")))
+        assert(
+            text == "The neo4j label `Order` already holds nodes this pipeline did not write. Choose another label or database, " +
+                "or ask a user with install-wide access to save this destination."
+        )
+        for (c <- Seq(snow("s"), sqls("q"), dbx("d"), os("o", "o/p"))) {
+            val key = SharedDatasets.keysOf(c, env).head
+            assert(DestinationTargets.refusalFor(key) == DestinationTargets.ExistsRefusal(SharedDatasets.label(key)))
+        }
     }
 }
