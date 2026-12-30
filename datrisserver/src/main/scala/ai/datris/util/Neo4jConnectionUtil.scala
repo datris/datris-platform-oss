@@ -174,7 +174,8 @@ object Neo4jConnectionUtil {
       * not about connecting, and for a DatrisException, whose text is Datris's
       * own and never holds the uri: it is thrown as it is. Any other failure
       * that quotes a uri with more than a host and port in it is replaced,
-      * without its message or cause. */
+      * without its message or cause. So is a missing right, whose message
+      * names the secret's user. */
     private[util] def connectError(
         e: Throwable,
         secretName: String,
@@ -187,6 +188,7 @@ object Neo4jConnectionUtil {
             case n: Neo4jException => Option(n.code()).getOrElse("")
             case _ => ""
         }
+        val forbidden = code == "Neo.ClientError.Security.Forbidden"
         val unknownHost = causes(e).collectFirst { case u: UnknownHostException => u }
         val answeredHttp = related(e).find(c => c.getMessage != null && c.getMessage.startsWith("Server responded HTTP"))
         val text = e match {
@@ -196,7 +198,7 @@ object Neo4jConnectionUtil {
                     "The graph database " + at + " has no database '" + database.getOrElse("") +
                         "'. Correct 'destination.graph.database', or leave it blank for the server's default database (Neo4j Community has a single one)."
                 )
-            case _ if code == "Neo.ClientError.Security.Forbidden" =>
+            case _ if forbidden =>
                 Some("The graph database " + at + " refused the operation: the secret's 'user' needs the right to write to the database.")
             case _: AuthenticationException =>
                 Some("The graph database " + at + " rejected the login. Check the secret's 'user' and 'password' on Configuration → Secrets → Platform.")
@@ -228,7 +230,7 @@ object Neo4jConnectionUtil {
             case _ => None
         }
         def failure(t: String): DatrisException = if (connecting) new DatrisException(t) else new SessionFailure(t)
-        if (quotesHiddenUri(e, uri)) text.map(failure)
+        if (forbidden || quotesHiddenUri(e, uri)) text.map(failure)
         else text.map { t =>
             // For these two the driver's own message can be as little as "Driver execution failed".
             val reason = unknownHost.map(u => "unknown host " + u.getMessage).orElse(answeredHttp.map(_.getMessage)).orElse(Option(e.getMessage))

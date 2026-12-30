@@ -50,8 +50,17 @@ class Neo4jConnectionUtilSpec extends AnyFunSuite {
             assert(text(e, database = Some("sales")).exists(m => m.contains("'sales'") && m.contains("destination.graph.database")), text(e))
     }
 
-    test("a missing write right is named; any other failure is left as it is") {
-        assert(text(new ClientException("Neo.ClientError.Security.Forbidden", "Write not allowed")).exists(_.contains("right to write")))
+    test("a missing write right is named, without the server's text, which can name the secret's user; any other failure is left as it is") {
+        val forbidden = new ClientException(
+            "Neo.ClientError.Security.Forbidden",
+            "Create node with labels 'Order' on database 'neo4j' is not allowed for user 'svc_graph' with roles [PUBLIC, reader]."
+        )
+        for (connecting <- Seq(true, false)) {
+            val d = Neo4jConnectionUtil.connectError(forbidden, "graphdb", "bolt://h:7687", None, connecting).get
+            assert(d.getMessage == "The graph database at bolt://h:7687 (credentialsSecret 'graphdb') refused the operation: " +
+                "the secret's 'user' needs the right to write to the database.")
+            assert(!printed(d).contains("svc_graph"), "nor in the stack trace, which the run's status keeps as its detail")
+        }
         assert(text(new ClientException("Neo.ClientError.Schema.ConstraintValidationFailed", "exists")).isEmpty)
         assert(text(new DatrisException("Row 1")).isEmpty)
     }

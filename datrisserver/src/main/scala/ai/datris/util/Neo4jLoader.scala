@@ -81,6 +81,7 @@ class Neo4jLoader(jobContext: JobContext) {
         def attempt(statement: String)(create: => Unit): Unit =
             try create
             catch {
+                case e: InterruptedException => throw e
                 case e: Exception =>
                     logger.warn("Graph schema statement refused: " + statement, e)
                     statusUtil.warn(
@@ -111,13 +112,18 @@ class Neo4jLoader(jobContext: JobContext) {
     /** One schema statement in its own transaction. The driver does not retry
       * these, and two loads creating the same rule can deadlock, so a failure
       * the server calls transient is tried again, [[Neo4jLoader.SchemaAttempts]]
-      * times in all. */
+      * times in all. An interrupt during the pause ends the load. */
     private def runSchema(session: Session, statement: String, attempts: Int = Neo4jLoader.SchemaAttempts): Unit =
         try session.run(statement).consume()
         catch {
             case e: Neo4jException if attempts > 1 && Neo4jLoader.code(e).startsWith("Neo.TransientError.") =>
                 logger.info("Graph schema statement tried again after " + Neo4jLoader.code(e) + ": " + statement)
-                Thread.sleep(Neo4jLoader.SchemaRetryPauseMs)
+                try Thread.sleep(Neo4jLoader.SchemaRetryPauseMs)
+                catch {
+                    case _: InterruptedException =>
+                        Thread.currentThread().interrupt()
+                        throw new InterruptedException("The load was interrupted while creating a constraint or index")
+                }
                 runSchema(session, statement, attempts - 1)
         }
 
@@ -245,16 +251,24 @@ object Neo4jLoader {
     /** Why a schema statement was refused, for the run's status: all lines of
       * the server's message on one line (for duplicates the second line is the
       * one that names the nodes), without the causes the driver adds. A
-      * security refusal quotes the secret's user name, so its text is
+      * security refusal can quote the secret's user name, so its text is
       * Datris's own. A failure the server did not send reads as elsewhere. */
     private[util] def schemaRefusal(e: Exception): String = e match {
-        case n: Neo4jException if code(n).startsWith("Neo.ClientError.Security.") => "the secret's 'user' does not have the right to do this"
+        case n: Neo4jException if code(n) == "Neo.ClientError.Security.Forbidden" => "the secret's 'user' does not have the right to do this"
+        case n: Neo4jException if code(n).startsWith("Neo.ClientError.Security.") =>
+            "the server refused the login or authorization. Check the secret's 'user' and 'password' on Configuration → Secrets → Platform."
         case n: Neo4jException if code(n).startsWith("Neo.") && n.getMessage != null =>
-            val reason = n.getMessage.split("\\R").map(_.trim).filter(_.nonEmpty).mkString(" ")
-            val shown = if (reason.length <= MaxReason) reason else reason.take(MaxReason - 1) + "…"
-            if (!reason.contains("Both Node(")) shown
-            else shown + " To find and merge nodes with the same key, see \"Two loads creating the same target\" in the Neo4j destination docs."
-        case _ => ErrorText.messageChain(e)
+            if (!n.getMessage.contains("Both Node(")) oneLine(n.getMessage)
+            else oneLine(n.getMessage) + " To find and merge nodes with the same key, see \"Two loads creating the same target\" in the Neo4j destination docs."
+        case _ => oneLine(ErrorText.messageChain(e))
+    }
+
+    /** `text` on one line, without control characters (a quoted key value can
+      * hold any, terminal escapes too), cut at [[MaxReason]] between characters. */
+    private def oneLine(text: String): String = {
+        val line = text.split("\\R").map(_.trim).filter(_.nonEmpty).mkString(" ").replaceAll("\\p{Cc}", " ")
+        if (line.length <= MaxReason) line
+        else line.take(if (Character.isHighSurrogate(line.charAt(MaxReason - 2))) MaxReason - 2 else MaxReason - 1) + "…"
     }
 
     /** A run's statements, all built before a connection is opened.

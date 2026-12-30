@@ -242,7 +242,9 @@ Nodes are deleted in batches of 10,000, each in its own transaction with a limit
 - **The server cannot be reached or refuses the login:** no node was removed.
 - **A batch runs into its time limit, or the connection is lost during the delete:** the nodes removed before that stay removed, and the rest stay in the graph.
 
-**Deleting while a load is running** does not stop the load. Nodes it writes after the delete stay in the graph, and the result has a warning when a load was running or waiting to run, or when Datris was still taking in a file for the pipeline. Let the load finish before you delete, or remove the nodes by hand afterwards.
+**Deleting while a load is running** does not stop the load. Nodes it writes after the delete stay in the graph, and the result has a warning when a load was running or waiting to run, or when Datris had finished receiving an upload and was handing it to a load. Let the load finish before you delete, or remove the nodes by hand afterwards.
+
+An upload that is still being sent when you delete the pipeline is refused when it arrives, because the pipeline no longer exists. If you reset the pipeline instead, removing only its data, an upload that arrives just after the reset loads normally and there is no warning.
 
 **Killing a load** does not stop writes that are already in progress. The job shows as cancelled, but the rest of its rows can still be written, so a delete right after a kill can leave nodes, without a warning. Wait until the number of nodes in the label no longer grows, then remove them by hand.
 

@@ -278,8 +278,48 @@ class Neo4jLoaderRunSpec extends AnyFunSuite {
         val server = new RecordingSession(answer = (text, _) => Some(forbidden).filter(_ => text == Constraint))
         assert(run(graph(), threeRows, server).warns.toList ==
             List("Could not create a constraint or index, the load continues: " + Constraint + ": the secret's 'user' does not have the right to do this"))
+        for (code <- Seq("CredentialsExpired", "AuthorizationExpired", "TokenExpired", "Unauthorized")) {
+            val text = Neo4jLoader.schemaRefusal(new ClientException("Neo.ClientError.Security." + code, "Refused for user 'loader'."))
+            assert(text == "the server refused the login or authorization. Check the secret's 'user' and 'password' on Configuration → Secrets → Platform.")
+        }
         assert(Neo4jLoader.schemaRefusal(InTheWay) == InTheWay.getMessage)
         assert(Neo4jLoader.schemaRefusal(new IllegalStateException("closed")) == "closed")
+    }
+
+    test("a key value quoted in a warning loses its line breaks and control characters, and is cut between characters") {
+        val Start = "Unable to create Constraint( name='constraint_fe80b2d2', type='UNIQUENESS', schema=(:Order {order_id}) ): " +
+            "Both Node(38) and Node(41) have the label `Order` and property `order_id` = "
+        val text = Neo4jLoader.schemaRefusal(duplicates("'line1\nline2\r\nx\u001b[31mred\ttab\u009b\u0000'"))
+        assert(text.startsWith(Start + "'line1 line2 x [31mred tab  '. Note that"), text)
+        assert(!text.exists(Character.isISOControl), text)
+        // The same for a failure the server did not send.
+        assert(Neo4jLoader.schemaRefusal(new IllegalStateException("a\u001b[31mb", new RuntimeException("c\td"))) == "a [31mb caused by: c d")
+        // The pair's first half would be the last character kept, then its second half.
+        val pair = "\ud83d\ude00"
+        val split = Neo4jLoader.schemaRefusal(duplicates("x" * (998 - Start.length) + pair + "y" * 50))
+        assert(split.startsWith(Start) && split.contains("xx… To find") && !split.exists(Character.isSurrogate), split)
+        val whole = Neo4jLoader.schemaRefusal(duplicates("x" * (997 - Start.length) + pair + "y" * 50))
+        assert(whole.contains("x" + pair + "… To find"), whole)
+    }
+
+    test("an interrupt during the pause before a schema statement is sent again fails the load and keeps the interrupt; it is no warning") {
+        def interrupted(when: Int): RecordingSession = {
+            val server = new RecordingSession(answer =
+                (text, n) =>
+                    if (text != Constraint) None
+                    else if (n < when) Some(InTheWay)
+                    else { Thread.currentThread().interrupt(); Some(Deadlock) }
+            )
+            val status = new RecordingStatus
+            val e =
+                try intercept[InterruptedException](run(graph(), threeRows, server, status))
+                finally assert(Thread.interrupted(), "the interrupt is kept")
+            assert(e.getMessage == "The load was interrupted while creating a constraint or index")
+            assert(status.warns.isEmpty && server.data.isEmpty, status.warns)
+            server
+        }
+        assert(schemaOf(interrupted(when = 1)) == List(Constraint))
+        assert(schemaOf(interrupted(when = 2)) == List(Constraint, LinkToOrder.drop, Constraint, LinkToOrder.create), "the index is put back")
     }
 
     test("a schema statement that fails with a transient error is sent again, twice at most; a batch of rows is not") {
