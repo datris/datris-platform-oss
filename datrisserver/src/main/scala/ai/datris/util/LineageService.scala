@@ -256,6 +256,16 @@ object LineageService {
         }
     }
 
+    /** Whether one authoritative writer is allowed for the two together: the
+      * same id, or graph labels that may be the same nodes
+      * (`SharedDatasets.graphMayMatch`: a blank database is one the server
+      * names). The remedy for a wrong match is to name both databases. */
+    private def sameAuthority(a: DatasetRef, b: DatasetRef): Boolean = {
+        def coord(d: DatasetRef, name: String): String = d.coords.collectFirst { case (`name`, v) => v }.orNull
+        a.id == b.id || (a.kind == "neo4j" && b.kind == "neo4j" &&
+            SharedDatasets.graphMayMatch(coord(a, "database"), coord(a, "label"), coord(b, "database"), coord(b, "label")))
+    }
+
     /** Pure core of [[authorityConflict]]: the first problem, with the
       * conflicting pipeline so the caller can decide whether to name it. */
     def authorityProblem(p: PipelineConfig, others: List[PipelineConfig]): Option[AuthorityProblem] = {
@@ -272,7 +282,7 @@ object LineageService {
         }
         own.filter(ds => ownClaim(p, ds) == AuthorityAuthoritative).foreach { ds =>
             others.filter(o => o != null && o.name != p.name).foreach { o =>
-                datasets(o).find(_.id == ds.id).filter(od => ownClaim(o, od) == AuthorityAuthoritative).foreach { _ =>
+                datasets(o).find(sameAuthority(ds, _)).filter(od => ownClaim(o, od) == AuthorityAuthoritative).foreach { _ =>
                     return Some(AuthorityProblem(Some(o), ds.name))
                 }
             }

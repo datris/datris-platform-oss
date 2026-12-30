@@ -399,4 +399,17 @@ class LineageServiceSpec extends AnyFunSuite {
         val claims = LineageService.datasets(p).map(d => d.kind -> LineageService.ownClaim(p, d)).toMap
         assert(claims == Map("postgres" -> "derived", "neo4j" -> "authoritative"), claims)
     }
+
+    test("one authoritative writer per graph label also when one names the database and the other leaves it blank, or in another case") {
+        def writer(name: String, database: String) = pipeline(name, dest = graphDest(database = database))
+        for ((a, b) <- Seq(("\"neo4j\"", "null"), ("null", "\"neo4j\""), ("\"Sales\"", "\"sales\""))) {
+            val conflict = LineageService.authorityConflict(writer("a", a), List(writer("b", b)))
+            assert(conflict.exists(m => m.contains("pipeline 'b' is already the authoritative writer of neo4j:") && m.contains("Order")), (a, b, conflict))
+            val derived = writer("b", b).copy(authoritative = java.lang.Boolean.FALSE)
+            assert(LineageService.authorityConflict(writer("a", a), List(derived)).isEmpty)
+        }
+        assert(LineageService.authorityConflict(writer("a", "\"sales\""), List(writer("b", "\"hr\""))).isEmpty)
+        // The ids, which stored run lineage joins on, stay apart.
+        assert(LineageService.datasets(writer("a", "null")).head.id != LineageService.datasets(writer("a", "\"neo4j\"")).head.id)
+    }
 }

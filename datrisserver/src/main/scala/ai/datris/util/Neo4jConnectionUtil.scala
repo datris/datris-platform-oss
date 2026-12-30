@@ -43,6 +43,10 @@ object Neo4jConnectionUtil {
     /** Connection timeout when the caller gives none. */
     val DefaultConnectTimeoutSeconds = 30
 
+    /** A [[connectError]] failure while `f` ran on an open session: statements
+      * may already have been sent, and earlier transactions committed. */
+    class SessionFailure(message: String) extends DatrisException(message)
+
     /** Resolve `graph.credentialsSecret`, open a session on `graph.database`
       * (blank: the server's default, and no database is named, which servers
       * without named databases need), run `f`, and close the session and the
@@ -50,7 +54,7 @@ object Neo4jConnectionUtil {
       * transaction is retried (None: 30 seconds to connect, driver defaults
       * otherwise). `onInfo` mirrors progress into the caller's status log.
       * Every failure before `f` runs, and a lost connection while it runs, is
-      * thrown as [[connectError]] text; a `uri` the driver refuses as
+      * thrown as [[connectError]] text (a [[SessionFailure]] in the second case); a `uri` the driver refuses as
       * [[openDriver]]'s. Any other failure of `f` is thrown as it is. */
     def withSession[T](graph: GraphConfig, timeoutSeconds: Option[Int] = None, onInfo: String => Unit = _ => ())(f: Session => T): T =
         withSession(CredentialResolver.resolveGraph(graph.credentialsSecret), graph, timeoutSeconds, onInfo)(f)
@@ -223,11 +227,12 @@ object Neo4jConnectionUtil {
             case _ if quotesHiddenUri(e, uri) => Some("The graph database " + at + " failed.")
             case _ => None
         }
-        if (quotesHiddenUri(e, uri)) text.map(new DatrisException(_))
+        def failure(t: String): DatrisException = if (connecting) new DatrisException(t) else new SessionFailure(t)
+        if (quotesHiddenUri(e, uri)) text.map(failure)
         else text.map { t =>
             // For these two the driver's own message can be as little as "Driver execution failed".
             val reason = unknownHost.map(u => "unknown host " + u.getMessage).orElse(answeredHttp.map(_.getMessage)).orElse(Option(e.getMessage))
-            val out = new DatrisException(t + " Driver error: " + reason.getOrElse(e.getClass.getSimpleName))
+            val out = failure(t + " Driver error: " + reason.getOrElse(e.getClass.getSimpleName))
             out.initCause(e)
             out
         }

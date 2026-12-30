@@ -489,4 +489,13 @@ class PipelineSaveDestinationLeftSpec extends AnyFunSuite {
             assert(storedOwner("orders_a") == owner)
         }
     }
+
+    test("moving a graph pipeline between the server's default database and a named one still says the nodes there are left") {
+        def g(database: String, name: String = "orders") =
+            p(Destination(graph = ai.datris.model.GraphConfig("graphdb", database, "Order", keyFields = null, relationships = null)), name)
+        val left1 = Seq(line("neo4j nodes of this pipeline in label `Order`"))
+        assert(left(g("neo4j"), g(null)) == left1 && left(g(null), g("neo4j")) == left1)
+        assert(left(g("neo4j"), g(null), Seq(g("neo4j", "other"))) == left1, "a writer of the named database does not hide it")
+        assert(left(g("Sales"), g("sales")) == Nil)
+    }
 }

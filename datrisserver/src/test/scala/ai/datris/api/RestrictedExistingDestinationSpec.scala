@@ -449,4 +449,22 @@ class RestrictedExistingDestinationSpec extends AnyFunSuite {
             }
         }
     }
+
+    test("a scoped key or a restricted user cannot get past a hidden writer of a graph label by naming the default database, or by leaving it out") {
+        for ((hiddenDb, named) <- Seq((null, "neo4j"), ("neo4j", null))) FakeGraphServer.using() { server =>
+            FakeGraphServer.withPlatform(server.uri) {
+                def on(c: PipelineConfig, database: String) = c.copy(destination = Destination(graph = c.destination.graph.copy(database = database)))
+                PipelineConfigIO.write(on(FakeGraphServer.pipeline("mkt_graph", OtherOwner), hiddenDb).copy(catalog = "Marketing"))
+                for (caller <- Seq(salesKey, bob)) {
+                    // authoritative=false, so only the hidden-writer rule can refuse it.
+                    val candidate = on(FakeGraphServer.pipeline("sales_graph", null), named).copy(authoritative = false)
+                    val r = new PipelineAPIController().putPipeline(null, null, candidate, req(caller))
+                    assert(r.getStatusCode.value == 400, r.getBody)
+                    assert(errorOf(r).contains("is already in use by another pipeline") && !r.getBody.contains("mkt_graph"), r.getBody)
+                }
+                assert(server.connections.get == 0)
+                assert(PipelineConfigIO.read(DatrisEnvironment.current.pipelineTableName, "sales_graph") == null)
+            }
+        }
+    }
 }

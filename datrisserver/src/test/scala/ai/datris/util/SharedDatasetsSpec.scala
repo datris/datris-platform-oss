@@ -417,4 +417,21 @@ class SharedDatasetsSpec extends AnyFunSuite {
         val hidden = graph("mkt_g", "Order", "sales", catalog = "Marketing")
         assert(SharedDatasets.hiddenWriterConflicts(graph("bob_g", "Order", "Sales"), null, Seq(hidden), _.catalog == "Sales", env) == lower)
     }
+
+    test("a hidden writer of a graph label conflicts when either database is blank; everywhere else a blank and a named database stay apart") {
+        val visible: PipelineConfig => Boolean = _.catalog == "Sales"
+        def conflicts(candidate: String, hidden: String, label: String = "Order", stored: PipelineConfig = null): Boolean =
+            SharedDatasets
+                .hiddenWriterConflicts(graph("bob_g", label, candidate), stored, Seq(graph("mkt_g", "Order", hidden, catalog = "Marketing")), visible, env)
+                .nonEmpty
+        for ((c, h) <- Seq(("neo4j", null), (null, "neo4j"), (" ", "sales"), ("Sales", "sales"), (null, null))) assert(conflicts(c, h), (c, h))
+        assert(!conflicts("sales", "neo4j"), "two names are two databases")
+        assert(!conflicts("neo4j", null, label = "order"))
+        // Naming the database of a pipeline already there is a change, so it is checked; an unchanged one is not.
+        assert(conflicts("neo4j", null, stored = graph("bob_g", "Order")))
+        assert(!conflicts(null, null, stored = graph("bob_g", "Order")))
+
+        assert(!same(graph("a", "Order"), graph("b", "Order", "neo4j")), "overlaps itself is unchanged")
+        assert(SharedDatasets.sharedOnDelete(graph("a", "Order"), Seq(graph("b", "Order", "neo4j")), env).isEmpty)
+    }
 }

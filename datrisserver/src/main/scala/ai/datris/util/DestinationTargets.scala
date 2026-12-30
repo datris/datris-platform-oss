@@ -104,7 +104,9 @@ object DestinationTargets {
     /** True when a caller who can preview `other` can already read `t`: a
       * table with the same key and connection; an object-store prefix in the
       * same bucket with the same connection, equal to or under `other`'s
-      * prefix on a path-segment boundary. */
+      * prefix on a path-segment boundary. A graph label with a blank database
+      * and one with a named database never cover each other: a cover skips the
+      * check, so a possible match is not enough. */
     def coveredBy(t: Target, other: Target): Boolean = {
         if (t == null || other == null || t.key.family != other.key.family || t.connection != other.connection || t.exact != other.exact)
             return false

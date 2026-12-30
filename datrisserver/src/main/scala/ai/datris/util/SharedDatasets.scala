@@ -150,6 +150,23 @@ object SharedDatasets {
         }
     }
 
+    /** Whether two graph destinations may write the same nodes: the same label
+      * (exactly), and the same database (without case) or either one blank. A
+      * blank database is the server's default, whose name only the server
+      * knows, so it may be any named one. For rules that refuse on a match;
+      * a rule that allows something on a match needs [[overlaps]]. */
+    def graphMayMatch(databaseA: String, labelA: String, databaseB: String, labelB: String): Boolean = {
+        val a = lower(databaseA).trim
+        val b = lower(databaseB).trim
+        labelA == labelB && (a.isEmpty || b.isEmpty || a == b)
+    }
+
+    /** [[overlaps]] for the hidden-writer refusal: graph labels go by
+      * [[graphMayMatch]]. */
+    private def mayOverlap(a: Key, b: Key): Boolean =
+        if (a.family == "neo4j" && b.family == "neo4j") graphMayMatch(a.parts.head, a.parts(1), b.parts.head, b.parts(1))
+        else overlaps(a, b)
+
     private def pgvectorUnknown(k: Key): Boolean = k.kind == "pgvector" && k.parts.head == UnknownDatabase
 
     /** Keys the candidate names that its stored config (same name, null for
@@ -185,7 +202,7 @@ object SharedDatasets {
             (if (storedHidden) Seq(stored) else Nil)
         if (hidden.isEmpty) return Nil
         val hiddenKeys = hidden.flatMap(o => keysOf(o, env, withScratch = true))
-        fresh.filter(k => hiddenKeys.exists(h => overlaps(k, h)))
+        fresh.filter(k => hiddenKeys.exists(h => mayOverlap(k, h)))
     }
 
     /** The config's structured keys (tables and collections) that another

@@ -923,7 +923,11 @@ class DestinationDropSpec extends AnyFunSuite with GlobalStateFixture {
             expect("neo4j", e, reason)
             // As withSession passes it on, also when the uri keeps the driver's exception out of it.
             for (uri <- Seq("bolt://graph-host.internal:7687", "neo4j://graph-host.internal:7687?policy=europe"))
-                Neo4jConnectionUtil.connectError(e, "graphdb", uri, None).foreach(expect("neo4j", _, reason))
+                for (connecting <- Seq(true, false))
+                    Neo4jConnectionUtil
+                        .connectError(e, "graphdb", uri, None, connecting)
+                        .filterNot(_ => connecting && reason == RE) // text about connecting, whatever the failure
+                        .foreach(expect("neo4j", _, if (reason == UR && !connecting) ConnectionLost else reason))
         }
         val policy = "neo4j://graph-host.internal:7687?policy=europe"
         for (
@@ -932,9 +936,10 @@ class DestinationDropSpec extends AnyFunSuite with GlobalStateFixture {
                 new ServiceUnavailableException("Unable to connect to " + policy) -> UR
             )
         ) {
-            val reported = Neo4jConnectionUtil.connectError(e, "graphdb", policy, None).get
+            val reported = Neo4jConnectionUtil.connectError(e, "graphdb", policy, None, connecting = true).get
             assert(reported.getCause == null, "fixture: the driver's exception quotes the uri and is left out")
             expect("neo4j", reported, reason)
+            expect("neo4j", Neo4jConnectionUtil.connectError(e, "graphdb", policy, None).get, if (reason == UR) ConnectionLost else reason)
         }
         for (
             secret <-
@@ -952,9 +957,34 @@ class DestinationDropSpec extends AnyFunSuite with GlobalStateFixture {
 
     test("the warning for a delete stopped partway says some nodes may be gone and the rest are there, never that nothing was removed or that it goes on") {
         val label = "neo4j nodes of this pipeline in label `Order`"
-        val start = "Could not remove " + label + ": " + StoppedPartway + ". Some of them may already have been removed; the rest are still there. "
-        assert(warning(label, StoppedPartway, configDeleted = true) == start + "Its pipeline configuration was deleted; remove it in the store.")
-        assert(warning(label, StoppedPartway, configDeleted = false) == start + "Run the reset again once the store is available.")
-        assert(!start.contains("not removed") && !start.contains("may still complete") && !start.contains("rolled"), start)
+        for (reason <- Seq(StoppedPartway, ConnectionLost)) {
+            val start = "Could not remove " + label + ": " + reason + ". Some of them may already have been removed; the rest are still there. "
+            assert(warning(label, reason, configDeleted = true) == start + "Its pipeline configuration was deleted; remove it in the store.")
+            assert(warning(label, reason, configDeleted = false) == start + "Run the reset again once the store is available.")
+            assert(!start.contains("not removed") && !start.contains("may still complete") && !start.contains("rolled"), start)
+        }
+        assert(!warning(label, UR, configDeleted = true).contains("may already have been removed"))
+    }
+
+    // The real driver; one second to retry in, where a pipeline delete has 30.
+    test("a graph connection lost once the delete has started is reported as lost, with some nodes maybe gone; one never opened stays 'could not be reached'") {
+        import ai.datris.testsupport.FakeGraphServer
+        val owner = "0b7e4c1e-5b0f-4b52-9a44-0d4b8f7f2c11"
+        val graph = FakeGraphServer.pipeline("graph_orders", owner).destination.graph
+        def delete(uri: String): Outcome = FakeGraphServer.withPlatform(uri) {
+            val step = Step(
+                "nodes",
+                countsAsData = true,
+                () => Neo4jConnectionUtil.withSession(graph, Some(1)) { s => Neo4jConnectionUtil.deleteOwned(s, graph, Some(1)); Removed },
+                "neo4j"
+            )
+            runAll(Seq(step)).head._2
+        }
+        for ((answered, left) <- Seq(1 -> 15000L, 0 -> 25000L)) FakeGraphServer.using(deletesBeforeLoss = answered) { server =>
+            server.add("Order", owner, 25000)
+            assert(delete(server.uri) == Failed(ConnectionLost), answered)
+            assert(server.count("Order", owner) == left)
+        }
+        assert(delete(FakeGraphServer.unreachableUri()) == Failed(UR))
     }
 }

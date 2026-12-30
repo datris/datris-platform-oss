@@ -38,7 +38,7 @@ import scala.util.control.NonFatal
   * Neo4j delete runs in batches, each its own transaction with
   * [[TimeoutSeconds]] on the server; the whole is not bounded (it grows with
   * the nodes), and a delete that stops keeps the batches already committed
-  * ([[StoppedPartway]]).
+  * ([[StoppedPartway]], [[ConnectionLost]]).
   *
   * The codes classified below were NOT recorded against live stores (the
   * story's local-stack recording step was not run; unit tests only). They
@@ -108,6 +108,9 @@ object DestinationDrop {
     // Neo4j: the delete commits batch by batch, so one that ran into its time
     // limit may have removed some nodes and does not go on afterwards.
     val StoppedPartway = "the removal reached its time limit before it was finished"
+    // Neo4j: as above, for a connection that went away once the delete had
+    // started. One that was never opened is Unreachable.
+    val ConnectionLost = "the connection to the store was lost before the removal was finished"
     val CredentialsRefused = "the store refused the credentials"
     val PermissionRefused = "the store refused permission to remove it"
     val ReportedError: String = VectorStoreDrop.ReportedError
@@ -169,7 +172,7 @@ object DestinationDrop {
             // A drop that outlasted the timeout may still finish in the store.
             (if (reason == TimedOut) "The removal may still complete in the store; check it there. "
              else if (reason == RolledBack) "It was not removed. "
-             else if (reason == StoppedPartway) "Some of them may already have been removed; the rest are still there. "
+             else if (reason == StoppedPartway || reason == ConnectionLost) "Some of them may already have been removed; the rest are still there. "
              else "") +
             (if (configDeleted) "Its pipeline configuration was deleted; remove it in the store."
              else "Run the reset again once the store is available.")
@@ -310,7 +313,9 @@ object DestinationDrop {
             // Neo4jConnectionUtil keeps the driver's exception as the cause
             // unless it quotes the secret's uri: the cause says more.
             case d: DatrisException if kind == "neo4j" =>
-                causes(d).drop(1).flatMap(neo4j).headOption.orElse(datrisText(kind, Option(d.getMessage).getOrElse("")))
+                val outcome = causes(d).drop(1).flatMap(neo4j).headOption.orElse(datrisText(kind, Option(d.getMessage).getOrElse("")))
+                if (d.isInstanceOf[Neo4jConnectionUtil.SessionFailure] && outcome.contains(Failed(Unreachable))) Some(Failed(ConnectionLost))
+                else outcome
             case d: DatrisException => datrisText(kind, Option(d.getMessage).getOrElse(""))
             // A connection-class error the socket timeout caused (pgjdbc 08006,
             // mssql-jdbc 08S01): the store did not answer in time, unless the

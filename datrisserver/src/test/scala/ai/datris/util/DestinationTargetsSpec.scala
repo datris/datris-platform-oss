@@ -351,4 +351,12 @@ class DestinationTargetsSpec extends AnyFunSuite {
             assert(DestinationTargets.refusalFor(key) == DestinationTargets.ExistsRefusal(SharedDatasets.label(key)))
         }
     }
+
+    // A cover skips the check, so here a possible match must not count as one.
+    test("a visible pipeline on a label with a blank database does not cover a named one, nor the reverse, and naming it is a change to check") {
+        for ((c, v) <- Seq(("neo4j", null), (null, "neo4j"))) {
+            assert(DestinationTargets.toProbe(graph("bob_g", database = c), null, Seq(graph("sales_g", database = v)), env).size == 1, (c, v))
+            assert(DestinationTargets.toProbe(graph("bob_g", database = c), graph("bob_g", database = v), Nil, env).size == 1, (c, v))
+        }
+    }
 }
