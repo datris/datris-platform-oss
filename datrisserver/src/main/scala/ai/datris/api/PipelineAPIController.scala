@@ -2003,22 +2003,31 @@ object PipelineAPIController {
     /** DELETE /pipeline with data while a load of the pipeline is queued or
       * running: the one warning line for a graph destination. The load is not
       * stopped, and the nodes it writes after the delete carry the pipeline's
-      * owner id. None for every other config and one without an owner id. */
+      * owner id. The statement to remove them is given only for a label and
+      * an owner id that are safe in Cypher text: a stored config may not have
+      * passed the save validator. None for every other config and one without
+      * an owner id. */
     def graphLoadDeleteWarning(config: PipelineConfig, configDeleted: Boolean): Option[String] =
         graphOwnerOf(config).map { owner =>
             val label = graphOf(config).label
+            val statement = scala.util.Try(GraphIdentifiers.quote(label)).toOption
+                .filter(_ => owner.matches("[0-9a-fA-F-]{36}"))
+                .map(quoted => "MATCH (n:" + quoted + ") WHERE n." + GraphIdentifiers.StampProperty + " = '" + owner + "' DETACH DELETE n")
             "A load of this pipeline was running or waiting to run during the delete. Nodes it writes in " + SharedDatasets.graphLabel(label) +
                 " after the delete stay there. " +
                 (if (configDeleted)
-                     "Once the load has finished, remove them in Neo4j: MATCH (n:`" + label + "`) WHERE n._datris_pipeline = '" + owner + "' DETACH DELETE n"
+                     "Once the load has finished, remove them in Neo4j" + statement.map(": " + _).getOrElse(" by the pipeline's ownerId.")
                  else "Once the load has finished, run the reset again to remove them.")
         }
 
-    /** Whether a load of the pipeline is queued or running, as the rename decides it. */
-    private def hasLoad(pipeline: String): Boolean = {
-        val jobs = GlobalJobContext.synchronized(GlobalJobContext.getAll.toList)
-        PipelineRename.jobBlock(jobs.flatMap(jc => Option(jc.config).map(c => (c.name, jc.state))), pipeline)
-    }
+    /** Whether a load of the pipeline is queued or running, as the rename
+      * decides it. False when that cannot be told: it is asked for a warning
+      * only, and must not fail a delete whose data is already gone. */
+    private def hasLoad(pipeline: String): Boolean =
+        scala.util.Try {
+            val jobs = GlobalJobContext.synchronized(GlobalJobContext.getAll.toList)
+            PipelineRename.jobBlock(jobs.flatMap(jc => Option(jc.config).map(c => (c.name, jc.state))), pipeline)
+        }.getOrElse(false)
 
     /** POST /pipeline: one [[SharedDatasets.leftOnSaveMessage]] line per
       * destination the stored config names that the candidate no longer

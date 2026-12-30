@@ -283,4 +283,32 @@ class PipelineDeleteKeepDataSpec extends AnyFunSuite {
         assert(reset.exists(_.endsWith(" after the delete stay there. Once the load has finished, run the reset again to remove them.")), reset)
         assert(PipelineAPIController.graphLoadDeleteWarning(ai.datris.model.PipelineConfig(name = "plain"), configDeleted = true).isEmpty)
     }
+
+    test("the warning about a running load gives no statement for a stored label or owner id that is not safe in Cypher text") {
+        def ending(label: String, owner: String): String = {
+            val start = "A load of this pipeline was running or waiting to run during the delete. Nodes it writes in neo4j label `" + label +
+                "` after the delete stay there. Once the load has finished, remove them in Neo4j"
+            val w = PipelineAPIController.graphLoadDeleteWarning(FakeGraphServer.pipeline("graph_orders", owner, label = label), configDeleted = true).get
+            assert(w.startsWith(start), w)
+            w.stripPrefix(start)
+        }
+        assert(ending("Order", OwnerA) == ": MATCH (n:`Order`) WHERE n._datris_pipeline = '" + OwnerA + "' DETACH DELETE n")
+        val short = " by the pipeline's ownerId."
+        for (label <- Seq("Order`) DETACH DELETE n //", "My Order", "")) assert(ending(label, OwnerA) == short, label)
+        for (owner <- Seq("x' OR true OR '' = '", "owner-a", OwnerA + "'")) assert(ending("Order", owner) == short, owner)
+    }
+
+    test("a job list that cannot be read does not fail a graph delete") {
+        import ai.datris.model.GlobalJobContext
+        FakeGraphServer.using() { server =>
+            fill(server)
+            // Reading this entry's config throws.
+            GlobalJobContext.addJobContext(null)
+            try {
+                val (body, stored) = deleteGraphOrders(server, "true")
+                assert(server.count("Order", OwnerA) == 0 && stored == Set("graph_orders_b"))
+                assert(body.getAsJsonArray("warnings").size == 0, body)
+            } finally GlobalJobContext.synchronized(GlobalJobContext.getAll -= null)
+        }
+    }
 }
