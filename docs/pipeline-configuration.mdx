@@ -92,7 +92,7 @@ You don't need to write JSON by hand — once you have the Datris Data Platform 
 | `protection.purgeSource` | boolean | No | Only read when a source field carries `protect`. Default `true`: once the protected copy exists, the ingest object (bucket drop, Kafka temp object, or archive drop) is deleted along with the raw staged file. `false` keeps the ingest object. See [Field Protection](/transformation/field-protection#source-retention). |
 | `protection.preset` | string | No | `hipaa-safe-harbor` recognises HIPAA Safe Harbor identifiers from field names: saving is refused while a recognised field has no `protect` (unless exempted), and a recognised column added later by schema evolution is protected in the same run. Delimited (CSV) pipelines only; refused on JSON, XML and unstructured sources. An aid, not a certification. See [HIPAA Safe Harbor preset](/transformation/field-protection#hipaa-safe-harbor-preset). |
 | `protection.presetExempt` | array | No | Field names the preset recognises that you keep unprotected on purpose (case-insensitive). Only read when `protection.preset` is set. |
-| `destination.authoritative` | string | No | For pipelines with several destinations only: which destination kind (`postgres`, `mongodb`, `snowflake`, `databricks`, `sqlserver`, …) is the golden copy. Without it, all of them show as *undeclared* in lineage until you decide. |
+| `destination.authoritative` | string | No | For pipelines with several destinations only: which destination kind (`postgres`, `mongodb`, `snowflake`, `databricks`, `sqlserver`, `neo4j`, …) is the golden copy. Without it, all of them show as *undeclared* in lineage until you decide. |
 | `unityCatalog` | object | No | `{ "enabled": true }` on a Databricks destination pushes table/column comments, tags, run properties and lineage to Unity Catalog after each load (`comments`, `tags`, `properties`, `lineage` default on; set one to `false` to drop that group); a Databricks pipeline with no block follows the install default `DATRIS_UNITY_CATALOG_DEFAULT`. On an object-store Iceberg destination it registers the table (`credentialsSecret`, `catalog`, `schema`, `catalogMode`). See [Unity Catalog](/destinations/unity-catalog). |
 
 ### Source
@@ -342,6 +342,24 @@ Exactly one of `usePostgres`, `useMongoDB`, `useSnowflake`, `useDatabricks`, or 
 | `embeddingSecretName` | string | Optional override of the embedding Vault secret. Defaults to the server-level `ai.embedding.secretName`. |
 | `chromaSecretName` | string | Vault secret for Chroma connection |
 
+### Destination > Graph
+
+Loads each row as a node in a Neo4j database you run. Columns only: JSON and XML documents and unstructured files are refused. See [Neo4j](/destinations/neo4j).
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `credentialsSecret` | string | | Required. Platform secret holding `uri`, plus `user` and `password` unless the server has authentication off |
+| `database` | string | server default | Database on the server |
+| `label` | string | | Required. Node label (case-sensitive) |
+| `keyFields` | string[] | | Columns that identify a node; with them a run updates nodes, without them every row adds one |
+| `truncateBeforeWrite` | boolean | `false` | Remove the nodes this pipeline wrote, then load. Other nodes of the label stay |
+| `relationships[].type` | string | | Relationship type (case-sensitive). `relationships` requires `keyFields` |
+| `relationships[].sourceField` | string | | Column whose value identifies the target node |
+| `relationships[].targetLabel` | string | | Label of the target node (case-sensitive) |
+| `relationships[].targetKeyField` | string | | Property of the target node holding the value |
+| `relationships[].direction` | string | `out` | `out` (to the target) or `in` (from the target) |
+| `ownerId` | string | | Set by the server; a value in the request is ignored |
+
 ### Chunking Config
 
 Used by all vector store destinations.
@@ -405,4 +423,4 @@ A single pipeline can write to multiple destinations simultaneously. All destina
 
 ## Changing a Destination
 
-Saving a pipeline with another table, collection, object-store prefix or bucket, topic, queue or vector collection (or another engine, schema or database, or with a destination removed) does not move, copy or drop the data already loaded at the earlier one. That data is kept, the pipeline no longer writes to it, and it is not removed when the pipeline is deleted: a delete removes the tables, collections, object-store files and vector collections the pipeline writes to now (never a Kafka topic, an ActiveMQ queue or a REST endpoint). The save's `warnings` says so, one line per destination left (`This pipeline no longer writes to <label>. ...`), and the UI shows the line on the Data Catalog page after the save. There is no line when another pipeline still writes to the earlier destination, when the new object-store location is the earlier one or contains it, or for a REST endpoint or Live Read destination, which keep no data of their own. The line compares names, not accounts or endpoints: pointing a destination at another account, endpoint, credentials secret or broker with the same names gives no line, although the earlier data stays where it was. Remove data you no longer need yourself. See **Changing a destination** in the [Pipeline API](/api-reference/pipeline-api#create-or-update-a-pipeline).
+Saving a pipeline with another table, collection, object-store prefix or bucket, topic, queue or vector collection (or another engine, schema or database, or with a destination removed) does not move, copy or drop the data already loaded at the earlier one. That data is kept, the pipeline no longer writes to it, and it is not removed when the pipeline is deleted: a delete removes the tables, collections, object-store files and vector collections the pipeline writes to now (never a Kafka topic, an ActiveMQ queue or a REST endpoint). The save's `warnings` says so, one line per destination left (`This pipeline no longer writes to <label>. ...`), and the UI shows the line on the Data Catalog page after the save. There is no line when another pipeline still writes to the earlier destination, when the new object-store location is the earlier one or contains it, or for a REST endpoint or Live Read destination, which keep no data of their own. The line compares names, not accounts or endpoints: pointing a destination at another account, endpoint, credentials secret or broker with the same names gives no line, although the earlier data stays where it was. A Neo4j destination is the exception: a changed label, database or credentials secret gives a line saying that a delete reaches only the label, database and server the pipeline points at when it runs, because the old and new setting can be the same place. See [Neo4j](/destinations/neo4j#deleting-a-pipeline). Remove data you no longer need yourself. See **Changing a destination** in the [Pipeline API](/api-reference/pipeline-api#create-or-update-a-pipeline).

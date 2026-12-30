@@ -62,6 +62,11 @@ object PipelineIngestGate {
         }
     }
 
+    /** Whether an upload or feed is counted in on `name` now. Read-only;
+      * never waits. An admission closes after its job is listed, so a caller
+      * that also reads the job list asks here first. */
+    def isAdmitting(name: String): Boolean = monitor.synchronized(name != null && open.contains(name))
+
     /** Clear the mark of `name` and wake the admissions waiting on it. */
     def endRename(name: String): Unit = monitor.synchronized {
         if (name != null) marked -= name

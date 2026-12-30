@@ -196,6 +196,10 @@ object LineageService {
         if (d.pgvector != null) out += vectorDatasetRef("pgvector", d.pgvector.tableName, Option(d.pgvector.schemaName))
         if (d.milvus != null) out += vectorDatasetRef("milvus", d.milvus.collectionName, None)
         if (d.chroma != null) out += vectorDatasetRef("chroma", d.chroma.collectionName, None)
+        // The label the pipeline loads; relationship targets are not datasets
+        // of this pipeline (their stubs hold only a key).
+        if (d.graph != null)
+            out += DatasetRef("neo4j", List("database" -> Option(d.graph.database).map(_.trim).getOrElse(""), "label" -> d.graph.label))
         // `d.scratch` is deliberately NOT a dataset: a scratch result is a
         // throwaway JSON-lines object under `_scratch/<pipeline>/` that expires,
         // is never catalogued and is never queryable later. Giving it a node
@@ -236,8 +240,9 @@ object LineageService {
 
     /** A save-time authority problem. `other` is the pipeline that already
       * is the authoritative writer of `dataset` (None for a problem with the
-      * pipeline's own declaration, whose text is in `ownProblem`). */
-    case class AuthorityProblem(other: Option[PipelineConfig], dataset: String, ownProblem: String = null) {
+      * pipeline's own declaration, whose text is in `ownProblem`).
+      * `alsoTry` is a further remedy, added to the end of the message. */
+    case class AuthorityProblem(other: Option[PipelineConfig], dataset: String, ownProblem: String = null, alsoTry: String = "") {
 
         /** The message; `otherVisible = false` leaves the other pipeline's
           * name out (it is outside the caller's visibility). */
@@ -245,12 +250,35 @@ object LineageService {
             case None => ownProblem
             case Some(o) if otherVisible =>
                 "pipeline '" + o.name + "' is already the authoritative writer of " + dataset +
-                    "; set authoritative=false on one of them (or destination.authoritative on the other)"
+                    "; set authoritative=false on one of them (or destination.authoritative on the other)" + alsoTry
             case Some(_) =>
                 "another pipeline is already the authoritative writer of " + dataset +
-                    "; set authoritative=false on this pipeline (or destination.authoritative to another of its destinations)"
+                    "; set authoritative=false on this pipeline (or destination.authoritative to another of its destinations)" + alsoTry
         }
     }
+
+    /** Whether one authoritative writer is allowed for the two together: the
+      * same id, or graph labels that may be the same nodes
+      * (`SharedDatasets.graphMayMatch`: a blank database is one the server
+      * names). The remedy for a wrong match is to name both databases. */
+    private def sameAuthority(a: DatasetRef, b: DatasetRef): Boolean = {
+        def coord(d: DatasetRef, name: String): String = d.coords.collectFirst { case (`name`, v) => v }.orNull
+        a.id == b.id || (a.kind == "neo4j" && b.kind == "neo4j" &&
+            SharedDatasets.graphMayMatch(coord(a, "database"), coord(a, "label"), coord(b, "database"), coord(b, "label")))
+    }
+
+    /** `other` is already the authoritative writer of `ds`. For a graph label
+      * the text names no database and is the same for every match: the two may
+      * name different ones ([[sameAuthority]]), and a text only such a pair
+      * got would tell a caller how a pipeline they cannot see is set up. */
+    private def authorityTaken(other: PipelineConfig, ds: DatasetRef): AuthorityProblem =
+        if (ds.kind == "neo4j")
+            AuthorityProblem(
+                Some(other),
+                SharedDatasets.graphLabel(ds.coords.collectFirst { case ("label", v) => v }.orNull),
+                alsoTry = ", or name the database in both pipelines if they use different databases"
+            )
+        else AuthorityProblem(Some(other), ds.name)
 
     /** Pure core of [[authorityConflict]]: the first problem, with the
       * conflicting pipeline so the caller can decide whether to name it. */
@@ -268,8 +296,8 @@ object LineageService {
         }
         own.filter(ds => ownClaim(p, ds) == AuthorityAuthoritative).foreach { ds =>
             others.filter(o => o != null && o.name != p.name).foreach { o =>
-                datasets(o).find(_.id == ds.id).filter(od => ownClaim(o, od) == AuthorityAuthoritative).foreach { _ =>
-                    return Some(AuthorityProblem(Some(o), ds.name))
+                datasets(o).find(sameAuthority(ds, _)).filter(od => ownClaim(o, od) == AuthorityAuthoritative).foreach { _ =>
+                    return Some(authorityTaken(o, ds))
                 }
             }
         }

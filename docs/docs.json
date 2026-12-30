@@ -78,6 +78,7 @@
               "destinations/snowflake",
               "destinations/databricks",
               "destinations/sql-server",
+              "destinations/neo4j",
               "destinations/unity-catalog",
               "destinations/kafka",
               "destinations/object-store",

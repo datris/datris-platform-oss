@@ -5,7 +5,8 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
-import ai.datris.model.UnityCatalogSyncState
+import ai.datris.model.{DatrisException, UnityCatalogSyncState}
+import ai.datris.testsupport.FakeGraphServer
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, Path}
 import org.scalatest.funsuite.AnyFunSuite
@@ -13,6 +14,7 @@ import org.scalatest.funsuite.AnyFunSuite
 import java.io.FileNotFoundException
 import java.nio.file.Files
 import java.sql.SQLException
+import scala.concurrent.duration._
 
 /** Story: Catalog-scoped user access: a restricted user cannot point a
   * pipeline at a table or prefix that already exists (and then preview it),
@@ -145,6 +147,63 @@ class DestinationProbeSpec extends AnyFunSuite {
             when(failing.executeQuery(sqlText)).thenThrow(e)
             val thrown = intercept[SQLException](DestinationProbe.describeExists(failing, sqlText))
             assert(thrown eq e)
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Story: Neo4j graph destination: delete, shared labels, restricted saves
+    // (plans/stories/neo4j-destination-lifecycle.md), Acceptance bullet 5. The
+    // public entry point, `exists`, through the real driver against
+    // FakeGraphServer: no seam in the probe is pinned.
+
+    private val Owner = "0b7e4c1e-5b0f-4b52-9a44-0d4b8f7f2c11"
+    private val OtherOwner = "9c1d2e3f-0000-4111-8222-333344445555"
+    private val graphPipeline = FakeGraphServer.pipeline("graph_orders", Owner)
+    // Built here, not with targetsOf, so that a missing target is not what fails these.
+    private val graphTarget = DestinationTargets.Target(SharedDatasets.Key("neo4j", "neo4j", Seq("", "Order")), Seq(FakeGraphServer.SecretName))
+
+    private def graphExists(): Boolean = DestinationProbe.exists(graphPipeline, graphTarget, 5.seconds)
+
+    test("a graph target exists only when the label holds a node this pipeline does not own") {
+        val cases = Seq[(String, FakeGraphServer => Unit, Boolean)](
+            ("an empty label", _ => (), false),
+            ("only this pipeline's nodes", _.add("Order", Owner, 3), false),
+            ("another label's nodes", _.add("order", OtherOwner, 3), false),
+            ("another pipeline's node beside its own", s => { s.add("Order", Owner, 3); s.add("Order", OtherOwner, 1) }, true),
+            ("a node without a stamp", _.add("Order", null, 1), true)
+        )
+        for ((what, fill, expected) <- cases) FakeGraphServer.using() { server =>
+            fill(server)
+            FakeGraphServer.withPlatform(server.uri) {
+                assert(graphExists() == expected, what)
+                assert(server.sent.map(_.params) == Seq(Map("owner" -> Owner)), what + ": one statement, the owner as a parameter")
+            }
+        }
+    }
+
+    test("a refused login and an unreachable host throw, so the save is refused; they never mean the label is free") {
+        FakeGraphServer.using(refuseLogin = true) { server =>
+            FakeGraphServer.withPlatform(server.uri) {
+                val e = intercept[DatrisException](graphExists())
+                assert(e.getMessage.contains("rejected the login"), e.getMessage)
+            }
+        }
+        FakeGraphServer.withPlatform(FakeGraphServer.unreachableUri()) {
+            val e = intercept[DatrisException](graphExists())
+            assert(e.getMessage.contains("Cannot reach the graph database"), e.getMessage)
+        }
+    }
+
+    test("the check of a graph label has the probe's time limit on the server, and connects to nothing without an ownerId") {
+        FakeGraphServer.using() { server =>
+            FakeGraphServer.withPlatform(server.uri) {
+                graphExists()
+                assert(server.timeouts == List(Some(5000L)))
+                val before = server.connections.get
+                for (owner <- Seq(null, " "))
+                    intercept[DatrisException](DestinationProbe.exists(FakeGraphServer.pipeline("graph_orders", owner), graphTarget, 5.seconds))
+                assert(server.connections.get == before)
+            }
         }
     }
 }

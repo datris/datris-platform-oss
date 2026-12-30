@@ -5,10 +5,10 @@ Datris
 Copyright (C) 2026 Datris (https://datris.ai)
  */
 
-import ai.datris.testsupport.GlobalStateFixture
+import ai.datris.testsupport.{FakeGraphServer, GlobalStateFixture}
 import ai.datris.auth.ScopeDenialFixtures
 import ai.datris.model._
-import ai.datris.util.{DestinationDrop, PipelineDeletePlan, SharedDatasets, VectorContainers, VectorStoreDrop}
+import ai.datris.util.{DestinationDrop, GraphCypher, PipelineDeletePlan, SharedDatasets, VectorContainers, VectorStoreDrop}
 import com.google.gson.JsonParser
 import com.mongodb.{MongoSocketOpenException, ServerAddress}
 import com.mongodb.client.{MongoClient, MongoCollection, MongoDatabase}
@@ -482,5 +482,72 @@ class PipelineDeleteCleanupWarningSpec extends AnyFunSuite with BeforeAndAfterEa
         val cleanupSrc = method("cleanupDestinationData")
         assert(cleanupSrc.contains("socketTimeoutSeconds = Some(DestinationDrop.SocketTimeoutSeconds)"), "SQL Server drop socket bound")
         assert(cleanupSrc.contains("warehouseStartSeconds = Some(DestinationDrop.DatabricksWarehouseStartSeconds)"), "Databricks warehouse-start bound")
+    }
+
+    // ------------------------------------------------------------------------
+    // Story: Neo4j graph destination: delete, shared labels, restricted saves
+    // (plans/stories/neo4j-destination-lifecycle.md), Acceptance bullet 6. The
+    // real cleanup and the real driver against FakeGraphServer.
+
+    private val GraphOwner = "0b7e4c1e-5b0f-4b52-9a44-0d4b8f7f2c11"
+    private val OtherOwner = "9c1d2e3f-0000-4111-8222-333344445555"
+    private val GraphLabel = "neo4j nodes of this pipeline in label `Order`"
+
+    private def cleanupGraph(uri: String, ownerId: String = GraphOwner): DestinationCleanup =
+        FakeGraphServer.withPlatform(uri) {
+            new PipelineAPIController().cleanupDestinationData(FakeGraphServer.pipeline("graph_orders", ownerId), Set.empty, Set.empty)
+        }
+
+    test("a graph destination is one neo4j step that repeats the stamped delete until no node of this pipeline is left") {
+        FakeGraphServer.using() { server =>
+            server.add("Order", GraphOwner, 25000)
+            server.add("Order", OtherOwner, 2)
+            server.add("Order", null, 1)
+            val done = cleanupGraph(server.uri)
+            assert(done.steps.map { case (s, o) => (s.label, s.kind, s.countsAsData, o) } == Seq((GraphLabel, "neo4j", true, DestinationDrop.Removed)))
+            val statement = GraphCypher.truncate(FakeGraphServer.pipeline("graph_orders", GraphOwner).destination.graph)
+            assert(statement.contains("WHERE n.`_datris_pipeline` = $owner"))
+            assert(server.sent == List.fill(4)(FakeGraphServer.Sent(statement, Map("owner" -> GraphOwner))), "10000, 10000, 5000, 0")
+            assert(server.count("Order", GraphOwner) == 0 && server.count("Order", OtherOwner) == 2 && server.count("Order", null) == 1)
+            assert(!done.dataLeft && PipelineAPIController.cleanupWarnings(done, configDeleted = true).isEmpty)
+        }
+    }
+
+    test("a graph config without an ownerId contacts nothing and is NotSent: never a delete by label") {
+        for (owner <- Seq(null, "", "  ")) FakeGraphServer.using() { server =>
+            server.add("Order", OtherOwner, 2)
+            server.add("Order", null, 1)
+            val done = cleanupGraph(server.uri, owner)
+            assert(done.steps.map { case (s, o) => (s.kind, o) } == Seq(("neo4j", DestinationDrop.NotSent)), "ownerId '" + owner + "'")
+            assert(server.connections.get == 0, "ownerId '" + owner + "'")
+            assert(server.count("Order", OtherOwner) == 2 && server.count("Order", null) == 1)
+        }
+    }
+
+    test("an unreachable graph instance and a refused login are the existing cleanup warning, and the data counts as left") {
+        FakeGraphServer.using(refuseLogin = true) { refusing =>
+            for ((uri, reason) <- Seq(FakeGraphServer.unreachableUri() -> UR, refusing.uri -> CR)) {
+                val done = cleanupGraph(uri)
+                assert(done.steps.map(_._2) == Seq(DestinationDrop.Failed(reason)), done.steps)
+                assert(done.dataLeft)
+                assert(
+                    PipelineAPIController.cleanupWarnings(done, configDeleted = true) ==
+                        Seq("Could not remove " + GraphLabel + ": " + reason + ". Its pipeline configuration was deleted; remove it in the store.")
+                )
+            }
+        }
+    }
+
+    test("a graph delete that runs into its time limit keeps the batches it committed and says so; each batch has the limit, and nothing but deletes is sent") {
+        FakeGraphServer.using(deletesInTime = 1) { server =>
+            server.add("Order", GraphOwner, 25000)
+            val done = cleanupGraph(server.uri)
+            assert(done.steps.map(_._2) == Seq(DestinationDrop.Failed(DestinationDrop.StoppedPartway)), done.steps)
+            assert(done.dataLeft && server.count("Order", GraphOwner) == 15000)
+            assert(server.timeouts == List.fill(2)(Some(DestinationDrop.TimeoutSeconds * 1000L)))
+            // The constraints and the index stay: no statement names them.
+            assert(server.sent.forall(_.text.contains("DETACH DELETE")), server.sent)
+            assert(PipelineAPIController.cleanupWarnings(done, configDeleted = true).exists(_.contains("Some of them may already have been removed")))
+        }
     }
 }

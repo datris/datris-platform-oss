@@ -16,7 +16,8 @@ import scala.util.control.NonFatal
 
 /** The pipeline delete's removal of one destination's data (a Postgres,
   * pgvector, SQL Server, Snowflake or Databricks table, a MongoDB
-  * collection, an object-store prefix, the scratch folder) as a [[Step]]
+  * collection, an object-store prefix, a pipeline's nodes in a graph label,
+  * the scratch folder) as a [[Step]]
   * with an [[Outcome]], so a removal that failed is reported instead of only
   * logged. No Spring, no DatrisEnvironment: the caller reads the secrets.
   *
@@ -33,7 +34,11 @@ import scala.util.control.NonFatal
   * cut off by the bound (a lock wait behind a running load, a dead socket)
   * is abandoned by the server and never commits after the caller was told it
   * failed. The MongoDB drop client has the probe's server selection, connect
-  * and read timeouts. S3A deletes keep S3A's own timeouts and retries.
+  * and read timeouts. S3A deletes keep S3A's own timeouts and retries. The
+  * Neo4j delete runs in batches, each its own transaction with
+  * [[TimeoutSeconds]] on the server; the whole is not bounded (it grows with
+  * the nodes), and a delete that stops keeps the batches already committed
+  * ([[StoppedPartway]], [[ConnectionLost]]).
   *
   * The codes classified below were NOT recorded against live stores (the
   * story's local-stack recording step was not run; unit tests only). They
@@ -71,6 +76,13 @@ import scala.util.control.NonFatal
   *    "refused permission"), `FileNotFoundException` and
   *    `UnknownStoreException` (missing prefix or bucket), connect failures as
   *    a `ConnectException` / `UnknownHostException` cause.
+  *  - Neo4j (Java driver 5.28, Neo4j status codes): `AuthenticationException`
+  *    and the other `Neo.ClientError.Security` codes, `Forbidden` apart;
+  *    `ServiceUnavailableException`, `SessionExpiredException` and
+  *    `DiscoveryException` (not reached); the transaction timeout, terminated
+  *    and lock codes and `ConnectionReadTimeoutException` (stopped partway).
+  *    An unknown database is a reported error, not Absent: an alias may have
+  *    been dropped while the data stays.
   *  - A missing secret or credentials secret: the `DatrisException` texts of
   *    `SecretsRetrieverUtil`, `CredentialResolver` and `DatabricksWarehouse`. */
 object DestinationDrop {
@@ -93,6 +105,12 @@ object DestinationDrop {
     // back when its statement or lock-wait timeout fires, so it never
     // completes later (unlike a store that did not answer in time).
     val RolledBack = "the store stopped the removal at its time limit and rolled it back"
+    // Neo4j: the delete commits batch by batch, so one that ran into its time
+    // limit may have removed some nodes and does not go on afterwards.
+    val StoppedPartway = "the removal reached its time limit before it was finished"
+    // Neo4j: as above, for a connection that went away once the delete had
+    // started. One that was never opened is Unreachable.
+    val ConnectionLost = "the connection to the store was lost before the removal was finished"
     val CredentialsRefused = "the store refused the credentials"
     val PermissionRefused = "the store refused permission to remove it"
     val ReportedError: String = VectorStoreDrop.ReportedError
@@ -117,7 +135,7 @@ object DestinationDrop {
     val DatabricksWarehouseStartSeconds: Int = 900
 
     /** One removal. `kind` (postgres, pgvector, mongodb, snowflake,
-      * sqlserver, databricks, objectstore, scratch, or empty) is what a
+      * sqlserver, databricks, objectstore, neo4j, scratch, or empty) is what a
       * throwing `run` is classified as. `countsAsData` is false for the
       * scratch folder and stored history: their failure does not keep the
       * document-tap ledgers. */
@@ -154,6 +172,7 @@ object DestinationDrop {
             // A drop that outlasted the timeout may still finish in the store.
             (if (reason == TimedOut) "The removal may still complete in the store; check it there. "
              else if (reason == RolledBack) "It was not removed. "
+             else if (reason == StoppedPartway || reason == ConnectionLost) "Some of them may already have been removed; the rest are still there. "
              else "") +
             (if (configDeleted) "Its pipeline configuration was deleted; remove it in the store."
              else "Run the reset again once the store is available.")
@@ -291,6 +310,17 @@ object DestinationDrop {
 
     private def one(kind: String, t: Throwable): Option[Outcome] =
         t match {
+            // Neo4jConnectionUtil keeps the driver's exception as the cause
+            // unless it quotes the secret's uri: the cause says more.
+            case d: DatrisException if kind == "neo4j" =>
+                val outcome = causes(d).drop(1).flatMap(neo4j).headOption.orElse(datrisText(kind, Option(d.getMessage).getOrElse("")))
+                (outcome, d) match {
+                    case (Some(Failed(Unreachable)), _: Neo4jConnectionUtil.SessionFailure) => Some(Failed(ConnectionLost))
+                    case (Some(Failed(StoppedPartway)), _: Neo4jConnectionUtil.SessionFailure) => outcome
+                    // The session never opened, so no delete was sent.
+                    case (Some(Failed(StoppedPartway)), _) => Some(Failed(Unreachable))
+                    case _ => outcome
+                }
             case d: DatrisException => datrisText(kind, Option(d.getMessage).getOrElse(""))
             // A connection-class error the socket timeout caused (pgjdbc 08006,
             // mssql-jdbc 08S01): the store did not answer in time, unless the
@@ -304,6 +334,7 @@ object DestinationDrop {
                     case "sqlserver" => sql(t).flatMap(sqlServer)
                     case "databricks" => sql(t).flatMap(databricks)
                     case "mongodb" => mongo(t)
+                    case "neo4j" => neo4j(t)
                     case "objectstore" | "scratch" => objectStore(t)
                     case _ => None
                 }
@@ -391,6 +422,37 @@ object DestinationDrop {
             case _ => None
         }
 
+    private val Neo4jStopped: Set[String] = Set(
+        "Transaction.TransactionTimedOut",
+        "Transaction.TransactionTimedOutClientConfiguration",
+        "Transaction.Terminated",
+        "Transaction.LockClientStopped",
+        "Transaction.LockAcquisitionTimeout"
+    )
+
+    private def neo4j(t: Throwable): Option[Outcome] = {
+        import org.neo4j.driver.exceptions._
+        t match {
+            case e: Neo4jException =>
+                // Neo.<classification>.<category>.<title>; the driver's own failures have none.
+                val code = Option(e.code()).getOrElse("").split('.').drop(2).mkString(".")
+                if (Neo4jStopped.contains(code)) Some(Failed(StoppedPartway))
+                else if (code == "Security.Forbidden") Some(Failed(PermissionRefused))
+                else if (code.startsWith("Security.")) Some(Failed(CredentialsRefused))
+                else
+                    e match {
+                        case _: ConnectionReadTimeoutException => Some(Failed(StoppedPartway))
+                        case _: AuthenticationException => Some(Failed(CredentialsRefused))
+                        // SecurityException without a server code: no TLS connection.
+                        case _: ServiceUnavailableException | _: SessionExpiredException | _: DiscoveryException |
+                            _: org.neo4j.driver.exceptions.SecurityException =>
+                            Some(Failed(Unreachable))
+                        case _ => None
+                    }
+            case _ => None
+        }
+    }
+
     private def objectStore(t: Throwable): Option[Outcome] =
         t match {
             // S3A cannot tell refused credentials from a denied action.
@@ -434,6 +496,13 @@ object DestinationDrop {
                 case "sqlserver" if m.startsWith("Cannot reach SQL Server") => Some(Failed(Unreachable))
                 case "sqlserver" if lower.contains("rejected the login") || lower.contains("login failed for") || lower.contains("sign-in failed") =>
                     Some(Failed(CredentialsRefused))
+                case "neo4j" if m.startsWith("Graph credentialsSecret '") || m.startsWith("The graph credentialsSecret '") => Some(Failed(NotConfigured))
+                case "neo4j" if m.startsWith("The graph database at ") && (m.contains(") rejected the login") || m.contains(") refused the login")) =>
+                    Some(Failed(CredentialsRefused))
+                case "neo4j" if m.startsWith("The graph database at ") && m.contains(") refused the operation") => Some(Failed(PermissionRefused))
+                case "neo4j"
+                    if Seq("Cannot reach the graph database", "Cannot find the graph database", "Could not open a ", "The server at ").exists(m.startsWith) =>
+                    Some(Failed(Unreachable))
                 case _ => None
             }
     }

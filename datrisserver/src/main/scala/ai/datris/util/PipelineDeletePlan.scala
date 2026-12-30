@@ -62,9 +62,9 @@ object PipelineDeletePlan {
             Option(c.destination.objectStore.fileFormat).exists(_.trim.equalsIgnoreCase("iceberg"))
 
     /** Destination kinds a keep-data delete leaves in place. */
-    private val KeptKinds: Set[String] = Set("postgres", "mongodb", "snowflake", "databricks", "sqlserver", "objectstore")
+    private val KeptKinds: Set[String] = Set("postgres", "mongodb", "snowflake", "databricks", "sqlserver", "objectstore", "neo4j")
 
-    /** Labels of the tables, collections and object-store prefixes a
+    /** Labels of the tables, collections, object-store prefixes and graph nodes a
       * keep-data delete leaves in place, in `SharedDatasets.keysOf` order.
       * Nothing for scratch (platform working storage, still deleted),
       * messaging, REST or vector destinations. */

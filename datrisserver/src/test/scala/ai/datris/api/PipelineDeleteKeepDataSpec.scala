@@ -6,8 +6,12 @@ Copyright (C) 2026 Datris (https://datris.ai)
  */
 
 import ai.datris.model._
-import ai.datris.util.{PipelineDeletePlan, UnityCatalogDeleteAdvice}
+import ai.datris.testsupport.FakeGraphServer
+import ai.datris.util.PipelineIngestGateReflect.daemon
+import ai.datris.util.{PipelineConfigIO, PipelineDeletePlan, UnityCatalogDeleteAdvice}
 import com.google.gson.JsonParser
+import jakarta.servlet.http.HttpServletRequest
+import org.mockito.Mockito.{mock, when}
 import org.scalatest.funsuite.AnyFunSuite
 
 import scala.jdk.CollectionConverters._
@@ -171,5 +175,207 @@ class PipelineDeleteKeepDataSpec extends AnyFunSuite {
         // The pinned two-flag rule is unchanged.
         assert(PipelineAPIController.clearTapLedgersOnDelete(deleteConfig = true, keptSharedVector = true))
         assert(!PipelineAPIController.clearTapLedgersOnDelete(deleteConfig = false, keptSharedVector = true))
+    }
+
+    // ------------------------------------------------------------------------
+    // Story: Neo4j graph destination: delete, shared labels, restricted saves
+    // (plans/stories/neo4j-destination-lifecycle.md), Acceptance bullet 6. The
+    // real DELETE /pipeline over an in-memory config store, with the real
+    // driver against FakeGraphServer.
+
+    private val OwnerA = "0b7e4c1e-5b0f-4b52-9a44-0d4b8f7f2c11"
+    private val OwnerB = "9c1d2e3f-0000-4111-8222-333344445555"
+    private val LabelLine = "neo4j nodes of this pipeline in label `Order`"
+
+    /** Deletes `graph_orders`; `graph_orders_b` writes the same label. The body, and the names still stored. */
+    private def deleteGraphOrders(server: FakeGraphServer, deleteData: String, ownerId: String = OwnerA): (com.google.gson.JsonObject, Set[String]) =
+        FakeGraphServer.withPlatform(server.uri) {
+            Seq("graph_orders" -> ownerId, "graph_orders_b" -> OwnerB).foreach { case (n, o) => PipelineConfigIO.write(FakeGraphServer.pipeline(n, o)) }
+            val request = mock(classOf[HttpServletRequest])
+            when(request.getMethod).thenReturn("DELETE")
+            when(request.getRequestURI).thenReturn("/api/v1/pipeline")
+            when(request.getRemoteAddr).thenReturn("127.0.0.1")
+            val r = new PipelineAPIController().deletePipeline(null, "graph_orders", deleteData, "true", request)
+            assert(r.getStatusCode.value == 200, r.getBody)
+            (obj(r.getBody), PipelineConfigIO.readAll(DatrisEnvironment.current.pipelineTableName).map(_.name).toSet)
+        }
+
+    private def fill(server: FakeGraphServer): Unit = {
+        server.add("Order", OwnerA, 3)
+        server.add("Order", OwnerB, 2)
+        server.add("Order", null, 1)
+        server.add("Customer", null, 1)
+    }
+
+    test("a graph label another pipeline also writes: delete-with-data removes this pipeline's nodes, leaves the rest, and reports nothing kept") {
+        FakeGraphServer.using() { server =>
+            fill(server)
+            val (body, stored) = deleteGraphOrders(server, "true")
+            assert(server.count("Order", OwnerA) == 0, "this pipeline's nodes are still there; sent: " + server.sent)
+            assert(server.count("Order", OwnerB) == 2 && server.count("Order", null) == 1 && server.count("Customer", null) == 1)
+            assert(server.sent.map(_.params).distinct == List(Map("owner" -> OwnerA)), server.sent)
+            assert(body.getAsJsonArray("warnings").size == 0 && !body.has("kept"), body)
+            assert(stored == Set("graph_orders_b"))
+        }
+    }
+
+    test("a graph pipeline deleted keeping its data names the label under kept and contacts nothing") {
+        FakeGraphServer.using() { server =>
+            fill(server)
+            val (body, stored) = deleteGraphOrders(server, "false")
+            assert(body.getAsJsonArray("kept").iterator.asScala.map(_.getAsString).toSeq == Seq(LabelLine), body)
+            assert(body.getAsJsonArray("warnings").size == 0, body)
+            assert(server.connections.get == 0 && server.count("Order", OwnerA) == 3)
+            assert(stored == Set("graph_orders_b"))
+        }
+    }
+
+    test("a graph pipeline without an ownerId: delete-with-data leaves the nodes, says why, and logs it") {
+        import ch.qos.logback.classic.Logger
+        import ch.qos.logback.classic.spi.ILoggingEvent
+        import ch.qos.logback.core.read.ListAppender
+        val log = org.slf4j.LoggerFactory.getLogger(classOf[PipelineAPIController]).asInstanceOf[Logger]
+        val seen = new ListAppender[ILoggingEvent]
+        seen.start()
+        log.addAppender(seen)
+        try FakeGraphServer.using() { server =>
+                fill(server)
+                val (body, stored) = deleteGraphOrders(server, "true", ownerId = null)
+                val warnings = body.getAsJsonArray("warnings").iterator.asScala.map(_.getAsString).toSeq
+                assert(
+                    warnings == Seq(
+                        "The neo4j nodes of this pipeline in label `Order` were not removed because the pipeline has no owner id to find them by; " +
+                            "remove them in Neo4j if they are no longer needed."
+                    )
+                )
+                assert(server.connections.get == 0 && stored == Set("graph_orders_b"))
+            }
+        finally log.detachAppender(seen)
+        assert(seen.list.asScala.exists(e => e.getFormattedMessage.contains("graph_orders") && e.getFormattedMessage.contains("no ownerId")), seen.list)
+    }
+
+    test("a graph pipeline deleted with its data while a load of it runs says that later nodes stay and how to remove them") {
+        import ai.datris.model.{COMPLETED, GlobalJobContext, INITIALIZED, JobContext, JobState, PROCESSING}
+        def deleteDuring(jobOf: String, state: JobState, deleteData: String = "true", ownerId: String = OwnerA): Seq[String] =
+            FakeGraphServer.using() { server =>
+                fill(server)
+                val job = JobContext("tok-graph-delete", null, null, FakeGraphServer.pipeline(jobOf, OwnerA), null, state, new Thread(), null)
+                GlobalJobContext.addJobContext(job)
+                try {
+                    val (body, stored) = deleteGraphOrders(server, deleteData, ownerId)
+                    assert(stored == Set("graph_orders_b"), "deleted as without a load")
+                    body.getAsJsonArray("warnings").iterator.asScala.map(_.getAsString).toSeq
+                } finally GlobalJobContext.synchronized(GlobalJobContext.getAll -= job)
+            }
+        for (state <- Seq(INITIALIZED, PROCESSING))
+            assert(
+                deleteDuring("graph_orders", state) == Seq(
+                    "A load of this pipeline was running or waiting to run during the delete. Nodes it writes in neo4j label `Order` after the delete stay " +
+                        "there. Once the load has finished, remove them in Neo4j: MATCH (n:`Order`) WHERE n._datris_pipeline = '" + OwnerA +
+                        "' DETACH DELETE n"
+                )
+            )
+        assert(deleteDuring("graph_orders", COMPLETED).isEmpty)
+        assert(deleteDuring("graph_orders_b", PROCESSING).isEmpty, "another pipeline's load")
+        assert(deleteDuring("graph_orders", PROCESSING, deleteData = "false").isEmpty, "all nodes are kept")
+        assert(!deleteDuring("graph_orders", PROCESSING, ownerId = null).exists(_.contains("A load")))
+
+        val reset = PipelineAPIController.graphLoadDeleteWarning(FakeGraphServer.pipeline("graph_orders", OwnerA), configDeleted = false)
+        assert(reset.exists(_.endsWith(" after the delete stay there. Once the load has finished, run the reset again to remove them.")), reset)
+        assert(PipelineAPIController.graphLoadDeleteWarning(ai.datris.model.PipelineConfig(name = "plain"), configDeleted = true).isEmpty)
+    }
+
+    private val LoadWarning = "A load of this pipeline was running or waiting to run during the delete."
+
+    private def warningsOf(body: com.google.gson.JsonObject): Seq[String] =
+        body.getAsJsonArray("warnings").iterator.asScala.map(_.getAsString).toSeq
+
+    test("a graph pipeline deleted with its data while an upload of it is being received warns too; another pipeline's upload and a finished one do not") {
+        import ai.datris.util.PipelineIngestGate
+        import java.util.concurrent.{CountDownLatch, TimeUnit}
+        def deleteDuringUpload(uploadOf: String, deleteData: String = "true"): Seq[String] =
+            FakeGraphServer.using() { server =>
+                fill(server)
+                val inside = new CountDownLatch(1)
+                val release = new CountDownLatch(1)
+                val upload = daemon(PipelineIngestGate.admit(uploadOf) { inside.countDown(); release.await(30, TimeUnit.SECONDS) })
+                try {
+                    assert(inside.await(10, TimeUnit.SECONDS))
+                    val (body, stored) = deleteGraphOrders(server, deleteData)
+                    assert(stored == Set("graph_orders_b"), "deleted, not blocked, while the upload is open")
+                    assert(server.count("Order", OwnerA) == (if (deleteData == "true") 0 else 3))
+                    warningsOf(body)
+                } finally { release.countDown(); upload.join(10000) }
+            }
+        val warnings = deleteDuringUpload("graph_orders")
+        assert(warnings.size == 1 && warnings.head.startsWith(LoadWarning) && warnings.head.endsWith("' DETACH DELETE n"), warnings)
+        assert(deleteDuringUpload("graph_orders_b").isEmpty, "another pipeline's upload")
+        assert(deleteDuringUpload("graph_orders", deleteData = "false").isEmpty, "all nodes are kept")
+        assert(!PipelineIngestGate.isAdmitting("graph_orders") && !PipelineIngestGate.isAdmitting(null))
+        FakeGraphServer.using() { server => assert(warningsOf(deleteGraphOrders(server, "true")._1).isEmpty, "the upload is over") }
+    }
+
+    test("an upload that arrives after the nodes were deleted and before the config row is gives the warning") {
+        import ai.datris.util.PipelineIngestGate
+        import java.util.concurrent.{CountDownLatch, TimeUnit}
+        import java.util.concurrent.atomic.AtomicReference
+        FakeGraphServer.using() { server =>
+            fill(server)
+            FakeGraphServer.withPlatform(server.uri) {
+                PipelineConfigIO.write(FakeGraphServer.pipeline("graph_orders", OwnerA))
+                val request = mock(classOf[HttpServletRequest])
+                when(request.getMethod).thenReturn("DELETE")
+                when(request.getRequestURI).thenReturn("/api/v1/pipeline")
+                when(request.getRemoteAddr).thenReturn("127.0.0.1")
+                val answer = new AtomicReference[String]()
+                val inside = new CountDownLatch(1)
+                val release = new CountDownLatch(1)
+                // Holding the pipeline's lock stops the delete at its config row.
+                val (delete, upload) = PipelineConfigIO.withPipelineLock("graph_orders") {
+                    val d = daemon(answer.set(new PipelineAPIController().deletePipeline(null, "graph_orders", "true", "true", request).getBody))
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
+                    def atConfigRow = d.getStackTrace.exists(_.getMethodName == "withPipelineLock")
+                    while (!atConfigRow && d.isAlive && System.nanoTime() < deadline) Thread.sleep(5)
+                    assert(atConfigRow && server.count("Order", OwnerA) == 0, "the delete is at its config row: " + answer.get)
+                    val u = daemon(PipelineIngestGate.admit("graph_orders") { inside.countDown(); release.await(30, TimeUnit.SECONDS) })
+                    assert(inside.await(10, TimeUnit.SECONDS))
+                    (d, u)
+                }
+                try {
+                    delete.join(20000)
+                    assert(answer.get != null)
+                    val warnings = warningsOf(obj(answer.get))
+                    assert(warnings.size == 1 && warnings.head.startsWith(LoadWarning), warnings)
+                } finally { release.countDown(); upload.join(10000) }
+            }
+        }
+    }
+
+    test("the warning about a running load gives no statement for a stored label or owner id that is not safe in Cypher text") {
+        def ending(label: String, owner: String): String = {
+            val start = "A load of this pipeline was running or waiting to run during the delete. Nodes it writes in neo4j label `" + label +
+                "` after the delete stay there. Once the load has finished, remove them in Neo4j"
+            val w = PipelineAPIController.graphLoadDeleteWarning(FakeGraphServer.pipeline("graph_orders", owner, label = label), configDeleted = true).get
+            assert(w.startsWith(start), w)
+            w.stripPrefix(start)
+        }
+        assert(ending("Order", OwnerA) == ": MATCH (n:`Order`) WHERE n._datris_pipeline = '" + OwnerA + "' DETACH DELETE n")
+        val short = " by the pipeline's ownerId."
+        for (label <- Seq("Order`) DETACH DELETE n //", "My Order", "")) assert(ending(label, OwnerA) == short, label)
+        for (owner <- Seq("x' OR true OR '' = '", "owner-a", OwnerA + "'")) assert(ending("Order", owner) == short, owner)
+    }
+
+    test("a job list that cannot be read does not fail a graph delete") {
+        import ai.datris.model.GlobalJobContext
+        FakeGraphServer.using() { server =>
+            fill(server)
+            // Reading this entry's config throws.
+            GlobalJobContext.addJobContext(null)
+            try {
+                val (body, stored) = deleteGraphOrders(server, "true")
+                assert(server.count("Order", OwnerA) == 0 && stored == Set("graph_orders_b"))
+                assert(body.getAsJsonArray("warnings").size == 0, body)
+            } finally GlobalJobContext.synchronized(GlobalJobContext.getAll -= null)
+        }
     }
 }

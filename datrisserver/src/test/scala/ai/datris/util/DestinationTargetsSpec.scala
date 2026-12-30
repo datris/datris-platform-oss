@@ -106,7 +106,7 @@ class DestinationTargetsSpec extends AnyFunSuite {
     // ------------------------------------------------------------ targetsOf
 
     test("targetsOf lists snowflake, sqlserver, databricks, objectstore, postgres and mongodb targets and nothing for kafka, activemq, pgvector or scratch") {
-        assert(DestinationTargets.ProbedFamilies == Set("snowflake", "sqlserver", "databricks", "objectstore", "pgtable", "mongodb"))
+        assert(DestinationTargets.ProbedFamilies == Set("snowflake", "sqlserver", "databricks", "objectstore", "pgtable", "mongodb", "neo4j"))
 
         for ((c, fam) <- Seq(snow("s") -> "snowflake", sqls("q") -> "sqlserver", dbx("d") -> "databricks", os("o", "o/p") -> "objectstore")) {
             val ts = DestinationTargets.targetsOf(c, env)
@@ -292,5 +292,71 @@ class DestinationTargetsSpec extends AnyFunSuite {
             assert(DestinationTargets.freshTargets(c, null, env) == DestinationTargets.targetsOf(c, env), c)
         // and with no visible pipeline, every fresh target is probed
         assert(DestinationTargets.toProbe(multi, null, Nil, env).toSet == fresh.toSet)
+    }
+
+    // ------------------------------------------------------------------------
+    // Story: Neo4j graph destination: delete, shared labels, restricted saves
+    // (plans/stories/neo4j-destination-lifecycle.md), Acceptance bullet 4.
+
+    private def graph(name: String, label: String = "Order", secret: String = "graphdb", database: String = null): PipelineConfig =
+        PipelineConfig(
+            name = name,
+            catalog = "Sales",
+            destination = Destination(graph = GraphConfig(secret, database, label, keyFields = null, relationships = null, ownerId = "owner-of-" + name))
+        )
+
+    test("targetsOf a graph destination is its shared-dataset key reached with its own secret, with no destination.database to read") {
+        assert(DestinationTargets.ProbedFamilies.contains("neo4j"))
+        val c = graph("g")
+        assert(c.destination.database == null, "fixture: a graph destination alone")
+        val key = SharedDatasets.Key("neo4j", "neo4j", Seq("", "Order"))
+        assert(DestinationTargets.targetsOf(c, env) == Seq(DestinationTargets.Target(key, Seq("graphdb"))))
+        assert(DestinationTargets.targetsOf(graph("g", secret = " graphdb "), env).map(_.connection) == Seq(Seq("graphdb")))
+
+        // Beside a warehouse table each target keeps its own connection.
+        val both = snow("both").copy(destination = snow("both").destination.copy(graph = c.destination.graph))
+        val byFamily = DestinationTargets.targetsOf(both, env).map(t => t.key.family -> t.connection).toMap
+        assert(byFamily == Map("snowflake" -> Seq("sf-main", "WH1", ""), "neo4j" -> Seq("graphdb")))
+    }
+
+    test("toProbe skips a label a visible pipeline writes with the same secret, and probes any other graph target") {
+        val visible = Seq(graph("sales_g"))
+        assert(DestinationTargets.toProbe(graph("bob_g"), null, visible, env).isEmpty)
+        for (c <- Seq(graph("bob_g", label = "order"), graph("bob_g", secret = "graphdb_other"), graph("bob_g", database = "sales")))
+            assert(DestinationTargets.toProbe(c, null, visible, env).map(_.key.family) == Seq("neo4j"), c)
+        assert(DestinationTargets.toProbe(graph("bob_g"), null, Nil, env).size == 1)
+        // Unchanged from the stored config: not fresh, so not probed.
+        assert(DestinationTargets.toProbe(graph("bob_g"), graph("bob_g"), Nil, env).isEmpty)
+    }
+
+    // The key folds the database's case; a Bolt server that does not would have two databases there.
+    test("a graph database whose letter case alone changes is not fresh but is probed, and another spelling covers nothing") {
+        val stored = graph("bob_g", database = "sales")
+        val recased = graph("bob_g", database = "Sales")
+        assert(DestinationTargets.freshTargets(recased, stored, env).isEmpty)
+        assert(DestinationTargets.toProbe(recased, stored, Nil, env).size == 1)
+        assert(DestinationTargets.toProbe(graph("bob_g", database = " sales "), stored, Nil, env).isEmpty)
+        assert(DestinationTargets.toProbe(recased, null, Seq(graph("sales_g", database = "sales")), env).size == 1)
+        assert(DestinationTargets.toProbe(recased, null, Seq(graph("sales_g", database = "Sales")), env).isEmpty)
+    }
+
+    test("the refusal for a graph label says whose nodes are in it; every other family keeps its text") {
+        val text = DestinationTargets.refusalFor(SharedDatasets.Key("neo4j", "neo4j", Seq("sales", "Order")))
+        assert(
+            text == "The neo4j label `Order` already holds nodes this pipeline did not write. Choose another label or database, " +
+                "or ask a user with install-wide access to save this destination."
+        )
+        for (c <- Seq(snow("s"), sqls("q"), dbx("d"), os("o", "o/p"))) {
+            val key = SharedDatasets.keysOf(c, env).head
+            assert(DestinationTargets.refusalFor(key) == DestinationTargets.ExistsRefusal(SharedDatasets.label(key)))
+        }
+    }
+
+    // A cover skips the check, so here a possible match must not count as one.
+    test("a visible pipeline on a label with a blank database does not cover a named one, nor the reverse, and naming it is a change to check") {
+        for ((c, v) <- Seq(("neo4j", null), (null, "neo4j"))) {
+            assert(DestinationTargets.toProbe(graph("bob_g", database = c), null, Seq(graph("sales_g", database = v)), env).size == 1, (c, v))
+            assert(DestinationTargets.toProbe(graph("bob_g", database = c), graph("bob_g", database = v), Nil, env).size == 1, (c, v))
+        }
     }
 }

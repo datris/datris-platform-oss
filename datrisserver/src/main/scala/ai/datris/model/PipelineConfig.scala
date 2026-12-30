@@ -205,6 +205,8 @@ case class Destination(
     pgvector: PGVectorConfig = null,
     milvus: MilvusConfig = null,
     chroma: ChromaConfig = null,
+    // Property graph over Bolt (Neo4j; kind `neo4j`): one node per row.
+    graph: GraphConfig = null,
     // Scratch result: the run lands as one JSON-lines object under
     // `_scratch/<pipeline>/` in the built-in object store and hands the caller a
     // pointer plus the first page of rows on the run status. Presence is the
@@ -214,7 +216,7 @@ case class Destination(
     // Which destination kind is the golden copy when a pipeline lands into more
     // than one (postgres | mongodb | snowflake | databricks | sqlserver |
     // objectstore | kafka | activemq | qdrant | weaviate | pgvector | milvus |
-    // chroma).
+    // chroma | neo4j).
     // Ignored for a single destination (implicitly authoritative); absent with
     // several ⇒ all "undeclared" in lineage until a human decides. Never
     // inferred. `scratch` is not a valid value: it is always the sole
@@ -264,6 +266,35 @@ case class ChromaConfig(
     metadata: java.util.Map[String, String],
     embeddingSecretName: String,
     chromaSecretName: String
+)
+
+/** `destination.graph`: each row becomes one node labelled `label` in the
+  * graph database whose Bolt `uri` is in the Platform secret
+  * `credentialsSecret`. With `keyFields` a load updates the node with the same
+  * key; without them every row is a new node. `database` blank means the
+  * server's default database. `truncateBeforeWrite` removes only the nodes
+  * this pipeline wrote. `ownerId` marks those nodes and is server-maintained:
+  * a value in a save body or an archive is never taken
+  * (PipelineAPIController.withGraphOwner). */
+case class GraphConfig(
+    credentialsSecret: String,
+    database: String,
+    label: String,
+    keyFields: java.util.List[String],
+    truncateBeforeWrite: Boolean = false,
+    relationships: java.util.List[GraphRelationship],
+    ownerId: String = null
+)
+
+/** Links each row's node to the `targetLabel` node whose `targetKeyField`
+  * equals the row's `sourceField`. `direction` is `out` (node to target) or
+  * `in`; null means `out`, because Gson and Jackson skip Scala defaults. */
+case class GraphRelationship(
+    `type`: String,
+    sourceField: String,
+    targetLabel: String,
+    targetKeyField: String,
+    direction: String = "out"
 )
 
 case class ChunkingConfig(

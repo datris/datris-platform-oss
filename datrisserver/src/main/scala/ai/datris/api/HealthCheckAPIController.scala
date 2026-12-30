@@ -17,6 +17,20 @@ import java.sql.{Connection, DriverManager}
 import java.util.Properties
 import scala.collection.JavaConverters._
 
+object HealthCheckAPIController {
+
+    /** The external destinations some Platform secret in `secrets` holds
+      * complete credentials for, in listing order. For sqlserver any complete
+      * authMethod counts; for neo4j a Bolt `uri` is enough. */
+    private[api] def externalDestinations(secrets: Seq[java.util.Map[String, String]]): Seq[String] =
+        Seq[(String, java.util.Map[String, String] => Boolean)](
+            "snowflake" -> CredentialResolver.hasSnowflakeCredentials,
+            "databricks" -> CredentialResolver.hasDatabricksCredentials,
+            "sqlserver" -> CredentialResolver.hasSqlServerCredentials,
+            "neo4j" -> CredentialResolver.hasGraphCredentials
+        ).collect { case (name, complete) if secrets.exists(complete) => name }
+}
+
 @RestController
 @RequestMapping(Array("/api/v1"))
 class HealthCheckAPIController {
@@ -66,9 +80,9 @@ class HealthCheckAPIController {
      * purpose: the self-hosted destinations (mongodb, postgres, objectstore)
      * are live-probed — the compose stack seeds their Vault secrets even when
      * a service is disabled, so "secret is present" is not a reliable signal;
-     * the external destinations (snowflake, databricks, sqlserver) have no local
+     * the external destinations (snowflake, databricks, sqlserver, neo4j) have no local
      * service to probe, so presence of complete credentials in some Platform
-     * secret is the signal. Snowflake/Databricks/SQL Server credentialsSecret names are
+     * secret is the signal. Their credentialsSecret names are
      * user-chosen per pipeline, so we scan every Platform secret rather than
      * look up a fixed name.
      */
@@ -84,15 +98,7 @@ class HealthCheckAPIController {
             if ("up" == checkPostgres(env.postgresSecretName).get("status")) available.add("postgres")
             if ("up" == checkMinIO().get("status")) available.add("objectstore")
 
-            val platformSecrets = SecretsRetrieverUtil.platformSecrets()
-            if (platformSecrets.exists { case (_, fields) => CredentialResolver.hasSnowflakeCredentials(fields) })
-                available.add("snowflake")
-            if (platformSecrets.exists { case (_, fields) => CredentialResolver.hasDatabricksCredentials(fields) })
-                available.add("databricks")
-            // Any complete authMethod counts (sql, entraServicePrincipal,
-            // entraPassword, entraManagedIdentity, kerberos).
-            if (platformSecrets.exists { case (_, fields) => CredentialResolver.hasSqlServerCredentials(fields) })
-                available.add("sqlserver")
+            HealthCheckAPIController.externalDestinations(SecretsRetrieverUtil.platformSecrets().map(_._2)).foreach(available.add)
 
             val gson = new Gson
             new ResponseEntity[String](gson.toJson(available), HttpStatus.OK)

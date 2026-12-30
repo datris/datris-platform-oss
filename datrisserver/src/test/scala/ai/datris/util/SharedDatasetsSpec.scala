@@ -8,6 +8,8 @@ Copyright (C) 2026 Datris (https://datris.ai)
 import ai.datris.model._
 import org.scalatest.funsuite.AnyFunSuite
 
+import scala.collection.JavaConverters._
+
 /** Story: Hidden dataset writes
   * (plans/stories/restricted-hidden-dataset-writes.md), Acceptance, SharedDatasetsSpec.
   *
@@ -361,5 +363,106 @@ class SharedDatasetsSpec extends AnyFunSuite {
         // keys and labels keep the configured names
         assert(onlyKey(vec).parts.last == t63 + "_one")
         assert(SharedDatasets.label(onlyKey(vec)) == "pgvector table public." + t63 + "_one")
+    }
+
+    // ------------------------------------------------------------------------
+    // Story: Neo4j graph destination: delete, shared labels, restricted saves
+    // (plans/stories/neo4j-destination-lifecycle.md), Acceptance bullet 2.
+
+    private def graph(name: String, label: String, database: String = null, secret: String = "graphdb", catalog: String = "Sales"): PipelineConfig =
+        p(name, Destination(graph = GraphConfig(secret, database, label, keyFields = null, relationships = null, ownerId = "owner-of-" + name)), catalog)
+
+    test("a graph destination is exactly one neo4j key: the database, empty for the server's default, and the label") {
+        assert(keys(graph("g", "Order")) == Seq(Key("neo4j", "neo4j", Seq("", "Order"))))
+        for (blank <- Seq("", "  ")) assert(keys(graph("g", "Order", blank)) == keys(graph("g", "Order")), "database '" + blank + "'")
+        assert(keys(graph("g", "Order", "sales")) == Seq(Key("neo4j", "neo4j", Seq("sales", "Order"))))
+        val besideATable = pgT("both", "datris", "public", "orders")
+        val both = besideATable.copy(destination = besideATable.destination.copy(graph = graph("g", "Order").destination.graph))
+        assert(keys(both).toSet == (keys(besideATable) ++ keys(graph("g", "Order"))).toSet && keys(both).size == 2, keys(both))
+        assert(SharedDatasets.label(onlyKey(graph("g", "Order", "sales"))) == "neo4j nodes of this pipeline in label `Order`")
+    }
+
+    test("graph labels are compared exactly; the secret and the owner are not part of the key; a hidden writer of the label is a conflict") {
+        val order = graph("a", "Order")
+        assert(same(order, graph("b", "Order")))
+        assert(same(order, graph("b", "Order", secret = "graphdb_other")), "over-matching is the safe direction")
+        assert(!same(order, graph("b", "order")), "Cypher labels are case-sensitive")
+        assert(!same(order, graph("b", "Order", "sales")), "a blank and a named database may be different databases")
+        assert(!same(order, pgT("b", "", "", "Order")))
+
+        val hidden = graph("mkt_g", "Order", catalog = "Marketing")
+        val visible: PipelineConfig => Boolean = _.catalog == "Sales"
+        assert(SharedDatasets.hiddenWriterConflicts(graph("bob_g", "Order"), null, Seq(hidden), visible, env) == keys(order))
+        assert(SharedDatasets.hiddenWriterConflicts(graph("bob_g", "order"), null, Seq(hidden), visible, env).isEmpty)
+        assert(SharedDatasets.hiddenWriterConflicts(graph("bob_g", "Order"), null, Seq(order), visible, env).isEmpty)
+    }
+
+    test("neo4j is not a structured family: ownership is per node, so a delete never keeps a shared label") {
+        assert(!SharedDatasets.StructuredFamilies.contains("neo4j"))
+        val a = graph("a", "Order")
+        val b = graph("b", "Order")
+        assert(same(a, b), "fixture: both write the label")
+        assert(SharedDatasets.sharedOnDelete(a, Seq(a, b), env).isEmpty)
+    }
+
+    test("a postgres and a sql server destination yield the keys they yielded before the graph family") {
+        assert(keys(pgT("a", "datris", null, "Orders")) == Seq(Key("pgtable", "postgres", Seq("datris", "public", "Orders"))))
+        assert(keys(mssql("a", "Shop", null, "Orders")) == Seq(Key("sqlserver", "sqlserver", Seq("shop", "dbo", "orders"))))
+    }
+
+    test("a graph database is compared trimmed and without case, as Neo4j does; the label keeps its case") {
+        val lower = Seq(Key("neo4j", "neo4j", Seq("sales", "Order")))
+        for (database <- Seq("sales", "Sales", "SALES", " Sales ")) assert(keys(graph("g", "Order", database)) == lower, "'" + database + "'")
+        assert(!same(graph("a", "Order", "Sales"), graph("b", "ORDER", "sales")))
+
+        // The hidden-writer rule cannot be slipped past with another spelling.
+        val hidden = graph("mkt_g", "Order", "sales", catalog = "Marketing")
+        assert(SharedDatasets.hiddenWriterConflicts(graph("bob_g", "Order", "Sales"), null, Seq(hidden), _.catalog == "Sales", env) == lower)
+    }
+
+    test("a hidden writer of a graph label conflicts whatever the two databases are called; everywhere else different databases stay apart") {
+        val visible: PipelineConfig => Boolean = _.catalog == "Sales"
+        def conflicts(candidate: String, hidden: String, label: String = "Order", stored: PipelineConfig = null): Boolean =
+            SharedDatasets
+                .hiddenWriterConflicts(graph("bob_g", label, candidate), stored, Seq(graph("mkt_g", "Order", hidden, catalog = "Marketing")), visible, env)
+                .nonEmpty
+        for ((c, h) <- Seq(("neo4j", null), (null, "neo4j"), (" ", "sales"), ("Sales", "sales"), (null, null), ("main", "neo4j"), ("neo4j", "main")))
+            assert(conflicts(c, h), (c, h))
+        for ((c, h) <- Seq(("neo4j", null), ("main", "neo4j"), ("neo4j", "neo4j"))) assert(!conflicts(c, h, label = "order"), (c, h))
+        // Naming the database of a pipeline already there is a change, so it is checked; an unchanged one is not.
+        assert(conflicts("neo4j", null, stored = graph("bob_g", "Order")))
+        assert(!conflicts(null, null, stored = graph("bob_g", "Order")))
+
+        assert(!same(graph("a", "Order"), graph("b", "Order", "neo4j")), "overlaps itself is unchanged")
+        assert(!same(graph("a", "Order", "main"), graph("b", "Order", "neo4j")))
+        assert(SharedDatasets.sharedOnDelete(graph("a", "Order"), Seq(graph("b", "Order", "neo4j")), env).isEmpty)
+    }
+
+    test("a relationship's target label counts for the hidden-writer rule only, and only while the relationship, its database and its secret are unchanged") {
+        val rel = ai.datris.model.GraphRelationship("PLACED_BY", "customer_id", "Customer", "customer_id", null)
+        def linked(name: String, label: String, rels: Seq[ai.datris.model.GraphRelationship], database: String = null, secret: String = "graphdb") = {
+            val c = graph(name, label, database, secret)
+            c.copy(destination = Destination(graph = c.destination.graph.copy(relationships = rels.asJava)))
+        }
+        def fresh(candidate: PipelineConfig, stored: PipelineConfig): Seq[String] = SharedDatasets.freshWrites(candidate, stored, env).map(_.parts.last)
+        val order = linked("a", "Order", Seq(rel, null))
+        assert(fresh(order, null) == Seq("Order", "Customer"))
+        assert(fresh(order, graph("a", "Order")) == Seq("Customer"))
+        assert(fresh(linked("a", "Order", Seq(rel.copy(sourceField = "Customer_ID", direction = "out"))), order).isEmpty, "the same relationship")
+        for (changed <- Seq(rel.copy(targetKeyField = "email"), rel.copy(direction = "in"), rel.copy(`type` = "BILLED_TO"), rel.copy(sourceField = "payer")))
+            assert(fresh(linked("a", "Order", Seq(rel, changed)), order) == Seq("Customer"), changed)
+        assert(fresh(linked("a", "Order", Seq(rel), database = "sales"), order) == Seq("Order", "Customer"))
+        assert(fresh(linked("a", "Order", Seq(rel), secret = "other"), order) == Seq("Order", "Customer"))
+        assert(fresh(graph("a", "Customer"), order) == Seq("Customer"), "loading a label is more than linking to it")
+
+        // Everywhere else a target label is not a dataset of the pipeline.
+        val customers = graph("b", "Customer")
+        assert(keys(order) == keys(graph("a", "Order")) && !same(order, customers))
+        assert(SharedDatasets.sharedOnDelete(order, Seq(customers), env).isEmpty)
+        assert(DestinationTargets.targetsOf(order, env) == DestinationTargets.targetsOf(graph("a", "Order"), env))
+        // The secret stays out of the other families' rule.
+        def sf(secret: String) =
+            p("s", Destination(database = Database(dbName = "d", schema = "s", table = "t", useSnowflake = true, credentialsSecret = secret)))
+        assert(SharedDatasets.freshWrites(sf("one"), sf("two"), env).isEmpty)
     }
 }

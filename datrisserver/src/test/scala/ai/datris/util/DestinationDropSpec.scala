@@ -884,4 +884,114 @@ class DestinationDropSpec extends AnyFunSuite with GlobalStateFixture {
         for (k <- Seq("mongodb", "objectstore", "scratch", "snowflake", "sqlserver", "databricks"))
             expect(k, new SocketTimeoutException("Read timed out"), TO)
     }
+
+    // ---- Neo4j graph destination (plans/stories/neo4j-destination-lifecycle.md), Acceptance bullet 5 ----
+
+    test("classify neo4j: a refused login is 'refused the credentials' and an unreachable host is 'could not be reached', raw or as withSession reports them") {
+        import org.neo4j.driver.exceptions.{AuthenticationException, ServiceUnavailableException}
+        val login = new AuthenticationException("Neo.ClientError.Security.Unauthorized", "The client is unauthorized due to authentication failure.")
+        val down = new ServiceUnavailableException("Unable to connect to graph-host.internal:7687")
+        val unknownHost = new ServiceUnavailableException("Unable to connect", new UnknownHostException("graph-host.internal"))
+        for ((e, reason) <- Seq(login -> CR, down -> UR, unknownHost -> UR)) {
+            expect("neo4j", e, reason)
+            val reported = Neo4jConnectionUtil.connectError(e, "graphdb", "bolt://graph-host.internal:7687", None, connecting = true)
+            expect("neo4j", reported.getOrElse(fail("withSession passes it on as it is: " + e)), reason)
+        }
+    }
+
+    test(
+        "classify neo4j: a time limit, a lock wait and a read timeout stopped the delete partway; a missing right, a bad secret and the rest have their reasons"
+    ) {
+        import org.neo4j.driver.exceptions._
+        val stopped = Seq[Neo4jException](
+            new ClientException("Neo.ClientError.Transaction.TransactionTimedOut", "timed out"),
+            new ClientException("Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration", "timed out"),
+            new TransactionTerminatedException("Neo.ClientError.Transaction.Terminated", "terminated"),
+            new TransientException("Neo.TransientError.Transaction.LockAcquisitionTimeout", "locked"),
+            new ConnectionReadTimeoutException("no answer")
+        )
+        val others = Seq[(Neo4jException, String)](
+            new SessionExpiredException("connection lost") -> UR,
+            new SecurityException("TLS", new RuntimeException("PKIX")) -> UR,
+            new ClientException("Neo.ClientError.Security.AuthenticationRateLimit", "too many attempts") -> CR,
+            new ClientException("Neo.ClientError.Security.Forbidden", "not allowed") -> PM,
+            // The database may be a dropped alias of one that still holds the nodes.
+            new ClientException("Neo.ClientError.Database.DatabaseNotFound", "no such database") -> RE,
+            new TransientException("Neo.TransientError.General.MemoryPoolOutOfMemoryError", "out of memory") -> RE
+        )
+        for ((e, reason) <- stopped.map(_ -> StoppedPartway) ++ others) {
+            expect("neo4j", e, reason)
+            // As withSession passes it on, also when the uri keeps the driver's exception out of it.
+            for (uri <- Seq("bolt://graph-host.internal:7687", "neo4j://graph-host.internal:7687?policy=europe"))
+                for (connecting <- Seq(true, false))
+                    Neo4jConnectionUtil
+                        .connectError(e, "graphdb", uri, None, connecting)
+                        .filterNot(_ => connecting && reason == RE) // text about connecting, whatever the failure
+                        .foreach(
+                            expect(
+                                "neo4j",
+                                _,
+                                // Nothing was deleted before the session opened, so only an open one can stop partway.
+                                if (connecting && reason == StoppedPartway) UR else if (!connecting && reason == UR) ConnectionLost else reason
+                            )
+                        )
+        }
+        val policy = "neo4j://graph-host.internal:7687?policy=europe"
+        for (
+            (e, reason) <- Seq(
+                new AuthenticationException("Neo.ClientError.Security.Unauthorized", "refused at " + policy) -> CR,
+                new ServiceUnavailableException("Unable to connect to " + policy) -> UR
+            )
+        ) {
+            val reported = Neo4jConnectionUtil.connectError(e, "graphdb", policy, None, connecting = true).get
+            assert(reported.getCause == null, "fixture: the driver's exception quotes the uri and is left out")
+            expect("neo4j", reported, reason)
+            expect("neo4j", Neo4jConnectionUtil.connectError(e, "graphdb", policy, None).get, if (reason == UR) ConnectionLost else reason)
+        }
+        for (
+            secret <-
+                Seq(Map.empty[String, String], Map("uri" -> "http://h:7474"), Map("uri" -> "bolt://u:placeholder@h"), Map("uri" -> "bolt://h", "user" -> "u"))
+        ) {
+            import scala.collection.JavaConverters._
+            expect("neo4j", intercept[DatrisException](CredentialResolver.resolveGraphFromSecret("graphdb", secret.asJava)), NC)
+        }
+        expect(
+            "neo4j",
+            intercept[DatrisException](Neo4jConnectionUtil.openDriver("graphdb", "bolt://my_host:7687", org.neo4j.driver.AuthTokens.none(), None)),
+            NC
+        )
+    }
+
+    test("the warning for a delete stopped partway says some nodes may be gone and the rest are there, never that nothing was removed or that it goes on") {
+        val label = "neo4j nodes of this pipeline in label `Order`"
+        for (reason <- Seq(StoppedPartway, ConnectionLost)) {
+            val start = "Could not remove " + label + ": " + reason + ". Some of them may already have been removed; the rest are still there. "
+            assert(warning(label, reason, configDeleted = true) == start + "Its pipeline configuration was deleted; remove it in the store.")
+            assert(warning(label, reason, configDeleted = false) == start + "Run the reset again once the store is available.")
+            assert(!start.contains("not removed") && !start.contains("may still complete") && !start.contains("rolled"), start)
+        }
+        assert(!warning(label, UR, configDeleted = true).contains("may already have been removed"))
+    }
+
+    // The real driver; one second to retry in, where a pipeline delete has 30.
+    test("a graph connection lost once the delete has started is reported as lost, with some nodes maybe gone; one never opened stays 'could not be reached'") {
+        import ai.datris.testsupport.FakeGraphServer
+        val owner = "0b7e4c1e-5b0f-4b52-9a44-0d4b8f7f2c11"
+        val graph = FakeGraphServer.pipeline("graph_orders", owner).destination.graph
+        def delete(uri: String): Outcome = FakeGraphServer.withPlatform(uri) {
+            val step = Step(
+                "nodes",
+                countsAsData = true,
+                () => Neo4jConnectionUtil.withSession(graph, Some(1)) { s => Neo4jConnectionUtil.deleteOwned(s, graph, Some(1)); Removed },
+                "neo4j"
+            )
+            runAll(Seq(step)).head._2
+        }
+        for ((answered, left) <- Seq(1 -> 15000L, 0 -> 25000L)) FakeGraphServer.using(deletesBeforeLoss = answered) { server =>
+            server.add("Order", owner, 25000)
+            assert(delete(server.uri) == Failed(ConnectionLost), answered)
+            assert(server.count("Order", owner) == left)
+        }
+        assert(delete(FakeGraphServer.unreachableUri()) == Failed(UR))
+    }
 }

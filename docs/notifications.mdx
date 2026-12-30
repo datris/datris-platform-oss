@@ -78,10 +78,10 @@ Notifications include JMS message properties that can be used with **JMS selecto
 | Property | Description |
 |----------|-------------|
 | `pipeline` | Pipeline name |
-| `destination` | Destination type (`postgres`, `mongodb`, `snowflake`, `databricks`, `sqlserver`, `objectStore`, `kafka`, `activemq`, `qdrant`, `weaviate`, `milvus`, `chroma`, `pgvector`) |
+| `destination` | Destination type (`postgres`, `mongodb`, `snowflake`, `databricks`, `sqlserver`, `neo4j`, `objectStore`, `kafka`, `activemq`, `qdrant`, `weaviate`, `milvus`, `chroma`, `pgvector`) |
 | `schema` | Database schema (database destinations) |
-| `database` | Database name (database destinations) |
-| `table` | Table name (database destinations) |
+| `database` | Database name (database destinations; for `neo4j` only when the pipeline names one) |
+| `table` | Table name (database destinations), or the node label (`neo4j`) |
 | `topic` | Kafka topic (Kafka destinations) |
 | `queueName` | Queue name (ActiveMQ destinations) |
 | `prefixKey` | Object store prefix (object store destinations) |

@@ -126,6 +126,7 @@ object PipelineValidatorUtil {
             "destination.milvus.milvusSecretName" -> d.flatMap(x => Option(x.milvus)).map(_.milvusSecretName),
             "destination.chroma.embeddingSecretName" -> d.flatMap(x => Option(x.chroma)).map(_.embeddingSecretName),
             "destination.chroma.chromaSecretName" -> d.flatMap(x => Option(x.chroma)).map(_.chromaSecretName),
+            "destination.graph.credentialsSecret" -> d.flatMap(x => Option(x.graph)).map(_.credentialsSecret),
             "source.databaseAttributes.postgresSecretsName" -> Option(config.source).flatMap(s => Option(s.databaseAttributes)).map(_.postgresSecretsName),
             "source.databaseAttributes.mssqlSecretsName" -> Option(config.source).flatMap(s => Option(s.databaseAttributes)).map(_.mssqlSecretsName),
             "source.databaseAttributes.mysqlSecretsName" -> Option(config.source).flatMap(s => Option(s.databaseAttributes)).map(_.mysqlSecretsName)
@@ -257,7 +258,8 @@ object PipelineValidatorUtil {
         val keyFields: Set[String] = {
             val db = if (config.destination != null && config.destination.database != null) config.destination.database.keyFields else null
             val os = if (config.destination != null && config.destination.objectStore != null) config.destination.objectStore.keyFields else null
-            (Option(db).map(_.asScala.toList).getOrElse(Nil) ++ Option(os).map(_.asScala.toList).getOrElse(Nil))
+            val graph = if (config.destination != null && config.destination.graph != null) config.destination.graph.keyFields else null
+            Seq(db, os, graph).flatMap(ks => Option(ks).map(_.asScala.toList).getOrElse(Nil))
                 .filter(_ != null)
                 .map(_.trim.toLowerCase)
                 .toSet
@@ -340,6 +342,11 @@ object PipelineValidatorUtil {
             throw new DatrisException(
                 "For unstructured files, Live Read (the 'scratch' destination) is not supported (structured and semi-structured sources only); use a vector database or object store destination"
             )
+        // A node needs named columns; an unstructured file has none.
+        if (config.destination.graph != null)
+            throw new DatrisException(
+                "For unstructured files, a graph destination is not supported (it loads columns as node properties); use a vector database or object store destination"
+            )
         // Unstructured files can go to objectStore or qdrant
         if (
             config.destination.objectStore == null && config.destination.qdrant == null && config.destination.weaviate == null && config.destination
@@ -377,7 +384,8 @@ object PipelineValidatorUtil {
                 config.destination.weaviate,
                 config.destination.pgvector,
                 config.destination.milvus,
-                config.destination.chroma
+                config.destination.chroma,
+                config.destination.graph
             )
             if (others.exists(_ != null))
                 throw new DatrisException("A Live Read (scratch) destination cannot be combined with any other destination")
@@ -681,6 +689,10 @@ object PipelineValidatorUtil {
             }
         }
 
+        // Destination graph
+        if (config.destination.graph != null)
+            validateGraph(config, schemaFieldNames)
+
         // Destination Kafka
         if (config.destination.kafka != null) {
             if (config.destination.kafka.topic == null)
@@ -713,6 +725,59 @@ object PipelineValidatorUtil {
         validateColumns(sourceSchema = true, config, stored)
         if (config.destination.schemaProperties != null)
             validateColumns(sourceSchema = false, config, stored)
+    }
+
+    /** `destination.graph`. Labels, relationship types and key names become
+      * Cypher text, so each must pass [[GraphIdentifiers.require]]. Column
+      * names are compared without case: the save lower-cases both sides
+      * ([[modify]]). Vault is never read here; an incomplete secret surfaces
+      * at connection time (CredentialResolver.resolveGraph). */
+    private def validateGraph(config: PipelineConfig, schemaFieldNames: Seq[String]): Unit = {
+        val graph = config.destination.graph
+        val at = "destination.graph."
+        val columns = schemaFieldNames.filter(_ != null).map(_.toLowerCase)
+        def requireColumn(name: String, path: String): Unit =
+            if (name == null || !columns.contains(name.toLowerCase))
+                throw new DatrisException("'" + path + "' names '" + Option(name).getOrElse("") + "', which is not in the schema properties for this pipeline")
+
+        if (graph.credentialsSecret == null || graph.credentialsSecret.trim.isEmpty)
+            throw new DatrisException(
+                "If the 'destination.graph' section is defined, 'destination.graph.credentialsSecret' is required: the name of a Platform secret holding 'uri', plus 'user' and 'password' unless the server has authentication off. Create it on Configuration → Secrets → Platform"
+            )
+        GraphIdentifiers.require(graph.label, at + "label")
+
+        val fa = config.source.fileAttributes
+        if ((fa != null && (fa.jsonAttributes != null || fa.xmlAttributes != null)) || columns.exists(c => c == "_json" || c == "_xml"))
+            throw new DatrisException(
+                "A graph destination needs columns to use as node properties; a JSON or XML document lands as one field. Use a delimited (CSV) source with a column schema"
+            )
+        columns.find(GraphIdentifiers.isReservedProperty).foreach(c =>
+            throw new DatrisException("Column name '" + c + "' is reserved: a graph destination sets that property on every node it writes. Rename the column")
+        )
+
+        val keyFields = Option(graph.keyFields).map(_.asScala.toList).getOrElse(Nil)
+        keyFields.foreach { k =>
+            GraphIdentifiers.require(k, at + "keyFields")
+            requireColumn(k, at + "keyFields")
+        }
+        if (keyFields.map(_.toLowerCase).distinct.size != keyFields.size)
+            throw new DatrisException("'" + at + "keyFields' names the same column more than once")
+
+        val relationships = Option(graph.relationships).map(_.asScala.toList).getOrElse(Nil)
+        if (relationships.nonEmpty && keyFields.isEmpty)
+            throw new DatrisException(
+                "'destination.graph.relationships' requires 'destination.graph.keyFields': a relationship starts at the node with the row's key"
+            )
+        relationships.zipWithIndex.foreach { case (r, i) =>
+            val rel = at + "relationships[" + i + "]"
+            if (r == null) throw new DatrisException("'" + rel + "' must not be null")
+            GraphIdentifiers.require(r.`type`, rel + ".type")
+            GraphIdentifiers.require(r.targetLabel, rel + ".targetLabel")
+            GraphIdentifiers.require(r.targetKeyField, rel + ".targetKeyField")
+            requireColumn(r.sourceField, rel + ".sourceField")
+            if (r.direction != null && r.direction != "out" && r.direction != "in")
+                throw new DatrisException("'" + rel + ".direction' must be 'out' or 'in' (got '" + r.direction + "')")
+        }
     }
 
     /** SQL identifiers (db/schema/table/warehouse names) are interpolated into
@@ -928,6 +993,21 @@ object PipelineValidatorUtil {
                 null
         }
 
+        // The columns a graph block names follow the schema's lower case. Label,
+        // type, targetLabel and targetKeyField are graph names, which are
+        // case-sensitive, and stay as sent.
+        val graph = {
+            val g = config.destination.graph
+            if (g == null) null
+            else
+                g.copy(
+                    keyFields = if (g.keyFields == null) null else g.keyFields.asScala.map(_.toLowerCase).toList.asJava,
+                    relationships =
+                        if (g.relationships == null) null
+                        else g.relationships.asScala.map(r => r.copy(sourceField = r.sourceField.toLowerCase)).toList.asJava
+                )
+        }
+
         val fileAttributes = {
             // If we have database attributes, automatically enforce the file attributes
             if (config.source.databaseAttributes != null) {
@@ -956,7 +1036,8 @@ object PipelineValidatorUtil {
         val destination = config.destination.copy(
             schemaProperties = destinationSchemaProperties,
             database = database,
-            objectStore = objectStore
+            objectStore = objectStore,
+            graph = graph
         )
 
         config.copy(source = source, destination = destination)

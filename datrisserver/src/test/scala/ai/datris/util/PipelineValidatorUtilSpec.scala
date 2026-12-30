@@ -1430,4 +1430,231 @@ class PipelineValidatorUtilSpec extends AnyFunSuite {
         assert(partitionEditError("[]", "[]").isEmpty, "[] -> []")
         assert(partitionEditError(null, null).isEmpty, "null -> null")
     }
+
+    // --- Neo4j graph destination (plans/stories/neo4j-destination.md, Acceptance 4, Step 7) ---
+    // Fixtures parse with Gson, which drops the unknown `graph` key today;
+    // `graphConfig` proves the block was parsed, so the rule, not Gson ignoring
+    // the key, is what each case exercises.
+
+    private val orderFields = """[{"name":"order_id","type":"int"},{"name":"customer_id","type":"int"},{"name":"amount","type":"double"}]"""
+    private val placedBy =
+        """{"type":"PLACED_BY","sourceField":"customer_id","targetLabel":"Customer","targetKeyField":"customer_id","direction":"out"}"""
+
+    private def graphBlock(
+        secret: String = """"graphdb"""",
+        label: String = """"Order"""",
+        keyFields: String = """["order_id"]""",
+        relationships: String = "[" + placedBy + "]"
+    ): String =
+        s""""graph":{"credentialsSecret":$secret,"label":$label,"keyFields":$keyFields,"relationships":$relationships}"""
+
+    private def graphConfig(
+        graph: String = graphBlock(),
+        fields: String = orderFields,
+        fileAttributes: String = """"csvAttributes":{}""",
+        extraDestination: String = ""
+    ): PipelineConfig = {
+        val cfg = parse(
+            s"""{"name":"p",
+               |"source":{"fileAttributes":{$fileAttributes},"schemaProperties":{"fields":$fields}},
+               |"destination":{$graph$extraDestination}}""".stripMargin
+        )
+        assert(gson.toJson(cfg.destination).contains("\"graph\""), "fixture must parse Destination.graph")
+        cfg
+    }
+
+    /** The refusal of `cfg`, which must be one. */
+    private def graphRefusal(cfg: PipelineConfig, clue: String = ""): String =
+        validationError(cfg).getOrElse(fail("accepted, expected a refusal: " + clue))
+
+    test("graph: a complete config validates, with and without key fields, relationships and a direction") {
+        assert(validationError(graphConfig()).isEmpty, validationError(graphConfig()))
+        val append = graphConfig(graphBlock(keyFields = "null", relationships = "null"))
+        assert(validationError(append).isEmpty, validationError(append))
+        val empties = graphConfig(graphBlock(keyFields = "[]", relationships = "[]"))
+        assert(validationError(empties).isEmpty, validationError(empties))
+        for (direction <- Seq(""","direction":"in"""", ""","direction":"out"""", "")) {
+            val rel = s"""[{"type":"PLACED_BY","sourceField":"customer_id","targetLabel":"Customer","targetKeyField":"customer_id"$direction}]"""
+            val cfg = graphConfig(graphBlock(relationships = rel))
+            assert(validationError(cfg).isEmpty, s"[$direction] -> ${validationError(cfg)}")
+        }
+    }
+
+    test("graph: the block parses under Jackson (ParameterNamesModule), the mapper POST /pipeline uses, and validates") {
+        val mapper = new com.fasterxml.jackson.databind.ObjectMapper()
+            .registerModule(new com.fasterxml.jackson.module.paramnames.ParameterNamesModule())
+            .configure(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+        val rel = """[{"type":"PLACED_BY","sourceField":"customer_id","targetLabel":"Customer","targetKeyField":"customer_id"}]"""
+        val cfg = mapper.readValue(
+            s"""{"name":"p","source":{"fileAttributes":{"csvAttributes":{"delimiter":",","header":true}},"schemaProperties":{"fields":$orderFields}},
+               |"destination":{${graphBlock(relationships = rel)}}}""".stripMargin,
+            classOf[PipelineConfig]
+        )
+        val json = gson.toJson(cfg.destination)
+        for (part <- Seq("\"label\":\"Order\"", "\"credentialsSecret\":\"graphdb\"", "\"type\":\"PLACED_BY\"", "\"targetLabel\":\"Customer\""))
+            assert(json.contains(part), json)
+        assert(validationError(cfg).isEmpty, validationError(cfg))
+    }
+
+    test("graph: credentialsSecret and label are required") {
+        for (blank <- Seq("null", "\"\"", "\"  \"")) {
+            val secret = graphRefusal(graphConfig(graphBlock(secret = blank)), "credentialsSecret " + blank)
+            // A name of spaces is answered by the existing secret-name rule, which runs first.
+            assert(secret.contains("credentialsSecret") || secret.contains("Invalid secret name"), secret)
+            val label = graphRefusal(graphConfig(graphBlock(label = blank)), "label " + blank)
+            assert(label.contains("label"), label)
+        }
+    }
+
+    test("graph: label, relationship type, targetLabel and targetKeyField must be plain identifiers; the refusal names the field") {
+        def rel(field: String, value: String): String =
+            "[" + parseObject(placedBy, field, value) + "]"
+        def parseObject(json: String, field: String, value: String): String = {
+            val o = com.google.gson.JsonParser.parseString(json).getAsJsonObject
+            o.addProperty(field, value)
+            o.toString
+        }
+        for (bad <- Seq("a`b", "a b", "a-b", "", "x" * 129, "1abc")) {
+            val label = graphRefusal(graphConfig(graphBlock(label = new com.google.gson.JsonPrimitive(bad).toString)), "label " + bad)
+            assert(label.contains("label"), label)
+            for (field <- Seq("type", "targetLabel", "targetKeyField")) {
+                val m = graphRefusal(graphConfig(graphBlock(relationships = rel(field, bad))), field + " " + bad)
+                assert(m.contains(field), s"$field [$bad] -> $m")
+            }
+        }
+    }
+
+    test("graph: a key field that is not a plain identifier is refused, also one longer than 128 characters that is a column") {
+        val quoted = graphRefusal(graphConfig(graphBlock(keyFields = """["order_id","a`b"]""")))
+        assert(quoted.toLowerCase.replace(" ", "").contains("keyfield"), quoted)
+        // A schema column may be longer than an identifier the statement text accepts.
+        val long = "x" * 129
+        val cfg = graphConfig(
+            graphBlock(keyFields = s"""["$long"]""", relationships = "null"),
+            fields = s"""[{"name":"$long","type":"int"}]"""
+        )
+        val m = graphRefusal(cfg, "129-character key field")
+        assert(m.toLowerCase.replace(" ", "").contains("keyfield"), m)
+    }
+
+    test("graph: keyFields and sourceField must be destination schema columns") {
+        val key = graphRefusal(graphConfig(graphBlock(keyFields = """["order_id","nope_key"]""")))
+        assert(key.contains("nope_key"), key)
+        val rel = """[{"type":"PLACED_BY","sourceField":"nope_ref","targetLabel":"Customer","targetKeyField":"customer_id"}]"""
+        val source = graphRefusal(graphConfig(graphBlock(relationships = rel)))
+        assert(source.contains("nope_ref"), source)
+        val missing = """[{"type":"PLACED_BY","targetLabel":"Customer","targetKeyField":"customer_id"}]"""
+        graphRefusal(graphConfig(graphBlock(relationships = missing)), "no sourceField")
+        // The destination schema decides when there is one: a column only the source has is not loaded.
+        val narrowed = graphConfig(extraDestination = ""","schemaProperties":{"fields":[{"name":"order_id","type":"int"}]}""")
+        assert(graphRefusal(narrowed).contains("customer_id"))
+    }
+
+    // The save lower-cases every schema column (`modify`); a key or source field
+    // left in the caller's case would name no stored column at run time.
+    test("graph: after the save's lower-casing, keyFields and sourceField still name schema columns") {
+        val cfg = graphConfig(
+            graphBlock(
+                keyFields = """["Order_ID"]""",
+                relationships = """[{"type":"PLACED_BY","sourceField":"Customer_ID","targetLabel":"Customer","targetKeyField":"customer_id"}]"""
+            ),
+            fields = """[{"name":"Order_ID","type":"int"},{"name":"Customer_ID","type":"int"}]"""
+        )
+        assert(validationError(cfg).isEmpty, validationError(cfg))
+        val out = PipelineValidatorUtil.modify(cfg)
+        val columns = out.source.schemaProperties.fields.asScala.map(_.name).toSet
+        val g = gson.toJsonTree(out.destination).getAsJsonObject.getAsJsonObject("graph")
+        val named = g.getAsJsonArray("keyFields").asScala.map(_.getAsString).toList :+
+            g.getAsJsonArray("relationships").get(0).getAsJsonObject.get("sourceField").getAsString
+        named.foreach(n => assert(columns.contains(n), s"'$n' is not one of $columns"))
+        assert(g.get("label").getAsString == "Order", "a label keeps its case")
+    }
+
+    test("graph: relationships require keyFields") {
+        for (none <- Seq("null", "[]")) {
+            val m = graphRefusal(graphConfig(graphBlock(keyFields = none)), "keyFields " + none)
+            assert(m.contains("keyFields") && m.toLowerCase.contains("relationship"), m)
+        }
+    }
+
+    test("graph: a relationship direction other than out or in is refused") {
+        for (bad <- Seq("both", "outgoing")) {
+            val rel = s"""[{"type":"PLACED_BY","sourceField":"customer_id","targetLabel":"Customer","targetKeyField":"customer_id","direction":"$bad"}]"""
+            val m = graphRefusal(graphConfig(graphBlock(relationships = rel)), "direction " + bad)
+            assert(m.contains("direction"), m)
+        }
+    }
+
+    test("graph: a JSON or XML document schema is refused with a message saying a graph needs columns") {
+        for ((attrs, column) <- Seq(""""jsonAttributes":{}""" -> "_json", """"xmlAttributes":{}""" -> "_xml")) {
+            val cfg = graphConfig(
+                graphBlock(keyFields = "null", relationships = "null"),
+                fields = s"""[{"name":"$column","type":"string"}]""",
+                fileAttributes = attrs
+            )
+            val m = graphRefusal(cfg, column)
+            assert(m.toLowerCase.contains("graph") && m.toLowerCase.contains("column"), m)
+        }
+    }
+
+    test("graph: a column named _datris_pipeline or _datris_pipeline_name is refused as reserved, in any case and either schema") {
+        for (name <- Seq("_datris_pipeline", "_datris_pipeline_name", "_DATRIS_PIPELINE", "_Datris_Pipeline_Name")) {
+            val columns = s"""[{"name":"order_id","type":"int"},{"name":"$name","type":"string"}]"""
+            val g = graphBlock(relationships = "null")
+            val inSource = graphRefusal(graphConfig(g, fields = columns), name + " (destination schema taken from the source)")
+            assert(inSource.toLowerCase.contains(name.toLowerCase) && inSource.toLowerCase.contains("reserved"), inSource)
+            val inDestination = graphRefusal(graphConfig(g, extraDestination = s""","schemaProperties":{"fields":$columns}"""), name + " (destination schema)")
+            assert(inDestination.toLowerCase.contains(name.toLowerCase) && inDestination.toLowerCase.contains("reserved"), inDestination)
+        }
+        // The provenance columns are ordinary columns here.
+        val provenance = ProvenanceStamper.AllFields.map(n => s"""{"name":"$n","type":"string"}""").mkString(""",""")
+        val ordinary = graphConfig(graphBlock(relationships = "null"), fields = s"""[{"name":"order_id","type":"int"},$provenance]""")
+        assert(validationError(ordinary).isEmpty, validationError(ordinary))
+    }
+
+    test("graph: refused together with scratch, accepted together with a database") {
+        val m = graphRefusal(graphConfig(extraDestination = ""","scratch":{}"""))
+        assert(m.contains("scratch") && m.contains("cannot be combined"), m)
+        val both = graphConfig(extraDestination = ""","database":{"dbName":"db","schema":"public","table":"t","usePostgres":true}""")
+        assert(validationError(both).isEmpty, validationError(both))
+    }
+
+    test("graph: refused for an unstructured source, also beside a destination an unstructured source may use") {
+        val cfg = graphConfig(
+            graphBlock(keyFields = "null", relationships = "null"),
+            fields = "[]",
+            fileAttributes = """"unstructuredAttributes":{"fileExtension":"pdf"}""",
+            extraDestination = ""","qdrant":{"collectionName":"c","embeddingSecretName":"emb","qdrantSecretName":"q"}"""
+        )
+        val m = graphRefusal(cfg)
+        assert(m.toLowerCase.contains("graph") && m.toLowerCase.contains("unstructured"), m)
+    }
+
+    test("graph: the secret is among the pipeline's secret references, so a platform secret is refused") {
+        assert(PipelineValidatorUtil.secretReferences(graphConfig()).contains("destination.graph.credentialsSecret" -> "graphdb"))
+        val m = graphRefusal(graphConfig(graphBlock(secret = """"field-protection"""")))
+        assert(m.contains("is a platform secret"), m)
+    }
+
+    test("an existing Postgres config still validates: no graph block, the reserved graph names are plain columns there") {
+        val cfg = parse(
+            """{"name":"p",
+              |"source":{"fileAttributes":{"csvAttributes":{}},"schemaProperties":{"fields":[{"name":"id","type":"string"},{"name":"_datris_pipeline","type":"string"}]}},
+              |"destination":{"database":{"dbName":"db","schema":"public","table":"t","usePostgres":true,"keyFields":["id"]}}}""".stripMargin
+        )
+        assert(validationError(cfg).isEmpty, validationError(cfg))
+        assert(!gson.toJson(PipelineValidatorUtil.modify(cfg)).contains("\"graph\""), "no graph block appears on a config without one")
+    }
+
+    test("graph: a key field named twice, in any case, is refused") {
+        val m = graphRefusal(graphConfig(graphBlock(keyFields = """["order_id","ORDER_ID"]""")))
+        assert(m.contains("keyFields") && m.contains("more than once"), m)
+    }
+
+    test("graph: a protected key field follows the rule of the other destinations: only hmac keeps rows distinct") {
+        def fields(method: String) = s"""[{"name":"order_id","type":"string","protect":{"method":"$method"}},{"name":"customer_id","type":"int"}]"""
+        val m = graphRefusal(graphConfig(fields = fields("mask")))
+        assert(m.contains("order_id") && m.contains("keyFields"), m)
+        assert(validationError(graphConfig(fields = fields("hmac"))).isEmpty)
+    }
 }

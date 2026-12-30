@@ -8,7 +8,7 @@ Copyright (C) 2026 Datris (https://datris.ai)
 import com.google.common.base.Throwables
 import com.google.gson.{Gson, JsonObject}
 import ai.datris.auth.{CapabilityCheck, CapabilityDeniedException, ResolvedKeyAccess, ResourceHiddenException, VersionActor}
-import ai.datris.model.{PipelineConfig, DatrisEnvironment, DatrisException, EntityVersion, GlobalJobContext, UnityCatalogSync, ValidationException}
+import ai.datris.model.{PipelineConfig, DatrisEnvironment, DatrisException, EntityVersion, GlobalJobContext, GraphConfig, UnityCatalogSync, ValidationException}
 import ai.datris.util.{PipelineConfigIO, NoSQLDbUtil}
 import ai.datris.util._
 import jakarta.servlet.http.HttpServletRequest
@@ -386,20 +386,24 @@ class PipelineAPIController {
         // on an unrelated edit. An explicit empty list / stamp=false in the
         // body still clears/disables.
         // `previousNames` is server-maintained: always the stored value.
+        // So is `destination.graph.ownerId`: the stored value, else a new one.
         // A restore takes the snapshot verbatim: nothing omitted is kept.
-        val preserved = PipelineAliases.carriedOver(
-            if (existing != null && restore.isEmpty)
-                tagged.copy(
-                    tags = if (tagged.tags == null) existing.tags else tagged.tags,
-                    provenance = if (tagged.provenance == null) existing.provenance else tagged.provenance,
-                    // Authority declarations follow the same rule: omitted ⇒ keep.
-                    authoritative = if (tagged.authoritative == null) existing.authoritative else tagged.authoritative,
-                    destination =
-                        if (tagged.destination != null && tagged.destination.authoritative == null && existing.destination != null)
-                            tagged.destination.copy(authoritative = existing.destination.authoritative)
-                        else tagged.destination
-                )
-            else tagged,
+        val preserved = PipelineAPIController.withGraphOwner(
+            PipelineAliases.carriedOver(
+                if (existing != null && restore.isEmpty)
+                    tagged.copy(
+                        tags = if (tagged.tags == null) existing.tags else tagged.tags,
+                        provenance = if (tagged.provenance == null) existing.provenance else tagged.provenance,
+                        // Authority declarations follow the same rule: omitted ⇒ keep.
+                        authoritative = if (tagged.authoritative == null) existing.authoritative else tagged.authoritative,
+                        destination =
+                            if (tagged.destination != null && tagged.destination.authoritative == null && existing.destination != null)
+                                tagged.destination.copy(authoritative = existing.destination.authoritative)
+                            else tagged.destination
+                    )
+                else tagged,
+                existing
+            ),
             existing
         )
         // Source-of-authority rules are validated against every other
@@ -1098,6 +1102,8 @@ class PipelineAPIController {
         var ucTableFilesKept = UnityCatalogDeleteAdvice.keepStateOnDelete(ucPrevious, dataDeleted = true, adviceGiven = false)
         // Whether any destination data was removed (for the config row's 500).
         var dataRemoved = false
+        // Whether a load was seen while the data was deleted (graph destination).
+        var loadDuringDelete = false
 
         // Clean up destination data
         if (deleteDataBool && config.destination != null) {
@@ -1106,8 +1112,11 @@ class PipelineAPIController {
             // A table or collection another pipeline also writes (including a
             // pgvector / Postgres table the other kind names) is kept and reported.
             val sharedStructured = SharedDatasets.sharedOnDelete(config, otherConfigs, dsEnv)
+            def loading: Boolean = PipelineAPIController.hasLoad(pipeline)
+            val loadingBefore = loading
             val cleanup =
                 cleanupDestinationData(config, sharedVector.map(_._1).toSet, sharedStructured.map(_._1).toSet)
+            loadDuringDelete = loadingBefore || loading
             val objectStoreDataDeleted = cleanup.objectStoreDataDeleted
             dataRemoved = cleanup.steps.exists(_._2 == DestinationDrop.Removed)
             sharedVector.foreach { case (k, sharers) =>
@@ -1127,6 +1136,7 @@ class PipelineAPIController {
             warnings ++= PipelineAPIController.postgresNameDeleteWarning(config, dsEnv)
             warnings ++= PipelineAPIController.mongoReservedDeleteWarning(config)
             warnings ++= PipelineAPIController.mongoNoDatabaseDeleteWarning(config)
+            warnings ++= PipelineAPIController.graphOwnerDeleteWarning(config)
             warnings ++= PipelineAPIController.structuredDeleteWarnings(request, config, otherConfigs, dsEnv)
             UnityCatalogDeleteAdvice.forPipeline(config, ucPrevious, objectStoreDataDeleted, deleteConfigBool).foreach { advice =>
                 warnings += advice
@@ -1143,6 +1153,7 @@ class PipelineAPIController {
             // overlaps another pipeline's, or that could not be removed: after
             // the vector failures, in destination order.
             warnings ++= PipelineAPIController.cleanupWarnings(cleanup, deleteConfigBool)
+            if (loadDuringDelete) warnings ++= PipelineAPIController.graphLoadDeleteWarning(config, deleteConfigBool)
             // Wipe document-tap ledgers/staged files for any tap targeting this
             // pipeline. The ledger records "already-processed URIs"; leaving it
             // intact after the destination is emptied would cause the next tap
@@ -1202,6 +1213,10 @@ class PipelineAPIController {
                 // the row back after it is deleted.
                 () => PipelineConfigIO.delete(DatrisEnvironment.current.pipelineTableName, pipeline)
             )
+            // An upload received since the check above still loads when it read
+            // the config before the row went; one that reads it now is refused.
+            if (deleteDataBool && !loadDuringDelete && PipelineAPIController.hasLoad(pipeline))
+                warnings ++= PipelineAPIController.graphLoadDeleteWarning(config, configDeleted = true)
             // Hard-delete all definition-version snapshots for this pipeline
             // (snapshots pin no scripts; the stored CodeGen scripts are removed below).
             // A failure is reported (no detail) and does not stop the delete.
@@ -1434,6 +1449,24 @@ class PipelineAPIController {
             }
         }
 
+        // Neo4j — the nodes that carry this pipeline's stamp, never the label:
+        // nodes without a stamp or with another pipeline's stay, so a label
+        // another pipeline also writes does not keep them. A config without an
+        // ownerId contacts nothing (graphOwnerDeleteWarning reports it).
+        if (dest.graph != null) {
+            structured += step("neo4j", "neo4j nodes of this pipeline") {
+                if (PipelineAPIController.graphOwnerOf(config).isEmpty) {
+                    logger.warn("Skipped Neo4j node delete for pipeline '" + config.name + "': destination.graph has no ownerId to find its nodes by")
+                    DestinationDrop.NotSent
+                } else
+                    Neo4jConnectionUtil.withSession(dest.graph, timeoutSeconds = Some(DestinationDrop.TimeoutSeconds)) { session =>
+                        val deleted = Neo4jConnectionUtil.deleteOwned(session, dest.graph, Some(DestinationDrop.TimeoutSeconds))
+                        logger.info("Deleted " + deleted + " Neo4j nodes of pipeline '" + config.name + "' in label " + dest.graph.label)
+                        DestinationDrop.Removed
+                    }
+            }
+        }
+
         // Databricks — DROP TABLE in the external workspace, connecting with
         // the pipeline's own credentialsSecret/warehouse (the service principal
         // owns the tables it created, so it is allowed to drop them). The
@@ -1601,6 +1634,28 @@ class PipelineAPIController {
 }
 
 object PipelineAPIController {
+
+    /** `candidate` with its graph destination's `ownerId` decided by the
+      * server: the stored config's value, else (a new pipeline, or a graph
+      * destination added now) a new UUID. A value in the body, a snapshot or an
+      * archive is never taken: it marks the nodes a pipeline may truncate and
+      * delete, so it could claim another pipeline's. An id and not the name,
+      * because a rename frees the name for another pipeline. */
+    private[api] def withGraphOwner(candidate: PipelineConfig, stored: PipelineConfig): PipelineConfig =
+        if (graphOf(candidate) == null) candidate
+        else withOwner(candidate, graphOwnerOf(stored).getOrElse(java.util.UUID.randomUUID().toString))
+
+    /** A version restore's candidate (built from `snap`) with the live graph
+      * destination's `ownerId`, when both have a graph destination. */
+    private[api] def withLiveGraphOwner(candidate: PipelineConfig, live: PipelineConfig): PipelineConfig =
+        if (graphOf(candidate) == null) candidate else graphOwnerOf(live).map(withOwner(candidate, _)).getOrElse(candidate)
+
+    private def graphOf(c: PipelineConfig): GraphConfig = if (c == null || c.destination == null) null else c.destination.graph
+
+    private[api] def graphOwnerOf(c: PipelineConfig): Option[String] = Option(graphOf(c)).flatMap(g => Option(g.ownerId)).filter(_.trim.nonEmpty)
+
+    private def withOwner(c: PipelineConfig, owner: String): PipelineConfig =
+        c.copy(destination = c.destination.copy(graph = c.destination.graph.copy(ownerId = owner)))
 
     private val auditLogger: Logger = LoggerFactory.getLogger(classOf[PipelineAPIController])
 
@@ -1939,6 +1994,52 @@ object PipelineAPIController {
             Some("The pgvector table was not dropped because this pipeline has no table name; drop it in PostgreSQL if it is no longer needed.")
         else None
 
+    /** DELETE /pipeline with data: the one warning line for a graph
+      * destination without an `ownerId` (every save sets one, so only a config
+      * written some other way). No node is deleted for such a config. None for
+      * every other config. */
+    def graphOwnerDeleteWarning(config: PipelineConfig): Option[String] =
+        if (graphOf(config) == null || graphOwnerOf(config).isDefined) None
+        else
+            Some(
+                "The neo4j nodes of this pipeline in label `" + graphOf(config).label + "` were not removed because the pipeline has no owner id " +
+                    "to find them by; remove them in Neo4j if they are no longer needed."
+            )
+
+    /** DELETE /pipeline with data while a load of the pipeline is queued or
+      * running: the one warning line for a graph destination. The load is not
+      * stopped, and the nodes it writes after the delete carry the pipeline's
+      * owner id. The statement to remove them is given only for a label and
+      * an owner id that are safe in Cypher text: a stored config may not have
+      * passed the save validator. None for every other config and one without
+      * an owner id. */
+    def graphLoadDeleteWarning(config: PipelineConfig, configDeleted: Boolean): Option[String] =
+        graphOwnerOf(config).map { owner =>
+            val label = graphOf(config).label
+            val statement = scala.util.Try(GraphIdentifiers.quote(label)).toOption
+                .filter(_ => owner.matches("[0-9a-fA-F-]{36}"))
+                .map(quoted => "MATCH (n:" + quoted + ") WHERE n." + GraphIdentifiers.StampProperty + " = '" + owner + "' DETACH DELETE n")
+            "A load of this pipeline was running or waiting to run during the delete. Nodes it writes in " + SharedDatasets.graphLabel(label) +
+                " after the delete stay there. " +
+                (if (configDeleted)
+                     "Once the load has finished, remove them in Neo4j" + statement.map(": " + _).getOrElse(" by the pipeline's ownerId.")
+                 else "Once the load has finished, run the reset again to remove them.")
+        }
+
+    /** Whether a load of the pipeline is queued or running, or an upload or feed
+      * of it is being received, as the rename decides both. The gate is asked
+      * first: it closes after the job is listed. A load that was killed does
+      * not count, though its writes can go on: nothing records when they end.
+      * False when that cannot be told: it is asked for a warning
+      * only, and must not fail a delete whose data is already gone. */
+    private def hasLoad(pipeline: String): Boolean =
+        scala.util.Try {
+            PipelineIngestGate.isAdmitting(pipeline) || {
+                val jobs = GlobalJobContext.synchronized(GlobalJobContext.getAll.toList)
+                PipelineRename.jobBlock(jobs.flatMap(jc => Option(jc.config).map(c => (c.name, jc.state))), pipeline)
+            }
+        }.getOrElse(false)
+
     /** POST /pipeline: one [[SharedDatasets.leftOnSaveMessage]] line per
       * destination the stored config names that the candidate no longer
       * does and that no other pipeline still writes. Pure.
@@ -1952,7 +2053,9 @@ object PipelineAPIController {
       * not. Vector containers (pgvector included, listed once) compare as
       * [[VectorContainers.keysOf]]. `others` entries that are null or carry
       * this pipeline's name are skipped; `Nil` (the other configs could not
-      * be read) hides nothing. A create (`stored` null) and a REST endpoint
+      * be read) hides nothing. A graph destination that is still one gives
+      * [[SharedDatasets.graphMovedOnSaveMessage]] instead, also when only its
+      * secret changed. A create (`stored` null) and a REST endpoint
       * or scratch destination (no identity key) give no line. Order: the
       * structured destinations (database, object store, kafka, activemq),
       * then the vector containers. */
@@ -1970,11 +2073,17 @@ object PipelineAPIController {
             else SharedDatasets.overlaps(by, k)
         val candidateKeys = SharedDatasets.keysOf(candidate, env)
         val otherKeys = rest.flatMap(o => SharedDatasets.keysOf(o, env, withScratch = true))
+        def secretOf(c: PipelineConfig): String = Option(graphOf(c)).flatMap(g => Option(g.credentialsSecret)).map(_.trim).getOrElse("")
+        def sameServer(k: SharedDatasets.Key): Boolean = k.family != "neo4j" || secretOf(stored) == secretOf(candidate)
         val structured = SharedDatasets
             .keysOf(stored, env)
             .filter(_.kind != "pgvector")
-            .filterNot(k => candidateKeys.exists(covers(_, k)) || otherKeys.exists(covers(_, k)))
-            .map(SharedDatasets.label)
+            .filterNot(k => (sameServer(k) && candidateKeys.exists(covers(_, k))) || otherKeys.exists(covers(_, k)))
+            .map { k =>
+                if (k.family != "neo4j") SharedDatasets.leftOnSaveMessage(SharedDatasets.label(k))
+                else if (candidateKeys.exists(_.family == "neo4j")) SharedDatasets.graphMovedOnSaveMessage(k.parts.last)
+                else SharedDatasets.leftOnSaveMessage(SharedDatasets.graphLabel(k.parts.last))
+            }
         val candidateVectors = VectorContainers.keysOf(candidate).toSet
         // A pgvector table is also a Postgres table: a Postgres destination
         // (the candidate's or another pipeline's) on the same table still
@@ -1985,8 +2094,8 @@ object PipelineAPIController {
         val vectors = VectorContainers
             .keysOf(stored)
             .filterNot(k => candidateVectors.contains(k) || VectorContainers.namers(k, rest).nonEmpty || pgTableStillWritten(k))
-            .map(k => VectorContainers.label(VectorContainers.displayKey(k, stored)))
-        (structured ++ vectors).distinct.map(SharedDatasets.leftOnSaveMessage)
+            .map(k => SharedDatasets.leftOnSaveMessage(VectorContainers.label(VectorContainers.displayKey(k, stored))))
+        (structured ++ vectors).distinct
     }
 
     /** POST /pipeline: the other configs for the authority and vector
@@ -2346,11 +2455,14 @@ object PipelineAPIController {
                 )
                 .headOption
                 .map { k =>
-                    val name = LineageService
-                        .datasets(candidate)
-                        .find(_.kind == k.kind)
-                        .map(_.name)
-                        .getOrElse(k.kind + ":" + k.parts.filter(_.nonEmpty).mkString("."))
+                    val name =
+                        if (k.family == "neo4j") SharedDatasets.graphLabel(k.parts.last)
+                        else
+                            LineageService
+                                .datasets(candidate)
+                                .find(_.kind == k.kind)
+                                .map(_.name)
+                                .getOrElse(k.kind + ":" + k.parts.filter(_.nonEmpty).mkString("."))
                     val body = new JsonObject()
                     body.addProperty("error", SharedDatasets.refusalMessage(name))
                     ResponseEntity.status(HttpStatus.BAD_REQUEST).contentType(MediaType.APPLICATION_JSON).body[String](body.toString)
@@ -2360,8 +2472,8 @@ object PipelineAPIController {
       * each fresh target of the candidate in `DestinationTargets.ProbedFamilies`
       * (plus a SQL Server letter-case change) that no pipeline the caller can
       * see covers is checked with `exists` (the candidate's own connection).
-      * 400 `ExistsRefusal` naming the caller's own coordinates on the first
-      * one that exists; 500 `ProbeUnavailable` when `exists` throws (nothing
+      * 400 `ExistsRefusal` (`LabelInUseRefusal` for a graph label) naming the
+      * caller's own coordinates on the first one that exists; 500 `ProbeUnavailable` when `exists` throws (nothing
       * else in the body).
       *
       * Before any probe: 400 `UnsafePathRefusal` for a changed object-store
@@ -2587,7 +2699,7 @@ object PipelineAPIController {
                 }
             found match {
                 case Left(_) => return unavailable
-                case Right(true) => return badRequest(DestinationTargets.ExistsRefusal(SharedDatasets.label(t.key)))
+                case Right(true) => return badRequest(DestinationTargets.refusalFor(t.key))
                 case Right(false) =>
             }
         }
@@ -2649,8 +2761,7 @@ object PipelineAPIController {
     ): Option[ResponseEntity[String]] =
         if (!readFailed || !limitedVisibility(request)) None
         else {
-            val kept = SharedDatasets.keysOf(stored, env).toSet
-            if (!SharedDatasets.keysOf(candidate, env).exists(k => !kept.contains(k))) None
+            if (SharedDatasets.freshWrites(candidate, stored, env).isEmpty) None
             else
                 Some(
                     ResponseEntity
