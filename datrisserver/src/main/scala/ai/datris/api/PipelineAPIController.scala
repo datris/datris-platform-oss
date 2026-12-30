@@ -841,7 +841,7 @@ class PipelineAPIController {
                         if (old == null || newName == null || newName.isEmpty || newName == name) null
                         else PipelineConfigIO.read(table, newName)
                     val ucStateExists = old != null && UnityCatalogSyncIO.read(name) != null
-                    val jobs = PipelineAPIController.currentJobs()
+                    val jobs = GlobalJobContext.synchronized(GlobalJobContext.getAll.toList).flatMap(jc => Option(jc.config).map(c => (c.name, jc.state)))
                     // A taken name is only continued when its history shows this
                     // rename wrote it (PipelineRename.priorAttempt), never for an
                     // unrelated pipeline that happens to have the same config.
@@ -1110,7 +1110,7 @@ class PipelineAPIController {
             // A table or collection another pipeline also writes (including a
             // pgvector / Postgres table the other kind names) is kept and reported.
             val sharedStructured = SharedDatasets.sharedOnDelete(config, otherConfigs, dsEnv)
-            def loading: Boolean = PipelineRename.jobBlock(PipelineAPIController.currentJobs(), pipeline)
+            def loading: Boolean = PipelineAPIController.hasLoad(pipeline)
             val loadingBefore = loading
             val cleanup =
                 cleanupDestinationData(config, sharedVector.map(_._1).toSet, sharedStructured.map(_._1).toSet)
@@ -2014,9 +2014,11 @@ object PipelineAPIController {
                  else "Once the load has finished, run the reset again to remove them.")
         }
 
-    /** The name and state of every job this server knows. */
-    private def currentJobs(): Seq[(String, ai.datris.model.JobState)] =
-        GlobalJobContext.synchronized(GlobalJobContext.getAll.toList).flatMap(jc => Option(jc.config).map(c => (c.name, jc.state)))
+    /** Whether a load of the pipeline is queued or running, as the rename decides it. */
+    private def hasLoad(pipeline: String): Boolean = {
+        val jobs = GlobalJobContext.synchronized(GlobalJobContext.getAll.toList)
+        PipelineRename.jobBlock(jobs.flatMap(jc => Option(jc.config).map(c => (c.name, jc.state))), pipeline)
+    }
 
     /** POST /pipeline: one [[SharedDatasets.leftOnSaveMessage]] line per
       * destination the stored config names that the candidate no longer
