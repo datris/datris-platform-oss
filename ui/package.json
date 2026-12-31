@@ -31,7 +31,7 @@
     "launch-editor": "^2.14.2",
     "fast-uri": "^3.1.9",
     "follow-redirects": "^1.16.2",
-    "minimatch": "^11.0.10",
+    "minimatch": "^11.0.31",
     "cacache": {
       "glob": "^14.0.7"
     },
